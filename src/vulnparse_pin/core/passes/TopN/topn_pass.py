@@ -1539,9 +1539,10 @@ class TopNV2Pass(Pass):
                     COALESCE(aci.uplift_score, 0.0) AS aci_uplift,
                     CASE UPPER(COALESCE(td.priority_tier, 'P4'))
                         WHEN 'P1' THEN 1
-                        WHEN 'P2' THEN 2
-                        WHEN 'P3' THEN 3
-                        WHEN 'P4' THEN 4
+                        WHEN 'P1B' THEN 2
+                        WHEN 'P2' THEN 3
+                        WHEN 'P3' THEN 4
+                        WHEN 'P4' THEN 5
                         ELSE 99
                     END AS tier_rank,
                     ROW_NUMBER() OVER (
@@ -1549,9 +1550,10 @@ class TopNV2Pass(Pass):
                         ORDER BY
                             CASE UPPER(COALESCE(td.priority_tier, 'P4'))
                                 WHEN 'P1' THEN 1
-                                WHEN 'P2' THEN 2
-                                WHEN 'P3' THEN 3
-                                WHEN 'P4' THEN 4
+                                WHEN 'P1B' THEN 2
+                                WHEN 'P2' THEN 3
+                                WHEN 'P3' THEN 4
+                                WHEN 'P4' THEN 5
                                 ELSE 99
                             END ASC,
                             s.operational_score DESC NULLS LAST,
@@ -1567,7 +1569,8 @@ class TopNV2Pass(Pass):
                 LEFT JOIN aci_signals aci
                   ON aci.run_id = f.run_id AND aci.finding_id = f.finding_id
                 LEFT JOIN enrichment_snapshots e
-                  ON e.run_id = f.run_id AND e.cve_id = f.primary_cve
+                  ON e.run_id = f.run_id
+                 AND UPPER(e.cve_id) = COALESCE(UPPER(NULLIF(json_extract_string(s.score_trace_json, '$.primary_cve'), '')), UPPER(f.primary_cve))
                 WHERE f.run_id = ?
             ),
             asset_agg AS (
@@ -1651,9 +1654,10 @@ class TopNV2Pass(Pass):
                             ORDER BY
                                 CASE UPPER(COALESCE(td.priority_tier, 'P4'))
                                     WHEN 'P1' THEN 1
-                                    WHEN 'P2' THEN 2
-                                    WHEN 'P3' THEN 3
-                                    WHEN 'P4' THEN 4
+                                    WHEN 'P1B' THEN 2
+                                    WHEN 'P2' THEN 3
+                                    WHEN 'P3' THEN 4
+                                    WHEN 'P4' THEN 5
                                     ELSE 99
                                 END ASC,
                                 s.operational_score DESC NULLS LAST,
@@ -1669,7 +1673,8 @@ class TopNV2Pass(Pass):
                     LEFT JOIN aci_signals aci
                       ON aci.run_id = f.run_id AND aci.finding_id = f.finding_id
                     LEFT JOIN enrichment_snapshots e
-                      ON e.run_id = f.run_id AND e.cve_id = f.primary_cve
+                      ON e.run_id = f.run_id
+                     AND UPPER(e.cve_id) = COALESCE(UPPER(NULLIF(json_extract_string(s.score_trace_json, '$.primary_cve'), '')), UPPER(f.primary_cve))
                     WHERE f.run_id = ? AND f.asset_id IN ({placeholders})
                 )
                 SELECT
@@ -1729,14 +1734,16 @@ class TopNV2Pass(Pass):
             LEFT JOIN aci_signals aci
               ON aci.run_id = f.run_id AND aci.finding_id = f.finding_id
             LEFT JOIN enrichment_snapshots e
-              ON e.run_id = f.run_id AND e.cve_id = f.primary_cve
+              ON e.run_id = f.run_id
+             AND UPPER(e.cve_id) = COALESCE(UPPER(NULLIF(json_extract_string(s.score_trace_json, '$.primary_cve'), '')), UPPER(f.primary_cve))
             WHERE f.run_id = ?
             ORDER BY
                 CASE UPPER(COALESCE(td.priority_tier, 'P4'))
                     WHEN 'P1' THEN 1
-                    WHEN 'P2' THEN 2
-                    WHEN 'P3' THEN 3
-                    WHEN 'P4' THEN 4
+                    WHEN 'P1B' THEN 2
+                    WHEN 'P2' THEN 3
+                    WHEN 'P3' THEN 4
+                    WHEN 'P4' THEN 5
                     ELSE 99
                 END ASC,
                 s.operational_score DESC NULLS LAST,
@@ -1800,7 +1807,7 @@ class TopNV2Pass(Pass):
         triage_map = (triage_res.data or {}).get("decisions", {}) if triage_res else {}
         scored_map = (scoring_res.data or {}).get("scored_findings", {}) if scoring_res else {}
 
-        tier_rank_map = {"P1": 1, "P2": 2, "P3": 3, "P4": 4}
+        tier_rank_map = {"P1": 1, "P1B": 2, "P2": 3, "P3": 4, "P4": 5}
         per_asset: Dict[str, List[Tuple[int, float, str, RankedFindingRef]]] = {}
         all_refs: List[Tuple[int, float, str, RankedFindingRef]] = []
 
@@ -1812,7 +1819,7 @@ class TopNV2Pass(Pass):
             dec_st = str(td.get("decision_status") or "active")
             op_s = float(sf.get("operational_score", 0.0) or 0.0)
             band = str(sf.get("risk_band") or "Informational")
-            tr = tier_rank_map.get(tier, 99)
+            tr = tier_rank_map.get(tier.upper(), 99)
             ref = RankedFindingRef(
                 finding_id=str(fid),
                 asset_id=aid,

@@ -3,11 +3,15 @@
 
 from __future__ import annotations
 
+import io
 import ipaddress
 import json
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, TYPE_CHECKING
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit, urlunsplit
+
+import ijson
+from ijson.common import IncompleteJSONError
 
 from vulnparse_pin.core.classes.decision_reasons import DecisionReasonCodes
 from vulnparse_pin.core.classes.dataclass import ScanResult
@@ -51,6 +55,26 @@ def _is_ip(value: Optional[str]) -> bool:
         return True
     except ValueError:
         return False
+
+
+_MAX_JSONL_LINE_BYTES = 8 * 1024 * 1024
+
+
+def _strip_url_userinfo(raw_url: Optional[str]) -> Optional[str]:
+    """Strip embedded username/password from URLs while preserving scheme, host, port, path, and query."""
+    if not raw_url:
+        return raw_url
+    text = str(raw_url).strip()
+    if "://" not in text or "@" not in text:
+        return text
+    try:
+        parts = urlsplit(text)
+    except ValueError:
+        return text
+    if not parts.netloc or "@" not in parts.netloc:
+        return text
+    host_port = parts.netloc.rsplit("@", 1)[1]
+    return urlunsplit((parts.scheme, host_port, parts.path, parts.query, parts.fragment))
 
 
 def _coerce_list(val: Any) -> List[str]:
@@ -127,6 +151,31 @@ class NucleiJSONLParser(BaseParser):
             try:
                 obj = json.loads(ln)
             except Exception:
+                # Handle a single huge JSONL line truncated at the 64 KB sniff boundary
+                if inspected == 0 and len(lines) == 1 and len(raw_head) >= 65_536:
+                    saw_template = False
+                    saw_info_map = False
+                    try:
+                        for prefix, event, _val in ijson.parse(io.BytesIO(ln.encode("utf-8", errors="ignore"))):
+                            if prefix == "template-id":
+                                saw_template = True
+                            elif prefix == "info" and event == "start_map":
+                                saw_info_map = True
+                            elif prefix.startswith("info."):
+                                saw_info_map = True
+                                if prefix in ("info.severity", "info.name"):
+                                    saw_info_details = True
+                            elif prefix in ("matched-at", "host", "ip"):
+                                saw_target = True
+                    except IncompleteJSONError:
+                        pass
+                    except Exception:
+                        return 0.0, [("structure", "not_jsonl")]
+                    if saw_template and saw_info_map:
+                        inspected = 1
+                        matched_lines = 1
+                        break
+                    return 0.0, [("structure", "not_jsonl")]
                 # Could be multi-line pretty JSON (not JSONL)
                 if inspected == 0:
                     return 0.0, [("structure", "not_jsonl")]
@@ -176,7 +225,14 @@ class NucleiJSONLParser(BaseParser):
         first_timestamp: Optional[str] = None
 
         with self._open_read(path, self.ctx, mode="rb", label="Nuclei JSONL") as fh:
-            for idx, raw_line in enumerate(fh, start=1):
+            idx = 0
+            while True:
+                raw_line = fh.readline(_MAX_JSONL_LINE_BYTES + 1)
+                if not raw_line:
+                    break
+                idx += 1
+                if len(raw_line) > _MAX_JSONL_LINE_BYTES:
+                    raise ValueError("Nuclei JSONL line exceeds maximum safe line length.")
                 if idx == 1 and raw_line.startswith(b"\xef\xbb\xbf"):
                     raw_line = raw_line[3:]
                 line = raw_line.strip()
@@ -196,10 +252,16 @@ class NucleiJSONLParser(BaseParser):
                     first_timestamp = str(obj["timestamp"]).strip() or None
 
                 rec = self._extract_record(obj, idx)
+                if malformed_rows > 0:
+                    rec["degraded_input"] = True
                 batch.append(rec)
                 if len(batch) >= batch_size:
                     yield batch
                     batch = []
+
+        if malformed_rows > 0:
+            for rec in batch:
+                rec["degraded_input"] = True
 
         if malformed_rows > 0:
             self.ctx.logger.print_warning(
@@ -272,9 +334,9 @@ class NucleiJSONLParser(BaseParser):
         severity = normalize_severity(info.get("severity"), cvss_score)
 
         # Target & network parsing
-        host_raw = str(obj.get("host") or "").strip() or None
+        host_raw = _strip_url_userinfo(str(obj.get("host") or "").strip() or None)
         ip_raw = str(obj.get("ip") or "").strip() or None
-        matched_at = str(obj.get("matched-at") or "").strip() or None
+        matched_at = _strip_url_userinfo(str(obj.get("matched-at") or "").strip() or None)
 
         parsed_url = None
         uri_candidate = matched_at or host_raw

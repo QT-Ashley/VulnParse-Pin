@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import json
+import math
 import re
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple, Union
 
@@ -336,9 +337,12 @@ def _safe_float(val: Any) -> Optional[float]:
     if val is None or val == "":
         return None
     try:
-        return float(val)
+        f = float(val)
     except (TypeError, ValueError):
         return None
+    if not math.isfinite(f):
+        return None
+    return f
 
 
 def _safe_bool(val: Any) -> Optional[bool]:
@@ -526,7 +530,6 @@ def ingest_normalized_batches(
     in `finding_cves`. Uses DuckDB Appender (`append_rows`) for high throughput.
     """
     conn = _get_conn(db)
-    ensure_run(conn, run_id)
 
     existing_count = conn.execute("SELECT COUNT(*) FROM findings WHERE run_id = ?", [run_id]).fetchone()[0]
     incremental = existing_count > 0
@@ -636,8 +639,9 @@ def ingest_normalized_batches(
         raw_host = rec.get("hostname")
         raw_uri = rec.get("target_uri")
         raw_img = rec.get("image_or_repo")
-        explicit_aid = rec.get("asset_id")
-        cache_key = (raw_ip, raw_host, raw_uri, raw_img, explicit_aid)
+        raw_explicit_aid = rec.get("asset_id")
+        explicit_aid = (str(raw_explicit_aid).strip() if raw_explicit_aid is not None else "") or None
+        cache_key = (raw_ip, raw_host, raw_uri, raw_img, raw_explicit_aid)
         cached = asset_resolve_cache.get(cache_key)
         if cached is not None:
             return cached
@@ -697,6 +701,7 @@ def ingest_normalized_batches(
 
     conn.execute("BEGIN TRANSACTION")
     try:
+        ensure_run(conn, run_id)
         with conn.appender("finding_evidence") as ev_appender:
             for batch in _iter_normalized_batches(batches):
                 for rec in batch:
@@ -908,9 +913,12 @@ def ingest_normalized_batches(
                     ing_conf = raw_ing if type(raw_ing) is float else _safe_float(raw_ing)
                     det_mode = rec_get("detection_mode")
                     raw_sig_rel = rec_get("signal_reliability")
+                    sig_rel: Optional[float] = None
                     if raw_sig_rel is not None:
                         sig_rel = raw_sig_rel if type(raw_sig_rel) is float else _safe_float(raw_sig_rel)
-                    else:
+                        if sig_rel is not None and not math.isfinite(sig_rel):
+                            sig_rel = None
+                    if sig_rel is None:
                         sr_key = (det_mode, ing_conf)
                         sig_rel = sig_rel_cache.get(sr_key)
                         if sig_rel is None:
@@ -961,36 +969,20 @@ def ingest_normalized_batches(
                     else:
                         existing_f.source_count += 1
                         if len(clean_cves) > 1 or (clean_cves and clean_cves[0] not in existing_f.cves):
-                            _merge_unique_strs(existing_f.cves, clean_cves)
+                            existing_f.cves = _merge_unique_strs(existing_f.cves, clean_cves)
 
-                        sig_pair = (source_fmt, scanner_sig)
-                        seen_sigs = existing_f.seen_sigs
-                        if seen_sigs is None:
-                            if sig_pair != existing_f.initial_source_sig or incremental:
-                                seen_sigs = {existing_f.initial_source_sig, sig_pair}
-                                existing_f.seen_sigs = seen_sigs
-                                need_merge = True
-                            else:
-                                need_merge = False
-                        elif sig_pair not in seen_sigs or incremental:
-                            seen_sigs.add(sig_pair)
-                            need_merge = True
-                        else:
-                            need_merge = False
-
-                        if need_merge:
-                            raw_cwes = rec_get("cwes")
-                            if raw_cwes:
-                                _merge_unique_strs(existing_f.cwes, raw_cwes)
-                            raw_ghsa = rec_get("ghsa_ids")
-                            if raw_ghsa:
-                                _merge_unique_strs(existing_f.ghsa_ids, raw_ghsa)
-                            raw_refs = rec_get("references")
-                            if raw_refs:
-                                _merge_unique_strs(existing_f.references, raw_refs)
-                            raw_tags = rec_get("tags")
-                            if raw_tags:
-                                _merge_unique_strs(existing_f.tags, raw_tags)
+                        raw_cwes = rec_get("cwes")
+                        if raw_cwes:
+                            existing_f.cwes = _merge_unique_strs(existing_f.cwes, raw_cwes)
+                        raw_ghsa = rec_get("ghsa_ids")
+                        if raw_ghsa:
+                            existing_f.ghsa_ids = _merge_unique_strs(existing_f.ghsa_ids, raw_ghsa)
+                        raw_refs = rec_get("references")
+                        if raw_refs:
+                            existing_f.references = _merge_unique_strs(existing_f.references, raw_refs)
+                        raw_tags = rec_get("tags")
+                        if raw_tags:
+                            existing_f.tags = _merge_unique_strs(existing_f.tags, raw_tags)
 
                         if exp_ev is True:
                             existing_f.exploit_evidence = True
@@ -1022,6 +1014,18 @@ def ingest_normalized_batches(
                                 existing_f.solution = str(rec_get("solution"))
                             if rec_get("plugin_output"):
                                 existing_f.plugin_output = str(rec_get("plugin_output"))
+                            if aff_port is not None:
+                                existing_f.affected_port = aff_port
+                            if proto:
+                                existing_f.protocol = proto
+                            if rec_get("service_name"):
+                                existing_f.service_name = rec_get("service_name")
+                            if loc_uri:
+                                existing_f.location_uri = loc_uri
+                            if line_num is not None:
+                                existing_f.line_number = line_num
+                            if purl:
+                                existing_f.package_purl = purl
                             if raw_cvss is not None:
                                 existing_f.scanner_cvss_score = raw_cvss
                             if rec_get("scanner_cvss_vector"):
@@ -2012,7 +2016,7 @@ def get_finding_detail(db: Any, run_id: str, finding_id: str) -> Optional[Dict[s
     detail["ghsa_ids"] = _json_loads_safe(detail.pop("ghsa_ids_json", None), [])
     detail["references"] = _json_loads_safe(detail.pop("references_json", None), [])
     detail["tags"] = _json_loads_safe(detail.pop("tags_json", None), [])
-    detail["env_tags"] = _json_loads_safe(detail.pop("env_tags_json", None), [])
+    detail["env_tags"] = _json_loads_safe(detail.pop("env_tags_json", None), {})
     detail["open_ports"] = _json_loads_safe(detail.pop("open_ports_json", None), [])
     detail["exploit_refs"] = _json_loads_safe(detail.pop("exploit_refs_json", None), [])
     detail["enriched_ghsa_ids"] = _json_loads_safe(detail.pop("enriched_ghsa_ids_json", None), [])

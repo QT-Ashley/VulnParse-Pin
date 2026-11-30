@@ -20,7 +20,7 @@ import requests
 from vulnparse_pin.utils.logger import SEVERITY_COLOR, EnrichmentMissLogger, colorize
 from vulnparse_pin.utils.enrichment_stats import stats
 from vulnparse_pin.utils.cve_selector import select_authoritative_cve
-from vulnparse_pin.utils.feed_cache import stream_https_get_bytes
+from vulnparse_pin.utils.feed_cache import BoundedDecompressStream, stream_https_get_bytes
 from vulnparse_pin.utils.cvss_utils import (
     compute_cvss_base_score,
     detect_cvss_exact_version,
@@ -1108,9 +1108,16 @@ def load_kev(
 
     def _read_json(feed_path: Path) -> Dict[str, Any]:
         if str(feed_path).endswith(".gz"):
+            import io as _io
             with ctx.pfh.open_for_read(feed_path, mode="rb", label="KEV Feed (.gz)") as rb:
-                with gzip.open(rb, "rt", encoding="utf-8") as f:
-                    return json.load(f)
+                with gzip.open(rb, mode="rb") as gz:
+                    bounded = BoundedDecompressStream(
+                        gz,
+                        max_bytes=MAX_DECOMPRESSED_FEED_BYTES,
+                        label="KEV Feed (.gz)",
+                    )
+                    with _io.TextIOWrapper(bounded, encoding="utf-8") as f:
+                        return json.load(f)
         with ctx.pfh.open_for_read(feed_path, mode="r", label="KEV Feed (.json)") as f:
             return json.load(f)
 

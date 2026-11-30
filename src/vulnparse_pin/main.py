@@ -7,6 +7,7 @@ import argparse
 from dataclasses import fields, is_dataclass
 import json
 from multiprocessing import freeze_support
+import os
 from pathlib import Path
 import sys
 from typing import Any, Dict, Optional, Sequence
@@ -296,11 +297,43 @@ def get_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     return _cli_get_args(argv)
 
 
+def _silence_broken_stdout() -> None:
+    """Redirect broken stdout fd to os.devnull so shutdown flushes do not emit tracebacks."""
+    try:
+        fileno = sys.stdout.fileno()
+    except (OSError, ValueError, AttributeError):
+        return
+    try:
+        devnull_fd = os.open(os.devnull, os.O_WRONLY)
+    except OSError:
+        return
+    try:
+        os.dup2(devnull_fd, fileno)
+    except OSError:
+        pass
+    finally:
+        os.close(devnull_fd)
+
+
+def _flush_stdout_safe() -> bool:
+    """Flush stdout, returning False if BrokenPipeError occurred."""
+    try:
+        sys.stdout.flush()
+        return True
+    except BrokenPipeError:
+        _silence_broken_stdout()
+        return False
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     try:
         args = get_args(argv)
+    except BrokenPipeError:
+        _silence_broken_stdout()
+        return 0
     except SystemExit as exc:
-        return int(exc.code) if isinstance(exc.code, int) else 2
+        _flush_stdout_safe()
+        return int(exc.code) if isinstance(exc.code, int) else (1 if exc.code else 0)
 
     dispatch = {
         "scan": run_scan_command,
@@ -319,7 +352,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 2
 
     try:
-        return int(handler(args))
+        rc = int(handler(args))
+        _flush_stdout_safe()
+        return rc
+    except BrokenPipeError:
+        _silence_broken_stdout()
+        return 0
+    except SystemExit as exc:
+        _flush_stdout_safe()
+        return int(exc.code) if isinstance(exc.code, int) else (1 if exc.code else 0)
     except VppError as exc:
         print(f"[ERROR] {exc.message}", file=sys.stderr)
         return exc.exit_code

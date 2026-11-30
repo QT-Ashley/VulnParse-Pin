@@ -9,6 +9,7 @@ import fnmatch
 from importlib import resources
 import ipaddress
 import json
+import math
 import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
@@ -26,6 +27,7 @@ from vulnparse_pin.core.id import (
     normalize_ip_value,
     normalize_target_uri,
 )
+from vulnparse_pin.storage.db import open_for_write_non_pfh
 
 _GLOB_CHARS = frozenset("*?[")
 _SAFE_YAML = YAML(typ="safe", pure=True)
@@ -42,6 +44,8 @@ def _to_json_compatible(value: Any) -> Any:
         return value.isoformat()
     if isinstance(value, date):
         return value.isoformat()
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError(f"Non-finite numeric value is not allowed: {value!r}")
     return value
 
 
@@ -76,6 +80,13 @@ def _validate_decision_entry(entry: Dict[str, Any]) -> None:
     except JsonSchemaValidationError as exc:
         path = "/".join(str(p) for p in exc.path) if exc.path else "<root>"
         raise ValueError(f"Decision entry schema validation failed at {path}: {exc.message}") from exc
+    for ts_field in ("created_at", "expires_at"):
+        ts_val = clean_entry.get(ts_field)
+        if ts_val is not None and str(ts_val).strip():
+            try:
+                _parse_iso_datetime(ts_val, end_of_day_for_date=(ts_field == "expires_at"))
+            except ValueError as exc:
+                raise ValueError(f"Decision entry schema validation failed at {ts_field}: {exc}") from exc
 
 
 def _is_glob_pattern(pattern: str) -> bool:
@@ -106,10 +117,16 @@ def _normalize_alias_value(raw: str) -> Tuple[str, ...]:
     if nhost and nhost not in forms:
         forms.append(nhost)
     if "://" in s:
-        nuri = normalize_target_uri(s)
+        try:
+            nuri = normalize_target_uri(s)
+        except ValueError:
+            nuri = None
         if nuri and nuri not in forms:
             forms.append(nuri)
-    nimg = normalize_image_or_repo(s)
+    try:
+        nimg = normalize_image_or_repo(s)
+    except ValueError:
+        nimg = None
     if nimg and nimg not in forms:
         forms.append(nimg)
     return tuple(dict.fromkeys(forms))
@@ -359,14 +376,21 @@ class AssetContextMatcher:
             elif norm_ip and norm_host == norm_ip:
                 norm_host = None
 
-        norm_uri = normalize_target_uri(target_uri)
+        try:
+            norm_uri = normalize_target_uri(target_uri)
+        except ValueError:
+            norm_uri = None
         uri_host: Optional[str] = None
         uri_ip: Optional[str] = None
         uri_origin: Optional[str] = None
         if target_uri and "://" in str(target_uri):
-            parsed = urlsplit(str(target_uri).strip())
-            parsed_host = parsed.hostname
-            if parsed_host:
+            try:
+                parsed = urlsplit(str(target_uri).strip())
+                parsed_host = parsed.hostname
+            except ValueError:
+                parsed = None
+                parsed_host = None
+            if parsed is not None and parsed_host:
                 uri_ip = normalize_ip_value(parsed_host)
                 if uri_ip is None:
                     uri_host = normalize_hostname_value(parsed_host)
@@ -382,7 +406,10 @@ class AssetContextMatcher:
                 netloc = f"{host_fmt}:{port}" if port is not None else host_fmt
                 uri_origin = f"{scheme}://{netloc}"
 
-        norm_image = normalize_image_or_repo(image_or_repo)
+        try:
+            norm_image = normalize_image_or_repo(image_or_repo)
+        except ValueError:
+            norm_image = None
         canonical_key = canonicalize_target_key(
             ip=norm_ip,
             hostname=norm_host,
@@ -467,8 +494,9 @@ class AssetContextMatcher:
                     return self._build_matched_context(rule, "glob", canonical_key)
 
         # Tier 5: Unmatched -> shadow asset (internet_facing stays None so exposure inference can run)
+        clean_explicit_aid = str(asset_id).strip() if asset_id is not None else ""
         return AssetContext(
-            asset_id=asset_id if asset_id else make_asset_id_v2(canonical_key),
+            asset_id=clean_explicit_aid or make_asset_id_v2(canonical_key),
             canonical_key=canonical_key,
             declared_criticality=self.default_criticality,
             internet_facing=None,
@@ -493,7 +521,7 @@ def _parse_iso_datetime(value: Union[datetime, date, str], *, end_of_day_for_dat
         d = date.fromisoformat(raw)
         t = time(23, 59, 59, 999999) if end_of_day_for_date else time(0, 0, 0)
         return datetime.combine(d, t, tzinfo=timezone.utc)
-    iso = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+    iso = raw[:-1] + "+00:00" if raw.endswith(("Z", "z")) else raw
     dt = datetime.fromisoformat(iso)
     return dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
@@ -799,6 +827,17 @@ class DecisionsRegistry:
         )
 
 
+def _update_commented_mapping_in_place(target_map: Any, new_values: Dict[str, Any]) -> None:
+    """Update a ruamel.yaml mapping in-place so existing inline/block comments survive."""
+    for stale_key in [k for k in list(target_map.keys()) if k not in new_values]:
+        del target_map[stale_key]
+    for k, v in new_values.items():
+        if isinstance(v, dict) and isinstance(target_map.get(k), dict):
+            _update_commented_mapping_in_place(target_map[k], v)
+        else:
+            target_map[k] = v
+
+
 def upsert_decision(
     path: Union[Path, str],
     entry: Dict[str, Any],
@@ -843,7 +882,7 @@ def upsert_decision(
     replaced = False
     for idx, existing in enumerate(decisions_list):
         if isinstance(existing, dict) and str(existing.get("id", "")).strip() == entry_id:
-            decisions_list[idx] = clean_entry
+            _update_commented_mapping_in_place(existing, clean_entry)
             replaced = True
             break
     if not replaced:
@@ -855,10 +894,7 @@ def upsert_decision(
         with pfh.open_for_write(p, mode="w", encoding="utf-8", label="Decisions Config") as handle:
             rt_yaml.dump(data, handle)
     else:
-        p.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = p.with_name(f".{p.name}.tmp.{os.getpid()}")
-        with tmp_path.open("w", encoding="utf-8") as handle:
+        with open_for_write_non_pfh(p, label="Decisions Config") as handle:
             rt_yaml.dump(data, handle)
-        os.replace(tmp_path, p)
 
     return clean_entry

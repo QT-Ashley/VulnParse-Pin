@@ -69,6 +69,14 @@
       },
       "additionalProperties": true
     },
+    "outputs_rel": {
+      "type": "object",
+      "additionalProperties": { "type": ["string", "null"] }
+    },
+    "output_hashes": {
+      "type": "object",
+      "additionalProperties": { "type": ["string", "null"] }
+    },
     "enrichment_summary": {
       "type": "object",
       "required": ["kev_enabled", "epss_enabled", "nvd_enabled", "exploit_enabled", "stats"],

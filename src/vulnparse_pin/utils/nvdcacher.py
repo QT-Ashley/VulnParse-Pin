@@ -17,6 +17,7 @@ import hmac
 import stat
 from typing import Any, Dict, List, TYPE_CHECKING, Optional, Set, Tuple
 from vulnparse_pin.utils.cvss_utils import compute_cvss_base_score, detect_cvss_exact_version
+from vulnparse_pin.utils.feed_cache import BoundedDecompressStream, MAX_DECOMPRESSED_FEED_BYTES
 
 try:
     import ijson
@@ -659,7 +660,7 @@ class NVDFeedCache:
         # Determine if this feed is year-specific so we can fast-skip
         year = None
         path_str = str(path)
-        m = re.search(r"year\.(\d{4})", path_str)
+        m = re.search(r"(?:year\.|[/\\]|^)(\d{4})\.json\.gz$", path_str)
         if m:
             try:
                 year = int(m.group(1))
@@ -688,8 +689,13 @@ class NVDFeedCache:
 
         # open_for_read already validates path; suppress redundant log message
         with ctx.pfh.open_for_read(path, mode="rb", label="NVD Feed (.json.gz)", log=False) as raw:
-            # Open gzip in binary mode for ijson efficiency
-            with gzip.open(raw, mode="rb") as f:
+            # Open gzip in binary mode with bounded decompression limit
+            with gzip.open(raw, mode="rb") as gz:
+                f = BoundedDecompressStream(
+                    gz,
+                    max_bytes=MAX_DECOMPRESSED_FEED_BYTES,
+                    label=f"NVD Feed ({os.path.basename(path_str)})",
+                )
                 # Use ijson for streaming if available, fallback to json.load
                 if ijson is not None:
                     vulnerabilities = ijson.items(f, "vulnerabilities.item")

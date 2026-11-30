@@ -203,9 +203,14 @@ class NessusCSVParser(BaseParser):
             if path.stat().st_size > max_bytes:
                 return 0.0, [("size", "exceeds_limit")]
             raw_head = cls._read_head_bytes(path, ctx=ctx, head_bytes=head_bytes)
+            if b"\x00" in raw_head:
+                return 0.0, [("binary", "nul_byte")]
             if raw_head.startswith(b"\xef\xbb\xbf"):
                 raw_head = raw_head[3:]
-            sample = raw_head.decode("utf-8", errors="ignore")
+            try:
+                sample = raw_head.decode("utf-8")
+            except UnicodeDecodeError:
+                sample = raw_head.decode("cp1252", errors="ignore")
             if not sample.strip():
                 return 0.0, [("header", "missing")]
             try:
@@ -270,11 +275,18 @@ class NessusCSVParser(BaseParser):
         malformed_rows = 0
 
         csv.field_size_limit(_MAX_CSV_FIELD_BYTES)
-        with self._open_read(path, self.ctx, mode="r", encoding="utf-8-sig", label="Nessus CSV") as handle:
-            sample = handle.read(16384)
-            if not sample.strip():
+        with self._open_read(path, self.ctx, mode="rb", label="Nessus CSV") as handle:
+            raw_sample = handle.read(16384)
+            if b"\x00" in raw_sample:
+                raise ValueError("Nessus CSV parsing failed: binary NUL byte detected.")
+            if raw_sample.startswith(b"\xef\xbb\xbf"):
+                raw_sample = raw_sample[3:]
+            try:
+                sample_clean = raw_sample.decode("utf-8")
+            except UnicodeDecodeError:
+                sample_clean = raw_sample.decode("cp1252", errors="replace")
+            if not sample_clean.strip():
                 raise ValueError("Nessus CSV parsing failed: empty file.")
-            sample_clean = sample.lstrip("\ufeff")
             try:
                 dialect = csv.Sniffer().sniff(sample_clean[:4096], delimiters=",;\t|")
             except csv.Error:
@@ -283,7 +295,7 @@ class NessusCSVParser(BaseParser):
                 except csv.Error:
                     dialect = csv.excel
             handle.seek(0)
-            reader = csv.reader(handle, dialect=dialect)
+            reader = csv.reader(self._iter_csv_text_lines(handle), dialect=dialect)
 
             try:
                 header_row = next(reader, None)
@@ -360,10 +372,8 @@ class NessusCSVParser(BaseParser):
                     solution = self._pick_indexed(row, sol_idx) or ""
                     plugin_output = self._pick_indexed(row, out_idx) or ""
                     cvss_vector = self._pick_cvss_vector(row, vec_idx)
-                    protocol = (self._pick_indexed(row, proto_idx) or "tcp").strip().lower()
-                    affected_port = self._safe_int(self._pick_indexed(row, port_idx))
-                    if affected_port is not None and not (0 <= affected_port <= 65535):
-                        affected_port = None
+                    affected_port, parsed_proto = self._parse_port_and_proto(self._pick_indexed(row, port_idx))
+                    protocol = (self._pick_indexed(row, proto_idx) or parsed_proto or "tcp").strip().lower()
 
                     cwe_text = self._pick_indexed(row, cwe_idx) or ""
                     cwes = extract_cwes_from_text(cwe_text, description, plugin_output)

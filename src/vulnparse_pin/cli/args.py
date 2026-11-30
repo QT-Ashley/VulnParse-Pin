@@ -7,6 +7,7 @@ import argparse
 import atexit
 from contextlib import ExitStack
 from datetime import date, datetime, timezone
+import math
 import os
 from pathlib import Path
 import sys
@@ -249,7 +250,7 @@ def _extract_flag_value(tokens: list[str], flag_names: tuple[str, ...]) -> tuple
             i += 1
             continue
         if tok in flag_names:
-            if i + 1 < len(tokens):
+            if i + 1 < len(tokens) and not tokens[i + 1].startswith("-"):
                 extracted = tokens[i + 1]
                 i += 2
                 continue
@@ -534,7 +535,7 @@ def _validate_scan_args(parser: argparse.ArgumentParser, args: argparse.Namespac
     if args.run_id and args.baseline_run_id and args.run_id == args.baseline_run_id:
         parser.error("--baseline-run-id must differ from --run-id.")
 
-    if args.min_ingestion_confidence < 0.0 or args.min_ingestion_confidence > 1.0:
+    if not math.isfinite(args.min_ingestion_confidence) or not (0.0 <= args.min_ingestion_confidence <= 1.0):
         parser.error("--min-ingestion-confidence must be between 0.0 and 1.0")
 
     if args.strict_ingestion:
@@ -760,6 +761,8 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
 
 
 def _validate_export_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    if getattr(args, "debug_path_policy", False):
+        return
     if args.confirm_unsafe_csv and not args.no_csv_sanitize:
         parser.error("--confirm-unsafe-csv has no effect without --no-csv-sanitize.")
     if args.no_csv_sanitize and args.format != "csv":
@@ -774,9 +777,15 @@ def _validate_export_args(parser: argparse.ArgumentParser, args: argparse.Namesp
         parser.error("--csv-profile requires --format csv when using non-default profiles.")
     if args.pretty_print and args.format != "json":
         parser.error("--pretty-print only applies when --format json is selected.")
+    if getattr(args, "finding_id", None) and args.format not in ("dossier-md", "dossier-html"):
+        parser.error("--finding-id only applies to dossier-md and dossier-html formats.")
 
 
 def _validate_intel_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    if getattr(args, "debug_path_policy", False):
+        return
+    if getattr(args, "json_output", False) and args.action != "status":
+        parser.error("--json is only supported with 'vpp intel status'.")
     if getattr(args, "years", None) is not None:
         if args.action != "sync":
             parser.error("--years is only supported with 'vpp intel sync' (e.g. vpp intel sync --feed nvd --years 2021-2026).")
@@ -797,6 +806,15 @@ def get_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     except _LegacyArgError as exc:
         parser.error(str(exc))
 
+    if "--debug-path-policy" in rewritten and not any(t in ("-h", "--help") for t in rewritten):
+        for subparser in subparsers_map.values():
+            for action in subparser._actions:
+                if getattr(action, "required", False):
+                    action.required = False
+                if not action.option_strings and action.nargs is None:
+                    action.nargs = "?"
+                    action.default = None
+
     args = parser.parse_args(rewritten)
 
     if getattr(args, "enforce_root_read", False) and not getattr(args, "portable", False) and not _env_is_portable():
@@ -813,11 +831,13 @@ def get_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     elif args.command == "intel":
         _validate_intel_args(subparsers_map["intel"], args)
     elif args.command == "defer":
-        if args.max_epss is not None and not (0.0 <= args.max_epss <= 1.0):
+        if args.max_epss is not None and (not math.isfinite(args.max_epss) or not (0.0 <= args.max_epss <= 1.0)):
             subparsers_map["defer"].error("--max-epss must be between 0.0 and 1.0")
-        if args.max_epss_percentile is not None and not (0.0 <= args.max_epss_percentile <= 1.0):
+        if args.max_epss_percentile is not None and (
+            not math.isfinite(args.max_epss_percentile) or not (0.0 <= args.max_epss_percentile <= 1.0)
+        ):
             subparsers_map["defer"].error("--max-epss-percentile must be between 0.0 and 1.0")
-        if args.max_cvss is not None and not (0.0 <= args.max_cvss <= 10.0):
+        if args.max_cvss is not None and (not math.isfinite(args.max_cvss) or not (0.0 <= args.max_cvss <= 10.0)):
             subparsers_map["defer"].error("--max-cvss must be between 0.0 and 10.0")
     elif args.command == "demo" and is_legacy_demo:
         demo_openvas_path, demo_nmap_path = _resolve_demo_inputs()

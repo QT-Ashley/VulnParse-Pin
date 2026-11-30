@@ -438,7 +438,7 @@ def populate_enrichment_snapshots(
                 in_kev,
                 kev_rec.get("date_added") if in_kev else None,
                 kev_rec.get("due_date") if in_kev else None,
-                bool(kev_rec.get("known_ransomware", False)) if in_kev else False,
+                bool(kev_rec.get("known_ransomware", False)) if in_kev else None,
                 kev_rec.get("required_action") if in_kev else None,
                 verified_exploit,
                 heuristic_mention,

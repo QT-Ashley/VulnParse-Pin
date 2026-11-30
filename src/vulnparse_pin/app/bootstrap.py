@@ -211,7 +211,8 @@ def initialize_runtime(
     else:
         nvd_cache = None
         nvd_status = "Disabled (--no-nvd)"
-        logger.print_warning("NVD Cache is disabled. NVD data reconciliation will not be available during enrichment.")
+        if not getattr(args, "_suppress_nvd_warning", False):
+            logger.print_warning("NVD Cache is disabled. NVD data reconciliation will not be available during enrichment.")
         now_y = datetime.now(timezone.utc).year
         nvd_raw = cfg_yaml.get("feed_cache", {}).get("feeds", {}).get("nvd", {}) or cfg_yaml.get("feed_cache", {}).get("nvd", {})
         nvdpol_start_y = int(nvd_raw.get("start_year") or (now_y - 1))

@@ -12,6 +12,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 from uuid import uuid4
 
+import duckdb
+from rich.text import Text
 from textual import on
 from textual.app import App, ComposeResult
 from textual.binding import Binding
@@ -53,6 +55,30 @@ from vulnparse_pin.storage.repositories import (
 )
 
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\|$)")
+_DCS_RE = re.compile(r"\x1b[PX^_][^\x1b]*(?:\x1b\\|$)")
+_CSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_C1_CSI_RE = re.compile(r"\x9b[0-?]*[ -/]*[@-~]")
+_ESC_SEQ_RE = re.compile(r"\x1b(?:[@-Z\\-_]|.)")
+_SINGLE_LINE_CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_MULTI_LINE_CTRL_RE = re.compile(r"[\x00-\x09\x0b-\x1f\x7f-\x9f]")
+
+
+def _sanitize_tui_text(value: Any, *, single_line: bool = True) -> str:
+    """Strip terminal escape sequences and control characters from untrusted UI strings."""
+    if value is None:
+        return ""
+    text = str(value)
+    text = _OSC_RE.sub("", text)
+    text = _DCS_RE.sub("", text)
+    text = _CSI_RE.sub("", text)
+    text = _C1_CSI_RE.sub("", text)
+    text = _ESC_SEQ_RE.sub("", text)
+    if single_line:
+        text = text.replace("\r", " ").replace("\n", " ").replace("\t", " ")
+        return _SINGLE_LINE_CTRL_RE.sub("", text)
+    text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\t", "  ")
+    return _MULTI_LINE_CTRL_RE.sub("", text)
 
 _DEFAULT_CSS = """
 Screen {
@@ -115,14 +141,27 @@ DeferralModal, HelpModal {
     align: center middle;
 }
 #defer-dialog {
-    width: 68;
-    max-width: 92%;
+    width: 74;
+    max-width: 96%;
     height: auto;
-    max-height: 90%;
+    max-height: 95%;
     overflow-y: auto;
-    padding: 1 2;
+    padding: 0 2;
     background: $surface;
     border: thick $primary;
+}
+.defer-row {
+    height: auto;
+    width: 100%;
+}
+.defer-col {
+    width: 1fr;
+    height: auto;
+    margin-right: 1;
+}
+.defer-col-last {
+    width: 1fr;
+    height: auto;
 }
 #help-dialog {
     width: 72;
@@ -144,7 +183,7 @@ DeferralModal, HelpModal {
     align: right middle;
 }
 #defer-buttons {
-    margin-top: 1;
+    margin-top: 0;
     height: auto;
     align: right middle;
 }
@@ -203,17 +242,17 @@ def _format_score_trace_lines(detail: Dict[str, Any]) -> List[str]:
         score_trace=trace_dict,
         treat_bare_zero_trace_as_score=not has_explicit_prov,
     )
-    cvss_str = str(eff_cvss) if eff_cvss is not None else "n/a"
-    prov_str = eff_prov if has_explicit_prov or eff_cvss is not None or eff_prov != "Missing" else "n/a"
+    cvss_str = _sanitize_tui_text(eff_cvss) if eff_cvss is not None else "n/a"
+    prov_str = _sanitize_tui_text(eff_prov) if has_explicit_prov or eff_cvss is not None or eff_prov != "Missing" else "n/a"
     lines.append(
-        f"  Track: {trace_dict.get('scoring_track') or detail.get('scoring_track') or 'unknown'} | "
+        f"  Track: {_sanitize_tui_text(trace_dict.get('scoring_track') or detail.get('scoring_track') or 'unknown')} | "
         f"OpScore: {op_str} | "
-        f"Raw: {raw_str} | "
-        f"Signal Reliability: {sig_str}"
+        f"Raw: {_sanitize_tui_text(raw_str)} | "
+        f"Signal Reliability: {_sanitize_tui_text(sig_str)}"
     )
     lines.append(
         f"  CVSS: {cvss_str} "
-        f"({eff_ver or 'n/a'}, "
+        f"({_sanitize_tui_text(eff_ver) or 'n/a'}, "
         f"prov={prov_str})"
     )
     epss_val = detail.get("epss_score") if detail.get("epss_score") is not None else trace_dict.get("epss_score")
@@ -222,14 +261,16 @@ def _format_score_trace_lines(detail: Dict[str, Any]) -> List[str]:
     )
     epss_str = f"{float(epss_val):.4f}" if epss_val is not None else "n/a"
     pct_str = f"{float(epss_pct) * 100:.1f}%" if epss_pct is not None else "n/a"
+    model_str = _sanitize_tui_text(detail.get("epss_model_version") or trace_dict.get("epss_model_version") or "n/a")
     lines.append(
-        f"  EPSS: {epss_str} (pct={pct_str}, model={detail.get('epss_model_version') or trace_dict.get('epss_model_version') or 'n/a'})"
+        f"  EPSS: {epss_str} (pct={pct_str}, model={model_str})"
     )
     in_kev_val = bool(detail.get("in_kev") or trace_dict.get("in_kev"))
+    det_mode = _sanitize_tui_text(detail.get("detection_mode") or trace_dict.get("detection_mode") or "n/a")
     lines.append(
         f"  KEV: {in_kev_val} | "
         f"Verified Exploit: {bool(detail.get('verified_exploit') or trace_dict.get('verified_exploit', False))} | "
-        f"Detection Mode: {detail.get('detection_mode') or trace_dict.get('detection_mode') or 'n/a'}"
+        f"Detection Mode: {det_mode}"
     )
     kev_added = detail.get("kev_date_added") or (trace_dict.get("kev_date_added") if in_kev_val else None)
     kev_due = detail.get("kev_due_date") or (trace_dict.get("kev_due_date") if in_kev_val else None)
@@ -238,21 +279,22 @@ def _format_score_trace_lines(detail: Dict[str, Any]) -> List[str]:
         kev_ransom = trace_dict.get("kev_ransomware")
     if in_kev_val and (kev_added or kev_due or (kev_ransom is not None and kev_ransom != "")):
         lines.append(
-            f"  KEV Dates: added={kev_added or 'n/a'}, "
-            f"due={kev_due or 'n/a'}, ransomware={kev_ransom if kev_ransom not in (None, '') else 'n/a'}"
+            f"  KEV Dates: added={_sanitize_tui_text(kev_added) or 'n/a'}, "
+            f"due={_sanitize_tui_text(kev_due) or 'n/a'}, "
+            f"ransomware={_sanitize_tui_text(kev_ransom) if kev_ransom not in (None, '') else 'n/a'}"
         )
     caps = detail.get("capabilities") or trace.get("aci_capabilities") or []
     chains = detail.get("chains") or trace.get("aci_chains") or []
     if caps or chains:
-        lines.append(f"  ACI Capabilities: {', '.join(str(c) for c in caps) or 'none'}")
+        lines.append(f"  ACI Capabilities: {', '.join(_sanitize_tui_text(c) for c in caps) or 'none'}")
         if chains:
-            lines.append(f"  ACI Chains: {', '.join(str(c) for c in chains)}")
+            lines.append(f"  ACI Chains: {', '.join(_sanitize_tui_text(c) for c in chains)}")
 
     breakdown = trace.get("breakdown")
     if isinstance(breakdown, dict) and breakdown:
         lines.append("  Breakdown:")
         for key, val in breakdown.items():
-            lines.append(f"    - {key}: {val}")
+            lines.append(f"    - {_sanitize_tui_text(key)}: {_sanitize_tui_text(val)}")
     return lines
 
 
@@ -277,9 +319,9 @@ def _format_finding_inspector(
                 "",
             ]
             if db_path is not None:
-                lines.append(f"Workspace DB : {db_path}")
+                lines.append(f"Workspace DB : {_sanitize_tui_text(db_path)}")
             if run_id:
-                lines.append(f"Active Run   : {run_id} ({run_count} run(s) in DB)")
+                lines.append(f"Active Run   : {_sanitize_tui_text(run_id)} ({run_count} run(s) in DB)")
             lines.extend(
                 [
                     "",
@@ -295,31 +337,46 @@ def _format_finding_inspector(
 
     trace = detail.get("score_trace") or {}
     eff_primary_cve = detail.get("primary_cve") or (trace.get("primary_cve") if isinstance(trace, dict) else None)
+    clean_title = _sanitize_tui_text(detail.get("title") or detail.get("finding_id"))
+    clean_fid = _sanitize_tui_text(detail.get("finding_id"))
+    clean_cves = ", ".join(_sanitize_tui_text(c) for c in (detail.get("cves") or [])) or "none"
+    clean_cwes = ", ".join(_sanitize_tui_text(c) for c in (detail.get("cwes") or [])) or "none"
+    clean_identity = _sanitize_tui_text(
+        detail.get("hostname")
+        or detail.get("ip_address")
+        or detail.get("target_uri")
+        or detail.get("image_or_repo")
+        or detail.get("asset_id")
+    )
     lines: List[str] = [
-        f"=== {detail.get('title') or detail.get('finding_id')} ===",
-        f"Finding ID   : {detail.get('finding_id')}",
-        f"Primary CVE  : {eff_primary_cve or 'Non-CVE / Exposure'}",
-        f"CVEs / CWEs  : {', '.join(detail.get('cves') or []) or 'none'} | {', '.join(detail.get('cwes') or []) or 'none'}",
-        f"Priority     : {detail.get('priority_tier') or 'n/a'} ({detail.get('oal_compat') or 'n/a'}) | "
-        f"SSVC={detail.get('ssvc_action') or 'n/a'} | SLA={detail.get('sla_bucket') or 'n/a'} ({detail.get('sla_days') or 'n/a'}d)",
-        f"Decision     : {detail.get('decision_status') or 'active'}"
-        + (f" [{detail.get('decision_id')}]" if detail.get("decision_id") else ""),
+        f"=== {clean_title} ===",
+        f"Finding ID   : {clean_fid}",
+        f"Primary CVE  : {_sanitize_tui_text(eff_primary_cve) or 'Non-CVE / Exposure'}",
+        f"CVEs / CWEs  : {clean_cves} | {clean_cwes}",
+        f"Priority     : {_sanitize_tui_text(detail.get('priority_tier') or 'n/a')} ({_sanitize_tui_text(detail.get('oal_compat') or 'n/a')}) | "
+        f"SSVC={_sanitize_tui_text(detail.get('ssvc_action') or 'n/a')} | SLA={_sanitize_tui_text(detail.get('sla_bucket') or 'n/a')} ({_sanitize_tui_text(detail.get('sla_days') or 'n/a')}d)",
+        f"Decision     : {_sanitize_tui_text(detail.get('decision_status') or 'active')}"
+        + (f" [{_sanitize_tui_text(detail.get('decision_id'))}]" if detail.get("decision_id") else ""),
         "",
         "[Asset Context]",
-        f"  Identity   : {detail.get('hostname') or detail.get('ip_address') or detail.get('target_uri') or detail.get('image_or_repo') or detail.get('asset_id')}",
-        f"  Inventory  : {detail.get('inventory_status') or 'unknown'} | Internet-Facing: {bool(detail.get('internet_facing'))} | Owner: {detail.get('owner') or 'unassigned'}",
+        f"  Identity   : {clean_identity}",
+        f"  Inventory  : {_sanitize_tui_text(detail.get('inventory_status') or 'unknown')} | Internet-Facing: {bool(detail.get('internet_facing'))} | Owner: {_sanitize_tui_text(detail.get('owner') or 'unassigned')}",
     ]
     aliases = detail.get("asset_aliases") or []
     if aliases:
         alias_strs = [
-            f"{a.get('alias_type', '')}:{a.get('alias_value', '')}" if isinstance(a, dict) else str(a)
+            f"{_sanitize_tui_text(a.get('alias_type', ''))}:{_sanitize_tui_text(a.get('alias_value', ''))}"
+            if isinstance(a, dict)
+            else _sanitize_tui_text(a)
             for a in aliases
         ]
         lines.append(f"  Aliases    : {', '.join(alias_strs)}")
     ports = detail.get("open_ports") or []
     if ports:
         port_strs = [
-            f"{p.get('port')}/{p.get('proto', 'tcp')}({p.get('service') or '?'})" if isinstance(p, dict) else str(p)
+            f"{_sanitize_tui_text(p.get('port'))}/{_sanitize_tui_text(p.get('proto', 'tcp'))}({_sanitize_tui_text(p.get('service') or '?')})"
+            if isinstance(p, dict)
+            else _sanitize_tui_text(p)
             for p in ports[:12]
         ]
         lines.append(f"  Open Ports : {', '.join(port_strs)}")
@@ -332,21 +389,23 @@ def _format_finding_inspector(
         lines.append("")
         lines.append("[Triage & Assumed State]")
         if detail.get("rationale_summary"):
-            lines.append(f"  Rationale  : {detail.get('rationale_summary')}")
+            lines.append(f"  Rationale  : {_sanitize_tui_text(detail.get('rationale_summary'))}")
         if isinstance(assumed, dict) and assumed.get("ssvc_path"):
-            lines.append(f"  SSVC Path  : {assumed.get('ssvc_path')}")
+            lines.append(f"  SSVC Path  : {_sanitize_tui_text(assumed.get('ssvc_path'))}")
 
     evidence = detail.get("evidence") or []
     lines.append("")
     lines.append(f"[Merged Scanner Evidence ({len(evidence)} source(s))]")
     for idx, ev in enumerate(evidence, start=1):
         lines.append(
-            f"  #{idx} [{ev.get('source_format') or 'unknown'}] sig={ev.get('scanner_sig') or 'n/a'} "
-            f"| sev={ev.get('raw_severity') or 'n/a'} | cvss={ev.get('raw_cvss') or 'n/a'}"
+            f"  #{idx} [{_sanitize_tui_text(ev.get('source_format') or 'unknown')}] "
+            f"sig={_sanitize_tui_text(ev.get('scanner_sig') or 'n/a')} "
+            f"| sev={_sanitize_tui_text(ev.get('raw_severity') or 'n/a')} "
+            f"| cvss={_sanitize_tui_text(ev.get('raw_cvss') or 'n/a')}"
         )
         if ev.get("raw_location"):
-            lines.append(f"      location: {ev.get('raw_location')}")
-        excerpt = str(ev.get("evidence_excerpt") or "").strip()
+            lines.append(f"      location: {_sanitize_tui_text(ev.get('raw_location'))}")
+        excerpt = _sanitize_tui_text(ev.get("evidence_excerpt") or "", single_line=False).strip()
         if excerpt:
             lines.append(f"      excerpt : {excerpt[:180]}")
 
@@ -363,46 +422,54 @@ class DeferralModal(ModalScreen[Optional[Dict[str, Any]]]):
         self._finding = finding or {}
 
     def compose(self) -> ComposeResult:
-        default_asset = str(
+        default_asset = _sanitize_tui_text(
             self._finding.get("hostname")
             or self._finding.get("ip_address")
             or self._finding.get("image_or_repo")
             or self._finding.get("target_uri")
             or self._finding.get("asset_id")
-            or "*"
+            or "",
+            single_line=True,
         )
         cves = self._finding.get("cves") or []
-        default_id = str(
+        default_id = _sanitize_tui_text(
             self._finding.get("primary_cve")
             or (cves[0] if cves else None)
             or self._finding.get("finding_id")
-            or ""
+            or "",
+            single_line=True,
         )
 
         with Vertical(id="defer-dialog"):
             yield Label("Record / Update Triage Decision")
-            yield Label("Asset Pattern:")
-            yield Input(value=default_asset, id="defer-asset")
-            yield Label("CVE or Rule ID:")
-            yield Input(value=default_id, id="defer-id")
-            yield Label("Status:")
-            yield Select(
-                options=[
-                    ("deferred", "deferred"),
-                    ("accepted", "accepted"),
-                    ("mitigated", "mitigated"),
-                ],
-                value="deferred",
-                allow_blank=False,
-                id="defer-status",
-            )
+            with Horizontal(classes="defer-row"):
+                with Vertical(classes="defer-col"):
+                    yield Label("Asset Pattern:")
+                    yield Input(value=default_asset, id="defer-asset")
+                with Vertical(classes="defer-col-last"):
+                    yield Label("CVE or Rule ID:")
+                    yield Input(value=default_id, id="defer-id")
+            with Horizontal(classes="defer-row"):
+                with Vertical(classes="defer-col"):
+                    yield Label("Status:")
+                    yield Select(
+                        options=[
+                            ("deferred", "deferred"),
+                            ("accepted", "accepted"),
+                            ("mitigated", "mitigated"),
+                        ],
+                        value="deferred",
+                        allow_blank=False,
+                        id="defer-status",
+                    )
+                with Vertical(classes="defer-col-last"):
+                    yield Label("Expires (YYYY-MM-DD):")
+                    yield Input(placeholder="YYYY-MM-DD", id="defer-expires")
             yield Label("Rationale:")
             yield Input(placeholder="Justification for deferral/acceptance/mitigation", id="defer-rationale")
             yield Label("Owner:")
             yield Input(placeholder="Owner (e.g., secops@acme.test)", id="defer-owner")
-            yield Label("Expires (optional YYYY-MM-DD):")
-            yield Input(placeholder="YYYY-MM-DD", id="defer-expires")
-            yield Static("", id="defer-error")
+            yield Static("", id="defer-error", markup=False)
             with Horizontal(id="defer-buttons"):
                 yield Button("Save", variant="primary", id="defer-save")
                 yield Button("Cancel", id="defer-cancel")
@@ -414,13 +481,13 @@ class DeferralModal(ModalScreen[Optional[Dict[str, Any]]]):
         self.dismiss(None)
 
     def _submit(self) -> None:
-        asset_pattern = self.query_one("#defer-asset", Input).value.strip()
-        cve_or_rule_id = self.query_one("#defer-id", Input).value.strip()
+        asset_pattern = _sanitize_tui_text(self.query_one("#defer-asset", Input).value, single_line=True).strip()
+        cve_or_rule_id = _sanitize_tui_text(self.query_one("#defer-id", Input).value, single_line=True).strip()
         status_val = self.query_one("#defer-status", Select).value
-        status = str(status_val if status_val is not None else "deferred").strip().lower()
-        rationale = self.query_one("#defer-rationale", Input).value.strip()
-        owner = self.query_one("#defer-owner", Input).value.strip()
-        expires = self.query_one("#defer-expires", Input).value.strip()
+        status = _sanitize_tui_text(status_val if status_val is not None else "deferred", single_line=True).strip().lower()
+        rationale = _sanitize_tui_text(self.query_one("#defer-rationale", Input).value, single_line=True).strip()
+        owner = _sanitize_tui_text(self.query_one("#defer-owner", Input).value, single_line=True).strip()
+        expires = _sanitize_tui_text(self.query_one("#defer-expires", Input).value, single_line=True).strip()
 
         err_widget = self.query_one("#defer-error", Static)
         if not asset_pattern or not cve_or_rule_id or not rationale or not owner:
@@ -648,11 +715,28 @@ class VppApp(App[None]):
         table.focus()
 
     def _set_status(self, message: str) -> None:
-        self.last_status_message = message
+        clean_msg = _sanitize_tui_text(message, single_line=True)
+        self.last_status_message = clean_msg
         try:
-            self.query_one("#status-line", Static).update(message)
+            self.query_one("#status-line", Static).update(clean_msg)
         except Exception:
             pass
+
+    def _set_unavailable_state(self, banner: str, inspector: str, diff_msg: str = "No runs available to compare.") -> None:
+        self.available_runs = []
+        self.active_run_meta = None
+        self.summary_counts = {}
+        self.shadow_assets = []
+        self.diff_report = None
+        self.current_rows = []
+        self.total_filtered = 0
+        self.selected_finding_id = None
+        self.invalidated_count = 0
+        self.query_one("#kpi-banner", Static).update(_sanitize_tui_text(banner, single_line=False))
+        self.query_one("#filter-bar", Static).update("0 findings")
+        self.query_one("#findings-table", DataTable).clear()
+        self.query_one("#finding-inspector", Static).update(_sanitize_tui_text(inspector, single_line=False))
+        self.query_one("#diff-panel", Static).update(_sanitize_tui_text(diff_msg, single_line=False))
 
     def _load_decisions_registry(self) -> Optional[DecisionsRegistry]:
         if self.decisions_path is not None and self.decisions_path.exists():
@@ -660,75 +744,67 @@ class VppApp(App[None]):
         return None
 
     def _reload_all(self) -> None:
-        if not self.db_path.exists() or self.db_path.is_symlink():
-            self.available_runs = []
-            self.summary_counts = {}
-            self.shadow_assets = []
-            self.diff_report = None
-            self.current_rows = []
-            self.total_filtered = 0
-            self.selected_finding_id = None
-            self.invalidated_count = 0
-            self.query_one("#kpi-banner", Static).update(
-                f"Workspace unavailable: {self.db_path}"
+        if not self.db_path.exists() or self.db_path.is_symlink() or self.db_path.is_dir():
+            self._set_unavailable_state(
+                f"Workspace unavailable: {self.db_path}",
+                "No DuckDB database found. Run 'vpp scan' or 'vpp demo' first.",
             )
-            self.query_one("#filter-bar", Static).update("0 findings")
-            self.query_one("#findings-table", DataTable).clear()
-            self.query_one("#finding-inspector", Static).update(
-                "No DuckDB database found. Run 'vpp scan' or 'vpp demo' first."
-            )
-            self.query_one("#diff-panel", Static).update("No runs available to compare.")
             return
 
-        with VppDatabase(self.db_path, read_only=True) as db:
-            runs = list_runs(db)
-            self.available_runs = runs
-            if not runs:
-                self.summary_counts = {}
-                self.shadow_assets = []
-                self.diff_report = None
-                self.current_rows = []
-                self.total_filtered = 0
-                self.selected_finding_id = None
-                self.invalidated_count = 0
-                self.query_one("#kpi-banner", Static).update(
-                    f"DB: {self.db_path.name} | 0 runs recorded"
-                )
-                self.query_one("#filter-bar", Static).update("0 findings")
-                self.query_one("#findings-table", DataTable).clear()
-                self.query_one("#finding-inspector", Static).update(
-                    "No scan runs recorded in this DuckDB workspace."
-                )
-                self.query_one("#diff-panel", Static).update("No scan runs recorded yet.")
-                return
-
-            if self.run_id and any(r["run_id"] == self.run_id for r in runs):
-                selected_run = next(r for r in runs if r["run_id"] == self.run_id)
-            else:
-                selected_run = next(
-                    (r for r in runs if int(r.get("finding_count") or 0) > 0),
-                    runs[0],
-                )
-                self.run_id = selected_run["run_id"]
-            self.active_run_meta = selected_run
-
-            self.summary_counts = get_run_summary_counts(db, self.run_id)
-            self.shadow_assets = get_shadow_assets(db, self.run_id)
-
-            self.diff_report = None
-            if len(runs) >= 2:
-                try:
-                    reg = self._load_decisions_registry()
-                    self.diff_report = DiffEngine(db, decisions_registry=reg).compare(
-                        target_run_id=self.run_id,
-                        persist=False,
+        try:
+            with VppDatabase(self.db_path, read_only=True) as db:
+                runs = list_runs(db)
+                self.available_runs = runs
+                if not runs:
+                    self._set_unavailable_state(
+                        f"DB: {self.db_path.name} | 0 runs recorded",
+                        "No scan runs recorded in this DuckDB workspace.",
+                        diff_msg="No scan runs recorded yet.",
                     )
-                except ValueError:
-                    self.diff_report = None
+                    return
 
-            self._update_kpi_banner()
-            self._reload_findings_with_db(db)
-            self._render_diff_panel()
+                requested_run = self.run_id
+                if requested_run and any(r["run_id"] == requested_run for r in runs):
+                    selected_run = next(r for r in runs if r["run_id"] == requested_run)
+                else:
+                    selected_run = next(
+                        (r for r in runs if int(r.get("finding_count") or 0) > 0),
+                        runs[0],
+                    )
+                    self.run_id = selected_run["run_id"]
+                    if self._explicit_run_id and requested_run:
+                        self._set_status(
+                            f"[WARN] Run '{requested_run}' not found; showing '{self.run_id}'."
+                        )
+                self.active_run_meta = selected_run
+
+                self.summary_counts = get_run_summary_counts(db, self.run_id)
+                self.shadow_assets = get_shadow_assets(db, self.run_id)
+
+                self.diff_report = None
+                if len(runs) >= 2:
+                    reg = None
+                    try:
+                        reg = self._load_decisions_registry()
+                    except Exception as exc:
+                        self._set_status(f"[WARN] Could not load decisions.yaml: {exc}")
+                    try:
+                        self.diff_report = DiffEngine(db, decisions_registry=reg).compare(
+                            target_run_id=self.run_id,
+                            persist=False,
+                        )
+                    except ValueError:
+                        self.diff_report = None
+
+                self._update_kpi_banner()
+                self._reload_findings_with_db(db)
+                self._render_diff_panel()
+        except (duckdb.Error, OSError, ValueError, RuntimeError) as exc:
+            self._set_unavailable_state(
+                f"Workspace unavailable: {self.db_path}",
+                f"Unable to open DuckDB workspace '{self.db_path}': {exc}",
+            )
+            self._set_status(f"[ERR] Failed to open workspace: {exc}")
 
     def _update_kpi_banner(self) -> None:
         counts = self.summary_counts
@@ -750,8 +826,8 @@ class VppApp(App[None]):
             if self.invalidated_count > 0
             else "INVALIDATED: 0"
         )
-        profile = (self.active_run_meta or {}).get("profile") or "default"
-        sla_text = ", ".join(f"{k}:{v}" for k, v in sorted(by_sla.items())) or "none"
+        profile = _sanitize_tui_text((self.active_run_meta or {}).get("profile") or "default")
+        sla_text = ", ".join(f"{_sanitize_tui_text(k)}:{v}" for k, v in sorted(by_sla.items())) or "none"
         run_ids = [str(r["run_id"]) for r in self.available_runs]
         if self.run_id in run_ids:
             run_pos = f"{run_ids.index(self.run_id) + 1}/{len(run_ids)}"
@@ -759,7 +835,7 @@ class VppApp(App[None]):
             run_pos = f"1/{max(1, len(run_ids))}"
 
         banner = (
-            f"DB: {self.db_path.name} | Run: {self.run_id} ({run_pos}) | Profile: {profile} | "
+            f"DB: {_sanitize_tui_text(self.db_path.name)} | Run: {_sanitize_tui_text(self.run_id)} ({run_pos}) | Profile: {profile} | "
             f"Findings: {counts.get('total_findings', 0)} "
             f"(KEV={counts.get('kev_findings', 0)}, Dedup={counts.get('deduplicated_findings', 0)})\n"
             f"Tiers: P1={by_tier.get('P1', 0)} P1B={by_tier.get('P1B', 0)} P2={by_tier.get('P2', 0)} "
@@ -772,8 +848,11 @@ class VppApp(App[None]):
     def _reload_findings(self) -> None:
         if not self.run_id or not self.db_path.exists():
             return
-        with VppDatabase(self.db_path, read_only=True) as db:
-            self._reload_findings_with_db(db)
+        try:
+            with VppDatabase(self.db_path, read_only=True) as db:
+                self._reload_findings_with_db(db)
+        except (duckdb.Error, OSError, ValueError) as exc:
+            self._set_status(f"[ERR] Failed to query findings: {exc}")
 
     def _reload_findings_with_db(self, db: VppDatabase) -> None:
         if not self.run_id:
@@ -811,9 +890,9 @@ class VppApp(App[None]):
 
         for row in rows:
             fid = str(row["finding_id"])
-            cve_or_id = str(row.get("primary_cve") or fid)[:20]
+            cve_or_id = _sanitize_tui_text(row.get("primary_cve") or fid)[:20]
             track_short = "CVE" if row.get("scoring_track") == "cve_threat" else "EXP"
-            asset_label = str(
+            asset_label = _sanitize_tui_text(
                 row.get("hostname")
                 or row.get("ip_address")
                 or row.get("image_or_repo")
@@ -826,15 +905,15 @@ class VppApp(App[None]):
             score_str = f"{float(score_val):.1f}" if score_val is not None else "0.0"
             kev_str = "YES" if row.get("in_kev") else "-"
             table.add_row(
-                str(row.get("priority_tier") or "-"),
-                score_str,
-                cve_or_id,
-                track_short,
-                asset_label,
-                str(row.get("sla_bucket") or "-")[:14],
-                str(row.get("decision_status") or "active")[:18],
-                kev_str,
-                str(row.get("title") or "")[:36],
+                Text(_sanitize_tui_text(row.get("priority_tier") or "-")),
+                Text(score_str),
+                Text(cve_or_id),
+                Text(track_short),
+                Text(asset_label),
+                Text(_sanitize_tui_text(row.get("sla_bucket") or "-")[:14]),
+                Text(_sanitize_tui_text(row.get("decision_status") or "active")[:18]),
+                Text(kev_str),
+                Text(_sanitize_tui_text(row.get("title") or "")[:36]),
                 key=fid,
             )
 
@@ -842,15 +921,15 @@ class VppApp(App[None]):
         total_pages = max(1, (self.total_filtered + self.page_size - 1) // self.page_size)
         filters: List[str] = []
         if self.filter_priority:
-            filters.append(f"tier={self.filter_priority}")
+            filters.append(f"tier={_sanitize_tui_text(self.filter_priority)}")
         if self.filter_track:
-            filters.append(f"track={self.filter_track}")
+            filters.append(f"track={_sanitize_tui_text(self.filter_track)}")
         if self.filter_kev is True:
             filters.append("kev=true")
         if self.filter_inventory:
-            filters.append(f"inventory={self.filter_inventory}")
+            filters.append(f"inventory={_sanitize_tui_text(self.filter_inventory)}")
         if self.search_query:
-            filters.append(f"search='{self.search_query}'")
+            filters.append(f"search='{_sanitize_tui_text(self.search_query)}'")
         filter_str = ", ".join(filters) if filters else "none"
         self.query_one("#filter-bar", Static).update(
             f"Filters: [{filter_str}] | Showing {len(rows)} of {self.total_filtered} (Page {page_num}/{total_pages})"
@@ -888,7 +967,9 @@ class VppApp(App[None]):
         if self.shadow_assets:
             lines.append(f"=== Unmatched Shadow Assets ({len(self.shadow_assets)}) ===")
             for s in self.shadow_assets:
-                ident = s.get("ip_address") or s.get("hostname") or s.get("target_uri") or s.get("canonical_key")
+                ident = _sanitize_tui_text(
+                    s.get("ip_address") or s.get("hostname") or s.get("target_uri") or s.get("canonical_key")
+                )
                 lines.append(
                     f"  - {ident} (findings={s.get('finding_count', 0)}, kev={s.get('kev_count', 0)}, "
                     f"internet_facing={bool(s.get('internet_facing'))})"
@@ -904,7 +985,7 @@ class VppApp(App[None]):
         sm = r.summary
         lines.extend(
             [
-                f"=== Diff Report: {r.base_run_id} -> {r.target_run_id} ===",
+                f"=== Diff Report: {_sanitize_tui_text(r.base_run_id)} -> {_sanitize_tui_text(r.target_run_id)} ===",
                 f"  Newly Introduced High Risk : {sm.newly_introduced_high_risk} (all new={sm.newly_introduced_all})",
                 f"  Threat Intel Escalated     : {sm.threat_intel_escalated}",
                 f"  Verified Remediated        : {sm.verified_remediated} (patched={sm.verified_remediated_confirmed}, asset_missing={sm.verified_remediated_asset_missing})",
@@ -926,18 +1007,20 @@ class VppApp(App[None]):
                 lines.append("  (none)")
                 continue
             for item in items[:25]:
-                cve = getattr(item, "primary_cve", None) or getattr(item, "finding_id", "")
-                asset = (
+                cve = _sanitize_tui_text(getattr(item, "primary_cve", None) or getattr(item, "finding_id", ""))
+                asset = _sanitize_tui_text(
                     getattr(item, "hostname", None)
                     or getattr(item, "ip_address", None)
                     or getattr(item, "canonical_key", None)
                     or getattr(item, "asset_id", "")
                 )
                 extra = getattr(item, "invalidated_reasons", None) or getattr(item, "escalation_reasons", None)
-                detail_note = f" | reasons={extra}" if extra else ""
+                detail_note = f" | reasons={_sanitize_tui_text(extra)}" if extra else ""
+                tier_val = _sanitize_tui_text(
+                    getattr(item, "priority_tier", None) or getattr(item, "target_priority_tier", None)
+                )
                 lines.append(
-                    f"  - {cve} @ {asset} | tier={getattr(item, 'priority_tier', None) or getattr(item, 'target_priority_tier', None)}"
-                    f"{detail_note}"
+                    f"  - {cve} @ {asset} | tier={tier_val}{detail_note}"
                 )
         self.query_one("#diff-panel", Static).update("\n".join(lines))
 
@@ -948,11 +1031,14 @@ class VppApp(App[None]):
         if fid == self.selected_finding_id:
             return
         self.selected_finding_id = fid
-        with VppDatabase(self.db_path, read_only=True) as db:
-            detail = get_finding_detail(db, self.run_id, fid)
-        self.query_one("#finding-inspector", Static).update(
-            _format_finding_inspector(detail, has_findings=True)
-        )
+        try:
+            with VppDatabase(self.db_path, read_only=True) as db:
+                detail = get_finding_detail(db, self.run_id, fid)
+            self.query_one("#finding-inspector", Static).update(
+                _format_finding_inspector(detail, has_findings=True)
+            )
+        except (duckdb.Error, OSError, ValueError) as exc:
+            self._set_status(f"[ERR] Failed to inspect finding: {exc}")
 
     def on_input_changed(self, event: Input.Changed) -> None:
         if event.input.id != "search-input":
@@ -1061,7 +1147,9 @@ class VppApp(App[None]):
 
     def action_cycle_run(self) -> None:
         if len(self.available_runs) <= 1:
-            self._set_status(f"Only {len(self.available_runs)} run recorded in {self.db_path.name}.")
+            n_runs = len(self.available_runs)
+            run_word = "run" if n_runs == 1 else "runs"
+            self._set_status(f"Only {n_runs} {run_word} recorded in {self.db_path.name}.")
             return
         run_ids = [str(r["run_id"]) for r in self.available_runs]
         cur_idx = run_ids.index(self.run_id) if self.run_id in run_ids else -1
@@ -1120,8 +1208,12 @@ class VppApp(App[None]):
         if not self.run_id or not self.selected_finding_id or not self.db_path.exists():
             self._set_status("[WARN] Select a finding first to defer.")
             return
-        with VppDatabase(self.db_path, read_only=True) as db:
-            detail = get_finding_detail(db, self.run_id, self.selected_finding_id)
+        try:
+            with VppDatabase(self.db_path, read_only=True) as db:
+                detail = get_finding_detail(db, self.run_id, self.selected_finding_id)
+        except (duckdb.Error, OSError, ValueError) as exc:
+            self._set_status(f"[ERR] Unable to load finding details: {exc}")
+            return
         self.push_screen(DeferralModal(finding=detail), callback=self._on_defer_saved)
 
     def _on_defer_saved(self, result: Optional[Dict[str, Any]]) -> None:

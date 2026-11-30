@@ -53,6 +53,66 @@ class _BoundedReadStream:
         return data
 
 
+class BoundedDecompressStream:
+    """Binary stream wrapper enforcing an upper bound on decompressed bytes read."""
+
+    def __init__(
+        self,
+        raw_stream: Any,
+        *,
+        max_bytes: int = MAX_DECOMPRESSED_FEED_BYTES,
+        label: str = "Compressed feed",
+    ) -> None:
+        self._raw = raw_stream
+        self._max_bytes = int(max_bytes)
+        self._label = label
+        self._bytes_read = 0
+
+    def readable(self) -> bool:
+        return True
+
+    def writable(self) -> bool:
+        return False
+
+    def seekable(self) -> bool:
+        return False
+
+    @property
+    def closed(self) -> bool:
+        return bool(getattr(self._raw, "closed", False))
+
+    def read(self, size: int = -1) -> bytes:
+        if size == 0:
+            return b""
+        remaining = self._max_bytes - self._bytes_read
+        read_size = min(size, remaining + 1) if (size is not None and size > 0) else (remaining + 1)
+        data = self._raw.read(read_size)
+        if data:
+            self._bytes_read += len(data)
+            if self._bytes_read > self._max_bytes:
+                raise RuntimeError(
+                    f"Decompressed feed exceeds safety limit for {self._label}. "
+                    f"Limit={self._max_bytes} bytes"
+                )
+        return data
+
+    def read1(self, size: int = -1) -> bytes:
+        return self.read(size)
+
+    def flush(self) -> None:
+        return None
+
+    def close(self) -> None:
+        if hasattr(self._raw, "close"):
+            self._raw.close()
+
+    def __enter__(self) -> "BoundedDecompressStream":
+        return self
+
+    def __exit__(self, *_args: Any) -> bool:
+        return False
+
+
 def _validate_https_url(url: str, *, label: str) -> str:
     """Validate that a remote feed URL uses HTTPS and includes a network host."""
     cur_url = str(url or "").strip()
@@ -239,6 +299,7 @@ class FeedCacheManager:
 
         if not meta_path.exists():
             return None
+        self._assert_not_world_writable(meta_path, label=f"{key} Meta")
         try:
             with self.pfh.open_for_read(meta_path, mode = "r", label = f"{key} Meta") as r:
                 return json.load(r)
@@ -734,18 +795,26 @@ class FeedCacheManager:
             create_parents = True,
             overwrite = True,
         )
-        with self.pfh.open_for_write(tmp_path, mode = "wb", label = f"{spec.label} Temp Cache File") as w:
-            w.write(data)
+        try:
+            with self.pfh.open_for_write(tmp_path, mode = "wb", label = f"{spec.label} Temp Cache File") as w:
+                w.write(data)
+            self._harden_file_mode(tmp_path)
 
-        # Promote temp -> Final file
-        data_path = self.pfh.ensure_writable_file(
-            data_path,
-            label = f"{spec.label} Cache File",
-            create_parents = True,
-            overwrite = overwrite
-        )
-        tmp_path.replace(data_path)
-        self._harden_file_mode(data_path)
+            # Promote temp -> Final file
+            data_path = self.pfh.ensure_writable_file(
+                data_path,
+                label = f"{spec.label} Cache File",
+                create_parents = True,
+                overwrite = overwrite
+            )
+            tmp_path.replace(data_path)
+            self._harden_file_mode(data_path)
+        except Exception:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
 
         # Write sha256
         digest = hashlib.sha256(data).hexdigest()
@@ -834,83 +903,91 @@ class FeedCacheManager:
         h = hashlib.sha256()
         total_bytes = 0
 
-        # Stream download with allow_redirects=False and per-hop HTTPS validation
-        with _open_https_stream(
-            source_url,
-            timeout=timeout,
-            headers=headers,
-            label=spec.label,
-        ) as resp:
-            resp_headers = getattr(resp, "headers", None) or {}
-            if max_response_bytes is not None:
-                content_length = resp_headers.get("Content-Length")
-                if content_length:
-                    try:
-                        length = int(content_length)
-                    except (TypeError, ValueError):
-                        length = None
-                    if length is not None and length > max_response_bytes:
-                        raise RuntimeError(
-                            f"{spec.label} response exceeds configured size limit. "
-                            f"Reported={length} bytes, limit={max_response_bytes} bytes."
-                        )
-
-            raw_stream = getattr(resp, "raw", None)
-            if raw_stream is not None and callable(getattr(raw_stream, "read", None)):
-                raw_stream.decode_content = False
-                gz_source: Any = _BoundedReadStream(raw_stream, max_response_bytes, spec.label)
-            else:
-                import io as _io
-
-                chunks: list[bytes] = []
-                total_compressed = 0
-                iter_content = getattr(resp, "iter_content", None)
-                if callable(iter_content):
-                    for chunk in iter_content(chunk_size=chunk_size):
-                        if not chunk:
-                            continue
-                        total_compressed += len(chunk)
-                        if max_response_bytes is not None and total_compressed > max_response_bytes:
+        try:
+            # Stream download with allow_redirects=False and per-hop HTTPS validation
+            with _open_https_stream(
+                source_url,
+                timeout=timeout,
+                headers=headers,
+                label=spec.label,
+            ) as resp:
+                resp_headers = getattr(resp, "headers", None) or {}
+                if max_response_bytes is not None:
+                    content_length = resp_headers.get("Content-Length")
+                    if content_length:
+                        try:
+                            length = int(content_length)
+                        except (TypeError, ValueError):
+                            length = None
+                        if length is not None and length > max_response_bytes:
                             raise RuntimeError(
                                 f"{spec.label} response exceeds configured size limit. "
-                                f"Read={total_compressed} bytes, limit={max_response_bytes} bytes."
+                                f"Reported={length} bytes, limit={max_response_bytes} bytes."
                             )
-                        chunks.append(chunk)
-                    gz_source = _io.BytesIO(b"".join(chunks))
+
+                raw_stream = getattr(resp, "raw", None)
+                if raw_stream is not None and callable(getattr(raw_stream, "read", None)):
+                    raw_stream.decode_content = False
+                    gz_source: Any = _BoundedReadStream(raw_stream, max_response_bytes, spec.label)
                 else:
-                    raw_bytes = getattr(resp, "content", b"") or b""
-                    if max_response_bytes is not None and len(raw_bytes) > max_response_bytes:
-                        raise RuntimeError(
-                            f"{spec.label} response exceeds configured size limit. "
-                            f"Received={len(raw_bytes)} bytes, limit={max_response_bytes} bytes."
-                        )
-                    gz_source = _io.BytesIO(raw_bytes)
+                    import io as _io
 
-            # Gunzip stream
-            with gzip.GzipFile(fileobj=gz_source, mode="rb") as gz:
-                with self.pfh.open_for_write(tmp_path, mode="wb", label=f"{spec.label} Temp Cache File") as w:
-                    while True:
-                        chunk = gz.read(chunk_size)
-                        if not chunk:
-                            break
-                        if total_bytes + len(chunk) > max_decompressed_bytes:
+                    chunks: list[bytes] = []
+                    total_compressed = 0
+                    iter_content = getattr(resp, "iter_content", None)
+                    if callable(iter_content):
+                        for chunk in iter_content(chunk_size=chunk_size):
+                            if not chunk:
+                                continue
+                            total_compressed += len(chunk)
+                            if max_response_bytes is not None and total_compressed > max_response_bytes:
+                                raise RuntimeError(
+                                    f"{spec.label} response exceeds configured size limit. "
+                                    f"Read={total_compressed} bytes, limit={max_response_bytes} bytes."
+                                )
+                            chunks.append(chunk)
+                        gz_source = _io.BytesIO(b"".join(chunks))
+                    else:
+                        raw_bytes = getattr(resp, "content", b"") or b""
+                        if max_response_bytes is not None and len(raw_bytes) > max_response_bytes:
                             raise RuntimeError(
-                                f"Decompressed feed exceeds safety limit for {spec.label}. "
-                                f"Limit={max_decompressed_bytes} bytes"
+                                f"{spec.label} response exceeds configured size limit. "
+                                f"Received={len(raw_bytes)} bytes, limit={max_response_bytes} bytes."
                             )
-                        w.write(chunk)
-                        h.update(chunk)
-                        total_bytes += len(chunk)
+                        gz_source = _io.BytesIO(raw_bytes)
 
-        # Promote tmp -> final file
-        data_path = self.pfh.ensure_writable_file(
-            data_path,
-            label = f"{spec.label} Cache File",
-            create_parents = True,
-            overwrite = True
-        )
-        tmp_path.replace(data_path)
-        self._harden_file_mode(data_path)
+                # Gunzip stream
+                with gzip.GzipFile(fileobj=gz_source, mode="rb") as gz:
+                    with self.pfh.open_for_write(tmp_path, mode="wb", label=f"{spec.label} Temp Cache File") as w:
+                        while True:
+                            chunk = gz.read(chunk_size)
+                            if not chunk:
+                                break
+                            if total_bytes + len(chunk) > max_decompressed_bytes:
+                                raise RuntimeError(
+                                    f"Decompressed feed exceeds safety limit for {spec.label}. "
+                                    f"Limit={max_decompressed_bytes} bytes"
+                                )
+                            w.write(chunk)
+                            h.update(chunk)
+                            total_bytes += len(chunk)
+            self._harden_file_mode(tmp_path)
+
+            # Promote tmp -> final file
+            data_path = self.pfh.ensure_writable_file(
+                data_path,
+                label = f"{spec.label} Cache File",
+                create_parents = True,
+                overwrite = True
+            )
+            tmp_path.replace(data_path)
+            self._harden_file_mode(data_path)
+        except Exception:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
 
         # Write sha file
         digest = h.hexdigest()
@@ -976,11 +1053,7 @@ class FeedCacheManager:
         meta_path: Optional[Path] = None,
     ) -> None:
         self._assert_not_world_writable(data_path, label=f"NVD Feed Cache ({key})")
-        has_sha = sha_path is not None and sha_path.exists()
-        has_integrity = self._feed_integrity_path(data_path).exists()
-        has_meta = meta_path is not None and meta_path.exists()
-        if has_sha or has_integrity or has_meta or self._feed_integrity_secret() is not None:
-            self.ensure_feed_checksum(key, allow_regen=False)
+        self.ensure_feed_checksum(key, allow_regen=False)
 
     def resolve_nvd_feed(
         self,
@@ -1289,18 +1362,26 @@ class FeedCacheManager:
             create_parents = True,
             overwrite = True,
         )
-        with self.pfh.open_for_write(tmp_path, mode = "wb", label = f"{data_path.name} Temp Cache File") as w:
-            w.write(data)
+        try:
+            with self.pfh.open_for_write(tmp_path, mode = "wb", label = f"{data_path.name} Temp Cache File") as w:
+                w.write(data)
+            self._harden_file_mode(tmp_path)
 
-        # Promote temp -> Final file
-        data_path = self.pfh.ensure_writable_file(
-            data_path,
-            label = f"{data_path.name} Cache File",
-            create_parents = True,
-            overwrite = overwrite
-        )
-        tmp_path.replace(data_path)
-        self._harden_file_mode(data_path)
+            # Promote temp -> Final file
+            data_path = self.pfh.ensure_writable_file(
+                data_path,
+                label = f"{data_path.name} Cache File",
+                create_parents = True,
+                overwrite = overwrite
+            )
+            tmp_path.replace(data_path)
+            self._harden_file_mode(data_path)
+        except Exception:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
 
         # Write sha256
         digest = hashlib.sha256(data).hexdigest()

@@ -58,7 +58,7 @@ class PermFileHandler:
         :param dir_mode: *POSIX* Applies directory level permissions to file path.
         """
         self.logger = logger
-        self.root_dir = Path(root_dir).resolve() if root_dir is not None else None
+        self.root_dir = Path(root_dir).expanduser().resolve() if root_dir is not None else None
         self.allowed_roots: list[Path] = []
 
         if self.root_dir is not None:
@@ -66,7 +66,7 @@ class PermFileHandler:
 
         if allowed_roots:
             for r in allowed_roots:
-                self.allowed_roots.append(Path(r).resolve())
+                self.allowed_roots.append(Path(r).expanduser().resolve())
 
         self.max_log_path_chars = max_log_path_chars
         self.hide_home = hide_home
@@ -89,10 +89,16 @@ class PermFileHandler:
     # Public Formatting helpers
     # -------------------------
 
+    @staticmethod
+    def _reject_nul_bytes(path: PathLike, label: str = "path") -> None:
+        if "\x00" in str(path):
+            raise FilePathError(f"{label.capitalize()} contains forbidden NUL byte.")
+
     def normalize(self, path: PathLike) -> Path:
         """
         Normalize any input into a resolved Path.
         """
+        self._reject_nul_bytes(path, label="path")
         if isinstance(path, Path):
             p = path
         else:
@@ -133,7 +139,10 @@ class PermFileHandler:
 
         if self.hide_home and self._home is not None:
             home_str = str(self._home)
-            if path_str.startswith(home_str):
+            sep = getattr(os, "sep", "/")
+            if path_str == home_str:
+                path_str = "~"
+            elif path_str.startswith(home_str + sep):
                 path_str = "~" + path_str[len(home_str) :]
 
         return self._truncate_middle(path_str, self.max_log_path_chars)
@@ -159,6 +168,7 @@ class PermFileHandler:
         """
         if root is None or (isinstance(root, str) and not root.strip()):
             raise FilePathError("Workspace root path must not be empty.")
+        self._reject_nul_bytes(root, label="Workspace root")
 
         raw = self._to_unresolved_abs_path(root)
         self._inspect_raw_symlinks(raw, label="Workspace root", op="workspace", raise_on_error=True)
@@ -341,6 +351,10 @@ class PermFileHandler:
         if p.exists() and not overwrite:
             raise FilePathError(f"{label.capitalize()} already exists and overwrite=False: {self.format_for_log(p)}")
 
+        raw_unresolved = self._to_unresolved_abs_path(path)
+        if not overwrite and os.path.lexists(raw_unresolved):
+            raise FilePathError(f"{label.capitalize()} already exists and overwrite=False: {self.format_for_log(raw_unresolved)}")
+
         if self.forbid_symlinks_write and p.exists() and p.is_symlink():
             raise FilePathError(f"{label.capitalize()} is a forbidden symlink: {self.format_for_log(p)}")
 
@@ -364,10 +378,31 @@ class PermFileHandler:
 
         p = self.ensure_readable_file(path, label=label, log=log)
 
+        def _nofollow_read_opener(fpath: str, flags: int) -> int:
+            open_flags = flags | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(fpath, open_flags)
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    raise FilePathError(f"{label.capitalize()} is not a regular file: {self.format_for_log(p)}")
+            except Exception:
+                os.close(fd)
+                raise
+            return fd
+
         try:
+            use_nofollow = os.name == "posix" and self.forbid_symlinks_read
             if 'b' in mode:
-                return p.open(mode)
-            return p.open(mode, encoding=encoding)
+                return open(p, mode, opener=_nofollow_read_opener) if use_nofollow else p.open(mode)
+            return open(p, mode, encoding=encoding, opener=_nofollow_read_opener) if use_nofollow else p.open(mode, encoding=encoding)
+        except FilePathError:
+            raise
+        except OSError as e:
+            if e.errno == errno.ELOOP:
+                raise FilePathError(f"{label.capitalize()} is a forbidden symlink: {self.format_for_log(p)}") from e
+            raise FilePermissionError(f"Failed to open {label} for reading: {self.format_for_log(p)} ({e})\n"
+                                      f" Resolved path: {p}\n"
+                                      f" Underlying error:") from e
         except Exception as e:
             raise FilePermissionError(f"Failed to open {label} for reading: {self.format_for_log(p)} ({e})\n"
                                       f" Resolved path: {p}\n"
@@ -381,31 +416,70 @@ class PermFileHandler:
             raise ValueError("open_for_write() must not be used with pure read modes.")
 
         p = self.ensure_writable_file(path, label=label, create_parents=create_parents, overwrite=overwrite, log=True)
+        fmode_val = getattr(self, "file_mode", None)
+
+        def _safe_write_opener(fpath: str, flags: int) -> int:
+            open_flags = flags
+            if self.forbid_symlinks_write:
+                open_flags |= getattr(os, "O_NOFOLLOW", 0)
+            create_mode = int(fmode_val) if fmode_val is not None else 0o666
+            fd = os.open(fpath, open_flags, create_mode)
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    raise FilePathError(f"{label.capitalize()} is not a regular file: {self.format_for_log(p)}")
+                if fmode_val is not None:
+                    try:
+                        os.fchmod(fd, int(fmode_val))
+                    except PermissionError:
+                        self.logger.warning(
+                            "Failed to apply file mode %o to %s",
+                            int(fmode_val),
+                            self.format_for_log(p),
+                        )
+            except Exception:
+                os.close(fd)
+                raise
+            return fd
 
         try:
-            fmode_val = getattr(self, "file_mode", None)
-            if os.name == "posix" and fmode_val is not None:
-                fmode = int(fmode_val)
-                with _UMASK_LOCK:
-                    old_umask = os.umask(0o777 & ~fmode)
-                    try:
-                        if "b" in mode:
-                            fh = p.open(mode)
-                        else:
-                            fh = p.open(mode, encoding=encoding, newline=newline)
-                    finally:
-                        os.umask(old_umask)
+            if os.name == "posix":
+                if fmode_val is not None:
+                    fmode = int(fmode_val)
+                    with _UMASK_LOCK:
+                        old_umask = os.umask(0o777 & ~fmode)
+                        try:
+                            if "b" in mode:
+                                fh = open(p, mode, opener=_safe_write_opener)
+                            else:
+                                fh = open(p, mode, encoding=encoding, newline=newline, opener=_safe_write_opener)
+                        finally:
+                            os.umask(old_umask)
+                else:
+                    if "b" in mode:
+                        fh = open(p, mode, opener=_safe_write_opener)
+                    else:
+                        fh = open(p, mode, encoding=encoding, newline=newline, opener=_safe_write_opener)
             else:
                 if "b" in mode:
                     fh = p.open(mode)
                 else:
                     fh = p.open(mode, encoding=encoding, newline=newline)
+        except FilePathError:
+            raise
+        except OSError as e:
+            if e.errno == errno.ELOOP:
+                raise FilePathError(f"{label.capitalize()} is a forbidden symlink: {self.format_for_log(p)}") from e
+            raise FilePermissionError(
+                f"Failed to open {label} for writing: {self.format_for_log(p)} ({e})"
+            ) from e
         except Exception as e:
             raise FilePermissionError(
                 f"Failed to open {label} for writing: {self.format_for_log(p)} ({e})"
             ) from e
 
-        self._apply_file_mode(p)
+        if os.name != "posix":
+            self._apply_file_mode(p)
         return fh
 
     # -------------------------
@@ -465,6 +539,8 @@ class PermFileHandler:
 
     @staticmethod
     def _to_unresolved_abs_path(path: PathLike) -> Path:
+        if "\x00" in str(path):
+            raise FilePathError("Path contains forbidden NUL byte.")
         raw = path if isinstance(path, Path) else Path(path)
         raw = raw.expanduser()
         if not raw.is_absolute():

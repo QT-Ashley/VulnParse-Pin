@@ -89,15 +89,39 @@ def make_finding_id(canon: str) -> str:
 
 
 _PLACEHOLDER_TARGETS = frozenset({"", "-", "n/a", "na", "none", "null", "unknown", "unknown_host"})
+_NON_IDNA_HOST_CHARS = frozenset("/@:* ")
+
+
+def _normalize_domain_host(host: str) -> str:
+    """Normalize a DNS/IDN hostname to canonical lowercase Punycode ASCII where valid."""
+    cleaned = host.strip().lower().rstrip(".")
+    if not cleaned or bool(_NON_IDNA_HOST_CHARS.intersection(cleaned)) or cleaned.startswith("."):
+        return cleaned
+    try:
+        return cleaned.encode("idna").decode("ascii").lower()
+    except UnicodeError:
+        return cleaned
 
 
 def normalize_ip_value(ip: Optional[str]) -> Optional[str]:
-    """Normalize an IPv4/IPv6 literal to canonical compressed lowercase string, or None."""
+    """Normalize an IPv4/IPv6 literal (with optional brackets/port/zone) to canonical string, or None."""
     if not ip:
         return None
     raw = str(ip).strip()
     if not raw or raw.lower() in _PLACEHOLDER_TARGETS:
         return None
+    if raw.startswith("["):
+        if "]" not in raw:
+            return None
+        inner, rest = raw[1:].split("]", 1)
+        if rest:
+            if not rest.startswith(":") or not rest[1:].isdigit():
+                return None
+        raw = inner.strip()
+    elif raw.count(":") == 1:
+        host_part, port_part = raw.split(":", 1)
+        if port_part.strip().isdigit():
+            raw = host_part.strip()
     if "%" in raw:
         raw = raw.split("%", 1)[0].strip()
     try:
@@ -107,30 +131,70 @@ def normalize_ip_value(ip: Optional[str]) -> Optional[str]:
 
 
 def normalize_hostname_value(hostname: Optional[str]) -> Optional[str]:
-    """Normalize an FQDN/hostname (lowercased, trailing dot stripped), or None if placeholder."""
+    """Normalize an FQDN/hostname (lowercased, IDN/Punycode canonicalized, trailing dot/userinfo stripped), or None."""
     if not hostname:
         return None
-    raw = str(hostname).strip().lower().rstrip(".")
+    raw = str(hostname).strip()
+    if "@" in raw and "/" not in raw and not any(c.isspace() for c in raw):
+        raw = raw.rsplit("@", 1)[1].strip()
+    raw = raw.lower().rstrip(".")
     if not raw or raw in _PLACEHOLDER_TARGETS:
         return None
-    return raw
+    return _normalize_domain_host(raw)
 
 
 def normalize_target_uri(target_uri: Optional[str]) -> Optional[str]:
-    """Normalize URL/URI targets consistently (lowercase scheme/host, strip default ports and trailing slash)."""
+    """Normalize URL/URI targets consistently without leaking userinfo, query secrets, or fragments."""
     if not target_uri:
         return None
     raw = str(target_uri).strip()
     if not raw or raw.lower() in _PLACEHOLDER_TARGETS:
         return None
     if "://" not in raw:
-        normalized = raw.replace("\\", "/")
+        no_secret = raw.split("#", 1)[0].split("?", 1)[0].strip()
+        if not no_secret or no_secret.lower() in _PLACEHOLDER_TARGETS:
+            return None
+        if no_secret.startswith("//"):
+            try:
+                parts = urlsplit(f"https:{no_secret}")
+            except ValueError:
+                return None
+            host_raw = (parts.hostname or "").strip()
+            if host_raw:
+                ip_norm = normalize_ip_value(host_raw)
+                host = ip_norm if ip_norm is not None else _normalize_domain_host(host_raw)
+                host_fmt = f"[{host}]" if ":" in host and not host.startswith("[") else host
+                try:
+                    port = parts.port
+                except ValueError:
+                    port = None
+                netloc = f"{host_fmt}:{port}" if port is not None else host_fmt
+            else:
+                netloc = parts.netloc.rsplit("@", 1)[-1].lower()
+            path = (parts.path or "").rstrip("/")
+            return f"//{netloc}{path}" if netloc else (path or "/")
+        if "/" in no_secret:
+            auth_seg, rest_seg = no_secret.split("/", 1)
+            if "@" in auth_seg:
+                auth_seg = auth_seg.rsplit("@", 1)[1]
+            no_secret = f"{auth_seg}/{rest_seg}" if rest_seg else auth_seg
+        elif "@" in no_secret:
+            no_secret = no_secret.rsplit("@", 1)[1]
+        normalized = no_secret.replace("\\", "/")
         while normalized.startswith("./"):
             normalized = normalized[2:]
         return normalized.rstrip("/") or "/"
-    parts = urlsplit(raw)
+    try:
+        parts = urlsplit(raw)
+    except ValueError:
+        return None
     scheme = parts.scheme.lower()
-    host = (parts.hostname or "").lower().rstrip(".")
+    host_raw = (parts.hostname or "").strip()
+    if host_raw:
+        ip_norm = normalize_ip_value(host_raw)
+        host = ip_norm if ip_norm is not None else _normalize_domain_host(host_raw)
+    else:
+        host = ""
     try:
         port = parts.port
     except ValueError:
@@ -144,7 +208,7 @@ def normalize_target_uri(target_uri: Optional[str]) -> Optional[str]:
             host_fmt = host
         netloc = f"{host_fmt}:{port}" if port is not None else host_fmt
     else:
-        netloc = parts.netloc.lower()
+        netloc = parts.netloc.rsplit("@", 1)[-1].lower()
     path = parts.path or ""
     if path == "/":
         path = ""
@@ -154,7 +218,7 @@ def normalize_target_uri(target_uri: Optional[str]) -> Optional[str]:
 
 
 def normalize_image_or_repo(image_or_repo: Optional[str]) -> Optional[str]:
-    """Normalize container image references or repository identifiers consistently."""
+    """Normalize container image references or repository identifiers without leaking credentials."""
     if not image_or_repo:
         return None
     raw = str(image_or_repo).strip()
@@ -162,10 +226,20 @@ def normalize_image_or_repo(image_or_repo: Optional[str]) -> Optional[str]:
         return None
     if "://" in raw:
         norm = normalize_target_uri(raw)
-        if norm and norm.endswith(".git"):
-            norm = norm[:-4]
+        if norm:
+            norm = norm.lower()
+            if norm.endswith(".git"):
+                norm = norm[:-4]
         return norm
-    lowered = raw.lower().rstrip("/")
+    no_secret = raw.split("#", 1)[0].split("?", 1)[0].strip()
+    if "/" in no_secret:
+        auth_seg, rest_seg = no_secret.split("/", 1)
+        if "@" in auth_seg:
+            auth_seg = auth_seg.rsplit("@", 1)[1]
+        no_secret = f"{auth_seg}/{rest_seg}" if rest_seg else auth_seg
+    elif "@" in no_secret:
+        no_secret = no_secret.rsplit("@", 1)[1]
+    lowered = no_secret.lower().rstrip("/")
     for prefix in ("index.docker.io/library/", "registry-1.docker.io/library/", "docker.io/library/"):
         if lowered.startswith(prefix):
             lowered = lowered[len(prefix):]

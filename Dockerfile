@@ -42,7 +42,7 @@ RUN python -m venv /opt/vpp-venv \
 # --- Stage 2: Minimal non-root runtime compatible with --read-only rootfs ---
 FROM python:3.12-slim AS runtime
 
-ARG VPP_VERSION="2.0.0"
+ARG VPP_VERSION="2.0.1"
 
 LABEL org.opencontainers.image.title="VulnParse-Pin" \
       org.opencontainers.image.description="Audit-defensible vulnerability triage, BOD 26-04 SSVC decisioning, and multi-scanner normalization engine (vpp)." \

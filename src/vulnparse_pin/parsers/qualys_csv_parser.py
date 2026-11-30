@@ -133,9 +133,14 @@ class QualysCSVParser(BaseParser):
             if path.stat().st_size > max_bytes:
                 return 0.0, [("size", "exceeds_limit")]
             raw_head = cls._read_head_bytes(path, ctx=ctx, head_bytes=head_bytes)
+            if b"\x00" in raw_head:
+                return 0.0, [("binary", "nul_byte")]
             if raw_head.startswith(b"\xef\xbb\xbf"):
                 raw_head = raw_head[3:]
-            sample = raw_head.decode("utf-8", errors="ignore")
+            try:
+                sample = raw_head.decode("utf-8")
+            except UnicodeDecodeError:
+                sample = raw_head.decode("cp1252", errors="ignore")
             if not sample.strip():
                 return 0.0, [("header", "missing")]
             dialect = cls._sniff_csv_dialect(sample)
@@ -193,14 +198,21 @@ class QualysCSVParser(BaseParser):
         malformed_rows = 0
 
         csv.field_size_limit(_MAX_CSV_FIELD_BYTES)
-        with self._open_read(path, self.ctx, mode="r", encoding="utf-8-sig", label="Qualys CSV") as handle:
-            sample = handle.read(16384)
-            if not sample.strip():
+        with self._open_read(path, self.ctx, mode="rb", label="Qualys CSV") as handle:
+            raw_sample = handle.read(16384)
+            if b"\x00" in raw_sample:
+                raise ValueError("Qualys CSV parsing failed: binary NUL byte detected.")
+            if raw_sample.startswith(b"\xef\xbb\xbf"):
+                raw_sample = raw_sample[3:]
+            try:
+                sample_clean = raw_sample.decode("utf-8")
+            except UnicodeDecodeError:
+                sample_clean = raw_sample.decode("cp1252", errors="replace")
+            if not sample_clean.strip():
                 raise ValueError("Qualys CSV parsing failed: empty file.")
-            sample_clean = sample.lstrip("\ufeff")
             dialect = self._sniff_csv_dialect(sample_clean)
             handle.seek(0)
-            reader = csv.reader(handle, dialect=dialect)
+            reader = csv.reader(self._iter_csv_text_lines(handle), dialect=dialect)
 
             try:
                 header_row = self._find_header_row(reader)
@@ -269,10 +281,8 @@ class QualysCSVParser(BaseParser):
                     cve_text = self._pick_indexed(row, cve_idx) or ""
                     cves = extract_cves_from_text(cve_text)
 
-                    port = self._safe_int(self._pick_indexed(row, port_idx))
-                    if port is not None and not (0 <= port <= 65535):
-                        port = None
-                    proto = (self._pick_indexed(row, proto_idx) or "tcp").strip().lower()
+                    port, parsed_proto = self._parse_port_and_proto(self._pick_indexed(row, port_idx))
+                    proto = (self._pick_indexed(row, proto_idx) or parsed_proto or "tcp").strip().lower()
                     if proto not in {"tcp", "udp", "icmp"}:
                         proto = "tcp"
 

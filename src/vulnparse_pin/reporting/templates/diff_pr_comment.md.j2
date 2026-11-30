@@ -43,7 +43,7 @@ No newly introduced high-risk findings.
 | Finding ID | Asset | CVE / Title | Escalation Reasons | Priority (Base -> Target) | Op Score (Base -> Target) | KEV (Base -> Target) |
 |------------|-------|-------------|--------------------|---------------------------|---------------------------|----------------------|
 {% for item in diff.threat_intel_escalated %}
-| {{ item.finding_id | md_escape }} | {{ (item.hostname or item.ip_address or item.asset_id) | md_escape }} | {{ (item.primary_cve or item.title) | md_escape }} | {{ (item.escalation_reasons | join(', ')) | md_escape }} | {{ (item.base_priority_tier or 'N/A') | md_escape }} -> {{ (item.target_priority_tier or 'N/A') | md_escape }} | {{ item.base_operational_score | fmt_score }} -> {{ item.target_operational_score | fmt_score }} | {{ item.base_in_kev }} -> {{ item.target_in_kev }} |
+| {{ item.finding_id | md_escape }} | {{ (item.hostname or item.ip_address or item.asset_id) | md_escape }} | {{ (item.primary_cve or item.title) | md_escape }} | {{ (item.escalation_reasons | join(', ')) | md_escape }} | {{ (item.base_priority_tier or 'N/A') | md_escape }} -> {{ (item.target_priority_tier or 'N/A') | md_escape }} | {{ item.base_operational_score | fmt_score }} -> {{ item.target_operational_score | fmt_score }} | {{ item.base_in_kev | md_escape }} -> {{ item.target_in_kev | md_escape }} |
 {% endfor %}
 {% else %}
 No persisting findings escalated in threat intelligence or exposure.

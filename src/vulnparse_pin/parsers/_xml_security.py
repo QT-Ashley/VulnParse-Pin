@@ -110,7 +110,7 @@ def _strip_outside_quotes(buf: bytes) -> bytes:
 
 
 def _find_doctype_end(buf: bytes, start: int) -> int | None:
-    """Find closing '>' of a <!DOCTYPE ...> block respecting quotes and [...] subset."""
+    """Find closing '>' of a <!DOCTYPE ...> block respecting quotes, comments, and [...] subset."""
     n = len(buf)
     i = start + 2  # skip <!
     quote: int | None = None
@@ -120,16 +120,23 @@ def _find_doctype_end(buf: bytes, start: int) -> int | None:
         if quote is not None:
             if b == quote:
                 quote = None
-        else:
-            if b in (34, 39):
-                quote = b
-            elif b == 91:  # '['
-                bracket_depth += 1
-            elif b == 93:  # ']'
-                if bracket_depth > 0:
-                    bracket_depth -= 1
-            elif b == 62 and bracket_depth == 0:  # '>'
-                return i + 1
+            i += 1
+            continue
+        if buf.startswith(b"<!--", i):
+            comment_end = buf.find(b"-->", i + 4)
+            if comment_end == -1:
+                return None
+            i = comment_end + 3
+            continue
+        if b in (34, 39):
+            quote = b
+        elif b == 91:  # '['
+            bracket_depth += 1
+        elif b == 93:  # ']'
+            if bracket_depth > 0:
+                bracket_depth -= 1
+        elif b == 62 and bracket_depth == 0:  # '>'
+            return i + 1
         i += 1
     return None
 
@@ -226,10 +233,10 @@ def inspect_xml_prolog(raw_bytes: bytes, *, is_eof: bool = True) -> Tuple[bool, 
             i = end + 3
             continue
 
-        if _ENTITY_DECL_RE.match(buf[i : i + 16]):
+        if _ENTITY_DECL_RE.match(buf, i):
             raise ValueError("Forbidden XML <!ENTITY declaration detected.")
 
-        if _DOCTYPE_START_RE.match(buf[i : i + 16]):
+        if _DOCTYPE_START_RE.match(buf, i):
             end = _find_doctype_end(buf, i)
             if end is None:
                 # Even on incomplete DOCTYPE buffer, fail immediately if ENTITY/SYSTEM/PUBLIC already visible
@@ -247,9 +254,10 @@ def inspect_xml_prolog(raw_bytes: bytes, *, is_eof: bool = True) -> Tuple[bool, 
 
         if buf.startswith(b"<!", i):
             # Any other prolog declaration (e.g. ATTLIST/ELEMENT outside DOCTYPE)
-            if _ENTITY_DECL_RE.search(buf[i : i + 32]):
-                raise ValueError("Forbidden XML <!ENTITY declaration detected.")
             end = buf.find(b">", i + 2)
+            decl_slice = buf[i:] if end == -1 else buf[i : end + 1]
+            if _ENTITY_DECL_RE.search(decl_slice):
+                raise ValueError("Forbidden XML <!ENTITY declaration detected.")
             if end == -1:
                 return (True, i) if is_eof else (False, i)
             i = end + 1
@@ -319,12 +327,35 @@ class _PrologGuardedStream:
 
     @staticmethod
     def _normalize_initial_bytes(data: bytes) -> bytes:
-        enc, bom_len = _detect_xml_encoding(data)
-        if enc == "utf-8":
-            return data[bom_len:].lstrip()
-        if enc in ("utf-16", "utf-16-le", "utf-16-be", "utf-32"):
-            return data
-        return data.lstrip()
+        return _strip_leading_ws_preserving_encoding(data)
+
+
+def _strip_leading_ws_preserving_encoding(data: bytes) -> bytes:
+    """Strip BOM (for UTF-8) and leading XML whitespace while keeping UTF-16/UTF-32 encoding intact."""
+    enc, bom_len = _detect_xml_encoding(data)
+    if enc == "utf-8":
+        return data[bom_len:].lstrip()
+    if enc in ("utf-16", "utf-16-le", "utf-16-be"):
+        ws_units = (
+            (b" \x00", b"\t\x00", b"\n\x00", b"\r\x00")
+            if (enc == "utf-16-le" or data.startswith(b"\xff\xfe"))
+            else (b"\x00 ", b"\x00\t", b"\x00\n", b"\x00\r")
+        )
+        pos = bom_len
+        while pos + 1 < len(data) and data[pos : pos + 2] in ws_units:
+            pos += 2
+        return data[:bom_len] + data[pos:]
+    if enc == "utf-32":
+        ws_units = (
+            (b" \x00\x00\x00", b"\t\x00\x00\x00", b"\n\x00\x00\x00", b"\r\x00\x00\x00")
+            if data.startswith(b"\xff\xfe\x00\x00")
+            else (b"\x00\x00\x00 ", b"\x00\x00\x00\t", b"\x00\x00\x00\n", b"\x00\x00\x00\r")
+        )
+        pos = bom_len
+        while pos + 3 < len(data) and data[pos : pos + 4] in ws_units:
+            pos += 4
+        return data[:bom_len] + data[pos:]
+    return data.lstrip()
 
 
 def assert_no_entity_nodes(elem: etree._Element) -> None:
@@ -391,6 +422,21 @@ def safe_iterparse(
             yield event, elem
 
 
+def _trim_incomplete_utf8_tail(data: bytes) -> bytes:
+    if not data:
+        return data
+    n = len(data)
+    i = n - 1
+    while i >= max(0, n - 4) and (data[i] & 0xC0) == 0x80:
+        i -= 1
+    if i >= max(0, n - 4) and data[i] >= 0xC0:
+        b = data[i]
+        expected_len = 2 if (b & 0xE0) == 0xC0 else 3 if (b & 0xF0) == 0xE0 else 4 if (b & 0xF8) == 0xF0 else 1
+        if n - i < expected_len:
+            return data[:i]
+    return data
+
+
 def sniff_xml_head_events(head_bytes: bytes) -> Tuple[str | None, list[Tuple[str, str, dict[str, str], str | None]]]:
     """
     Parse at most HEAD_SNIFF_BYTES using a hardened non-blocking XMLPullParser.
@@ -401,11 +447,15 @@ def sniff_xml_head_events(head_bytes: bytes) -> Tuple[str | None, list[Tuple[str
     sample = head_bytes[:HEAD_SNIFF_BYTES]
     validate_xml_prolog(sample)
 
-    enc, bom_len = _detect_xml_encoding(sample)
-    if enc == "utf-8":
-        sample = sample[bom_len:].lstrip()
-    elif enc is None:
-        sample = sample.lstrip()
+    enc, _ = _detect_xml_encoding(sample)
+    sample = _strip_leading_ws_preserving_encoding(sample)
+
+    if len(head_bytes) >= HEAD_SNIFF_BYTES and enc in (None, "utf-8"):
+        sample = _trim_incomplete_utf8_tail(sample)
+    elif len(head_bytes) >= HEAD_SNIFF_BYTES and enc in ("utf-16", "utf-16-le", "utf-16-be"):
+        sample = sample[: len(sample) - (len(sample) % 2)]
+    elif len(head_bytes) >= HEAD_SNIFF_BYTES and enc == "utf-32":
+        sample = sample[: len(sample) - (len(sample) % 4)]
 
     norm_head = _strip_bom_and_ws_for_prolog(sample, is_eof=False)
     if norm_head and not norm_head.startswith(b"<"):
