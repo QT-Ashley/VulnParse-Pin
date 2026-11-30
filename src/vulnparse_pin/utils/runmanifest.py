@@ -437,12 +437,13 @@ def verify_runmanifest_outputs(
 ) -> Dict[str, Path]:
     """Verify listed manifest output files exist on disk and match recorded SHA-256 digests."""
     outputs = manifest.get("outputs") or {}
-    outputs_rel = manifest.get("outputs_rel") or {}
+    raw_outputs_rel = manifest.get("outputs_rel")
+    if raw_outputs_rel is not None and not isinstance(raw_outputs_rel, dict):
+        raise ValueError("RunManifest validation failed: outputs_rel must be an object.")
+    outputs_rel = raw_outputs_rel or {}
     output_hashes = manifest.get("output_hashes") or manifest.get("outputs_sha256") or {}
     if not isinstance(outputs, dict):
         return {}
-    if not isinstance(outputs_rel, dict):
-        outputs_rel = {}
     if not isinstance(output_hashes, dict):
         raise ValueError("RunManifest validation failed: output_hashes must be an object.")
 

@@ -835,6 +835,21 @@ def test_runmanifest_portable_relocation_tamper_and_webhook_cap(tmp_path: Path) 
     with pytest.raises(ValueError, match="manifest_digest mismatch"):
         verify_runmanifest(bad_digest)
 
+    # Malformed non-object outputs_rel must fail closed; v2.0.0 manifests omitting outputs_rel remain valid
+    from vulnparse_pin.utils.runmanifest import _compute_manifest_digest
+
+    bad_rel_type = json.loads((moved_dir / "runmanifest.json").read_text(encoding="utf-8"))
+    bad_rel_type["outputs_rel"] = ["not-a-dict"]
+    with pytest.raises(ValueError, match="outputs_rel|validation failed"):
+        verify_runmanifest(bad_rel_type)
+    with pytest.raises(ValueError, match="outputs_rel must be an object"):
+        verify_runmanifest_outputs(bad_rel_type, base_dir=moved_dir)
+
+    no_rel = json.loads((moved_dir / "runmanifest.json").read_text(encoding="utf-8"))
+    no_rel.pop("outputs_rel", None)
+    no_rel["verification"]["manifest_digest"] = _compute_manifest_digest(no_rel)
+    verify_runmanifest(no_rel)
+
     # Large scan webhook projection must cap global_top_findings to avoid max_payload_bytes blowup
     big_run = "run-big-webhook"
     ensure_run(db, big_run, vpp_version="2.0.0", profile="bod-26-04")

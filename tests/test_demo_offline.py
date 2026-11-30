@@ -17,6 +17,7 @@ from pathlib import Path
 import pytest
 import requests
 
+from vulnparse_pin import __version__
 from vulnparse_pin.core.diff_engine import DiffEngine
 from vulnparse_pin.main import main
 from vulnparse_pin.storage.db import VppDatabase
@@ -89,7 +90,7 @@ def test_vpp_demo_runs_100_percent_offline_and_populates_showcase(
     )
     assert rc == 0
     stdout = capsys.readouterr().out
-    assert "VulnParse-Pin v2.0.0" in stdout
+    assert f"VulnParse-Pin v{__version__}" in stdout
     assert "Shadow" in stdout or "SHADOW" in stdout
     assert demo_db.exists()
     assert (demo_out / "executive_roadmap.html").exists()
