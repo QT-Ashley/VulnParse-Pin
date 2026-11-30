@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from datetime import datetime, timezone
+import math
 import os
 from pathlib import Path
 import re
@@ -535,20 +536,61 @@ class BaseParser(ABC):
     @staticmethod
     def _safe_float(value: Any) -> Optional[float]:
         try:
-            if value is None or value == "":
+            if value is None or isinstance(value, bool) or value == "":
                 return None
-            return float(value)
+            val = float(value)
+            return val if math.isfinite(val) else None
         except (TypeError, ValueError):
             return None
 
     @staticmethod
     def _safe_int(value: Any) -> Optional[int]:
         try:
-            if value is None or value == "":
+            if value is None or isinstance(value, bool) or value == "":
                 return None
             return int(value)
         except (TypeError, ValueError):
             return None
+
+    @classmethod
+    def _parse_port_and_proto(cls, raw_port: Any) -> Tuple[Optional[int], Optional[str]]:
+        """Parse port values such as '443', '443/tcp', or 'tcp/443' into (port, proto)."""
+        if raw_port is None or isinstance(raw_port, bool):
+            return None, None
+        if isinstance(raw_port, int):
+            return (raw_port if 0 <= raw_port <= 65535 else None), None
+        text = str(raw_port).strip()
+        if not text:
+            return None, None
+        if "/" in text:
+            parts = [p.strip().lower() for p in text.split("/") if p.strip()]
+            if len(parts) == 2:
+                if parts[0].isdigit():
+                    p = cls._safe_int(parts[0])
+                    return (p if p is not None and 0 <= p <= 65535 else None), parts[1]
+                if parts[1].isdigit():
+                    p = cls._safe_int(parts[1])
+                    return (p if p is not None and 0 <= p <= 65535 else None), parts[0]
+        p = cls._safe_int(text)
+        return (p if p is not None and 0 <= p <= 65535 else None), None
+
+    @staticmethod
+    def _iter_csv_text_lines(raw_stream: Any) -> Iterator[str]:
+        """Yield decoded CSV text lines (UTF-8 with CP1252 fallback), rejecting NUL bytes."""
+        for idx, raw_line in enumerate(raw_stream):
+            if isinstance(raw_line, str):
+                if "\x00" in raw_line:
+                    raise ValueError("CSV input contains invalid binary NUL bytes.")
+                yield raw_line.lstrip("\ufeff") if idx == 0 else raw_line
+                continue
+            if b"\x00" in raw_line:
+                raise ValueError("CSV input contains invalid binary NUL bytes.")
+            if idx == 0 and raw_line.startswith(b"\xef\xbb\xbf"):
+                raw_line = raw_line[3:]
+            try:
+                yield raw_line.decode("utf-8")
+            except UnicodeDecodeError:
+                yield raw_line.decode("cp1252", errors="replace")
 
     @staticmethod
     def _safe_text(elem_text: Optional[str]) -> Optional[str]:

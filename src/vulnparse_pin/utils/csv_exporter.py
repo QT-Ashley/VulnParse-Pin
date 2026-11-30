@@ -24,11 +24,21 @@ from vulnparse_pin.utils.cvss_utils import resolve_effective_cvss_fields
 
 _DANGEROUS_PREFIXES = ("=", "-", "+", "@")
 
-_LEADING_STRIP_RE = re.compile(r"^[\s\u00A0\u2000-\u200B\u202F\u205F\u3000]+")
+_LEADING_STRIP_RE = re.compile(
+    r"^[\s\u00A0\u1680\u180E\u2000-\u200F\u2028-\u202F\u205F\u2060\u3000\uFEFF]+"
+)
 
 SENTINEL_SCORE = -1.0
 
-_CONTROL_RE = re.compile(r"[\x00-\x08\x0B\x0E-\x1F\x7F]")
+_ANSI_ESCAPE_RE = re.compile(
+    r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"
+    r"|\x1b\[[0-?]*[ -/]*[@-~]"
+    r"|\x1b[PX^_][^\x1b]*(?:\x1b\\|\x07)"
+    r"|\x1b[@-Z\\-_]"
+    r"|\x9b[0-?]*[ -/]*[@-~]"
+)
+
+_CONTROL_RE = re.compile(r"[\x00-\x08\x0B\x0C\x0E-\x1F\x7F-\x9F]")
 
 CSV_PROFILES = {"full", "analyst", "audit"}
 
@@ -223,9 +233,18 @@ def _sanitize_csv_cell(value: str) -> Any:
 
     s = value
 
-    s = unicodedata.normalize("NFC",  s)
-    # Replace CR/LR
-    s = s.replace("\r\n", "\\n").replace("\n", "\\n").replace("\r", "\\n")
+    s = unicodedata.normalize("NFC", s)
+    # Strip ANSI/OSC terminal escape sequences before control/prefix handling
+    s = _ANSI_ESCAPE_RE.sub("", s)
+    # Replace CR/LF and Unicode line separators (before C1 control stripping removes \x85)
+    s = (
+        s.replace("\r\n", "\\n")
+        .replace("\n", "\\n")
+        .replace("\r", "\\n")
+        .replace("\u2028", "\\n")
+        .replace("\u2029", "\\n")
+        .replace("\x85", "\\n")
+    )
     # Remove control chars
     s = _CONTROL_RE.sub("", s)
 

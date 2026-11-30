@@ -179,7 +179,7 @@ vpp diff [OPTIONS] [base] [target]
 | `--db PATH` | `.vpp.db` | DuckDB workspace path when diffing stored runs. |
 | `--decisions PATH` | `None` | Decisions registry YAML for stale-assumption checks. |
 | `--assets PATH` | `None` | Optional `assets.yaml` when diffing two scan files on the fly. |
-| `--profile {default,bod-26-04}` | `default` | Triage profile when ingesting two scan files on the fly or re-enriching. |
+| `--profile {default,bod-26-04}` | `None` | Triage profile override (inherits the stored run's profile, or `default` when diffing scan files directly). |
 | `--offline` | `False` | Offline enrichment mode when ingesting two scan files on the fly. |
 | `--re-enrich` | `False` | Re-evaluate target run CVEs against current local KEV/EPSS/NVD caches before diffing without mutating frozen historical `runs` rows (works in both 1-run and multi-run `.vpp.db` workspaces for scheduled drift checks when no new scan files are supplied). |
 | `--fail-on {p1,p2,kev,stale-assumption,none}` | `none` | Exit with code `2` when the specified delta condition triggers. |

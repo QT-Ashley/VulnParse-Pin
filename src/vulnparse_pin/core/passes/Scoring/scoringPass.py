@@ -1724,86 +1724,15 @@ class ScoringV3Pass(Pass):
 
         # Streaming read cursor (separate cursor avoids disturbing write transaction/appender)
         cursor = conn.cursor()
-        if need_fc_join:
-            cursor.execute(
-                """
-                SELECT
-                    f.finding_id,
-                    f.asset_id,
-                    f.scoring_track,
-                    f.primary_cve,
-                    f.cves_json,
-                    f.cwes_json,
-                    f.scanner_severity,
-                    f.scanner_cvss_score,
-                    f.scanner_cvss_vector,
-                    f.detection_mode,
-                    f.signal_reliability,
-                    f.ingestion_confidence,
-                    f.exploit_evidence,
-                    a.internet_facing,
-                    a.declared_criticality,
-                    a.inventory_status,
-                    aci.capabilities_json,
-                    aci.chains_json,
-                    fc.cve_list
-                FROM findings f
-                LEFT JOIN assets a
-                  ON a.run_id = f.run_id AND a.asset_id = f.asset_id
-                LEFT JOIN aci_signals aci
-                  ON aci.run_id = f.run_id AND aci.finding_id = f.finding_id
-                LEFT JOIN (
-                    SELECT finding_id, list(cve_id) AS cve_list
-                    FROM finding_cves
-                    WHERE run_id = ?
-                    GROUP BY finding_id
-                ) fc
-                  ON fc.finding_id = f.finding_id
-                WHERE f.run_id = ?
-                """,
-                [run_id, run_id],
-            )
-        else:
-            cursor.execute(
-                """
-                SELECT
-                    f.finding_id,
-                    f.asset_id,
-                    f.scoring_track,
-                    f.primary_cve,
-                    f.cves_json,
-                    f.cwes_json,
-                    f.scanner_severity,
-                    f.scanner_cvss_score,
-                    f.scanner_cvss_vector,
-                    f.detection_mode,
-                    f.signal_reliability,
-                    f.ingestion_confidence,
-                    f.exploit_evidence,
-                    a.internet_facing,
-                    a.declared_criticality,
-                    a.inventory_status,
-                    aci.capabilities_json,
-                    aci.chains_json,
-                    NULL AS cve_list
-                FROM findings f
-                LEFT JOIN assets a
-                  ON a.run_id = f.run_id AND a.asset_id = f.asset_id
-                LEFT JOIN aci_signals aci
-                  ON aci.run_id = f.run_id AND aci.finding_id = f.finding_id
-                WHERE f.run_id = ?
-                """,
-                [run_id],
-            )
 
         total_findings = 0
         raw_sum = 0.0
         op_sum = 0.0
         scored_findings: Dict[str, ScoredFinding] = {}
         asset_scores: Dict[str, float] = {}
+        asset_criticality: Dict[str, str] = {}
         asset_band_counts: Dict[str, Dict[str, int]] = {}
         band_idx_map = {"Critical": 0, "High": 1, "Medium": 2, "Low": 3, "Informational": 4}
-        asset_counts_fast: Dict[str, List[int]] = {}
         memo: Dict[Tuple[Any, ...], Tuple[str, float, float, str, int, str, Dict[str, Any]]] = {}
         sig_rel_memo: Dict[Tuple[Any, Any, Any], float] = {}
         primary_cve_tuple_cache: Dict[str, Tuple[str, ...]] = {}
@@ -1841,18 +1770,277 @@ class ScoringV3Pass(Pass):
                 cwe_list_cache[raw_s] = tup
             return tup
 
+        def _score_signature(
+            track_hint: Any,
+            primary_cve: Any,
+            cves_json: Any,
+            cwes_json: Any,
+            scanner_sev: Any,
+            scanner_cvss: Any,
+            scanner_cvss_vec: Any,
+            detection_mode: Any,
+            explicit_rel: Any,
+            ing_conf: Any,
+            exploit_ev: Any,
+            internet_facing: Any,
+            declared_crit: Any,
+            inv_status: Any,
+            caps_json: Any,
+            chains_json: Any,
+            cve_list: Any,
+        ) -> Tuple[str, float, float, str, int, str, Dict[str, Any]]:
+            if cve_list:
+                cve_tuple = tuple(dict.fromkeys(str(c).strip().upper() for c in cve_list if c))
+            elif primary_cve and cves_json and "," not in cves_json and cves_json == f'["{primary_cve}"]':
+                cve_tuple = primary_cve_tuple_cache.get(primary_cve)
+                if cve_tuple is None:
+                    cve_tuple = (str(primary_cve).strip().upper(),)
+                    if len(primary_cve_tuple_cache) < 100_000:
+                        primary_cve_tuple_cache[primary_cve] = cve_tuple
+            elif cves_json and cves_json != "[]":
+                parsed_cves = _parse_json_tuple(cves_json)
+                cve_tuple = tuple(dict.fromkeys(str(c).strip().upper() for c in parsed_cves if c))
+                if primary_cve:
+                    p_u = str(primary_cve).strip().upper()
+                    if p_u and p_u not in cve_tuple:
+                        cve_tuple = (p_u,) + cve_tuple
+            elif primary_cve:
+                cve_tuple = primary_cve_tuple_cache.get(primary_cve)
+                if cve_tuple is None:
+                    cve_tuple = (str(primary_cve).strip().upper(),)
+                    if len(primary_cve_tuple_cache) < 100_000:
+                        primary_cve_tuple_cache[primary_cve] = cve_tuple
+            else:
+                cve_tuple = ()
+
+            facing_bool = bool(internet_facing)
+            exploit_bool = bool(exploit_ev)
+            sr_key = (detection_mode, explicit_rel, ing_conf)
+            sig_rel = sig_rel_memo.get(sr_key)
+            if sig_rel is None:
+                sig_rel = rel_pol.weight_for(
+                    detection_mode,
+                    ingestion_confidence=_safe_float(ing_conf),
+                    explicit_reliability=_safe_float(explicit_rel),
+                )
+                if len(sig_rel_memo) < 10_000:
+                    sig_rel_memo[sr_key] = sig_rel
+
+            use_track_a = bool(cve_tuple) and (
+                not track_hint or str(track_hint).strip().lower() != "exposure_weakness"
+            )
+            if use_track_a:
+                all_auth = (
+                    (cve_tuple[0] in cve_has_auth_cvss)
+                    if len(cve_tuple) == 1
+                    else all(c in cve_has_auth_cvss for c in cve_tuple)
+                )
+                eff_scan_cvss = None if all_auth else scanner_cvss
+                eff_scan_vec = None if all_auth else scanner_cvss_vec
+                memo_key = (
+                    1,
+                    cve_tuple,
+                    eff_scan_cvss,
+                    eff_scan_vec,
+                    detection_mode,
+                    sig_rel,
+                    exploit_bool,
+                    facing_bool,
+                    declared_crit,
+                    inv_status,
+                    caps_json,
+                    chains_json,
+                )
+            else:
+                memo_key = (
+                    0,
+                    scanner_cvss,
+                    scanner_cvss_vec,
+                    scanner_sev,
+                    detection_mode,
+                    sig_rel,
+                    exploit_bool,
+                    cwes_json,
+                    facing_bool,
+                    declared_crit,
+                    inv_status,
+                    caps_json,
+                    chains_json,
+                )
+
+            cached_score = memo.get(memo_key)
+            if cached_score is None:
+                caps = _parse_json_tuple(caps_json)
+                chains = _parse_json_tuple(chains_json)
+
+                if use_track_a:
+                    raw_s, op_s, band, trace = self._score_track_a(
+                        cve_ids=cve_tuple,
+                        enrich_map=enrich_map,
+                        scanner_cvss_score=_safe_float(scanner_cvss),
+                        scanner_cvss_vector=scanner_cvss_vec,
+                        finding_exploit_evidence=exploit_bool,
+                        aci_capabilities=caps,
+                        aci_chains=chains,
+                        detection_mode=detection_mode,
+                        signal_reliability=sig_rel,
+                        asset_inventory_status=inv_status,
+                        internet_facing=facing_bool,
+                        declared_criticality=declared_crit,
+                    )
+                    track = "cve_threat"
+                else:
+                    cwes = _parse_cwes(cwes_json)
+                    raw_s, op_s, band, trace = self._score_track_b(
+                        scanner_cvss_score=_safe_float(scanner_cvss),
+                        scanner_cvss_vector=scanner_cvss_vec,
+                        scanner_severity=scanner_sev,
+                        finding_exploit_evidence=exploit_bool,
+                        cwes=cwes,
+                        aci_capabilities=caps,
+                        aci_chains=chains,
+                        detection_mode=detection_mode,
+                        signal_reliability=sig_rel,
+                        asset_inventory_status=inv_status,
+                        internet_facing=facing_bool,
+                        declared_criticality=declared_crit,
+                    )
+                    track = "exposure_weakness"
+
+                trace_json_str = json.dumps(trace, ensure_ascii=True, separators=(",", ":"))
+                bidx = band_idx_map.get(band, 4)
+                cached_score = (track, raw_s, op_s, band, bidx, trace_json_str, trace)
+                if len(memo) < 200_000:
+                    memo[memo_key] = cached_score
+
+            return cached_score
+
         conn.execute("BEGIN TRANSACTION")
         try:
             conn.execute("DELETE FROM scores WHERE run_id = ?", [run_id])
-            with conn.appender("scores") as appender:
-                batch_rows: List[Tuple[Any, ...]] = []
+            crit_rows: List[Tuple[str, str]] = []
+
+            if not populate_derived:
+                if need_fc_join:
+                    conn.execute(
+                        """
+                        CREATE OR REPLACE TEMP TABLE _stg_fc AS
+                        SELECT finding_id, list(cve_id) AS cve_list
+                        FROM finding_cves
+                        WHERE run_id = ?
+                        GROUP BY finding_id
+                        """,
+                        [run_id],
+                    )
+                    fc_join_sql = "LEFT JOIN _stg_fc fc ON fc.finding_id = f.finding_id"
+                    fc_select_sql = ",\n                            fc.cve_list"
+                    fc_group_sql = ",\n                            fc.cve_list"
+                    fc_outer_sql = ""
+                    fc_join_pred = "\n                       AND ds.cve_list IS NOT DISTINCT FROM fc.cve_list"
+                else:
+                    fc_join_sql = ""
+                    fc_select_sql = ""
+                    fc_group_sql = ""
+                    fc_outer_sql = ", CAST(NULL AS VARCHAR[]) AS cve_list"
+                    fc_join_pred = ""
+
+                conn.execute(
+                    f"""
+                    CREATE OR REPLACE TEMP TABLE _stg_distinct_sigs AS
+                    SELECT
+                        ROW_NUMBER() OVER () AS sig_id,
+                        d.*{fc_outer_sql}
+                    FROM (
+                        SELECT
+                            f.scoring_track,
+                            f.primary_cve,
+                            f.cves_json,
+                            f.cwes_json,
+                            f.scanner_severity,
+                            f.scanner_cvss_score,
+                            f.scanner_cvss_vector,
+                            f.detection_mode,
+                            f.signal_reliability,
+                            f.ingestion_confidence,
+                            f.exploit_evidence,
+                            a.internet_facing,
+                            a.declared_criticality,
+                            a.inventory_status,
+                            aci.capabilities_json,
+                            aci.chains_json{fc_select_sql}
+                        FROM findings f
+                        LEFT JOIN assets a
+                          ON a.run_id = f.run_id AND a.asset_id = f.asset_id
+                        LEFT JOIN aci_signals aci
+                          ON aci.run_id = f.run_id AND aci.finding_id = f.finding_id
+                        {fc_join_sql}
+                        WHERE f.run_id = ?
+                        GROUP BY
+                            f.scoring_track,
+                            f.primary_cve,
+                            f.cves_json,
+                            f.cwes_json,
+                            f.scanner_severity,
+                            f.scanner_cvss_score,
+                            f.scanner_cvss_vector,
+                            f.detection_mode,
+                            f.signal_reliability,
+                            f.ingestion_confidence,
+                            f.exploit_evidence,
+                            a.internet_facing,
+                            a.declared_criticality,
+                            a.inventory_status,
+                            aci.capabilities_json,
+                            aci.chains_json{fc_group_sql}
+                    ) d
+                    """,
+                    [run_id],
+                )
+
+                conn.execute(
+                    """
+                    CREATE OR REPLACE TEMP TABLE _stg_scored_sigs (
+                        sig_id BIGINT,
+                        scoring_track VARCHAR,
+                        raw_risk_score DOUBLE,
+                        operational_score DOUBLE,
+                        risk_band VARCHAR,
+                        score_trace_json VARCHAR
+                    )
+                    """
+                )
+
+                sig_res = conn.execute(
+                    """
+                    SELECT
+                        sig_id,
+                        scoring_track,
+                        primary_cve,
+                        cves_json,
+                        cwes_json,
+                        scanner_severity,
+                        scanner_cvss_score,
+                        scanner_cvss_vector,
+                        detection_mode,
+                        signal_reliability,
+                        ingestion_confidence,
+                        exploit_evidence,
+                        internet_facing,
+                        declared_criticality,
+                        inventory_status,
+                        capabilities_json,
+                        chains_json,
+                        cve_list
+                    FROM _stg_distinct_sigs
+                    """
+                )
+                scored_sig_rows: List[Tuple[Any, ...]] = []
                 while True:
-                    chunk = cursor.fetchmany(50_000)
+                    chunk = sig_res.fetchmany(50_000)
                     if not chunk:
                         break
                     for (
-                        finding_id,
-                        asset_id,
+                        sig_id,
                         track_hint,
                         primary_cve,
                         cves_json,
@@ -1871,157 +2059,289 @@ class ScoringV3Pass(Pass):
                         chains_json,
                         cve_list,
                     ) in chunk:
-                        total_findings += 1
-                        if cve_list:
-                            cve_tuple = tuple(dict.fromkeys(str(c).strip().upper() for c in cve_list if c))
-                        elif primary_cve and cves_json and "," not in cves_json and cves_json == f'["{primary_cve}"]':
-                            cve_tuple = primary_cve_tuple_cache.get(primary_cve)
-                            if cve_tuple is None:
-                                cve_tuple = (str(primary_cve).strip().upper(),)
-                                if len(primary_cve_tuple_cache) < 100_000:
-                                    primary_cve_tuple_cache[primary_cve] = cve_tuple
-                        elif cves_json and cves_json != "[]":
-                            parsed_cves = _parse_json_tuple(cves_json)
-                            cve_tuple = tuple(dict.fromkeys(str(c).strip().upper() for c in parsed_cves if c))
-                            if primary_cve:
-                                p_u = str(primary_cve).strip().upper()
-                                if p_u and p_u not in cve_tuple:
-                                    cve_tuple = (p_u,) + cve_tuple
-                        elif primary_cve:
-                            cve_tuple = primary_cve_tuple_cache.get(primary_cve)
-                            if cve_tuple is None:
-                                cve_tuple = (str(primary_cve).strip().upper(),)
-                                if len(primary_cve_tuple_cache) < 100_000:
-                                    primary_cve_tuple_cache[primary_cve] = cve_tuple
-                        else:
-                            cve_tuple = ()
-
-                        facing_bool = bool(internet_facing)
-                        exploit_bool = bool(exploit_ev)
-                        sr_key = (detection_mode, explicit_rel, ing_conf)
-                        sig_rel = sig_rel_memo.get(sr_key)
-                        if sig_rel is None:
-                            sig_rel = rel_pol.weight_for(
-                                detection_mode,
-                                ingestion_confidence=_safe_float(ing_conf),
-                                explicit_reliability=_safe_float(explicit_rel),
-                            )
-                            if len(sig_rel_memo) < 10_000:
-                                sig_rel_memo[sr_key] = sig_rel
-
-                        use_track_a = bool(cve_tuple) and (
-                            not track_hint or str(track_hint).strip().lower() != "exposure_weakness"
+                        track, raw_s, op_s, band, _bidx, trace_json_str, _trace_dict = _score_signature(
+                            track_hint,
+                            primary_cve,
+                            cves_json,
+                            cwes_json,
+                            scanner_sev,
+                            scanner_cvss,
+                            scanner_cvss_vec,
+                            detection_mode,
+                            explicit_rel,
+                            ing_conf,
+                            exploit_ev,
+                            internet_facing,
+                            declared_crit,
+                            inv_status,
+                            caps_json,
+                            chains_json,
+                            cve_list,
                         )
-                        if use_track_a:
-                            all_auth = all(c in cve_has_auth_cvss for c in cve_tuple)
-                            eff_scan_cvss = None if all_auth else scanner_cvss
-                            eff_scan_vec = None if all_auth else scanner_cvss_vec
-                            memo_key = (
-                                1,
-                                cve_tuple,
-                                eff_scan_cvss,
-                                eff_scan_vec,
-                                detection_mode,
-                                sig_rel,
-                                exploit_bool,
-                                facing_bool,
-                                declared_crit,
-                                inv_status,
-                                caps_json,
-                                chains_json,
-                            )
-                        else:
-                            memo_key = (
-                                0,
+                        scored_sig_rows.append((sig_id, track, raw_s, op_s, band, trace_json_str))
+
+                with conn.appender("_stg_scored_sigs") as sig_appender:
+                    for off in range(0, len(scored_sig_rows), 50_000):
+                        sig_appender.append_rows(scored_sig_rows[off : off + 50_000])
+                scored_sig_rows.clear()
+
+                conn.execute(
+                    f"""
+                    INSERT INTO scores (
+                        run_id,
+                        finding_id,
+                        asset_id,
+                        scoring_track,
+                        raw_risk_score,
+                        operational_score,
+                        risk_band,
+                        score_trace_json
+                    )
+                    SELECT
+                        f.run_id,
+                        f.finding_id,
+                        f.asset_id,
+                        ss.scoring_track,
+                        ss.raw_risk_score,
+                        ss.operational_score,
+                        ss.risk_band,
+                        ss.score_trace_json
+                    FROM findings f
+                    LEFT JOIN assets a
+                      ON a.run_id = f.run_id AND a.asset_id = f.asset_id
+                    LEFT JOIN aci_signals aci
+                      ON aci.run_id = f.run_id AND aci.finding_id = f.finding_id
+                    {fc_join_sql}
+                    JOIN _stg_distinct_sigs ds
+                      ON ds.scoring_track IS NOT DISTINCT FROM f.scoring_track
+                     AND ds.primary_cve IS NOT DISTINCT FROM f.primary_cve
+                     AND ds.cves_json IS NOT DISTINCT FROM f.cves_json
+                     AND ds.cwes_json IS NOT DISTINCT FROM f.cwes_json
+                     AND ds.scanner_severity IS NOT DISTINCT FROM f.scanner_severity
+                     AND ds.scanner_cvss_score IS NOT DISTINCT FROM f.scanner_cvss_score
+                     AND ds.scanner_cvss_vector IS NOT DISTINCT FROM f.scanner_cvss_vector
+                     AND ds.detection_mode IS NOT DISTINCT FROM f.detection_mode
+                     AND ds.signal_reliability IS NOT DISTINCT FROM f.signal_reliability
+                     AND ds.ingestion_confidence IS NOT DISTINCT FROM f.ingestion_confidence
+                     AND ds.exploit_evidence IS NOT DISTINCT FROM f.exploit_evidence
+                     AND ds.internet_facing IS NOT DISTINCT FROM a.internet_facing
+                     AND ds.declared_criticality IS NOT DISTINCT FROM a.declared_criticality
+                     AND ds.inventory_status IS NOT DISTINCT FROM a.inventory_status
+                     AND ds.capabilities_json IS NOT DISTINCT FROM aci.capabilities_json
+                     AND ds.chains_json IS NOT DISTINCT FROM aci.chains_json{fc_join_pred}
+                    JOIN _stg_scored_sigs ss
+                      ON ss.sig_id = ds.sig_id
+                    WHERE f.run_id = ?
+                    """,
+                    [run_id],
+                )
+
+                # Bulk-update findings.signal_reliability inside DuckDB
+                self._bulk_update_finding_reliability(conn, run_id)
+
+                tot_row = conn.execute(
+                    """
+                    SELECT
+                        COUNT(*),
+                        COALESCE(SUM(raw_risk_score), 0.0),
+                        COALESCE(SUM(operational_score), 0.0)
+                    FROM scores
+                    WHERE run_id = ?
+                    """,
+                    [run_id],
+                ).fetchone()
+                total_findings = int((tot_row or (0, 0.0, 0.0))[0] or 0)
+                raw_sum = float((tot_row or (0, 0.0, 0.0))[1] or 0.0)
+                op_sum = float((tot_row or (0, 0.0, 0.0))[2] or 0.0)
+
+                asset_rows = conn.execute(
+                    """
+                    SELECT
+                        asset_id,
+                        MAX(raw_risk_score) AS max_raw,
+                        COUNT(*) FILTER (WHERE risk_band = 'Critical') AS crit_c,
+                        COUNT(*) FILTER (WHERE risk_band = 'High') AS high_c,
+                        COUNT(*) FILTER (WHERE risk_band = 'Medium') AS med_c,
+                        COUNT(*) FILTER (WHERE risk_band = 'Low') AS low_c,
+                        COUNT(*) FILTER (
+                            WHERE risk_band = 'Informational'
+                               OR risk_band IS NULL
+                               OR risk_band NOT IN ('Critical', 'High', 'Medium', 'Low')
+                        ) AS info_c
+                    FROM scores
+                    WHERE run_id = ?
+                    GROUP BY asset_id
+                    """,
+                    [run_id],
+                ).fetchall()
+                include_band_counts = len(asset_rows) <= 50_000
+                for aid, max_raw, crit_c, high_c, med_c, low_c, info_c in asset_rows:
+                    asset_scores[aid] = float(max_raw)
+                    lvl = self._derive_asset_criticality_level(int(crit_c), int(high_c), int(med_c))
+                    asset_criticality[aid] = lvl
+                    crit_rows.append((aid, lvl))
+                    if include_band_counts:
+                        asset_band_counts[aid] = {
+                            "Critical": int(crit_c),
+                            "High": int(high_c),
+                            "Medium": int(med_c),
+                            "Low": int(low_c),
+                            "Informational": int(info_c),
+                        }
+
+                conn.execute("DROP TABLE IF EXISTS _stg_scored_sigs")
+                conn.execute("DROP TABLE IF EXISTS _stg_distinct_sigs")
+                if need_fc_join:
+                    conn.execute("DROP TABLE IF EXISTS _stg_fc")
+            else:
+                if need_fc_join:
+                    cursor.execute(
+                        """
+                        SELECT
+                            f.finding_id,
+                            f.asset_id,
+                            f.scoring_track,
+                            f.primary_cve,
+                            f.cves_json,
+                            f.cwes_json,
+                            f.scanner_severity,
+                            f.scanner_cvss_score,
+                            f.scanner_cvss_vector,
+                            f.detection_mode,
+                            f.signal_reliability,
+                            f.ingestion_confidence,
+                            f.exploit_evidence,
+                            a.internet_facing,
+                            a.declared_criticality,
+                            a.inventory_status,
+                            aci.capabilities_json,
+                            aci.chains_json,
+                            fc.cve_list
+                        FROM findings f
+                        LEFT JOIN assets a
+                          ON a.run_id = f.run_id AND a.asset_id = f.asset_id
+                        LEFT JOIN aci_signals aci
+                          ON aci.run_id = f.run_id AND aci.finding_id = f.finding_id
+                        LEFT JOIN (
+                            SELECT finding_id, list(cve_id) AS cve_list
+                            FROM finding_cves
+                            WHERE run_id = ?
+                            GROUP BY finding_id
+                        ) fc
+                          ON fc.finding_id = f.finding_id
+                        WHERE f.run_id = ?
+                        """,
+                        [run_id, run_id],
+                    )
+                else:
+                    cursor.execute(
+                        """
+                        SELECT
+                            f.finding_id,
+                            f.asset_id,
+                            f.scoring_track,
+                            f.primary_cve,
+                            f.cves_json,
+                            f.cwes_json,
+                            f.scanner_severity,
+                            f.scanner_cvss_score,
+                            f.scanner_cvss_vector,
+                            f.detection_mode,
+                            f.signal_reliability,
+                            f.ingestion_confidence,
+                            f.exploit_evidence,
+                            a.internet_facing,
+                            a.declared_criticality,
+                            a.inventory_status,
+                            aci.capabilities_json,
+                            aci.chains_json,
+                            NULL AS cve_list
+                        FROM findings f
+                        LEFT JOIN assets a
+                          ON a.run_id = f.run_id AND a.asset_id = f.asset_id
+                        LEFT JOIN aci_signals aci
+                          ON aci.run_id = f.run_id AND aci.finding_id = f.finding_id
+                        WHERE f.run_id = ?
+                        """,
+                        [run_id],
+                    )
+
+                asset_counts_fast: Dict[str, List[int]] = {}
+                with conn.appender("scores") as appender:
+                    batch_rows: List[Tuple[Any, ...]] = []
+                    while True:
+                        chunk = cursor.fetchmany(50_000)
+                        if not chunk:
+                            break
+                        for (
+                            finding_id,
+                            asset_id,
+                            track_hint,
+                            primary_cve,
+                            cves_json,
+                            cwes_json,
+                            scanner_sev,
+                            scanner_cvss,
+                            scanner_cvss_vec,
+                            detection_mode,
+                            explicit_rel,
+                            ing_conf,
+                            exploit_ev,
+                            internet_facing,
+                            declared_crit,
+                            inv_status,
+                            caps_json,
+                            chains_json,
+                            cve_list,
+                        ) in chunk:
+                            total_findings += 1
+                            track, raw_s, op_s, band, bidx, trace_json_str, trace_dict = _score_signature(
+                                track_hint,
+                                primary_cve,
+                                cves_json,
+                                cwes_json,
+                                scanner_sev,
                                 scanner_cvss,
                                 scanner_cvss_vec,
-                                scanner_sev,
                                 detection_mode,
-                                sig_rel,
-                                exploit_bool,
-                                cwes_json,
-                                facing_bool,
+                                explicit_rel,
+                                ing_conf,
+                                exploit_ev,
+                                internet_facing,
                                 declared_crit,
                                 inv_status,
                                 caps_json,
                                 chains_json,
+                                cve_list,
                             )
-
-                        cached_score = memo.get(memo_key)
-                        if cached_score is None:
-                            caps = _parse_json_tuple(caps_json)
-                            chains = _parse_json_tuple(chains_json)
-
-                            if use_track_a:
-                                raw_s, op_s, band, trace = self._score_track_a(
-                                    cve_ids=cve_tuple,
-                                    enrich_map=enrich_map,
-                                    scanner_cvss_score=_safe_float(scanner_cvss),
-                                    scanner_cvss_vector=scanner_cvss_vec,
-                                    finding_exploit_evidence=exploit_bool,
-                                    aci_capabilities=caps,
-                                    aci_chains=chains,
-                                    detection_mode=detection_mode,
-                                    signal_reliability=sig_rel,
-                                    asset_inventory_status=inv_status,
-                                    internet_facing=facing_bool,
-                                    declared_criticality=declared_crit,
+                            batch_rows.append(
+                                (
+                                    run_id,
+                                    finding_id,
+                                    asset_id,
+                                    track,
+                                    raw_s,
+                                    op_s,
+                                    band,
+                                    trace_json_str,
                                 )
-                                track = "cve_threat"
-                            else:
-                                cwes = _parse_cwes(cwes_json)
-                                raw_s, op_s, band, trace = self._score_track_b(
-                                    scanner_cvss_score=_safe_float(scanner_cvss),
-                                    scanner_cvss_vector=scanner_cvss_vec,
-                                    scanner_severity=scanner_sev,
-                                    finding_exploit_evidence=exploit_bool,
-                                    cwes=cwes,
-                                    aci_capabilities=caps,
-                                    aci_chains=chains,
-                                    detection_mode=detection_mode,
-                                    signal_reliability=sig_rel,
-                                    asset_inventory_status=inv_status,
-                                    internet_facing=facing_bool,
-                                    declared_criticality=declared_crit,
-                                )
-                                track = "exposure_weakness"
-
-                            trace_json_str = json.dumps(trace, ensure_ascii=True, separators=(",", ":"))
-                            bidx = band_idx_map.get(band, 4)
-                            cached_score = (track, raw_s, op_s, band, bidx, trace_json_str, trace)
-                            if len(memo) < 200_000:
-                                memo[memo_key] = cached_score
-
-                        track, raw_s, op_s, band, bidx, trace_json_str, trace_dict = cached_score
-                        batch_rows.append(
-                            (
-                                run_id,
-                                finding_id,
-                                asset_id,
-                                track,
-                                raw_s,
-                                op_s,
-                                band,
-                                trace_json_str,
                             )
-                        )
-                        if len(batch_rows) >= 50_000:
-                            appender.append_rows(batch_rows)
-                            batch_rows.clear()
+                            if len(batch_rows) >= 50_000:
+                                appender.append_rows(batch_rows)
+                                batch_rows.clear()
 
-                        raw_sum += raw_s
-                        op_sum += op_s
-                        prev_max = asset_scores.get(asset_id)
-                        if prev_max is None or raw_s > prev_max:
-                            asset_scores[asset_id] = raw_s
+                            raw_sum += raw_s
+                            op_sum += op_s
+                            prev_max = asset_scores.get(asset_id)
+                            if prev_max is None or raw_s > prev_max:
+                                asset_scores[asset_id] = raw_s
 
-                        counts = asset_counts_fast.get(asset_id)
-                        if counts is None:
-                            counts = [0, 0, 0, 0, 0]
-                            asset_counts_fast[asset_id] = counts
-                        counts[bidx] += 1
+                            counts = asset_counts_fast.get(asset_id)
+                            if counts is None:
+                                counts = [0, 0, 0, 0, 0]
+                                asset_counts_fast[asset_id] = counts
+                            counts[bidx] += 1
 
-                        if populate_derived:
                             scored_findings[finding_id] = ScoredFinding(
                                 finding_id=finding_id,
                                 asset_id=asset_id,
@@ -2032,28 +2352,26 @@ class ScoringV3Pass(Pass):
                                 score_trace=trace_dict,
                             )
 
-                if batch_rows:
-                    appender.append_rows(batch_rows)
-                    batch_rows.clear()
+                    if batch_rows:
+                        appender.append_rows(batch_rows)
+                        batch_rows.clear()
 
-            # Bulk-update findings.signal_reliability inside DuckDB
-            self._bulk_update_finding_reliability(conn, run_id)
+                # Bulk-update findings.signal_reliability inside DuckDB
+                self._bulk_update_finding_reliability(conn, run_id)
 
-            # Bulk-update assets.derived_criticality via temp staging table + appender
-            asset_criticality: Dict[str, str] = {}
-            crit_rows: List[Tuple[str, str]] = []
-            for aid, counts in asset_counts_fast.items():
-                lvl = self._derive_asset_criticality_level(counts[0], counts[1], counts[2])
-                asset_criticality[aid] = lvl
-                crit_rows.append((aid, lvl))
-                if len(asset_counts_fast) <= 50_000:
-                    asset_band_counts[aid] = {
-                        "Critical": counts[0],
-                        "High": counts[1],
-                        "Medium": counts[2],
-                        "Low": counts[3],
-                        "Informational": counts[4],
-                    }
+                include_band_counts = len(asset_counts_fast) <= 50_000
+                for aid, counts in asset_counts_fast.items():
+                    lvl = self._derive_asset_criticality_level(counts[0], counts[1], counts[2])
+                    asset_criticality[aid] = lvl
+                    crit_rows.append((aid, lvl))
+                    if include_band_counts:
+                        asset_band_counts[aid] = {
+                            "Critical": counts[0],
+                            "High": counts[1],
+                            "Medium": counts[2],
+                            "Low": counts[3],
+                            "Informational": counts[4],
+                        }
 
             if crit_rows:
                 conn.execute("CREATE TEMP TABLE IF NOT EXISTS _stg_asset_crit (asset_id VARCHAR, derived_criticality VARCHAR)")
@@ -2080,6 +2398,11 @@ class ScoringV3Pass(Pass):
                 pass
             raise
         finally:
+            for tbl in ("_stg_scored_sigs", "_stg_distinct_sigs", "_stg_fc", "_stg_asset_crit"):
+                try:
+                    conn.execute(f"DROP TABLE IF EXISTS {tbl}")
+                except Exception:
+                    pass
             try:
                 cursor.close()
             except Exception:

@@ -911,7 +911,7 @@ def _safe_cvss_float(val: Any) -> Optional[float]:
         num = float(val)
     except (TypeError, ValueError):
         return None
-    if not math.isfinite(num):
+    if not math.isfinite(num) or not (0.0 <= num <= 10.0):
         return None
     return num
 
@@ -960,14 +960,20 @@ def resolve_effective_cvss_fields(
         eff_prov = s_prov
         eff_cvss = s_score
         if eff_cvss is None:
-            if not _is_unset_or_missing_prov(t_prov):
+            if not _is_unset_or_missing_prov(t_prov) and t_score is not None:
                 eff_cvss = t_score
+                eff_prov = t_prov
             elif not t_prov and t_score is not None and (t_score > 0.0 or treat_bare_zero_trace_as_score):
                 eff_cvss = t_score
             elif scan_score is not None:
                 eff_cvss = scan_score
+                eff_prov = "Scanner-Supplied"
             elif eff_vec:
                 eff_cvss = compute_cvss_base_score(eff_vec)
+                if eff_cvss is None:
+                    eff_prov = "Missing"
+            else:
+                eff_prov = "Missing"
         return eff_cvss, eff_prov, eff_ver, eff_vec
 
     if not s_prov and s_score is not None:

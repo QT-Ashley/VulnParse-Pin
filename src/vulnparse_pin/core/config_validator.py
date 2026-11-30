@@ -344,6 +344,7 @@ def _is_disallowed_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> 
         or ip_obj.is_unspecified
         or ip_obj.is_reserved
         or ip_obj.is_multicast
+        or not ip_obj.is_global
     ):
         return True
     if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
@@ -359,7 +360,7 @@ def validate_webhook_https_url(value: str) -> str:
         raise ValueError("Webhook endpoint must use https.")
     if not parts.netloc:
         raise ValueError("Webhook endpoint must include a host.")
-    if parts.username or parts.password:
+    if parts.username is not None or parts.password is not None or "@" in parts.netloc:
         raise ValueError("Webhook endpoint must not embed credentials.")
     host = (parts.hostname or "").strip().rstrip(".").lower()
     if not host:

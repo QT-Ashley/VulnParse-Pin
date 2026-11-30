@@ -75,11 +75,13 @@ jobs:
 
       - name: Run vpp diff stale-assumption & priority gate
         run: |
-          vpp diff \
-            --db .vpp.db \
-            --decisions decisions.yaml \
-            --fail-on stale-assumption \
-            --output-pr-comment out/pr_comment.md
+          set -euo pipefail
+          run_count=$(python -c 'import duckdb; conn = duckdb.connect(".vpp.db", read_only=True); print(conn.execute("SELECT COUNT(*) FROM runs").fetchone()[0])')
+          diff_args=(--db .vpp.db --decisions decisions.yaml --fail-on stale-assumption --output-pr-comment out/pr_comment.md)
+          if [ "$run_count" -lt 2 ]; then
+            diff_args+=(--re-enrich)
+          fi
+          vpp diff "${diff_args[@]}"
 
       - name: Post PR diff & stale-assumption comment
         if: always() && github.event_name == 'pull_request' && hashFiles('out/pr_comment.md') != ''

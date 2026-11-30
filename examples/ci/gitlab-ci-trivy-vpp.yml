@@ -56,12 +56,12 @@ vpp_trivy_gate:
         --format roadmap-md \
         --output "$VPP_OUT_DIR/executive_roadmap.md"
     - |
-      vpp diff \
-        --db "$VPP_DB_PATH" \
-        --decisions "$VPP_DECISIONS_FILE" \
-        --fail-on stale-assumption \
-        --output-pr-comment "$VPP_OUT_DIR/pr_comment.md" \
-        --output-md "$VPP_OUT_DIR/diff_report.md"
+      run_count=$(python -c 'import os, duckdb; conn = duckdb.connect(os.environ["VPP_DB_PATH"], read_only=True); print(conn.execute("SELECT COUNT(*) FROM runs").fetchone()[0])')
+      diff_args=(--db "$VPP_DB_PATH" --decisions "$VPP_DECISIONS_FILE" --fail-on stale-assumption --output-pr-comment "$VPP_OUT_DIR/pr_comment.md" --output-md "$VPP_OUT_DIR/diff_report.md")
+      if [ "$run_count" -lt 2 ]; then
+        diff_args+=(--re-enrich)
+      fi
+      vpp diff "${diff_args[@]}"
 
   artifacts:
     when: always

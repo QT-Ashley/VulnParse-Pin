@@ -64,14 +64,14 @@ spec:
                   vpp intel sync --feed epss
                   vpp intel sync --feed nvd
                   re_enrich_args=()
-                  if [ -z "${SCAN_FILES:-}" ]; then
+                  if [ -z "${SCAN_FILES// /}" ]; then
                     re_enrich_args=(--re-enrich)
                   fi
                   set +e
                   vpp diff \
                     --db /work/.vpp.db \
                     --decisions /work/decisions.yaml \
-                    "${re_enrich_args[@]}" \
+                    ${re_enrich_args[@]+"${re_enrich_args[@]}"} \
                     --fail-on stale-assumption \
                     --output-md /work/out/drift_report.md \
                     --output-json /work/out/drift_report.json

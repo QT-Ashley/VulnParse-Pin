@@ -488,7 +488,7 @@ class SarifParser(BaseParser):
                                             elif rkey == "artifacts":
                                                 built = reader._decode_value()
                                                 if isinstance(built, list):
-                                                    run_artifacts = [x for x in built if isinstance(x, dict)]
+                                                    run_artifacts = [x if isinstance(x, dict) else {} for x in built]
                                                     run_ctx_cached = None
                                             elif rkey == "results":
                                                 if reader._peek() != "[":

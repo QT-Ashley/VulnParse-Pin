@@ -18,8 +18,12 @@ from jinja2 import (
     Environment,
     FileSystemLoader,
     PackageLoader,
+    TemplateError,
+    TemplateNotFound,
+    TemplateSyntaxError,
     select_autoescape,
 )
+from markupsafe import Markup
 
 from vulnparse_pin import __version__
 from vulnparse_pin.storage.db import (
@@ -157,18 +161,69 @@ def _format_epss_display(epss_score: Optional[float], epss_percentile: Optional[
     return f"N/A / {pct_str}"
 
 
+_ANSI_ESCAPE_RE = re.compile(
+    r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"
+    r"|\x1b\[[0-?]*[ -/]*[@-~]"
+    r"|\x1b[PX^_][^\x1b]*(?:\x1b\\|\x07)"
+    r"|\x1b[@-Z\\-_]"
+    r"|\x9b[0-?]*[ -/]*[@-~]"
+)
+_CTRL_NON_NEWLINE_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
+_CTRL_ALL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
+def _strip_ansi_and_control(value: Any, *, preserve_newlines: bool = False) -> str:
+    """Strip ANSI/OSC terminal escape sequences and control characters from text."""
+    if value is None:
+        return ""
+    s = str(value)
+    s = _ANSI_ESCAPE_RE.sub("", s)
+    if preserve_newlines:
+        s = s.replace("\r\n", "\n").replace("\r", "\n").replace("\u2028", "\n").replace("\u2029", "\n")
+        s = _CTRL_NON_NEWLINE_RE.sub("", s)
+        return s
+    s = (
+        s.replace("\r\n", " ")
+        .replace("\n", " ")
+        .replace("\r", " ")
+        .replace("\t", " ")
+        .replace("\v", " ")
+        .replace("\f", " ")
+        .replace("\x85", " ")
+        .replace("\u2028", " ")
+        .replace("\u2029", " ")
+    )
+    return _CTRL_ALL_RE.sub("", s)
+
+
+def _jinja_finalize(value: Any) -> Any:
+    """Ensure no ANSI/control sequences leak into rendered HTML/Markdown templates."""
+    if isinstance(value, Markup):
+        return Markup(_strip_ansi_and_control(str(value), preserve_newlines=True))
+    if isinstance(value, str):
+        return _strip_ansi_and_control(value, preserve_newlines=True)
+    return value
+
+
+def _inline_code_escape(value: Any) -> str:
+    """Sanitize inline Markdown code spans without altering pipe-delimited tokens."""
+    s = _strip_ansi_and_control(value, preserve_newlines=False)
+    s = s.replace("`", "'").replace("<", "&lt;").replace(">", "&gt;")
+    return s
+
+
 def md_escape(value: Any) -> str:
     """
     Escape untrusted text for safe inclusion inside Markdown table cells and prose.
 
-    Neutralizes line breaks (CRLF/LF/CR/tabs), backslashes (first, so escapes
-    cannot un-escape subsequent tokens), HTML angle brackets, pipe table
-    delimiters, backticks, link/image brackets, and exclamation marks.
+    Neutralizes ANSI/control characters, line breaks (CRLF/LF/CR/tabs/Unicode
+    line separators), backslashes (first, so escapes cannot un-escape subsequent
+    tokens), HTML angle brackets, pipe table delimiters, backticks, link/image
+    brackets, and exclamation marks.
     """
     if value is None:
         return ""
-    s = str(value)
-    s = s.replace("\r\n", " ").replace("\n", " ").replace("\r", " ").replace("\t", " ")
+    s = _strip_ansi_and_control(value, preserve_newlines=False)
     s = s.replace("\\", "\\\\")
     s = s.replace("<", "&lt;").replace(">", "&gt;")
     s = s.replace("|", "\\|")
@@ -216,6 +271,16 @@ def _validate_template_dir(template_dir: Union[str, Path]) -> Path:
     for child in resolved.iterdir():
         if child.is_symlink():
             raise ValueError(f"Refusing symlink template file: {child}")
+    for root, dirnames, filenames in os.walk(resolved, followlinks=False):
+        root_p = Path(root)
+        for dname in dirnames:
+            dpath = root_p / dname
+            if dpath.is_symlink():
+                raise ValueError(f"Refusing symlink template directory: {dpath}")
+        for fname in filenames:
+            fpath = root_p / fname
+            if fpath.is_symlink():
+                raise ValueError(f"Refusing symlink template file: {fpath}")
     return resolved
 
 
@@ -223,7 +288,7 @@ def _build_jinja_env(template_dir: Optional[Union[str, Path]] = None) -> Environ
     pkg_loader = PackageLoader("vulnparse_pin.reporting", "templates")
     if template_dir is not None:
         resolved_dir = _validate_template_dir(template_dir)
-        loader: Any = ChoiceLoader([FileSystemLoader(str(resolved_dir)), pkg_loader])
+        loader: Any = ChoiceLoader([FileSystemLoader(str(resolved_dir), followlinks=False), pkg_loader])
     else:
         loader = pkg_loader
 
@@ -232,13 +297,43 @@ def _build_jinja_env(template_dir: Optional[Union[str, Path]] = None) -> Environ
         autoescape=select_autoescape(["html", "xml", "html.j2", "xml.j2", "htm", "htm.j2"]),
         trim_blocks=True,
         lstrip_blocks=True,
+        finalize=_jinja_finalize,
     )
     env.filters["md_escape"] = md_escape
+    env.filters["inline_code_escape"] = _inline_code_escape
+    env.filters["strip_control"] = lambda v: _strip_ansi_and_control(v, preserve_newlines=False)
     env.filters["fmt_score"] = _fmt_score
     env.filters["fmt_epss"] = _fmt_epss
     env.filters["fmt_pct"] = _fmt_pct
     env.filters["json_pretty"] = _json_pretty
     return env
+
+
+def _render_jinja_template(
+    env: Environment,
+    template_name: str,
+    ctx: Dict[str, Any],
+    *,
+    template_dir: Optional[Union[str, Path]] = None,
+) -> str:
+    loc = str(template_dir) if template_dir is not None else "<builtin>"
+    try:
+        tmpl = env.get_template(template_name)
+        return tmpl.render(**ctx)
+    except TemplateNotFound as exc:
+        missing = exc.name or template_name
+        raise FileNotFoundError(
+            f"Missing Jinja2 template '{missing}' while rendering '{template_name}' (template_dir={loc})."
+        ) from exc
+    except TemplateSyntaxError as exc:
+        fname = exc.filename or template_name
+        raise ValueError(
+            f"Invalid Jinja2 template syntax in '{fname}' at line {exc.lineno}: {exc.message}"
+        ) from exc
+    except TemplateError as exc:
+        raise ValueError(
+            f"Failed to render Jinja2 template '{template_name}' (template_dir={loc}): {exc}"
+        ) from exc
 
 
 def _safe_filename_stem(raw_id: str) -> str:
@@ -1205,7 +1300,7 @@ def render_dossier_markdown(
     """Render the Decision Defense Dossier in Markdown for a run or single finding."""
     env = _build_jinja_env(template_dir)
     ctx = _build_dossier_context(db, run_id, finding_id=finding_id, diff_report=diff_report)
-    return env.get_template("dossier.md.j2").render(**ctx)
+    return _render_jinja_template(env, "dossier.md.j2", ctx, template_dir=template_dir)
 
 
 def render_dossier_html(
@@ -1219,7 +1314,7 @@ def render_dossier_html(
     """Render a self-contained offline Decision Defense Dossier in HTML."""
     env = _build_jinja_env(template_dir)
     ctx = _build_dossier_context(db, run_id, finding_id=finding_id, diff_report=diff_report)
-    return env.get_template("dossier.html.j2").render(**ctx)
+    return _render_jinja_template(env, "dossier.html.j2", ctx, template_dir=template_dir)
 
 
 def render_executive_roadmap_markdown(
@@ -1232,7 +1327,7 @@ def render_executive_roadmap_markdown(
     """Render the Wedge A Executive Summary & Client Remediation Roadmap in Markdown."""
     env = _build_jinja_env(template_dir)
     ctx = _build_roadmap_context(db, run_id, diff_report=diff_report)
-    return env.get_template("executive_roadmap.md.j2").render(**ctx)
+    return _render_jinja_template(env, "executive_roadmap.md.j2", ctx, template_dir=template_dir)
 
 
 def render_executive_roadmap_html(
@@ -1245,7 +1340,7 @@ def render_executive_roadmap_html(
     """Render a self-contained offline Executive Summary & Client Roadmap in HTML."""
     env = _build_jinja_env(template_dir)
     ctx = _build_roadmap_context(db, run_id, diff_report=diff_report)
-    return env.get_template("executive_roadmap.html.j2").render(**ctx)
+    return _render_jinja_template(env, "executive_roadmap.html.j2", ctx, template_dir=template_dir)
 
 
 def render_diff_pr_comment(
@@ -1258,9 +1353,11 @@ def render_diff_pr_comment(
         raise ValueError("diff_report must not be None.")
     env = _build_jinja_env(template_dir)
     diff_ctx = _coerce_diff_report(diff_report)
-    return env.get_template("diff_pr_comment.md.j2").render(
-        generated_at_utc=_utc_now_z(),
-        diff=diff_ctx,
+    return _render_jinja_template(
+        env,
+        "diff_pr_comment.md.j2",
+        {"generated_at_utc": _utc_now_z(), "diff": diff_ctx},
+        template_dir=template_dir,
     )
 
 
@@ -1289,8 +1386,8 @@ def export_dossier_bundle(
     # Compute context once so both artifacts carry consistent data and timestamps
     env = _build_jinja_env(template_dir)
     ctx = _build_dossier_context(db, run_id, finding_id=finding_id, diff_report=diff_report)
-    md_text = env.get_template("dossier.md.j2").render(**ctx)
-    html_text = env.get_template("dossier.html.j2").render(**ctx)
+    md_text = _render_jinja_template(env, "dossier.md.j2", ctx, template_dir=template_dir)
+    html_text = _render_jinja_template(env, "dossier.html.j2", ctx, template_dir=template_dir)
 
     written_md = _write_text_safe(path_md, md_text, pfh=pfh, label="Dossier Markdown")
     written_html = _write_text_safe(path_html, html_text, pfh=pfh, label="Dossier HTML")

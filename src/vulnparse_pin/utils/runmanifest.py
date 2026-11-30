@@ -6,6 +6,7 @@ from __future__ import annotations
 from dataclasses import asdict, is_dataclass
 from datetime import datetime, timezone
 from hashlib import sha256
+import hmac
 import json
 import os
 import platform
@@ -15,7 +16,7 @@ from typing import Any, Dict, List, Optional, Union
 import duckdb
 
 from vulnparse_pin import __version__
-from vulnparse_pin.storage.db import open_for_write_non_pfh
+from vulnparse_pin.storage.db import _check_no_symlinks_or_loops, open_for_write_non_pfh
 from vulnparse_pin.utils.schema_validate import validate_runmanifest_schema
 
 
@@ -288,13 +289,77 @@ def _compute_manifest_digest(payload: Dict[str, Any]) -> str:
     return _sha256_text(_canonical_json(non_volatile))
 
 
-def _collect_output_hashes(outputs: Dict[str, Optional[str]]) -> Dict[str, str]:
+def _is_safe_relpath(raw_rel: str) -> bool:
+    p = Path(raw_rel)
+    if p.is_absolute():
+        return False
+    return ".." not in p.parts
+
+
+def _build_relative_outputs(
+    outputs: Dict[str, Optional[str]],
+    manifest_dir: Optional[Union[Path, str]],
+) -> Dict[str, str]:
+    """Build portable relative paths (to `manifest_dir`) for artifacts inside the manifest directory."""
+    if manifest_dir is None:
+        return {}
+    base_resolved = Path(manifest_dir).resolve()
+    rel_map: Dict[str, str] = {}
+    for key, raw_path in (outputs or {}).items():
+        if not raw_path:
+            continue
+        candidate = Path(str(raw_path))
+        if not candidate.is_absolute():
+            candidate = Path(manifest_dir) / candidate
+        try:
+            rel = candidate.resolve().relative_to(base_resolved)
+        except ValueError:
+            continue
+        rel_posix = rel.as_posix()
+        if rel_posix and _is_safe_relpath(rel_posix):
+            rel_map[str(key)] = rel_posix
+    return rel_map
+
+
+def _resolve_output_artifact_path(
+    raw_path: str,
+    *,
+    rel_path: Optional[str] = None,
+    base_dir: Optional[Path] = None,
+    allow_relocated: bool = True,
+) -> Path:
+    if base_dir is not None and rel_path:
+        if not _is_safe_relpath(rel_path):
+            raise ValueError(f"Unsafe relative output path in RunManifest: {rel_path}")
+        return base_dir / rel_path
+
+    candidate = Path(str(raw_path))
+    if not candidate.is_absolute():
+        if not _is_safe_relpath(str(raw_path)):
+            raise ValueError(f"Unsafe relative output path in RunManifest: {raw_path}")
+        return (base_dir / candidate) if base_dir is not None else candidate
+
+    if base_dir is not None and allow_relocated and not os.path.lexists(str(candidate)):
+        relocated = base_dir / candidate.name
+        if os.path.lexists(str(relocated)):
+            return relocated
+    return candidate
+
+
+def _collect_output_hashes(
+    outputs: Dict[str, Optional[str]],
+    *,
+    base_dir: Optional[Union[Path, str]] = None,
+) -> Dict[str, str]:
     """Compute SHA-256 digests for regular output artifacts that exist on disk."""
     hashes: Dict[str, str] = {}
+    resolved_base = Path(base_dir) if base_dir is not None else None
     for key, raw_path in (outputs or {}).items():
         if not raw_path:
             continue
         out_path = Path(str(raw_path))
+        if not out_path.is_absolute() and resolved_base is not None:
+            out_path = resolved_base / out_path
         if out_path.is_symlink() or not out_path.is_file():
             continue
         digest = _file_sha256(out_path)
@@ -314,7 +379,11 @@ def _collect_input_file_hashes(input_files: List[str]) -> Dict[str, Optional[str
 
 def verify_runmanifest_integrity(manifest: Dict[str, Any]) -> None:
     ledger = manifest.get("decision_ledger", {})
+    if not isinstance(ledger, dict):
+        raise ValueError("RunManifest integrity failed: decision_ledger must be an object.")
     entries = ledger.get("entries", [])
+    if not isinstance(entries, list):
+        raise ValueError("RunManifest integrity failed: decision_ledger.entries must be a list.")
     claimed_count = ledger.get("entry_count")
     if not isinstance(claimed_count, int) or isinstance(claimed_count, bool) or claimed_count != len(entries):
         raise ValueError(
@@ -324,7 +393,10 @@ def verify_runmanifest_integrity(manifest: Dict[str, Any]) -> None:
     expected_prev = _sha256_text("vpp-ledger-empty-root-v1")
 
     for index, entry in enumerate(entries, start=1):
-        if entry.get("seq") != index:
+        if not isinstance(entry, dict):
+            raise ValueError(f"RunManifest integrity failed: entry at index {index} is not an object.")
+        seq = entry.get("seq")
+        if isinstance(seq, bool) or seq != index:
             raise ValueError(f"RunManifest integrity failed: non-sequential entry seq at index {index}.")
 
         if entry.get("prev_hash") != expected_prev:
@@ -356,7 +428,72 @@ def verify_runmanifest_integrity(manifest: Dict[str, Any]) -> None:
         raise ValueError("RunManifest integrity failed: manifest_digest mismatch.")
 
 
-def verify_runmanifest_file(path: Path) -> Dict[str, Any]:
+def verify_runmanifest_outputs(
+    manifest: Dict[str, Any],
+    *,
+    base_dir: Optional[Union[Path, str]] = None,
+    pfh: Optional[Any] = None,
+    allow_relocated: bool = True,
+) -> Dict[str, Path]:
+    """Verify listed manifest output files exist on disk and match recorded SHA-256 digests."""
+    outputs = manifest.get("outputs") or {}
+    outputs_rel = manifest.get("outputs_rel") or {}
+    output_hashes = manifest.get("output_hashes") or manifest.get("outputs_sha256") or {}
+    if not isinstance(outputs, dict):
+        return {}
+    if not isinstance(outputs_rel, dict):
+        outputs_rel = {}
+    if not isinstance(output_hashes, dict):
+        raise ValueError("RunManifest validation failed: output_hashes must be an object.")
+
+    resolved_base = Path(base_dir) if base_dir is not None else None
+    check_symlinks = True if pfh is None else bool(getattr(pfh, "forbid_symlinks_read", True))
+    verified_paths: Dict[str, Path] = {}
+
+    for key, raw_path in outputs.items():
+        if not raw_path:
+            continue
+        rel_val = outputs_rel.get(key)
+        out_path = _resolve_output_artifact_path(
+            str(raw_path),
+            rel_path=str(rel_val) if rel_val else None,
+            base_dir=resolved_base,
+            allow_relocated=allow_relocated,
+        )
+        if check_symlinks:
+            _check_no_symlinks_or_loops(out_path, label=f"output artifact '{key}'")
+        if pfh is not None:
+            out_path = Path(pfh.ensure_readable_file(out_path, label=f"output artifact '{key}'"))
+        if not out_path.is_file():
+            raise ValueError(f"Listed output artifact '{key}' is missing: {out_path}")
+
+        expected_hash = output_hashes.get(str(key))
+        if not expected_hash:
+            raise ValueError(f"Missing output SHA-256 digest for listed artifact '{key}'.")
+        actual_hash = _file_sha256(out_path)
+        if not actual_hash or not hmac.compare_digest(str(expected_hash), str(actual_hash)):
+            raise ValueError(
+                f"Output artifact '{key}' digest mismatch: expected {expected_hash}, got {actual_hash}"
+            )
+        verified_paths[str(key)] = out_path
+
+    for key, expected_hash in output_hashes.items():
+        if not expected_hash or str(key) in verified_paths:
+            continue
+        raw_path = outputs.get(key)
+        if not raw_path:
+            raise ValueError(f"Output hash recorded for missing output key '{key}'.")
+
+    return verified_paths
+
+
+def verify_runmanifest_file(
+    path: Path,
+    *,
+    verify_outputs: bool = False,
+    pfh: Optional[Any] = None,
+    allow_relocated: bool = True,
+) -> Dict[str, Any]:
     p = Path(path)
     try:
         payload = json.loads(p.read_text(encoding="utf-8"))
@@ -368,17 +505,38 @@ def verify_runmanifest_file(path: Path) -> Dict[str, Any]:
 
     validate_runmanifest_schema(payload)
     verify_runmanifest_integrity(payload)
+    if verify_outputs:
+        verify_runmanifest_outputs(payload, base_dir=p.parent, pfh=pfh, allow_relocated=allow_relocated)
     return payload
 
 
-def verify_runmanifest(manifest_or_path: Union[Dict[str, Any], Path, str]) -> Dict[str, Any]:
-    """Verify a RunManifest dict or JSON file against schema and integrity digests."""
+def verify_runmanifest(
+    manifest_or_path: Union[Dict[str, Any], Path, str],
+    *,
+    verify_outputs: bool = False,
+    base_dir: Optional[Union[Path, str]] = None,
+    pfh: Optional[Any] = None,
+    allow_relocated: bool = True,
+) -> Dict[str, Any]:
+    """Verify a RunManifest dict or JSON file against schema, integrity digests, and optional output files."""
     if isinstance(manifest_or_path, (Path, str)):
-        return verify_runmanifest_file(Path(manifest_or_path))
+        return verify_runmanifest_file(
+            Path(manifest_or_path),
+            verify_outputs=verify_outputs,
+            pfh=pfh,
+            allow_relocated=allow_relocated,
+        )
     if not isinstance(manifest_or_path, dict):
         raise ValueError("RunManifest validation failed: expected dict or file path.")
     validate_runmanifest_schema(manifest_or_path)
     verify_runmanifest_integrity(manifest_or_path)
+    if verify_outputs:
+        verify_runmanifest_outputs(
+            manifest_or_path,
+            base_dir=base_dir,
+            pfh=pfh,
+            allow_relocated=allow_relocated,
+        )
     return manifest_or_path
 
 
@@ -390,6 +548,7 @@ def build_runmanifest(
     sources: dict,
     scanner_input: Path,
     output_paths: Optional[Dict[str, Optional[Path]]] = None,
+    manifest_dir: Optional[Union[Path, str]] = None,
 ) -> Dict[str, Any]:
     services = getattr(ctx, "services", None)
     ledger = getattr(services, "ledger", None) if services is not None else None
@@ -448,7 +607,8 @@ def build_runmanifest(
             "tn_triage_json_sha256": _file_sha256(topn_json),
         },
         "outputs": outputs,
-        "output_hashes": _collect_output_hashes(outputs),
+        "outputs_rel": _build_relative_outputs(outputs, manifest_dir),
+        "output_hashes": _collect_output_hashes(outputs, base_dir=manifest_dir),
         "enrichment_summary": {
             "kev_enabled": bool(sources.get("kev")),
             "epss_enabled": bool(sources.get("epss")),
@@ -691,6 +851,7 @@ def build_runmanifest_from_db(
     config_hashes: Optional[Dict[str, Optional[str]]] = None,
     outputs: Optional[Dict[str, Optional[str]]] = None,
     mode: str = "compact",
+    manifest_dir: Optional[Union[Path, str]] = None,
 ) -> Dict[str, Any]:
     """
     Build a schema-validated, hash-chain-verifiable RunManifest v2 directly from
@@ -789,7 +950,8 @@ def build_runmanifest_from_db(
         )
     else:
         target_sha = None
-    output_hashes = _collect_output_hashes(normalized_outputs)
+    outputs_rel = _build_relative_outputs(normalized_outputs, manifest_dir)
+    output_hashes = _collect_output_hashes(normalized_outputs, base_dir=manifest_dir)
 
     snap_stats = conn.execute(
         """
@@ -851,6 +1013,7 @@ def build_runmanifest_from_db(
         },
         "config_hashes": normalized_config_hashes,
         "outputs": normalized_outputs,
+        "outputs_rel": outputs_rel,
         "output_hashes": output_hashes,
         "enrichment_summary": {
             "kev_enabled": kev_enabled,

@@ -135,10 +135,21 @@ class SchemaDetector:
         if not raw_head:
             return "unknown"
 
+        # Handle UTF-32 BOM before UTF-16 BOM (UTF-32LE starts with \xff\xfe\x00\x00)
+        if raw_head.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
+            try:
+                aligned = raw_head[: len(raw_head) - (len(raw_head) % 4)]
+                decoded = aligned.decode("utf-32", errors="ignore").lstrip()
+                if decoded.startswith("<"):
+                    return "xml"
+            except Exception:
+                pass
+
         # Handle UTF-16 BOM XML before UTF-8 BOM check
         if raw_head.startswith((b"\xff\xfe", b"\xfe\xff")):
             try:
-                decoded = raw_head.decode("utf-16", errors="ignore").lstrip()
+                aligned = raw_head[: len(raw_head) - (len(raw_head) % 2)]
+                decoded = aligned.decode("utf-16", errors="ignore").lstrip()
                 if decoded.startswith("<"):
                     return "xml"
             except Exception:

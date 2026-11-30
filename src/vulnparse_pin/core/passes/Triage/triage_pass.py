@@ -775,7 +775,7 @@ class TriageDecisionPass(Pass):
                                     finding_id and finding_id.strip().lower() in exact_dec_ids
                                 ) or any(s.strip().lower() in exact_dec_ids for s in scanner_sigs):
                                     may_match_decision = True
-                                elif cves_json and cves_json != "[]" and (not trace_cve or "," in cves_json):
+                                elif cves_json and cves_json != "[]" and not (trace_cve and cves_json == f'["{trace_cve}"]'):
                                     for c_item in _cached_list(cves_json):
                                         if c_item.strip().lower() in exact_dec_ids:
                                             may_match_decision = True
@@ -1003,7 +1003,7 @@ class TriageDecisionPass(Pass):
                                     "rule_ids": list(scanner_sigs),
                                     "vuln_id": finding_id,
                                     "in_kev": in_kev,
-                                    "epss_score": trace.get("epss_score"),
+                                    "epss_score": epss if trace.get("epss_score") is not None else None,
                                     "epss_percentile": epss_pct if trace.get("epss_percentile") is not None else None,
                                     "internet_facing": internet_facing,
                                     "cvss_score": cvss_score_val if trace.get("cvss_score") is not None else None,
@@ -1157,7 +1157,7 @@ class TriageDecisionPass(Pass):
                 sig_rel = _norm_float(trace.get("signal_reliability"), 0.70)
                 det_mode = str(getattr(f, "detection_mode", None) or trace.get("detection_mode") or "").strip().lower()
                 cwes = tuple(c for c in (_norm_cwe(x) for x in (getattr(f, "cwes", None) or ())) if c)
-                cvss_vec = getattr(f, "cvss_vector", None)
+                cvss_vec = trace.get("cvss_vector") or getattr(f, "cvss_vector", None) or getattr(f, "scanner_cvss_vector", None)
                 cvss_ver = trace.get("cvss_version")
                 sig = getattr(f, "detection_plugin", None) or getattr(f, "scanner_sig", None)
                 scanner_sigs = tuple(str(s) for s in (getattr(f, "scanner_sigs", None) or ()) if s)

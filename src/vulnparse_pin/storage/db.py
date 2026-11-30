@@ -215,7 +215,7 @@ class VppDatabase:
             self.initialize_schema()
             return
 
-        path = Path(db_path)
+        path = Path(db_path).expanduser()
         _validate_duckdb_paths(path)
         if not self.read_only:
             ensure_safe_dir_non_pfh(path.parent, label="DuckDB workspace parent directory")
@@ -226,6 +226,8 @@ class VppDatabase:
             is_new = False
             if stat.S_ISLNK(st.st_mode):
                 raise ValueError(f"Refusing symlink DuckDB workspace path: {path}")
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"Expected regular file for DuckDB workspace path: {path}")
         except FileNotFoundError:
             is_new = True
 

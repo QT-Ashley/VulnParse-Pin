@@ -63,9 +63,19 @@ else
   "$VPP_BIN" "${nvd_sync_args[@]}"
 fi
 
-if [[ -n "$SCAN_FILES" ]]; then
+SCAN_FILES_TRIMMED="${SCAN_FILES#"${SCAN_FILES%%[![:space:]]*}"}"
+SCAN_FILES_TRIMMED="${SCAN_FILES_TRIMMED%"${SCAN_FILES_TRIMMED##*[![:space:]]}"}"
+scan_inputs=()
+if [[ -n "$SCAN_FILES_TRIMMED" ]]; then
+  if [[ -f "$SCAN_FILES_TRIMMED" ]]; then
+    scan_inputs=("$SCAN_FILES_TRIMMED")
+  else
+    read -r -a scan_inputs <<< "$SCAN_FILES_TRIMMED"
+  fi
+fi
+
+if [[ ${#scan_inputs[@]} -gt 0 ]]; then
   echo "[2/3] Running scheduled scan against updated threat intelligence..."
-  read -r -a scan_inputs <<< "$SCAN_FILES"
   scan_args=(
     scan "${scan_inputs[@]}"
     --decisions "$DECISIONS_FILE"
@@ -98,7 +108,7 @@ diff_args+=(
   --db "$DB_PATH"
   --decisions "$DECISIONS_FILE"
 )
-if [[ -z "$SCAN_FILES" ]]; then
+if [[ ${#scan_inputs[@]} -eq 0 ]]; then
   diff_args+=(--re-enrich)
 fi
 diff_args+=(

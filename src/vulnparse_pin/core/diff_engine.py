@@ -244,7 +244,7 @@ def _parse_iso_datetime(
         d = date.fromisoformat(raw)
         t = time(23, 59, 59, 999999) if end_of_day_for_date else time(0, 0, 0)
         return datetime.combine(d, t, tzinfo=timezone.utc)
-    iso = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+    iso = raw[:-1] + "+00:00" if raw.endswith(("Z", "z")) else raw
     dt = datetime.fromisoformat(iso)
     return dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
@@ -413,7 +413,8 @@ def _evaluate_assumed_state_predicates(
                 violated.append("expired")
                 reasons.append(f"expired: decision expired at {exp_raw}")
         except Exception:
-            pass
+            violated.append("expired")
+            reasons.append(f"expired: invalid expires_at '{exp_raw}'")
 
     if assumed_state.get("in_kev") is not None:
         expected_kev = bool(assumed_state["in_kev"])
@@ -1676,7 +1677,11 @@ class DiffEngine:
                 scanner_vec=r["t_scanner_cvss_vector"],
             )
             t_epss = _safe_float(r["t_epss_score"])
+            if t_epss is None:
+                t_epss = _safe_float(t_score_trace.get("epss_score"))
             t_epss_pct = _safe_float(r["t_epss_percentile"])
+            if t_epss_pct is None:
+                t_epss_pct = _safe_float(t_score_trace.get("epss_percentile"))
             t_in_kev = bool(r["t_in_kev"]) or bool(t_score_trace.get("in_kev"))
             t_facing: Optional[bool] = (
                 bool(r["t_internet_facing"]) if r["t_internet_facing"] is not None else None
@@ -1804,7 +1809,11 @@ class DiffEngine:
                 scanner_vec=r["b_scanner_cvss_vector"],
             )
             b_epss = _safe_float(r["b_epss_score"])
+            if b_epss is None:
+                b_epss = _safe_float(b_score_trace.get("epss_score"))
             b_epss_pct = _safe_float(r["b_epss_percentile"])
+            if b_epss_pct is None:
+                b_epss_pct = _safe_float(b_score_trace.get("epss_percentile"))
             b_in_kev = bool(r["b_in_kev"]) or bool(b_score_trace.get("in_kev"))
             b_facing: Optional[bool] = (
                 bool(r["b_internet_facing"]) if r["b_internet_facing"] is not None else None

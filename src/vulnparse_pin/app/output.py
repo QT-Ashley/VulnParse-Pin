@@ -200,6 +200,26 @@ def _normalize_webhook_sla_bucket(sla_bucket: Optional[str]) -> Optional[str]:
     return str(sla_bucket)
 
 
+_MAX_WEBHOOK_TOP_FINDINGS = 200
+_WEBHOOK_TIER_SORT_ORDER = {
+    "P1": 1,
+    "P1B": 2,
+    "P2": 3,
+    "P3": 4,
+    "P4": 5,
+}
+
+
+def _webhook_finding_sort_key(item: Dict[str, Any]) -> Tuple[int, int, int, float, str]:
+    status_l = str(item.get("decision_status") or "").strip().lower()
+    is_inv = 0 if status_l.endswith("invalidated") else 1
+    tier_u = str(item.get("priority_tier") or "").strip().upper()
+    tier_rank = _WEBHOOK_TIER_SORT_ORDER.get(tier_u, 99)
+    in_kev = 0 if bool(item.get("in_kev")) else 1
+    op_score = float(item.get("operational_score") or 0.0)
+    return (is_inv, tier_rank, in_kev, -op_score, str(item.get("finding_id") or ""))
+
+
 def _build_v2_webhook_scan_result(db: Any, run_id: str, args: Any) -> Tuple[ScanResult, Path]:
     """
     Build a ScanResult projection from DuckDB v2 tables for emit_configured_webhooks,
@@ -393,6 +413,8 @@ def _build_v2_webhook_scan_result(db: Any, run_id: str, args: Any) -> Tuple[Scan
         )
 
     active_count = len(global_top_findings)
+    global_top_findings.sort(key=_webhook_finding_sort_key)
+    bounded_top_findings = global_top_findings[:_MAX_WEBHOOK_TOP_FINDINGS]
     derived = DerivedContext()
     ts_now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     derived = derived.put(
@@ -400,7 +422,7 @@ def _build_v2_webhook_scan_result(db: Any, run_id: str, args: Any) -> Tuple[Scan
             meta=PassMeta(name="TopN", version="1.0", created_at_utc=ts_now),
             data={
                 "assets": ranked_assets,
-                "global_top_findings": global_top_findings,
+                "global_top_findings": bounded_top_findings,
             },
         )
     )
@@ -758,13 +780,20 @@ def export_v2_outputs(
         }
         build_rm_db = getattr(_rm, "build_runmanifest_from_db", None)
         if callable(build_rm_db):
-            manifest = build_rm_db(
-                db,
-                run_id,
-                config_hashes=config_hashes,
-                outputs=outputs_meta,
-                mode=str(getattr(args, "runmanifest_mode", "compact") or "compact"),
-            )
+            rm_kwargs: Dict[str, Any] = {
+                "config_hashes": config_hashes,
+                "outputs": outputs_meta,
+                "mode": str(getattr(args, "runmanifest_mode", "compact") or "compact"),
+            }
+            try:
+                rm_params = inspect.signature(build_rm_db).parameters
+                if "manifest_dir" in rm_params or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in rm_params.values()
+                ):
+                    rm_kwargs["manifest_dir"] = rm_path.parent
+            except (TypeError, ValueError):
+                pass
+            manifest = build_rm_db(db, run_id, **rm_kwargs)
             write_runmanifest(ctx, manifest, rm_path)
             digest = (manifest.get("verification") or {}).get("manifest_digest")
             if digest:
@@ -848,19 +877,28 @@ def run_output_and_summary(
     )
 
     if runmanifest_output:
-        runmanifest = build_runmanifest(
-            ctx=ctx,
-            _args=args,
-            scan_result=scan_result,
-            sources=sources,
-            scanner_input=scanner_input,
-            output_paths={
+        v1_rm_kwargs: Dict[str, Any] = {
+            "ctx": ctx,
+            "_args": args,
+            "scan_result": scan_result,
+            "sources": sources,
+            "scanner_input": scanner_input,
+            "output_paths": {
                 "json": json_output,
                 "csv": csv_output,
                 "md": md_output,
                 "md_technical": md_tech_output,
             },
-        )
+        }
+        try:
+            v1_rm_params = inspect.signature(build_runmanifest).parameters
+            if "manifest_dir" in v1_rm_params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in v1_rm_params.values()
+            ):
+                v1_rm_kwargs["manifest_dir"] = Path(runmanifest_output).parent
+        except (TypeError, ValueError):
+            pass
+        runmanifest = build_runmanifest(**v1_rm_kwargs)
         write_runmanifest(ctx, runmanifest, runmanifest_output)
         logger.print_success(f"Run manifest generated: {runmanifest_output}", label="RunManifest")
 

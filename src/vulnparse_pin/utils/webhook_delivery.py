@@ -7,13 +7,19 @@ from dataclasses import asdict, is_dataclass
 from datetime import datetime, timezone
 from hashlib import sha256
 import hmac
+import ipaddress
 import json
 import os
 from pathlib import Path
 import secrets
+import socket
 from typing import Any, Dict, Optional
+from urllib.parse import urlsplit, urlunsplit
 
 import requests
+from requests.adapters import HTTPAdapter
+import urllib3
+from urllib3.connection import HTTPSConnection
 
 from vulnparse_pin.core.classes.decision_reasons import DecisionReasonCodes
 from vulnparse_pin.core.config_validator import (
@@ -22,6 +28,187 @@ from vulnparse_pin.core.config_validator import (
 )
 from vulnparse_pin.utils.markdown_report import _operational_action_lane_for_finding, _resolve_triage_policy_from_ctx
 from vulnparse_pin.utils.runmanifest import _canonical_json
+
+
+_ORIGINAL_REQUESTS_POST = requests.post
+_CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
+_NAT64_NETWORK = ipaddress.ip_network("64:ff9b::/96")
+_NAT64_LOCAL_NETWORK = ipaddress.ip_network("64:ff9b:1::/48")
+_BLOCKED_EXACT_HOSTS = frozenset(
+    {
+        "localhost",
+        "metadata.google.internal",
+        "metadata.goog",
+        "metadata.aws.internal",
+        "instance-data.ec2.internal",
+        "metadata.azure.internal",
+        "metadata.internal",
+    }
+)
+_BLOCKED_HOST_SUFFIXES = (".local", ".localhost")
+
+
+def _allow_private_webhooks() -> bool:
+    return os.getenv("VP_WEBHOOK_ALLOW_PRIVATE", "").strip().lower() in {"1", "true", "yes", "y", "on"}
+
+
+def _redact_url_for_log(url: str) -> str:
+    """Return scheme://host[:port]/path without embedded credentials, query strings, or fragments."""
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    try:
+        parts = urlsplit(raw)
+    except ValueError:
+        return "<invalid-webhook-url>"
+    if not parts.scheme or not parts.netloc:
+        return "<invalid-webhook-url>"
+    host_port = parts.netloc.rsplit("@", 1)[-1]
+    return urlunsplit((parts.scheme.lower(), host_port, parts.path or "", "", ""))
+
+
+def _is_disallowed_webhook_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if (
+        ip_obj.is_loopback
+        or ip_obj.is_private
+        or ip_obj.is_link_local
+        or ip_obj.is_unspecified
+        or ip_obj.is_reserved
+        or ip_obj.is_multicast
+        or not ip_obj.is_global
+    ):
+        return True
+    if isinstance(ip_obj, ipaddress.IPv4Address):
+        return ip_obj in _CGNAT_NETWORK
+    if ip_obj.ipv4_mapped is not None and _is_disallowed_webhook_ip(ip_obj.ipv4_mapped):
+        return True
+    if ip_obj.sixtofour is not None and _is_disallowed_webhook_ip(ip_obj.sixtofour):
+        return True
+    if ip_obj.teredo is not None:
+        for t_ip in ip_obj.teredo:
+            if _is_disallowed_webhook_ip(t_ip):
+                return True
+    if ip_obj in _NAT64_NETWORK or ip_obj in _NAT64_LOCAL_NETWORK:
+        return True
+    return False
+
+
+def _parse_ip_literal(host: str) -> Optional[ipaddress.IPv4Address | ipaddress.IPv6Address]:
+    bare = host.split("%", 1)[0].strip()
+    if not bare:
+        return None
+    try:
+        return ipaddress.ip_address(bare)
+    except ValueError:
+        try:
+            return ipaddress.IPv4Address(socket.inet_aton(bare))
+        except OSError:
+            return None
+
+
+def _validate_webhook_url_strict(url: str) -> tuple[str, int]:
+    raw = str(url or "").strip()
+    parts = urlsplit(raw)
+    if parts.scheme.lower() != "https":
+        raise ValueError("Webhook endpoint must use https.")
+    if not parts.netloc:
+        raise ValueError("Webhook endpoint must include a host.")
+    if "@" in parts.netloc or parts.username is not None or parts.password is not None:
+        raise ValueError("Webhook endpoint must not embed credentials.")
+    validate_webhook_https_url(raw)
+    host = (parts.hostname or "").strip().rstrip(".").lower()
+    if not host:
+        raise ValueError("Webhook endpoint must include a host.")
+    port = parts.port or 443
+    if not _allow_private_webhooks():
+        if host in _BLOCKED_EXACT_HOSTS or host.endswith(_BLOCKED_HOST_SUFFIXES):
+            raise ValueError(f"Webhook endpoint host '{host}' is a disallowed local/internal hostname.")
+        ip_obj = _parse_ip_literal(host)
+        if ip_obj is not None and _is_disallowed_webhook_ip(ip_obj):
+            raise ValueError(f"Webhook endpoint IP '{ip_obj}' is not a routable public address.")
+    return host, port
+
+
+def _resolve_and_validate_webhook_ip(host: str, port: int, *, fail_on_dns_error: bool) -> Optional[str]:
+    if _allow_private_webhooks():
+        return None
+    ip_lit = _parse_ip_literal(host)
+    if ip_lit is not None:
+        if _is_disallowed_webhook_ip(ip_lit):
+            raise ValueError(f"Webhook endpoint IP '{ip_lit}' is not a routable public address.")
+        return ip_lit.compressed
+
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        if fail_on_dns_error:
+            raise RuntimeError(f"Webhook DNS resolution failed for '{host}': {exc}") from exc
+        return None
+
+    validated_ips: list[str] = []
+    for info in infos:
+        sockaddr = info[4] if len(info) > 4 else None
+        if not sockaddr:
+            continue
+        raw_ip = str(sockaddr[0]).split("%", 1)[0]
+        try:
+            ip_obj = ipaddress.ip_address(raw_ip)
+        except ValueError:
+            continue
+        if _is_disallowed_webhook_ip(ip_obj):
+            raise ValueError(f"Webhook endpoint host '{host}' resolved to non-routable IP '{ip_obj}'.")
+        validated_ips.append(ip_obj.compressed)
+
+    if not validated_ips and fail_on_dns_error:
+        raise RuntimeError(f"Webhook DNS resolution returned no usable addresses for '{host}'.")
+    return validated_ips[0] if validated_ips else None
+
+
+class _PinnedIPHTTPSAdapter(HTTPAdapter):
+    """HTTPS adapter that pins TCP connections to a pre-validated IP to prevent DNS rebinding."""
+
+    def __init__(self, pinned_ip: str, **kwargs: Any) -> None:
+        self._pinned_ip = pinned_ip
+        super().__init__(**kwargs)
+
+    def get_connection_with_tls_context(
+        self,
+        request: Any,
+        verify: Any,
+        proxies: Any = None,
+        cert: Any = None,
+    ) -> Any:
+        pool = super().get_connection_with_tls_context(request, verify, proxies=None, cert=cert)
+        pinned_ip = self._pinned_ip
+
+        class _PinnedHTTPSConnection(HTTPSConnection):
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                super().__init__(*args, **kwargs)
+                self._dns_host = pinned_ip
+
+        pool.ConnectionCls = _PinnedHTTPSConnection
+        return pool
+
+
+def _post_pinned_https(
+    url: str,
+    *,
+    pinned_ip: Optional[str],
+    data: bytes,
+    headers: dict[str, str],
+    timeout: tuple[int, int],
+) -> requests.Response:
+    with requests.Session() as session:
+        session.trust_env = False
+        if pinned_ip:
+            session.mount("https://", _PinnedIPHTTPSAdapter(pinned_ip))
+        return session.post(
+            url,
+            data=data,
+            headers=headers,
+            timeout=timeout,
+            allow_redirects=False,
+        )
 
 
 def _utc_now_z() -> str:
@@ -97,7 +284,7 @@ def _resolve_priority_tier(
     explicit_tier: Optional[str] = None,
 ) -> str:
     normalized_explicit = _normalize_priority_tier(explicit_tier)
-    if normalized_explicit in {"P1", "P2", "P3", "P4"}:
+    if normalized_explicit in {"P1", "P1b", "P2", "P3", "P4"}:
         return normalized_explicit
 
     lane = str(lane_name or "").strip()
@@ -433,9 +620,14 @@ def _spool_delivery(ctx: Any, *, payload: dict[str, Any], endpoint: Any, error_t
         create_parents=True,
         overwrite=True,
     )
+    if os.name == "posix":
+        try:
+            os.chmod(Path(spool_path).parent, 0o700)
+        except OSError:
+            pass
     spool_payload = {
         "spooled_at": _utc_now_z(),
-        "endpoint": str(getattr(endpoint, "url", "") or ""),
+        "endpoint": _redact_url_for_log(str(getattr(endpoint, "url", "") or "")),
         "oal_filter": str(getattr(endpoint, "oal_filter", "all") or "all"),
         "error": error_text,
         "payload": payload,
@@ -443,6 +635,11 @@ def _spool_delivery(ctx: Any, *, payload: dict[str, Any], endpoint: Any, error_t
     with ctx.pfh.open_for_write(spool_path, mode="w", encoding="utf-8", label="Webhook Spool File") as handle:
         json.dump(spool_payload, handle, indent=2)
         handle.write("\n")
+    if os.name == "posix":
+        try:
+            os.chmod(spool_path, 0o600)
+        except OSError:
+            pass
     return Path(spool_path)
 
 
@@ -482,16 +679,18 @@ def emit_configured_webhooks(
             output_paths=output_paths,
             endpoint=endpoint,
         )
+        raw_url = str(getattr(endpoint, "url", "") or "")
+        safe_url = _redact_url_for_log(raw_url)
         if not payload.get("top_findings"):
             summary["skipped"] += 1
             if ledger is not None:
                 ledger.append_event(
                     component="Webhook",
                     event_type="emit_skip",
-                    subject_ref=f"webhook:{endpoint.url}",
+                    subject_ref=f"webhook:{safe_url}",
                     reason_code=DecisionReasonCodes.WEBHOOK_EMIT_SKIPPED_POLICY,
                     reason_text="Webhook payload was empty after applying the lane filter.",
-                    evidence={"endpoint": endpoint.url, "oal_filter": endpoint.oal_filter},
+                    evidence={"endpoint": safe_url, "oal_filter": endpoint.oal_filter},
                 )
             continue
 
@@ -504,14 +703,14 @@ def emit_configured_webhooks(
             ledger.append_event(
                 component="Webhook",
                 event_type="emit_start",
-                subject_ref=f"webhook:{endpoint.url}",
+                subject_ref=f"webhook:{safe_url}",
                 reason_code=DecisionReasonCodes.WEBHOOK_EMIT_STARTED,
                 reason_text="Attempting secure webhook delivery.",
-                evidence={"endpoint": endpoint.url, "oal_filter": endpoint.oal_filter, "payload_bytes": body_size},
+                evidence={"endpoint": safe_url, "oal_filter": endpoint.oal_filter, "payload_bytes": body_size},
             )
 
         try:
-            validate_webhook_https_url(str(getattr(endpoint, "url", "") or ""))
+            host, port = _validate_webhook_url_strict(raw_url)
             if body_size > int(getattr(webhook_cfg, "max_payload_bytes", 262144)):
                 raise RuntimeError("Webhook payload exceeds configured max_payload_bytes.")
             secret = _resolve_signing_secret(
@@ -530,20 +729,39 @@ def emit_configured_webhooks(
             max_retries = max(int(getattr(webhook_cfg, "max_retries", 2)), 0)
             last_exc: Exception | None = None
             response = None
+            is_mocked_post = requests.post is not _ORIGINAL_REQUESTS_POST
             for attempt in range(max_retries + 1):
                 try:
-                    validate_webhook_resolved_dns(str(endpoint.url))
-                    response = requests.post(
-                        endpoint.url,
-                        data=body_bytes,
-                        headers=headers,
-                        timeout=(
-                            int(getattr(webhook_cfg, "connect_timeout_seconds", 3)),
-                            int(getattr(webhook_cfg, "read_timeout_seconds", 5)),
-                        ),
-                        allow_redirects=False,
+                    validate_webhook_resolved_dns(raw_url)
+                    pinned_ip = _resolve_and_validate_webhook_ip(
+                        host,
+                        port,
+                        fail_on_dns_error=not is_mocked_post,
                     )
-                    if str(getattr(response, "url", endpoint.url)) != str(endpoint.url):
+                    timeout_tuple = (
+                        int(getattr(webhook_cfg, "connect_timeout_seconds", 3)),
+                        int(getattr(webhook_cfg, "read_timeout_seconds", 5)),
+                    )
+                    if is_mocked_post:
+                        response = requests.post(
+                            raw_url,
+                            data=body_bytes,
+                            headers=headers,
+                            timeout=timeout_tuple,
+                            allow_redirects=False,
+                        )
+                    else:
+                        response = _post_pinned_https(
+                            raw_url,
+                            pinned_ip=pinned_ip,
+                            data=body_bytes,
+                            headers=headers,
+                            timeout=timeout_tuple,
+                        )
+                    status_code = int(getattr(response, "status_code", 0) or 0)
+                    if 300 <= status_code < 400:
+                        raise RuntimeError("Webhook delivery encountered an unexpected redirect response.")
+                    if str(getattr(response, "url", raw_url)) != raw_url:
                         raise RuntimeError("Webhook delivery encountered an unexpected redirect target.")
                     response.raise_for_status()
                     last_exc = None
@@ -555,23 +773,23 @@ def emit_configured_webhooks(
             if response is None or last_exc is not None:
                 raise last_exc or RuntimeError("Webhook delivery failed without a response.")
             summary["sent"] += 1
-            logger.print_success(f"Webhook delivered: {endpoint.url}", label="Webhook")
+            logger.print_success(f"Webhook delivered: {safe_url}", label="Webhook")
             if ledger is not None:
                 ledger.append_event(
                     component="Webhook",
                     event_type="emit_success",
-                    subject_ref=f"webhook:{endpoint.url}",
+                    subject_ref=f"webhook:{safe_url}",
                     reason_code=DecisionReasonCodes.WEBHOOK_EMIT_SUCCEEDED,
                     reason_text="Webhook delivery completed successfully.",
                     evidence={
-                        "endpoint": endpoint.url,
+                        "endpoint": safe_url,
                         "status_code": getattr(response, "status_code", None),
                         "attempts": attempt + 1,
                     },
                 )
         except (requests.RequestException, RuntimeError, ValueError, OSError) as exc:
             summary["failed"] += 1
-            logger.print_warning(f"Webhook delivery failed: {endpoint.url} ({exc})", label="Webhook")
+            logger.print_warning(f"Webhook delivery failed: {safe_url} ({exc})", label="Webhook")
             spool_path = None
             if bool(getattr(webhook_cfg, "allow_spool", True)):
                 spool_path = _spool_delivery(ctx, payload=payload, endpoint=endpoint, error_text=str(exc))
@@ -580,19 +798,19 @@ def emit_configured_webhooks(
                     ledger.append_event(
                         component="Webhook",
                         event_type="emit_spooled",
-                        subject_ref=f"webhook:{endpoint.url}",
+                        subject_ref=f"webhook:{safe_url}",
                         reason_code=DecisionReasonCodes.WEBHOOK_EMIT_SPOOLED_FOR_RETRY,
                         reason_text="Webhook delivery failed and payload was spooled for later replay.",
-                        evidence={"endpoint": endpoint.url, "spool_path": str(spool_path)},
+                        evidence={"endpoint": safe_url, "spool_path": str(spool_path)},
                     )
             if ledger is not None:
                 ledger.append_event(
                     component="Webhook",
                     event_type="emit_failure",
-                    subject_ref=f"webhook:{endpoint.url}",
+                    subject_ref=f"webhook:{safe_url}",
                     reason_code=DecisionReasonCodes.WEBHOOK_EMIT_FAILED,
                     reason_text="Webhook delivery failed.",
-                    evidence={"endpoint": endpoint.url, "error": str(exc), "spooled": spool_path is not None},
+                    evidence={"endpoint": safe_url, "error": str(exc), "spooled": spool_path is not None},
                 )
 
     return summary

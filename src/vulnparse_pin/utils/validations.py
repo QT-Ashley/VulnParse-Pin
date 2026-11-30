@@ -179,7 +179,7 @@ class FileInputValidator:
                     norm = _strip_bom_and_ws_for_prolog(head, is_eof=False)
                 except ValueError:
                     return False
-                return norm.startswith(b"<") if norm else True
+                return norm.startswith(b"<") if norm else False
             if not clean:
                 return False
             return clean.startswith(b"<")

@@ -4,7 +4,8 @@
 from __future__ import annotations
 
 from dataclasses import asdict, fields, is_dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
+from decimal import Decimal
 import json
 import math
 import os
@@ -32,6 +33,13 @@ def _utc_now_z() -> str:
 def _json_default(obj: Any) -> Any:
     if is_dataclass(obj):
         return {f.name: getattr(obj, f.name) for f in fields(obj)}
+    if isinstance(obj, (datetime, date)):
+        return obj.isoformat()
+    if isinstance(obj, Decimal):
+        f = float(obj)
+        return None if (math.isnan(f) or math.isinf(f)) else f
+    if isinstance(obj, bytes):
+        return obj.decode("utf-8", errors="replace")
     if isinstance(obj, Path):
         return str(obj)
     return str(obj)
@@ -42,6 +50,13 @@ def _sanitize_json_value(val: Any) -> Any:
         if math.isnan(val) or math.isinf(val):
             return None
         return val
+    if isinstance(val, Decimal):
+        f = float(val)
+        return None if (math.isnan(f) or math.isinf(f)) else f
+    if isinstance(val, (datetime, date)):
+        return val.isoformat()
+    if isinstance(val, bytes):
+        return val.decode("utf-8", errors="replace")
     if isinstance(val, dict):
         return {str(k): _sanitize_json_value(v) for k, v in val.items()}
     if isinstance(val, (list, tuple)):
@@ -565,10 +580,10 @@ def _write_asset_prefix(
         payload["criticality"] = asset_rec["derived_criticality"] or asset_rec["declared_criticality"]
 
     if pretty_print:
-        encoded = json.dumps(_sanitize_json_value(payload), ensure_ascii=True, allow_nan=False, indent=4)
+        encoded = json.dumps(_sanitize_json_value(payload), default=_json_default, ensure_ascii=True, allow_nan=False, indent=4)
         fh.write(textwrap.indent(encoded[:-2] + ',\n    "findings": [', "        "))
     else:
-        encoded = json.dumps(_sanitize_json_value(payload), ensure_ascii=True, allow_nan=False)
+        encoded = json.dumps(_sanitize_json_value(payload), default=_json_default, ensure_ascii=True, allow_nan=False)
         # Replace closing brace so we can stream `"findings":[...]` incrementally
         fh.write(encoded[:-1])
         fh.write(',"findings":[')
@@ -644,6 +659,7 @@ def export_duckdb_json(
         )
         header_json = json.dumps(
             header_obj,
+            default=_json_default,
             ensure_ascii=True,
             allow_nan=False,
             indent=4 if pretty_print else None,
@@ -920,12 +936,12 @@ def export_duckdb_json(
                         if pretty_print:
                             fh.write(
                                 textwrap.indent(
-                                    json.dumps(f_payload, ensure_ascii=True, allow_nan=False, indent=4),
+                                    json.dumps(f_payload, default=_json_default, ensure_ascii=True, allow_nan=False, indent=4),
                                     "                ",
                                 )
                             )
                         else:
-                            fh.write(json.dumps(f_payload, ensure_ascii=True, allow_nan=False))
+                            fh.write(json.dumps(f_payload, default=_json_default, ensure_ascii=True, allow_nan=False))
 
                 if current_open_asset_id is not None:
                     fh.write("\n            ]\n        }" if pretty_print else "]}")

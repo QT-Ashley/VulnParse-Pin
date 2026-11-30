@@ -101,6 +101,13 @@ EOF
       usage
       exit 1
     fi
+    for scan_file in "$@"; do
+      if [[ -z "${scan_file// /}" ]]; then
+        echo "[ERROR] Empty scan file argument provided." >&2
+        usage
+        exit 1
+      fi
+    done
 
     if [[ -f "$BUNDLE_ARCHIVE" && ! -d "data/cache" ]]; then
       echo "[0/3] Extracting ${BUNDLE_ARCHIVE} into ./data/cache..."

@@ -561,7 +561,11 @@ class OSVEnrichmentSource:
             raise OSVSecurityError(
                 f"Zip entry {name} declared size {info.file_size} exceeds limit {self.max_zip_entry_bytes}"
             )
-        if info.compress_size > 0 and info.file_size > 10 * 1024 * 1024:
+        if info.compress_size == 0 and info.file_size > 0:
+            raise OSVSecurityError(
+                f"Zip entry {name} declares non-zero size {info.file_size} with zero compressed size"
+            )
+        if info.compress_size > 0 and info.file_size > 1024 * 1024:
             ratio = info.file_size / float(info.compress_size)
             if ratio > self.max_zip_ratio:
                 raise OSVSecurityError(
@@ -601,6 +605,12 @@ class OSVEnrichmentSource:
                                 raise OSVSecurityError(
                                     f"OSV zip bundle total decompressed size exceeds limit {self.max_zip_total_bytes}"
                                 )
+                            if entry_bytes > 1024 * 1024 and info.compress_size > 0:
+                                live_ratio = entry_bytes / float(info.compress_size)
+                                if live_ratio > self.max_zip_ratio:
+                                    raise OSVSecurityError(
+                                        f"OSV zip entry {info.filename} streaming compression ratio {live_ratio:.1f} exceeds safety limit {self.max_zip_ratio}"
+                                    )
                             entry_chunks.append(chunk)
 
                     try:
