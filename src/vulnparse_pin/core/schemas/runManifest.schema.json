@@ -172,6 +172,22 @@
         "manifest_digest": { "type": "string" }
       },
       "additionalProperties": true
+    },
+    "ml_governance": {
+      "type": "object",
+      "properties": {
+        "ml_mode": { "type": "string", "enum": ["off", "shadow", "active"] },
+        "provider": { "type": "string", "enum": ["auto", "core", "onnx"] },
+        "model_ids": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "model_hashes": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        }
+      },
+      "additionalProperties": true
     }
   },
   "additionalProperties": true

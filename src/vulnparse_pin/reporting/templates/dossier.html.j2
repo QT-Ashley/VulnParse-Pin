@@ -193,6 +193,9 @@
       <div class="kpi-card"><div class="kpi-label">Validly Deferred</div><div class="kpi-val">{{ deferred_findings | length }}</div></div>
       <div class="kpi-card"><div class="kpi-label">Invalidated Alerts</div><div class="kpi-val">{{ invalidated_findings | length }}</div></div>
       <div class="kpi-card"><div class="kpi-label">CISA KEV (Run)</div><div class="kpi-val">{{ summary.kev_findings | default(0) }}</div></div>
+      {% if summary.pre_kev_findings | default(0) > 0 %}
+      <div class="kpi-card"><div class="kpi-label">Pre-KEV Watch</div><div class="kpi-val">{{ summary.pre_kev_findings }}</div></div>
+      {% endif %}
       <div class="kpi-card"><div class="kpi-label">Shadow Assets</div><div class="kpi-val">{{ shadow_assets | length }}</div></div>
     </section>
 
@@ -257,8 +260,17 @@
           <li><strong>CVSS &amp; Provenance:</strong> {% if f.effective_cvss is not none %}{{ f.effective_cvss | fmt_score(1) }} (v{{ f.effective_cvss_version or '?' }}, {{ f.effective_cvss_provenance }}){% else %}Missing{% endif %}{% if f.effective_cvss_vector %} — <code>{{ f.effective_cvss_vector }}</code>{% endif %}</li>
           <li><strong>EPSS v5:</strong> {{ f.epss_display }}{% if f.epss_model_version or f.epss_date %} (model={{ f.epss_model_version or 'N/A' }}, date={{ f.epss_date or 'N/A' }}){% endif %}</li>
           <li><strong>KEV &amp; Exploit Evidence:</strong> in_kev={{ f.in_kev }}{% if f.in_kev %} (added={{ f.kev_date_added or 'N/A' }}, due={{ f.kev_due_date or 'N/A' }}, ransomware={{ f.kev_ransomware or 'Unknown' }}){% endif %}; verified_exploit={{ f.verified_exploit }}; heuristic_mention={{ f.heuristic_exploit_mention }}</li>
+          {% if f.pre_kev_flag or f.pre_kev_score is not none or f.epss_delta_7d is not none %}
+          <li><strong>Pre-KEV Early Warning:</strong> flagged={{ f.pre_kev_flag }}{% if f.pre_kev_score is not none %}, score={{ f.pre_kev_score | fmt_score }}{% endif %}{% if f.epss_delta_7d is not none %}, epss_7d={{ f.epss_delta_7d | fmt_score(3) }}{% endif %}{% if f.epss_delta_30d is not none %}, epss_30d={{ f.epss_delta_30d | fmt_score(3) }}{% endif %}{% if f.epss_slope is not none %}, slope={{ f.epss_slope | fmt_score(3) }}{% endif %}{% if f.pre_kev_reasons %}; reasons=[{{ f.pre_kev_reasons | join('; ') }}]{% endif %}</li>
+          {% endif %}
           {% if f.capabilities or f.chains %}
           <li><strong>ACI Signals:</strong> capabilities=[{{ f.capabilities | join(', ') }}]; chains=[{{ f.chains | join(', ') }}]; confidence={{ f.aci_confidence | fmt_score }}; uplift={{ f.aci_uplift_score | fmt_score }}</li>
+          {% endif %}
+          {% if f.ml_attribution_displays or f.ml_capability_displays or f.ml_confidence is not none %}
+          <li><strong>ACI@3.0 ML Feature Attributions:</strong>{% if f.ml_model_id %} model=<code>{{ f.ml_model_id }}</code>{% endif %}{% if f.ml_confidence is not none %} confidence={{ f.ml_confidence | fmt_score }}{% endif %}{% if f.ml_capability_displays %}; ml_capabilities=[{{ f.ml_capability_displays | join(', ') }}]{% endif %}{% if f.ml_attribution_displays %}; attributions=[{{ f.ml_attribution_displays | join(', ') }}]{% endif %}</li>
+          {% endif %}
+          {% if f.remediation_actions %}
+          <li><strong>Minimum Patch Set Action(s):</strong> {% for ra in f.remediation_actions %}#{{ ra.rank }} <code>{{ ra.action_id }}</code> ({{ ra.action_type }}: {{ ra.title }}{% if not ra.is_primary_action %}, secondary{% endif %}){% if not loop.last %}; {% endif %}{% endfor %}</li>
           {% endif %}
           {% if f.score_breakdown %}
           <li><strong>Score Trace Breakdown:</strong> {% for k, v in f.score_breakdown | dictsort %}<code>{{ k }}={{ v }}</code>{% if not loop.last %} {% endif %}{% endfor %}</li>
@@ -387,6 +399,83 @@
         </ul>
       </div>
     </section>
+
+    {% if remediation_actions %}
+    <section>
+      <h2>Top Remediation Actions (&ldquo;Minimum Patch Sets&rdquo;)</h2>
+      <table>
+        <thead>
+          <tr><th>Rank</th><th>Action ID</th><th>Type</th><th>Title</th><th>Target Key</th><th>Findings</th><th>Assets</th><th>KEV</th><th>P1</th><th>Pre-KEV</th><th>Risk Reduced</th><th>Cum. Share</th></tr>
+        </thead>
+        <tbody>
+          {% for ra in remediation_actions %}
+          <tr>
+            <td>{{ ra.rank }}</td>
+            <td><code>{{ ra.action_id }}</code></td>
+            <td><code>{{ ra.action_type }}</code></td>
+            <td>{{ ra.title }}</td>
+            <td><code>{{ ra.target_key }}</code></td>
+            <td>{{ ra.finding_count }}</td>
+            <td>{{ ra.asset_count }}</td>
+            <td>{{ ra.kev_count }}</td>
+            <td>{{ ra.p1_count }}</td>
+            <td>{{ ra.pre_kev_count }}</td>
+            <td>{{ ra.operational_risk_reduced | fmt_score }}</td>
+            <td>{{ ra.cumulative_risk_share | fmt_pct }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </section>
+    {% endif %}
+
+    {% if pre_kev_findings %}
+    <section>
+      <h2>Pre-KEV Breakouts</h2>
+      <table>
+        <thead>
+          <tr><th>Finding ID</th><th>Asset</th><th>CVE</th><th>Tier</th><th>Op Score</th><th>Pre-KEV Score</th><th>EPSS (7d / 30d / Slope)</th><th>Reasons</th></tr>
+        </thead>
+        <tbody>
+          {% for pk in pre_kev_findings %}
+          <tr>
+            <td><code>{{ pk.finding_id }}</code></td>
+            <td>{{ pk.asset_display }}</td>
+            <td><code>{{ pk.primary_cve or 'N/A' }}</code></td>
+            <td>{{ pk.priority_tier or 'N/A' }}</td>
+            <td>{{ pk.operational_score | fmt_score }}</td>
+            <td>{{ pk.pre_kev_score | fmt_score }}</td>
+            <td>{{ pk.epss_delta_7d | fmt_score(3) }} / {{ pk.epss_delta_30d | fmt_score(3) }} / {{ pk.epss_slope | fmt_score(3) }}</td>
+            <td>{{ pk.pre_kev_reasons | join('; ') or 'Pre-KEV velocity threshold' }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </section>
+    {% endif %}
+
+    {% if ml_attributed_findings %}
+    <section>
+      <h2>ACI@3.0 ML Feature Attributions</h2>
+      <table>
+        <thead>
+          <tr><th>Finding ID</th><th>Asset</th><th>Model</th><th>ML Conf</th><th>ML Capabilities</th><th>Feature Attributions</th></tr>
+        </thead>
+        <tbody>
+          {% for mf in ml_attributed_findings %}
+          <tr>
+            <td><code>{{ mf.finding_id }}</code></td>
+            <td>{{ mf.asset_display }}</td>
+            <td><code>{{ mf.ml_model_id or 'aci-ml' }}</code></td>
+            <td>{{ mf.ml_confidence | fmt_score }}</td>
+            <td>{{ mf.ml_capability_displays | join(', ') or 'N/A' }}</td>
+            <td>{{ mf.ml_attribution_displays | join('; ') or 'N/A' }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </section>
+    {% endif %}
 
     <section>
       <h2>Shadow / Unmatched Asset Disclosure</h2>

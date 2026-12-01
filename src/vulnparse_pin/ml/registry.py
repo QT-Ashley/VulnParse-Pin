@@ -1,0 +1,472 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2025-2026 Quashawn Ashley
+
+"""Fail-closed signed ML model artifact registry and optional ONNX hook."""
+
+from __future__ import annotations
+
+import contextlib
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import hashlib
+import hmac
+from importlib import resources
+import json
+import os
+from pathlib import Path
+import stat
+from typing import Any, Dict, Optional, Tuple, Union
+
+from vulnparse_pin.storage.db import _check_no_symlinks_or_loops, open_for_write_non_pfh
+
+MAX_MODEL_ARTIFACT_BYTES = 2 * 1024 * 1024  # Strictly < 2 MB
+MAX_SIGNATURE_ARTIFACT_BYTES = 64 * 1024
+MAX_ONNX_ARTIFACT_BYTES = 64 * 1024 * 1024
+MODEL_HMAC_ENV = "VP_MODEL_HMAC_KEY"
+VALID_PROVIDERS = frozenset({"auto", "core", "onnx"})
+
+_BUILTIN_MODEL_MAP: Dict[str, str] = {
+    "aci_v3_core": "aci_v3_core.json",
+    "aci_v3": "aci_v3_core.json",
+    "aci@3.0": "aci_v3_core.json",
+    "pre_kev_v1_core": "pre_kev_v1_core.json",
+    "pre_kev_v1": "pre_kev_v1_core.json",
+    "pre_kev@1.0": "pre_kev_v1_core.json",
+}
+
+
+class ModelIntegrityError(ValueError):
+    """Raised when a model artifact or signature fails integrity verification."""
+
+
+@dataclass(frozen=True)
+class LoadedModelArtifact:
+    """Verified signed ML model artifact with optional ONNX Runtime session."""
+
+    model_id: str
+    version: str
+    task: str
+    path: Path
+    sha256: str
+    size_bytes: int
+    signature_mode: str
+    provider: str
+    payload: Dict[str, Any]
+    onnx_session: Any = None
+    onnx_path: Optional[Path] = None
+    onnx_sha256: Optional[str] = None
+
+
+def _reject_nan_constant(val: str) -> Any:
+    raise ValueError(f"Invalid JSON numeric constant '{val}' in model artifact.")
+
+
+def _resolve_hmac_secret(hmac_key: Optional[Union[str, bytes]]) -> Optional[bytes]:
+    if hmac_key is not None:
+        if isinstance(hmac_key, bytes):
+            return hmac_key if hmac_key else None
+        raw = str(hmac_key)
+        return raw.encode("utf-8") if raw else None
+    raw_env = os.getenv(MODEL_HMAC_ENV)
+    return raw_env.encode("utf-8") if raw_env else None
+
+
+def _read_verified_regular_bytes(
+    target: Path,
+    *,
+    max_bytes: int,
+    label: str,
+) -> Tuple[bytes, os.stat_result]:
+    raw_str = str(target)
+    if "\x00" in raw_str or not raw_str.strip():
+        raise ModelIntegrityError(f"Invalid {label} path.")
+
+    try:
+        _check_no_symlinks_or_loops(target, label=label)
+    except ValueError as exc:
+        raise ModelIntegrityError(str(exc)) from exc
+    if not os.path.lexists(raw_str):
+        raise FileNotFoundError(f"{label} does not exist: {target}")
+
+    try:
+        lst = os.lstat(raw_str)
+    except OSError as exc:
+        raise ModelIntegrityError(f"Failed to inspect {label} '{target}': {exc}") from exc
+
+    if stat.S_ISLNK(lst.st_mode):
+        raise ModelIntegrityError(f"Refusing symlink {label}: {target}")
+    if not stat.S_ISREG(lst.st_mode):
+        raise ModelIntegrityError(f"Refusing non-regular {label}: {target}")
+    if os.name != "nt" and bool(lst.st_mode & stat.S_IWOTH):
+        raise ModelIntegrityError(f"Refusing world-writable {label}: {target}")
+    if lst.st_size >= max_bytes:
+        raise ModelIntegrityError(
+            f"{label} '{target}' exceeds maximum size cap ({lst.st_size} >= {max_bytes} bytes)."
+        )
+
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
+
+    try:
+        fd = os.open(raw_str, flags)
+    except OSError as exc:
+        raise ModelIntegrityError(f"Unable to open {label} '{target}': {exc}") from exc
+
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            raise ModelIntegrityError(f"Refusing non-regular {label}: {target}")
+        if fst.st_size >= max_bytes:
+            raise ModelIntegrityError(
+                f"{label} '{target}' exceeds maximum size cap ({fst.st_size} >= {max_bytes} bytes)."
+            )
+        with os.fdopen(fd, "rb") as fh:
+            data = fh.read(max_bytes + 1)
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+
+    if len(data) >= max_bytes:
+        raise ModelIntegrityError(
+            f"{label} '{target}' exceeds maximum size cap ({len(data)} >= {max_bytes} bytes)."
+        )
+    return data, fst
+
+
+def _resolve_model_paths(
+    model_id_or_path: Union[str, Path],
+    stack: contextlib.ExitStack,
+) -> Tuple[Path, Path]:
+    if isinstance(model_id_or_path, Path):
+        return model_id_or_path, Path(f"{model_id_or_path}.sig.json")
+    raw = str(model_id_or_path or "").strip()
+    if not raw or "\x00" in raw:
+        raise ModelIntegrityError("Model identifier or path must be a non-empty string without NUL bytes.")
+    builtin_name = _BUILTIN_MODEL_MAP.get(raw.lower())
+    if builtin_name is not None:
+        pkg_dir = resources.files("vulnparse_pin.resources.models")
+        model_ref = pkg_dir.joinpath(builtin_name)
+        sig_ref = pkg_dir.joinpath(f"{builtin_name}.sig.json")
+        candidate = Path(str(model_ref))
+        if os.path.lexists(str(candidate)):
+            return candidate, Path(f"{candidate}.sig.json")
+        resolved_model = Path(stack.enter_context(resources.as_file(model_ref)))
+        resolved_sig = Path(stack.enter_context(resources.as_file(sig_ref)))
+        return resolved_model, resolved_sig
+    model_p = Path(raw)
+    return model_p, Path(f"{model_p}.sig.json")
+
+
+def _resolve_model_path(model_id_or_path: Union[str, Path]) -> Path:
+    if isinstance(model_id_or_path, Path):
+        return model_id_or_path
+    raw = str(model_id_or_path or "").strip()
+    if not raw or "\x00" in raw:
+        raise ModelIntegrityError("Model identifier or path must be a non-empty string without NUL bytes.")
+    builtin_name = _BUILTIN_MODEL_MAP.get(raw.lower())
+    if builtin_name is not None:
+        ref = resources.files("vulnparse_pin.resources.models").joinpath(builtin_name)
+        return Path(str(ref))
+    return Path(raw)
+
+
+def _verify_signature_payload(
+    *,
+    sig_data: Dict[str, Any],
+    current_digest: str,
+    secret: Optional[bytes],
+    label: str,
+) -> str:
+    mode = str(sig_data.get("mode", "")).strip().lower()
+    expected_digest = str(sig_data.get("digest", "")).strip().lower()
+    expected_sig = str(sig_data.get("signature", "")).strip().lower()
+
+    if not expected_digest or not hmac.compare_digest(expected_digest, current_digest):
+        raise ModelIntegrityError(f"{label} SHA-256 digest mismatch.")
+
+    if secret is not None:
+        if mode != "hmac-sha256":
+            raise ModelIntegrityError(
+                f"{label} requires hmac-sha256 signature when {MODEL_HMAC_ENV} is set (got '{mode or 'missing'}')."
+            )
+        current_sig = hmac.new(secret, current_digest.encode("utf-8"), hashlib.sha256).hexdigest()
+    elif mode == "hmac-sha256":
+        raise ModelIntegrityError(
+            f"{label} uses hmac-sha256 signature, but {MODEL_HMAC_ENV} is not set."
+        )
+    elif mode == "sha256":
+        current_sig = current_digest
+    else:
+        raise ModelIntegrityError(f"{label} has unsupported signature mode '{mode}'.")
+
+    if not expected_sig or not hmac.compare_digest(expected_sig, current_sig):
+        raise ModelIntegrityError(f"{label} signature verification failed.")
+    return mode
+
+
+def _load_optional_onnx_session(
+    *,
+    model_path: Path,
+    model_payload: Dict[str, Any],
+    sig_payload: Dict[str, Any],
+    provider: str,
+    onnx_path: Optional[Union[str, Path]],
+    secret: Optional[bytes],
+) -> Tuple[str, Any, Optional[Path], Optional[str]]:
+    if provider == "core":
+        return "core", None, None, None
+
+    ort_mod: Any = None
+    ort_available = False
+    try:
+        import onnxruntime as ort
+
+        ort_mod = ort
+        ort_available = True
+    except ImportError:
+        ort_available = False
+
+    if provider == "onnx" and not ort_available:
+        raise RuntimeError(
+            "ML provider 'onnx' was requested, but 'onnxruntime' is not installed. "
+            "Install optional extra 'vulnparse-pin[ml]' or configure ml.provider='auto'/'core'."
+        )
+
+    candidate_onnx: Optional[Path] = None
+    if onnx_path is not None:
+        candidate_onnx = Path(onnx_path)
+    else:
+        raw_ref = sig_payload.get("onnx_path") or model_payload.get("onnx_path")
+        if isinstance(raw_ref, str) and raw_ref.strip():
+            ref_p = Path(raw_ref.strip())
+            if ref_p.is_absolute():
+                raise ModelIntegrityError("Companion onnx_path inside model metadata must be relative.")
+            if ".." in ref_p.parts or ref_p.parts == (".",):
+                raise ModelIntegrityError("Companion onnx_path must not traverse parent directories.")
+            candidate_onnx = model_path.parent / ref_p
+        else:
+            default_companion = model_path.with_suffix(".onnx")
+            if os.path.lexists(str(default_companion)):
+                candidate_onnx = default_companion
+
+    if candidate_onnx is None or not os.path.lexists(str(candidate_onnx)):
+        if provider == "onnx":
+            raise RuntimeError(
+                f"ML provider 'onnx' was requested for '{model_path.name}', "
+                "but no signed .onnx companion artifact was found."
+            )
+        return "core", None, None, None
+
+    onnx_bytes, _ = _read_verified_regular_bytes(
+        candidate_onnx,
+        max_bytes=MAX_ONNX_ARTIFACT_BYTES,
+        label="ONNX Model Artifact",
+    )
+    onnx_digest = hashlib.sha256(onnx_bytes).hexdigest()
+
+    onnx_sig_path = Path(f"{candidate_onnx}.sig.json")
+    expected_onnx_sha = str(sig_payload.get("onnx_sha256") or "").strip().lower()
+    if os.path.lexists(str(onnx_sig_path)):
+        sig_raw, _ = _read_verified_regular_bytes(
+            onnx_sig_path,
+            max_bytes=MAX_SIGNATURE_ARTIFACT_BYTES,
+            label="ONNX Model Signature",
+        )
+        onnx_sig_data = json.loads(sig_raw.decode("utf-8"), parse_constant=_reject_nan_constant)
+        if not isinstance(onnx_sig_data, dict):
+            raise ModelIntegrityError("ONNX signature payload must be a JSON object.")
+        _verify_signature_payload(
+            sig_data=onnx_sig_data,
+            current_digest=onnx_digest,
+            secret=secret,
+            label="ONNX Model Artifact",
+        )
+    elif expected_onnx_sha:
+        if not hmac.compare_digest(expected_onnx_sha, onnx_digest):
+            raise ModelIntegrityError("ONNX companion SHA-256 digest mismatch.")
+    elif provider == "onnx":
+        raise ModelIntegrityError(
+            f"ONNX companion model '{candidate_onnx.name}' lacks a valid signature or onnx_sha256."
+        )
+    else:
+        return "core", None, None, None
+
+    if not ort_available:
+        return "core", None, None, None
+
+    session = ort_mod.InferenceSession(str(candidate_onnx), providers=["CPUExecutionProvider"])
+    return "onnx", session, candidate_onnx, f"sha256:{onnx_digest}"
+
+
+def load_signed_model(
+    model_id_or_path: Union[str, Path],
+    *,
+    provider: str = "auto",
+    hmac_key: Optional[Union[str, bytes]] = None,
+    onnx_path: Optional[Union[str, Path]] = None,
+    expected_task: Optional[str] = None,
+) -> LoadedModelArtifact:
+    """
+    Fail-closed loader for signed VulnParse-Pin ML model artifacts.
+
+    Enforces:
+      - < 2 MB size cap on model JSON weights
+      - symlink & non-regular file rejection via os.lstat + O_NOFOLLOW
+      - .sig.json SHA-256 verification and mandatory hmac-sha256 when VP_MODEL_HMAC_KEY is set
+      - optional onnxruntime (CPUExecutionProvider) hook with clean fallback in 'auto' mode
+    """
+    norm_provider = str(provider or "auto").strip().lower()
+    if norm_provider not in VALID_PROVIDERS:
+        raise ValueError(f"Unsupported ML provider '{provider}'. Expected one of {sorted(VALID_PROVIDERS)}.")
+
+    with contextlib.ExitStack() as stack:
+        model_path, sig_path = _resolve_model_paths(model_id_or_path, stack)
+        raw_bytes, fst = _read_verified_regular_bytes(
+            model_path,
+            max_bytes=MAX_MODEL_ARTIFACT_BYTES,
+            label="ML Model Artifact",
+        )
+        current_digest = hashlib.sha256(raw_bytes).hexdigest()
+
+        sig_bytes, _ = _read_verified_regular_bytes(
+            sig_path,
+            max_bytes=MAX_SIGNATURE_ARTIFACT_BYTES,
+            label="ML Model Signature",
+        )
+
+        try:
+            sig_payload = json.loads(sig_bytes.decode("utf-8"), parse_constant=_reject_nan_constant)
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+            raise ModelIntegrityError(f"Invalid ML model signature JSON '{sig_path}': {exc}") from exc
+        if not isinstance(sig_payload, dict):
+            raise ModelIntegrityError(f"ML model signature '{sig_path}' must be a JSON object.")
+
+        secret = _resolve_hmac_secret(hmac_key)
+        sig_mode = _verify_signature_payload(
+            sig_data=sig_payload,
+            current_digest=current_digest,
+            secret=secret,
+            label=f"ML Model '{model_path.name}'",
+        )
+
+        try:
+            payload = json.loads(raw_bytes.decode("utf-8"), parse_constant=_reject_nan_constant)
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+            raise ModelIntegrityError(f"Invalid ML model JSON '{model_path}': {exc}") from exc
+        if not isinstance(payload, dict):
+            raise ModelIntegrityError(f"ML model artifact '{model_path}' must be a JSON object.")
+
+        model_id = str(payload.get("model_id") or model_path.stem).strip()
+        version = str(payload.get("version") or "1.0").strip()
+        task = str(payload.get("task") or "").strip()
+        if expected_task is not None and task != expected_task:
+            raise ModelIntegrityError(
+                f"ML model '{model_id}' task '{task}' does not match expected task '{expected_task}'."
+            )
+
+        eff_provider, onnx_session, resolved_onnx_path, onnx_sha = _load_optional_onnx_session(
+            model_path=model_path,
+            model_payload=payload,
+            sig_payload=sig_payload,
+            provider=norm_provider,
+            onnx_path=onnx_path,
+            secret=secret,
+        )
+
+        return LoadedModelArtifact(
+            model_id=model_id,
+            version=version,
+            task=task,
+            path=model_path,
+            sha256=f"sha256:{current_digest}",
+            size_bytes=int(fst.st_size),
+            signature_mode=sig_mode,
+            provider=eff_provider,
+            payload=payload,
+            onnx_session=onnx_session,
+            onnx_path=resolved_onnx_path,
+            onnx_sha256=onnx_sha,
+        )
+
+
+def write_signed_model_artifact(
+    path: Union[str, Path],
+    payload: Dict[str, Any],
+    *,
+    hmac_key: Optional[Union[str, bytes]] = None,
+    onnx_path: Optional[Union[str, Path]] = None,
+) -> Path:
+    """
+    Atomically write a signed ML model artifact and its `.sig.json` sidecar with 0o600 POSIX permissions.
+    """
+    if not isinstance(payload, dict):
+        raise ValueError("Model payload must be a JSON-serializable dict.")
+    target = Path(path)
+    serialized = json.dumps(payload, indent=2, sort_keys=True, allow_nan=False, ensure_ascii=True) + "\n"
+    encoded = serialized.encode("utf-8")
+    if len(encoded) >= MAX_MODEL_ARTIFACT_BYTES:
+        raise ValueError(
+            f"Model artifact '{target.name}' size {len(encoded)} bytes exceeds cap (< {MAX_MODEL_ARTIFACT_BYTES})."
+        )
+
+    digest = hashlib.sha256(encoded).hexdigest()
+    secret = _resolve_hmac_secret(hmac_key)
+    sig_mode = "sha256"
+    sig_value = digest
+    if secret is not None:
+        sig_mode = "hmac-sha256"
+        sig_value = hmac.new(secret, digest.encode("utf-8"), hashlib.sha256).hexdigest()
+
+    sig_payload: Dict[str, Any] = {
+        "schema": 1,
+        "model_id": str(payload.get("model_id") or target.stem),
+        "version": str(payload.get("version") or "1.0"),
+        "mode": sig_mode,
+        "digest": digest,
+        "signature": sig_value,
+        "updated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+    }
+
+    if onnx_path is not None:
+        onnx_p = Path(onnx_path)
+        onnx_bytes, _ = _read_verified_regular_bytes(
+            onnx_p,
+            max_bytes=MAX_ONNX_ARTIFACT_BYTES,
+            label="ONNX Model Artifact",
+        )
+        onnx_digest = hashlib.sha256(onnx_bytes).hexdigest()
+        try:
+            rel_onnx = onnx_p.resolve().relative_to(target.resolve().parent)
+            sig_payload["onnx_path"] = rel_onnx.as_posix()
+        except ValueError:
+            pass
+        sig_payload["onnx_sha256"] = onnx_digest
+
+    sig_path = Path(f"{target}.sig.json")
+    sig_text = json.dumps(sig_payload, indent=2, sort_keys=True, allow_nan=False, ensure_ascii=True) + "\n"
+
+    with open_for_write_non_pfh(
+        target,
+        label="ML Model Artifact",
+        encoding="utf-8",
+        file_mode=0o600,
+        dir_mode=0o700,
+    ) as fh:
+        fh.write(serialized)
+
+    with open_for_write_non_pfh(
+        sig_path,
+        label="ML Model Signature",
+        encoding="utf-8",
+        file_mode=0o600,
+        dir_mode=0o700,
+    ) as fh:
+        fh.write(sig_text)
+
+    return target

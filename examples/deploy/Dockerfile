@@ -1,26 +1,26 @@
-# PyPI / Wheelhouse Self-Build Dockerfile for VulnParse-Pin v2.0.0 (Apache-2.0)
+# PyPI / Wheelhouse Self-Build Dockerfile for VulnParse-Pin v2.1.0 (Apache-2.0)
 #
-# Use the repository-root `Dockerfile` (`docker build -t vulnparse-pin:2.0.0 .`) to
+# Use the repository-root `Dockerfile` (`docker build -t vulnparse-pin:2.1.0 .`) to
 # build directly from a git checkout, or pull the official attested multi-arch image:
-#   docker pull ghcr.io/qt-ashley/vulnparse-pin:2.0.0
+#   docker pull ghcr.io/qt-ashley/vulnparse-pin:2.1.0
 #
 # Use this standalone Dockerfile when building from PyPI or an offline wheelhouse archive
 # without cloning the full repository source tree.
 #
 # Build examples:
-#   docker build -t vulnparse-pin:2.0.0 -f examples/deploy/Dockerfile .
-#   docker build --build-arg VPP_PACKAGE="vulnparse-pin" -t vulnparse-pin:2.0.0-headless -f examples/deploy/Dockerfile .
+#   docker build -t vulnparse-pin:2.1.0 -f examples/deploy/Dockerfile .
+#   docker build --build-arg VPP_PACKAGE="vulnparse-pin" -t vulnparse-pin:2.1.0-headless -f examples/deploy/Dockerfile .
 #
 # Run with read-only rootfs and mounted workspace/cache:
 #   docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges:true \
 #     --tmpfs /tmp:rw,noexec,nosuid \
 #     -v "$PWD:/work" -v "vpp-cache:/cache" \
-#     vulnparse-pin:2.0.0 demo --no-ui --output-dir /work/vpp_demo_output --db /work/.vpp-demo.db
+#     vulnparse-pin:2.1.0 demo --no-ui --output-dir /work/vpp_demo_output --db /work/.vpp-demo.db
 
 # --- Stage 1: Build virtual environment and install wheels ---
 FROM python:3.12-slim AS builder
 
-ARG VPP_PACKAGE="vulnparse-pin[ui]"
+ARG VPP_PACKAGE="vulnparse-pin[ui,mcp]"
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \

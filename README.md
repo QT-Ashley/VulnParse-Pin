@@ -4,7 +4,7 @@
   <img src="https://raw.githubusercontent.com/QT-Ashley/VulnParse-Pin/main/assets/logos/vpp_logo_pack_transparent/logo.svg" width="420">
 </p>
 
-<h1 align="center">VulnParse‑Pin v2.0.0</h1>
+<h1 align="center">VulnParse‑Pin v2.1.0</h1>
 
 <p align="center">
 <strong>Turn 100,000 noisy Trivy, OpenVAS, Nuclei, and Nessus alerts into a defensible 20-item patch list—offline, in seconds.</strong>
@@ -74,7 +74,7 @@ pipx install "vulnparse-pin[ui]" && vpp demo
 Vulnerability scanners answer: *"What alerts fired across my hosts, images, and repos?"*
 They do not answer: **"What should we patch in 3 days vs. 14 days vs. 60 days, which deferred waivers just went stale, and how do we prove it to auditors?"**
 
-| Traditional Scanners & Spreadsheets | VulnParse-Pin v2.0.0 (`vpp`) |
+| Traditional Scanners & Spreadsheets | VulnParse-Pin v2.1.0 (`vpp`) |
 | --- | --- |
 | CVSS severity sorting & alert overload | Dual-track scoring combining CISA KEV, EPSS v5 (raw + percentile), verified exploits, exposure, and signal reliability |
 | Black-box risk numbers | Auditable `score_trace`, CVSS provenance (`NVD > CNA > GHSA > OSV > Scanner-Supplied > Missing`), and SHA-256 hash-chained `RunManifest` |
@@ -85,9 +85,12 @@ They do not answer: **"What should we patch in 3 days vs. 14 days vs. 60 days, w
 
 ---
 
-## Key Capabilities in v2.0.0
+## Key Capabilities in v2.1.0
 
-- **Persistent DuckDB Local Workspace (`.vpp.db`)**: 12-table columnar workspace (`runs`, `assets`, `asset_aliases`, `findings`, `finding_evidence`, `finding_cves`, `enrichment_snapshots`, `aci_signals`, `scores`, `triage_decisions`, `diff_events`, `ledger_events`) with POSIX `0o600` creation permissions, symlink rejection, and parameterized paged queries.
+- **Agentic MCP Server (`vpp mcp`), SEP-1865 Workbench UI & Plugin (`plugins/vpp-mcp/`)**: Read-only-by-default JSON-RPC 2.0 MCP server (`stdio` and hardened `streamable-http` with non-loopback `--auth-token-env` Bearer auth and `Host`/`Origin` DNS-rebinding defense) exposing 7 read-only tools + 3 opt-in `--allow-write` tools (`vpp_propose_deferral` logs hash-chained `MCP_DEFERRAL_PROPOSED` ledger events) alongside a zero-CDN SEP-1865 `ui://vpp/workbench.html` interactive HTML workbench.
+- **Explainable Offline ML (`ACI@3.0`), EPSS Velocity & Pre-KEV Breakout Detector (`vpp ml`)**: `< 2 MB` signed distilled core weights (`aci_v3_core`, `pre_kev_v1_core`) verified via SHA-256 / `VP_MODEL_HMAC_KEY` (`ml.mode: off | shadow | active`, defaulting to `shadow` for 100% deterministic `v2.0.x` baseline parity) with top-K attributions in `score_trace["ml_aci"]`, 90-day EPSS velocity (`epss_delta_7d`, `epss_delta_30d`, `epss_slope`), `vpp diff --fail-on pre-kev`, and `RunManifest` `ml_governance` (`model_hashes`) sealing.
+- **Minimum-Patch-Set Optimizer (`Remediation@1.0`)**: Weighted set-cover optimization across `upgrade_package`, `rebuild_image`, `remediate_service`, and `fix_code_location` actions with read-only counterfactual simulation (`vpp_simulate_remediation`, TUI `a` panel, and `vpp export --format remediation-json|remediation-md`).
+- **Persistent DuckDB Local Workspace (`.vpp.db`)**: Columnar DuckDB workspace (`runs`, `assets`, `asset_aliases`, `findings`, `finding_evidence`, `finding_cves`, `enrichment_snapshots`, `aci_signals`, `scores`, `triage_decisions`, `remediation_actions`, `remediation_action_findings`, `diff_events`, `ledger_events`) with POSIX `0o600` creation permissions, symlink rejection, and parameterized paged queries.
 - **Hardened Streaming Parsers**:
   - Streaming `lxml.etree.iterparse` XML parsers (`nessus-xml`, `openvas-xml`, `qualys-xml`, `nmap-xml`) with XXE/DTD/Billion-Laughs fail-closed protection (`defusedxml` removed).
   - Streaming **SARIF 2.1.0** parser (chunked UTF-8 C `json.JSONDecoder.raw_decode` streaming + bounded `ijson` sniffing; `sarif-2.1.0` for Trivy, Grype, Semgrep, CodeQL) and line-streaming **Nuclei JSONL** (`nuclei-jsonl`), plus header-indexed Nessus/Qualys CSV (`--allow-large` up to 50 GiB).
@@ -98,7 +101,7 @@ They do not answer: **"What should we patch in 3 days vs. 14 days vs. 60 days, w
 - **`--profile bod-26-04` (CISA BOD 26-04 / SSVC)**: First-class `Triage@2.0` pass projecting Exposure, Exploitation (`active`, `poc`, `none`), Automatable, Technical Impact, and Signal Reliability into SSVC actions (`Act`, `Attend`, `Track*`, `Track`) and SLA buckets (`3-day + Forensic Triage`, `14-day`, `60-day`, `Fix on Upgrade`).
 - **Dual-Track `ACI@2.0` & Signal Reliability**: Track A (`cve_threat`) plus Track B (`exposure_weakness`) so non-CVE misconfigurations, exposed admin panels, and SAST weaknesses receive explainable scores weighted by scanner `detection_mode` (`credentialed_host` / `active_dast` `1.0`, `sca_container` `0.90`, `uncredentialed_banner` `0.85`, `static_sast` `0.55` with P1-cap guardrail).
 - **Pattern `assets.yaml`, Canonical `aid_v2_` & Shadow Assets**: 5-tier precedence matching (`alias`/`asset_id` → exact IP/FQDN/URI/image → longest-prefix CIDR → `fnmatchcase` glob → `unmatched_shadow` alert) bridging network IPs, hostnames, URLs, and container images.
-- **`vpp diff` & `decisions.yaml` Stale-Assumption Alerts**: Scan-over-scan `DiffEngine` tracking new high-risk findings, threat-intel escalations, verified remediations, shadow-asset deltas, and invalidated deferrals/acceptances (`--fail-on p1|p2|kev|stale-assumption|none`, exit code `2`).
+- **`vpp diff` & `decisions.yaml` Stale-Assumption Alerts**: Scan-over-scan `DiffEngine` tracking new high-risk findings, threat-intel escalations, verified remediations, shadow-asset deltas, and invalidated deferrals/acceptances (`--fail-on p1|p2|kev|pre-kev|stale-assumption|none`, exit code `2`).
 - **Decision Defense Dossiers & Executive Client Roadmaps**: Self-contained offline Jinja2 HTML & Markdown templates (`autoescape`, `md_escape`, zero external CDNs, custom `--template-dir`) documenting *Why Prioritized*, *Why Deprioritized / Deferred*, *Invalidated Deferrals*, *Shadow Asset Disclosure*, and linked `RunManifest` digest.
 - **Optional Textual TUI (`vpp ui`)**: Lazy-loaded terminal explorer backed by `.vpp.db` with KPI/Shadow/Invalidation badges, instant filters (`1–4`, `t`, `k`, `u`, `/`), live `score_trace` & evidence inspector, `d` diff view, `e`/`E` dossier export, and `f` interactive deferral modal (`vpp defer`).
 
@@ -154,8 +157,8 @@ Ready-to-copy templates & runnable recipes:
 VulnParse-Pin provides **Network & Operational Reachability**, combining:
 - **`Nmap` open ports** (`NmapAdapterPass` port reconciliation onto canonical assets)
 - **Declarative `assets.yaml` exposure** (internet-facing flags, CIDR/glob/alias rules, and unmatched Shadow Asset disclosure)
-- **Attack Capability Inference (`ACI@2.0`)** (capability/chain evidence and active DAST vs. static SAST Signal Reliability weighting)
-- **Planned Phase 2 VEX ingestion** (OpenVEX / CycloneDX VEX status and justification provenance)
+- **Attack Capability Inference (`ACI@2.0` / `ACI@3.0`)** (capability/chain rules + explainable offline ML attributions and active DAST vs. static SAST Signal Reliability weighting)
+- **Planned `v2.2` VEX ingestion** (OpenVEX / CycloneDX VEX status and justification provenance)
 
 VulnParse-Pin **does NOT** perform AST source-code call-graph reachability analysis or eBPF kernel/runtime execution tracing.
 
@@ -183,10 +186,10 @@ python benchmarks/bench_scale.py --findings 500000 --findings 700000 --json-out 
 ### Isolated CLI Install (`pipx`, Recommended)
 
 ```bash
-# Full CLI + interactive Textual TUI
-pipx install "vulnparse-pin[ui]"
+# Full CLI + interactive Textual TUI + MCP server
+pipx install "vulnparse-pin[ui,mcp]"
 
-# Minimal headless CLI (ideal for CI/CD runners)
+# Minimal headless CLI (ideal for CI/CD runners; core includes MCP & distilled ML)
 pipx install vulnparse-pin
 ```
 
@@ -195,7 +198,7 @@ pipx install vulnparse-pin
 ```bash
 python -m venv .venv
 source .venv/bin/activate  # Windows PowerShell: .venv\Scripts\Activate.ps1
-pip install "vulnparse-pin[ui]"
+pip install "vulnparse-pin[ui,mcp,ml]"
 ```
 
 ### Portable Container (`ghcr.io` & Local Source Build)
@@ -204,10 +207,10 @@ pip install "vulnparse-pin[ui]"
 # Run multi-arch non-root OCI image (Linux amd64/arm64, --read-only compatible)
 docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges:true \
   --tmpfs /tmp:rw,noexec,nosuid -v "$PWD:/work" -v "vpp-cache:/cache" \
-  ghcr.io/qt-ashley/vulnparse-pin:2.0.0 demo --no-ui --output-dir /work/vpp_demo_output
+  ghcr.io/qt-ashley/vulnparse-pin:2.1.0 demo --no-ui --output-dir /work/vpp_demo_output
 
 # Or build directly from this repository checkout
-docker build -t vulnparse-pin:2.0.0 .
+docker build -t vulnparse-pin:2.1.0 .
 ```
 
 ### From Source (Development & Benchmarks)
@@ -215,7 +218,7 @@ docker build -t vulnparse-pin:2.0.0 .
 ```bash
 git clone https://github.com/QT-Ashley/VulnParse-Pin.git
 cd VulnParse-Pin
-pip install -e ".[dev,ui]"
+pip install -e ".[dev,ui,mcp,ml]"
 ```
 
 Both `vpp` and `vulnparse-pin` entrypoints (plus `python -m vulnparse_pin`) are installed. Legacy flags (`vpp -f scan.nessus`, `vpp --demo`, `vpp --verify-runmanifest ...`) remain supported via a transparent compatibility shim.
@@ -228,7 +231,7 @@ See [`documentation/docs/Installation.md`](https://github.com/QT-Ashley/VulnPars
 
 - Contributor workflow and guidelines: [`CONTRIBUTING.md`](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/CONTRIBUTING.md)
 - Security vulnerability reporting policy: [`SECURITY.md`](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/SECURITY.md)
-- Product roadmap (`v2.0.0` shipped & Phase 2 `v2.1+` plans): [`ROADMAP.md`](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/ROADMAP.md)
+- Product roadmap (`v2.1.0` shipped & `v2.2`–`v2.3` plans): [`ROADMAP.md`](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/ROADMAP.md)
 - Release history & upgrade notes: [`CHANGELOG.md`](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/CHANGELOG.md)
 
 ---
@@ -249,6 +252,10 @@ See [`documentation/docs/Installation.md`](https://github.com/QT-Ashley/VulnPars
 - [Pipeline System](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Pipeline%20System.md)
 - [Scoring and Prioritization Deep Dive](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Scoring%20and%20Prioritization%20Deep%20Dive.md)
 - [Attack Capability Inference (ACI)](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/ACI%20Feature%20Explanation.md)
+- [ML Calibration and Benchmarks](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/ML%20Calibration%20and%20Benchmarks.md)
+- [ADR-0003: Agentic MCP Server & SEP-1865 UI](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/adr/ADR-0003-mcp-agentic-seam.md)
+- [ADR-0004: Explainable Offline ML Seam](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/adr/ADR-0004-explainable-offline-ml.md)
+- [MCP Plugin Bundle (`plugins/vpp-mcp`)](https://github.com/QT-Ashley/VulnParse-Pin/tree/main/plugins/vpp-mcp)
 - [RunManifest Overview](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/RunManifest.md)
 - [Security Features](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Security%20Features.md)
 - [Benchmarks](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Benchmarks.md)

@@ -17,6 +17,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.1.0] - 2026-11-30 Agentic MCP Server, Explainable Offline ML & Remediation@1.0
+
+### Added
+
+- **Agentic MCP Server & SEP-1865 Workbench (`src/vulnparse_pin/mcp/`, `vpp mcp`)**:
+  - Added pure-Python JSON-RPC 2.0 MCP server (`stdio` default and fail-closed `streamable-http` binding `127.0.0.1:8765` by default) opening `.vpp.db` read-only (`read_only=True`) with zero core runtime dependencies and optional `mcp = ["mcp>=1.6.0"]` extra.
+  - Added 7 read-only tools (`vpp_run_overview`, `vpp_query_findings`, `vpp_explain_finding`, `vpp_remediation_plan`, `vpp_simulate_remediation`, `vpp_diff_and_drift`, `vpp_verify_manifest`) plus 3 opt-in `--allow-write` tools (`vpp_scan_and_diff`, `vpp_propose_deferral`, `vpp_export_dossier`).
+  - Added zero-CDN SEP-1865 MCP Apps UI resource (`ui://vpp/workbench.html`, `text/html;profile=mcp-app`) with strict CSP (`connectDomains: []`, `resourceDomains: []`) and turn-key plugin bundle `plugins/vpp-mcp/`.
+- **Explainable Offline ML, `ACI@3.0` & Pre-KEV Breakout Detector (`src/vulnparse_pin/ml/`, `benchmarks/ml/`, `vpp ml`)**:
+  - Added `< 2 MB` signed distilled core JSON weights (`src/vulnparse_pin/resources/models/aci_v3_core.json`, `pre_kev_v1_core.json`, `.sig.json`) verified fail-closed via SHA-256 and `VP_MODEL_HMAC_KEY`, plus optional `[ml]` (`onnxruntime>=1.20.0`, MIT) and `[ml-train]` (`scikit-learn>=1.5.0`, BSD-3-Clause) extras.
+  - Added `ml` policy (`off | shadow | active`, defaulting to `shadow` for 100% numeric compatibility with `v2.0.x`), CLI `--ml-mode`, `ACI@3.0` top-K signed attributions in `score_trace["ml_aci"]`, bounded active uplift (`max_aci_uplift: 1.25`) strictly subordinated to KEV `P1` / `BOD 26-04` / `static_sast_p1_cap`, and `RunManifest` `ml_governance` (`model_hashes`) sealing.
+  - Added 90-day `epss_history` velocity tracking in `epss_cache.sqlite3` (`epss_delta_7d`, `epss_delta_30d`, `epss_slope`), `PreKEVModel` breakout alerts (`pre_kev_threshold: 0.65`), `vpp diff --fail-on pre-kev`, TUI `b` Pre-KEV filter, and `vpp ml status|eval|calibrate|train` CLI subcommand + `benchmarks/ml/train_models.py` scorecard.
+- **Minimum-Patch-Set Optimizer (`Remediation@1.0`) & Reporting (`core/passes/Remediation/`, `reporting/`)**:
+  - Added lazy-greedy weighted set-cover `RemediationPass` (`upgrade_package`, `rebuild_image`, `remediate_service`, `fix_code_location`) wired into `run_v2_duckdb_pipeline()`, read-only counterfactual `simulate_remediation()`, `vpp ui` `a` Remediation Plan panel, and `vpp export --format remediation-json|remediation-md` alongside Decision Defense Dossiers & Executive Roadmaps.
+
+### Security
+
+- **Phase 1 Defense-in-Depth Hardening (`cli/args.py`, `io/pfhandler.py`, `storage/db.py`, `utils/runmanifest.py`, `utils/sqlite_hardening.py`, `core/config_validator.py`, `utils/webhook_delivery.py`, `ui/app.py`)**: Enforced `0o000..0o777` `parse_mode` bounds; confined `vpp verify` outputs to `base_dir` (`allow_relocated` + `O_NOFOLLOW` regular-file FD checks + JSON type guards); unified NAT64/6to4/Teredo/CGNAT SSRF checks, fail-closed DNS pinning, and `getpeername()` validation in webhook delivery; passed active `config_bundle`/`app_paths` into `VppApp` deferrals; rejected NaN/Inf/bool config values; hardened `:memory:` `read_only=True` DB guards; and ordered `os.lstat` (`S_ISLNK`/`S_IWOTH`) checks before `os.chmod(0o600)` inside `_UMASK_LOCK` across NVD, EPSS, KEV, GHSA, and OSV SQLite caches.
+- **MCP & ML Fail-Closed Controls (`mcp/server.py`, `mcp/tools.py`, `ml/registry.py`)**: Enforced `--auth-token-env` (min 16 chars, constant-time `hmac.compare_digest`) before non-loopback HTTP startup, strict `Host`/`Origin` DNS-rebinding rejection, `4 MiB` HTTP payload limit (`413`), `PermFileHandler` confinement on MCP writes/exports, mandatory falsifiable `assumptions` + future `expires_at` + hash-chained `MCP_DEFERRAL_PROPOSED` ledger audit on `vpp_propose_deferral`, and `MAX_MODEL_ARTIFACT_BYTES` (`2 MiB`) / symlink / `VP_MODEL_HMAC_KEY` fail-closed verification on ML weights.
+
 ## [2.0.1] - 2026-11-30 Security, Operational, UX & Scale Hardening
 
 ### Security
@@ -508,7 +528,9 @@ Incident Response, forensics, and compliance teams can now rely on the RunManife
 - Fixed downstream scoring/reporting usage of asset identity to avoid relying on finding-level IDs.
 - Resolved various unused import and unused variable issues in parser modules.
 
-[Unreleased]: https://github.com/QT-Ashley/VulnParse-Pin/compare/v2.0.0...HEAD
+[Unreleased]: https://github.com/QT-Ashley/VulnParse-Pin/compare/v2.1.0...HEAD
+[2.1.0]: https://github.com/QT-Ashley/VulnParse-Pin/compare/v2.0.1...v2.1.0
+[2.0.1]: https://github.com/QT-Ashley/VulnParse-Pin/compare/v2.0.0...v2.0.1
 [2.0.0]: https://github.com/QT-Ashley/VulnParse-Pin/compare/v1.2.2...v2.0.0
 [1.2.2]: https://github.com/VulnParse-Pin/VulnParse-Pin/compare/v1.2.1...v1.2.2
 [1.2.0]: https://github.com/VulnParse-Pin/VulnParse-Pin/compare/v1.1.1...v1.2.0

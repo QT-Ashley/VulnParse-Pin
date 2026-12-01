@@ -18,7 +18,7 @@ from vulnparse_pin.core.config_validator import validate_webhook_https_url
 
 PathLikeSimple = Union[str, Path]
 
-SUBCOMMANDS = frozenset({"scan", "demo", "diff", "ui", "export", "verify", "defer", "intel"})
+SUBCOMMANDS = frozenset({"scan", "demo", "diff", "ui", "export", "verify", "defer", "intel", "ml", "mcp"})
 
 _DEMO_NMAP_SAMPLE_NAME = "base_test_nmap.xml"
 _DEMO_OPENVAS_SAMPLE_NAME = "openvas_updated_test.xml"
@@ -58,6 +58,8 @@ _VALUE_TAKING_FLAGS = frozenset({
     "--in-kev", "--max-epss", "--max-epss-percentile", "--internet-facing",
     "--max-cvss", "--decision-id",
     "--feed", "--years",
+    "--ml-mode", "--transport", "--host", "--port", "--auth-token-env",
+    "--workspace-root", "--corpus", "--model-dir", "--provider", "--model", "--task",
 })
 
 
@@ -131,8 +133,12 @@ def _resolve_demo_inputs() -> tuple[Optional[Path], Optional[Path]]:
 
 
 def parse_mode(value: str) -> int:
-    """Parse a chmod-style mode string into an int."""
-    s = value.strip()
+    """Parse and validate a standard POSIX permission mode string within 0o000..0o777."""
+    s = str(value).strip()
+    if not s or s[0] in ("+", "-") or "_" in s:
+        raise argparse.ArgumentTypeError(
+            f"Invalid mode '{value}': expected an unsigned POSIX mode within 0o000-0o777."
+        )
     try:
         if s.startswith(("0o", "0O")):
             mode = int(s, 8)
@@ -142,7 +148,11 @@ def parse_mode(value: str) -> int:
             mode = int(s, 8)
     except ValueError as e:
         raise argparse.ArgumentTypeError(
-            f"Invalid mode '{value}' is out of valid range (0000-7777). Trace: {e}"
+            f"Invalid mode '{value}' is not a valid POSIX mode (0o000-0o777). Trace: {e}"
+        ) from e
+    if mode < 0 or mode > 0o777:
+        raise argparse.ArgumentTypeError(
+            f"Invalid mode '{value}' is out of valid range (0o000-0o777)."
         )
     return mode
 
@@ -439,6 +449,7 @@ def _configure_scan_parser(scan_parser: argparse.ArgumentParser) -> None:
     scan_group.add_argument("--assets", type=valid_input_file, default=None, metavar="PATH", help="Asset context inventory YAML (assets.yaml).")
     scan_group.add_argument("--decisions", type=valid_input_file, default=None, metavar="PATH", help="Triage decisions/deferrals YAML (decisions.yaml).")
     scan_group.add_argument("--profile", choices=["default", "bod-26-04"], default="default", help="Triage decision profile.")
+    scan_group.add_argument("--ml-mode", choices=["off", "shadow", "active"], default=None, help="Override v2.1 ML mode (off, shadow, active).")
     scan_group.add_argument("--run-id", default=None, metavar="ID", help="Explicit run identifier.")
     scan_group.add_argument("--baseline-run-id", default=None, metavar="ID", help="Baseline run_id for scan-over-scan diff.")
     scan_group.add_argument("--strict-schema", action="store_true", default=False, help="Enforce strict schema validation across inputs and configs.")
@@ -619,6 +630,7 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     _add_common_runtime_options(demo_p)
     demo_p.add_argument("--db", default=".vpp-demo.db", metavar="PATH", help="Demo DuckDB workspace path.")
     demo_p.add_argument("--profile", choices=["default", "bod-26-04"], default="default", help="Triage decision profile.")
+    demo_p.add_argument("--ml-mode", choices=["off", "shadow", "active"], default=None, help="Override v2.1 ML mode (off, shadow, active).")
     demo_p.add_argument("--no-ui", action="store_true", default=False, help="Do not launch Textual TUI after demo walkthrough.")
     demo_p.add_argument("--output-dir", default="vpp_demo_output", metavar="DIR", help="Directory for exported demo artifacts.")
     demo_p.add_argument("--template-dir", type=valid_existing_path, default=None, metavar="DIR", help="Custom Jinja2 reporting templates directory.")
@@ -644,7 +656,7 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
         default=False,
         help="Re-evaluate target run CVEs against current local KEV/EPSS/NVD caches before diffing.",
     )
-    diff_p.add_argument("--fail-on", choices=["p1", "p2", "kev", "stale-assumption", "none"], default="none", help="Exit with code 2 when specified delta condition triggers.")
+    diff_p.add_argument("--fail-on", choices=["p1", "p2", "kev", "pre-kev", "stale-assumption", "none"], default="none", help="Exit with code 2 when specified delta condition triggers.")
     diff_p.add_argument("--output-md", default=None, metavar="PATH", help="Write Markdown diff report.")
     diff_p.add_argument("--output-pr-comment", default=None, metavar="PATH", help="Write concise PR comment Markdown.")
     diff_p.add_argument("--output-json", default=None, metavar="PATH", help="Write structured JSON diff report.")
@@ -678,7 +690,7 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     export_p.add_argument(
         "--format",
         required=True,
-        choices=["dossier-md", "dossier-html", "roadmap-md", "roadmap-html", "csv", "json"],
+        choices=["dossier-md", "dossier-html", "roadmap-md", "roadmap-html", "remediation-json", "remediation-md", "csv", "json"],
         help="Export artifact format.",
     )
     export_p.add_argument("--output", "-o", default=None, metavar="PATH", help="Output file path.")
@@ -748,6 +760,43 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     )
     intel_p.add_argument("--json", dest="json_output", action="store_true", default=False, help="Print status as JSON.")
 
+    # 9. vpp ml
+    ml_p = subparsers.add_parser(
+        "ml",
+        help="Inspect, evaluate, calibrate, or train offline ACI@3.0 and Pre-KEV ML models.",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+        allow_abbrev=False,
+    )
+    _add_common_runtime_options(ml_p)
+    ml_p.add_argument("action", nargs="?", choices=["status", "eval", "calibrate", "train"], default="status", help="ML action: status, eval, calibrate, or train.")
+    ml_p.add_argument("--db", default=".vpp.db", metavar="PATH", help="DuckDB workspace path.")
+    ml_p.add_argument("--run-id", default=None, metavar="ID", help="Target run_id.")
+    ml_p.add_argument("--corpus", default=None, metavar="PATH", help="Evaluation or training corpus JSON/JSONL path.")
+    ml_p.add_argument("--model", default="aci", metavar="MODEL", help="Target model identifier or path (e.g., aci, pre_kev, or artifact path).")
+    ml_p.add_argument("--task", choices=["aci_capabilities", "pre_kev_breakout"], default="pre_kev_breakout", help="Training task name.")
+    ml_p.add_argument("--model-dir", default=None, metavar="DIR", help="Directory for model artifacts/calibration outputs.")
+    ml_p.add_argument("--output", "-o", default=None, metavar="PATH", help="Optional output artifact path.")
+    ml_p.add_argument("--provider", choices=["auto", "core", "onnx"], default="auto", help="ML inference backend provider.")
+    ml_p.add_argument("--json", dest="json_output", action="store_true", default=False, help="Emit output as JSON.")
+
+    # 10. vpp mcp
+    mcp_p = subparsers.add_parser(
+        "mcp",
+        help="Run the VulnParse-Pin MCP server (read-only by default) over stdio or streamable-http.",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+        allow_abbrev=False,
+    )
+    _add_common_runtime_options(mcp_p)
+    mcp_p.add_argument("--db", default=".vpp.db", metavar="PATH", help="DuckDB workspace database path.")
+    mcp_p.add_argument("--transport", choices=["stdio", "streamable-http"], default="stdio", help="MCP transport mode.")
+    mcp_p.add_argument("--host", default="127.0.0.1", metavar="HOST", help="HTTP bind host (non-loopback requires --auth-token-env).")
+    mcp_p.add_argument("--port", type=int, default=8765, metavar="PORT", help="HTTP listen port for streamable-http.")
+    mcp_p.add_argument("--auth-token-env", default=None, metavar="ENV_VAR", help="Environment variable holding Bearer token for streamable-http.")
+    mcp_p.add_argument("--allow-write", action="store_true", default=False, help="Enable opt-in write MCP tools (scan, deferral, export).")
+    mcp_p.add_argument("--assets", type=valid_input_file, default=None, metavar="PATH", help="Optional assets.yaml for MCP scan tool.")
+    mcp_p.add_argument("--decisions", default=None, metavar="PATH", help="Optional decisions.yaml for MCP deferral/scan tools.")
+    mcp_p.add_argument("--workspace-root", default=None, metavar="DIR", help="Explicit workspace root directory for PFH path confinement.")
+
     return parser, {
         "scan": scan_p,
         "demo": demo_p,
@@ -757,6 +806,8 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
         "verify": verify_p,
         "defer": defer_p,
         "intel": intel_p,
+        "ml": ml_p,
+        "mcp": mcp_p,
     }
 
 
@@ -830,6 +881,10 @@ def get_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         _validate_export_args(subparsers_map["export"], args)
     elif args.command == "intel":
         _validate_intel_args(subparsers_map["intel"], args)
+    elif args.command == "mcp":
+        if not getattr(args, "debug_path_policy", False):
+            if args.port < 1 or args.port > 65535:
+                subparsers_map["mcp"].error("--port must be between 1 and 65535.")
     elif args.command == "defer":
         if args.max_epss is not None and (not math.isfinite(args.max_epss) or not (0.0 <= args.max_epss <= 1.0)):
             subparsers_map["defer"].error("--max-epss must be between 0.0 and 1.0")

@@ -1,6 +1,6 @@
 # Known Limitations
 
-This document records current architectural boundaries, operational constraints, and planned Phase 2 capabilities for VulnParse-Pin v2.0.0 (`Apache-2.0`).
+This document records current architectural boundaries, operational constraints, and planned post-`v2.1.0` capabilities for VulnParse-Pin v2.1.0 (`Apache-2.0`).
 
 ## Honest Network & Operational Reachability Boundary
 
@@ -8,9 +8,9 @@ VulnParse-Pin's reachability and exposure model is grounded in **network & deplo
 
 - Confirmed open TCP/UDP ports from supplementary Nmap XML (`NmapAdapterPass`),
 - Operator-declared `internet_facing`, `criticality`, `cidrs`, `aliases`, and `tags` from `assets.yaml` (`AssetContextMatcher`), and
-- Deterministic `ACI@2.0` signal inference (`aci_signals`) and `detection_mode` Signal Reliability weighting.
+- Deterministic `ACI@2.0` signal inference (`aci_signals`), signal reliability weighting (`detection_mode`), and `v2.1.0` explainable offline ML (`ACI@3.0` capability/negation attributions & Pre-KEV momentum in `ml.mode: shadow` by default).
 
-VulnParse-Pin does **not** perform static AST source-code call-graph reachability analysis (determining whether a vulnerable dependency function is invoked by application code) or eBPF/kernel runtime execution tracing. Accordingly, `static_sast` findings carry a `0.55` `signal_reliability` weight and an explicit `static_sast_p1_cap` guardrail unless corroborated by high-confidence exposure/severity context.
+VulnParse-Pin does **not** perform static AST source-code call-graph reachability analysis (determining whether a vulnerable dependency function is invoked by application code) or eBPF/kernel runtime execution tracing. Accordingly, `static_sast` findings carry a `0.55` `signal_reliability` weight and an explicit `static_sast_p1_cap` guardrail that strictly overrides ML uplift unless corroborated by high-confidence exposure/severity context.
 
 ## Parser & Input Boundaries
 
@@ -23,7 +23,9 @@ VulnParse-Pin does **not** perform static AST source-code call-graph reachabilit
 
 - **CVE vs. non-CVE enrichment depth:** Track A (`cve_threat`) receives full NVD/CNA/EPSS v5/KEV/Exploit-DB/GHSA/OSV hydration. Non-CVE findings (`exposure_weakness`, Track B) rely on scanner severity, CWEs, structured tags, PURL advisory matching (where applicable), and `ACI@2.0` signals.
 - **Online vs. air-gapped sync:** Online feed refreshes (`vpp intel sync` or online `vpp scan`) require outbound HTTPS access to CISA, FIRST, NVD, GitLab/Exploit-DB, or GitHub (`VP_GHSA_TK` / `GITHUB_TOKEN`). Air-gapped enclaves must pre-seed signed caches and run with `--offline` (and `--osv` / `--ghsa <path>` / `--nvd <path>` as needed).
-- **No Shodan live API:** Automated Shodan enrichment is not included in v2.0.0.
+- **No Shodan live API:** Automated Shodan enrichment is not included in `v2.1.0`.
+- **Explainable ML calibration scope:** Bundled `aci_v3_core` and `pre_kev_v1_core` weights provide deterministic offline Platt-calibrated baselines trained on open/synthetic corpora (`benchmarks/ml/scorecard.json`); `ml.mode` defaults to `shadow` so `v2.0.x` numeric scores are unchanged until operators evaluate or recalibrate on local corpora (`vpp ml eval` / `vpp ml calibrate`) and opt into `active`. Pre-KEV velocity requires historical observations accumulated in `epss_history` across syncs (zero-prior cold snapshots report zero trailing delta).
+- **MCP write tools require opt-in:** `vpp mcp` runs strictly read-only (`read_only=True`) over 7 inspection/simulation tools by default; `vpp_scan_and_diff`, `vpp_propose_deferral`, and `vpp_export_dossier` remain disabled unless `--allow-write` is supplied. Non-loopback `streamable-http` refuses startup unless `--auth-token-env` specifies a 16+ character secret.
 
 ## Storage, Auditability, Concurrency, & Platform Semantics
 
@@ -32,17 +34,17 @@ VulnParse-Pin does **not** perform static AST source-code call-graph reachabilit
 - **DuckDB single-writer locking:** `.vpp.db` is a local columnar workspace optimized for single-process writes (`vpp scan`, `vpp defer`, `vpp diff`); avoid running concurrent writers against the same `.vpp.db` file simultaneously.
 - **OS permission parity:** POSIX `0o600`/`0o700` file and directory mode enforcement and `umask` hardening apply on Linux and macOS. Windows deployments rely on OS NTFS ACLs rather than `chmod` bits.
 
-## Phase 2 Planned Capabilities (`v2.1+`)
+## Planned Capabilities (`v2.2` – `v2.3`)
 
-Per [ROADMAP.md](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/ROADMAP.md), the following capabilities are intentionally deferred to Phase 2 (`v2.1+`) and are not part of `v2.0.0`:
+Per [ROADMAP.md](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/ROADMAP.md), the following capabilities are planned for `v2.2` and `v2.3` and are not part of `v2.1.0`:
 
-- **OpenVEX & CycloneDX VEX ingestion** (`not_affected`, `affected`, `fixed`, `under_investigation` fed into `Triage@2.0` and Dossiers)
-- **CMDB & cloud inventory compilers** (AWS, GCP, Azure, NetBox, ServiceNow exports -> `assets.yaml`)
-- **Extended threat-intel overlays** (VulnCheck KEV++ and ENISA EUVD regional advisories)
-- **Cosign OCI signatures & pre-built air-gapped wheelhouse tarballs** (`release.yml` publishes attested multi-arch `ghcr.io/qt-ashley/vulnparse-pin` images; Cosign container signatures and bundled release wheelhouse archives remain planned for `v2.1+`)
-- **`vpp bundle` signed offline evidence/intel archives**
-- **Federal GRC export profiles** (native eMASS and FedRAMP POA&M templates)
-- **Multi-run SLA burn-down analytics, ticketing (Jira/ServiceNow), and SIEM/chat adapters** (Splunk HEC, OpenSearch, Slack, Teams, PagerDuty)
+- **`v2.2` — OpenVEX & CycloneDX VEX ingestion** (`not_affected`, `affected`, `fixed`, `under_investigation` fed into `Triage@2.0` and Dossiers)
+- **`v2.2` — Extended threat-intel overlays** (VulnCheck KEV++ and ENISA EUVD regional advisories)
+- **`v2.2` — CMDB & cloud inventory compilers** (AWS, GCP, Azure, NetBox, ServiceNow exports -> `assets.yaml`)
+- **`v2.3` — Cosign OCI signatures & pre-built air-gapped wheelhouse tarballs** (`release.yml` publishes attested multi-arch `ghcr.io/qt-ashley/vulnparse-pin` images; Cosign container signatures and bundled release wheelhouse archives remain planned for `v2.3`)
+- **`v2.3` — `vpp bundle` signed offline evidence/intel archives**
+- **`v2.3` — Federal GRC export profiles** (native eMASS and FedRAMP POA&M templates)
+- **`v2.3` — Multi-run SLA burn-down analytics, ticketing (Jira/ServiceNow), and SIEM/chat adapters** (Splunk HEC, OpenSearch, Slack, Teams, PagerDuty)
 
 ## Related pages
 
@@ -50,3 +52,4 @@ Per [ROADMAP.md](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/ROADMAP.md
 - [Threat Model](Threat%20Model.md)
 - [Detection and Parsing](Detection%20and%20Parsing.md)
 - [Enrichment Deep Dive](Enrichment%20Deep%20Dive.md)
+- [ML Calibration and Benchmarks](ML%20Calibration%20and%20Benchmarks.md)

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -39,8 +40,11 @@ from vulnparse_pin.core.apppaths import AppPaths
 from vulnparse_pin.core.assets_context import DecisionsRegistry, upsert_decision
 from vulnparse_pin.core.classes.dataclass import RunContext, Services
 from vulnparse_pin.core.classes.execution_manifest import LedgerService
-from vulnparse_pin.core.config_projector import ConfigProjector
+from vulnparse_pin.core.config_projector import ConfigProjector, RuntimeConfigBundle
+from vulnparse_pin.core.config_source import ConfigFileSet, ConfigSource
+from vulnparse_pin.core.config_validator import ConfigValidator
 from vulnparse_pin.core.diff_engine import DiffEngine
+from vulnparse_pin.core.passes.Remediation.remediation_pass import RemediationPass
 from vulnparse_pin.core.passes.Triage.triage_pass import TriageDecisionPass
 from vulnparse_pin.storage.db import _check_no_symlinks_or_loops
 from vulnparse_pin.utils.cvss_utils import resolve_effective_cvss_fields
@@ -52,6 +56,7 @@ from vulnparse_pin.storage.repositories import (
     get_shadow_assets,
     list_runs,
     query_findings_page,
+    query_remediation_actions,
 )
 
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -136,6 +141,20 @@ TabPane {
 #diff-scroll {
     height: 1fr;
     padding: 0 1;
+}
+#remediation-sim-banner {
+    height: auto;
+    padding: 0 1;
+    background: $panel;
+    color: $text;
+    border-bottom: solid $accent;
+}
+#remediation-table {
+    height: 1fr;
+    border: solid $primary-darken-2;
+}
+#remediation-table:focus {
+    border: solid $primary;
 }
 DeferralModal, HelpModal {
     align: center middle;
@@ -290,11 +309,94 @@ def _format_score_trace_lines(detail: Dict[str, Any]) -> List[str]:
         if chains:
             lines.append(f"  ACI Chains: {', '.join(_sanitize_tui_text(c) for c in chains)}")
 
+    ml_aci_trace = trace.get("ml_aci") if isinstance(trace.get("ml_aci"), dict) else {}
+    ml_model_id = detail.get("ml_model_id") or ml_aci_trace.get("model_id")
+    ml_conf = detail.get("ml_confidence") if detail.get("ml_confidence") is not None else ml_aci_trace.get("confidence")
+    ml_caps = detail.get("ml_capabilities") or ml_aci_trace.get("capabilities") or {}
+    ml_attrs = detail.get("ml_attributions") or ml_aci_trace.get("attributions") or []
+    if ml_model_id or ml_conf is not None or ml_caps or ml_attrs:
+        conf_str = f"{float(ml_conf):.3f}" if isinstance(ml_conf, (int, float)) and not isinstance(ml_conf, bool) else "n/a"
+        lines.append(f"  ML ACI Model: {_sanitize_tui_text(ml_model_id or 'n/a')} | Confidence: {conf_str}")
+        if isinstance(ml_caps, dict) and ml_caps:
+            cap_items = [
+                f"{_sanitize_tui_text(k)}={float(v):.2f}" if isinstance(v, (int, float)) else f"{_sanitize_tui_text(k)}={_sanitize_tui_text(v)}"
+                for k, v in list(ml_caps.items())[:6]
+            ]
+            lines.append(f"  ML Capabilities: {', '.join(cap_items)}")
+
     breakdown = trace.get("breakdown")
     if isinstance(breakdown, dict) and breakdown:
         lines.append("  Breakdown:")
         for key, val in breakdown.items():
             lines.append(f"    - {_sanitize_tui_text(key)}: {_sanitize_tui_text(val)}")
+    return lines
+
+
+def _format_v21_detail_sections(detail: Dict[str, Any]) -> List[str]:
+    """Format Pre-KEV Breakout, ML Feature Attributions, and Linked Remediation Actions safely."""
+    lines: List[str] = []
+    trace = detail.get("score_trace") if isinstance(detail.get("score_trace"), dict) else {}
+    pk_trace = trace.get("pre_kev") if isinstance(trace.get("pre_kev"), dict) else {}
+    pk_flag = bool(detail.get("pre_kev_flag") if detail.get("pre_kev_flag") is not None else pk_trace.get("flag", False))
+    pk_score = detail.get("pre_kev_score") if detail.get("pre_kev_score") is not None else pk_trace.get("score")
+    pk_slope = detail.get("epss_slope") if detail.get("epss_slope") is not None else pk_trace.get("epss_slope")
+    pk_d7 = detail.get("epss_delta_7d") if detail.get("epss_delta_7d") is not None else pk_trace.get("epss_delta_7d")
+    pk_d30 = detail.get("epss_delta_30d") if detail.get("epss_delta_30d") is not None else pk_trace.get("epss_delta_30d")
+    pk_reasons = detail.get("pre_kev_reasons") or pk_trace.get("reasons") or []
+
+    lines.append("")
+    lines.append("[Pre-KEV Breakout]")
+    pk_score_str = f"{float(pk_score):.3f}" if isinstance(pk_score, (int, float)) and not isinstance(pk_score, bool) else "n/a"
+    pk_slope_str = f"{float(pk_slope):.4f}" if isinstance(pk_slope, (int, float)) and not isinstance(pk_slope, bool) else "n/a"
+    pk_d7_str = f"{float(pk_d7):.4f}" if isinstance(pk_d7, (int, float)) and not isinstance(pk_d7, bool) else "n/a"
+    pk_d30_str = f"{float(pk_d30):.4f}" if isinstance(pk_d30, (int, float)) and not isinstance(pk_d30, bool) else "n/a"
+    lines.append(
+        f"  Flag: {pk_flag} | Score: {pk_score_str} | EPSS Slope: {pk_slope_str} | d7={pk_d7_str} d30={pk_d30_str}"
+    )
+    if pk_reasons:
+        lines.append(f"  Reasons: {', '.join(_sanitize_tui_text(r) for r in pk_reasons)}")
+
+    ml_trace = trace.get("ml_aci") if isinstance(trace.get("ml_aci"), dict) else {}
+    ml_attrs = detail.get("ml_attributions") or ml_trace.get("attributions") or []
+    ml_model = detail.get("ml_model_id") or ml_trace.get("model_id")
+    ml_conf = detail.get("ml_confidence") if detail.get("ml_confidence") is not None else ml_trace.get("confidence")
+    lines.append("")
+    lines.append("[ML Feature Attributions]")
+    if ml_model or ml_conf is not None or ml_attrs:
+        conf_str = f"{float(ml_conf):.3f}" if isinstance(ml_conf, (int, float)) and not isinstance(ml_conf, bool) else "n/a"
+        lines.append(f"  Model: {_sanitize_tui_text(ml_model or 'heuristic')} | Confidence: {conf_str}")
+        if isinstance(ml_attrs, list) and ml_attrs:
+            for attr in ml_attrs[:8]:
+                if isinstance(attr, dict):
+                    feat = _sanitize_tui_text(attr.get("feature") or attr.get("token") or attr.get("name") or "feature")
+                    val = attr.get("contribution") if attr.get("contribution") is not None else attr.get("weight")
+                    val_str = f"{float(val):.4f}" if isinstance(val, (int, float)) and not isinstance(val, bool) else _sanitize_tui_text(val)
+                    cap = _sanitize_tui_text(attr.get("capability") or "")
+                    cap_suffix = f" -> {cap}" if cap else ""
+                    lines.append(f"    - {feat}: {val_str}{cap_suffix}")
+                else:
+                    lines.append(f"    - {_sanitize_tui_text(attr)}")
+        else:
+            lines.append("  (no attributions recorded)")
+    else:
+        lines.append("  (ML attribution inactive)")
+
+    rems = detail.get("remediation_actions") or []
+    lines.append("")
+    lines.append(f"[Linked Remediation Actions ({len(rems)})]")
+    if rems:
+        for rem in rems[:6]:
+            if isinstance(rem, dict):
+                r_rank = _sanitize_tui_text(rem.get("rank") or "?")
+                r_id = _sanitize_tui_text(rem.get("action_id") or "")
+                r_title = _sanitize_tui_text(rem.get("title") or rem.get("target_key") or r_id)
+                r_red = rem.get("operational_risk_reduced")
+                r_red_str = f"{float(r_red):.2f}" if isinstance(r_red, (int, float)) and not isinstance(r_red, bool) else "0.00"
+                lines.append(f"  - #{r_rank} [{r_id}] {r_title} (risk_reduced=-{r_red_str})")
+            else:
+                lines.append(f"  - {_sanitize_tui_text(rem)}")
+    else:
+        lines.append("  (none linked)")
     return lines
 
 
@@ -383,6 +485,7 @@ def _format_finding_inspector(
 
     lines.append("")
     lines.extend(_format_score_trace_lines(detail))
+    lines.extend(_format_v21_detail_sections(detail))
 
     assumed = detail.get("assumed_state") or {}
     if assumed or detail.get("rationale_summary"):
@@ -544,6 +647,7 @@ _HELP_SHORTCUTS_TEXT = "\n".join(
     [
         "1-4 / 0   Filter P1/P2/P3/P4 lane / Clear all filters",
         "t / k / u Cycle track / Toggle KEV / Toggle Shadow Assets",
+        "b / a     Toggle Pre-KEV Breakout filter / Remediation Actions view",
         "/ / Esc   Focus search / Return focus to findings table",
         "[ / ]     Previous / Next findings page",
         "i         Toggle focus between table & Inspector (Esc=table)",
@@ -596,6 +700,8 @@ class VppApp(App[None]):
         Binding("t", "cycle_track", "Track", priority=False),
         Binding("k", "toggle_kev", "KEV", priority=False),
         Binding("u", "toggle_unmatched", "Shadow", priority=False),
+        Binding("b", "toggle_pre_kev", "Pre-KEV", priority=False),
+        Binding("a", "toggle_remediation_view", "Actions", priority=False),
         Binding("slash", "focus_search", "Search", key_display="/", priority=False),
         Binding("escape", "unfocus_search", "Table", priority=False, show=False),
         Binding("left_square_bracket", "prev_page", "Prev", key_display="[", priority=False),
@@ -616,6 +722,8 @@ class VppApp(App[None]):
         "cycle_track",
         "toggle_kev",
         "toggle_unmatched",
+        "toggle_pre_kev",
+        "toggle_remediation_view",
         "focus_search",
         "unfocus_search",
         "prev_page",
@@ -639,6 +747,8 @@ class VppApp(App[None]):
         template_dir: Optional[Union[str, Path]] = None,
         pfh: Optional[PermFileHandler] = None,
         page_size: int = 50,
+        config_bundle: Optional[RuntimeConfigBundle] = None,
+        app_paths: Optional[AppPaths] = None,
     ) -> None:
         super().__init__()
         self.db_path = Path(db_path)
@@ -649,10 +759,13 @@ class VppApp(App[None]):
         self.template_dir = Path(template_dir) if template_dir else None
         self.pfh = pfh
         self.page_size = max(1, int(page_size))
+        self.config_bundle = config_bundle
+        self.app_paths = app_paths
 
         self.filter_priority: Optional[str] = None
         self.filter_track: Optional[str] = None
         self.filter_kev: Optional[bool] = None
+        self.filter_pre_kev: Optional[bool] = None
         self.filter_inventory: Optional[str] = None
         self.search_query: str = ""
         self.page_offset: int = 0
@@ -663,6 +776,9 @@ class VppApp(App[None]):
         self.active_run_meta: Optional[Dict[str, Any]] = None
         self.summary_counts: Dict[str, Any] = {}
         self.shadow_assets: List[Dict[str, Any]] = []
+        self.remediation_actions: List[Dict[str, Any]] = []
+        self.selected_remediation_ids: set[str] = set()
+        self.remediation_sim_result: Optional[Dict[str, Any]] = None
         self.diff_report: Optional[Any] = None
         self.invalidated_count: int = 0
         self.last_status_message: str = ""
@@ -706,11 +822,16 @@ class VppApp(App[None]):
             with TabPane("Diff & Stale Assumptions", id="tab-diff"):
                 with VerticalScroll(id="diff-scroll"):
                     yield Static("Loading diff report...", id="diff-panel", markup=False)
+            with TabPane("Remediation Actions", id="tab-remediation"):
+                yield Static("Select action row(s) with Enter to simulate counterfactual risk reduction.", id="remediation-sim-banner", markup=False)
+                yield DataTable(id="remediation-table", cursor_type="row")
         yield Footer()
 
     def on_mount(self) -> None:
         table = self.query_one("#findings-table", DataTable)
         table.add_columns("Tier", "Score", "CVE / ID", "Track", "Asset", "SLA", "Status", "KEV", "Title")
+        rem_table = self.query_one("#remediation-table", DataTable)
+        rem_table.add_columns("Sim", "Rank", "Type", "Target", "Findings", "KEV", "Pre-KEV", "Risk Reduced", "Title")
         self._reload_all()
         table.focus()
 
@@ -780,6 +901,14 @@ class VppApp(App[None]):
 
                 self.summary_counts = get_run_summary_counts(db, self.run_id)
                 self.shadow_assets = get_shadow_assets(db, self.run_id)
+                self.remediation_actions = query_remediation_actions(db, self.run_id, limit=100)
+                valid_aids = {str(a["action_id"]) for a in self.remediation_actions if a.get("action_id")}
+                self.selected_remediation_ids = {aid for aid in self.selected_remediation_ids if aid in valid_aids}
+                self.remediation_sim_result = (
+                    self._simulate_remediation_with_db(db, sorted(self.selected_remediation_ids))
+                    if self.selected_remediation_ids
+                    else None
+                )
 
                 self.diff_report = None
                 if len(runs) >= 2:
@@ -799,6 +928,7 @@ class VppApp(App[None]):
                 self._update_kpi_banner()
                 self._reload_findings_with_db(db)
                 self._render_diff_panel()
+                self._render_remediation_panel()
         except (duckdb.Error, OSError, ValueError, RuntimeError) as exc:
             self._set_unavailable_state(
                 f"Workspace unavailable: {self.db_path}",
@@ -837,7 +967,8 @@ class VppApp(App[None]):
         banner = (
             f"DB: {_sanitize_tui_text(self.db_path.name)} | Run: {_sanitize_tui_text(self.run_id)} ({run_pos}) | Profile: {profile} | "
             f"Findings: {counts.get('total_findings', 0)} "
-            f"(KEV={counts.get('kev_findings', 0)}, Dedup={counts.get('deduplicated_findings', 0)})\n"
+            f"(KEV={counts.get('kev_findings', 0)}, Pre-KEV={counts.get('pre_kev_findings', 0)}, "
+            f"Rem={counts.get('remediation_action_count', 0)}, Dedup={counts.get('deduplicated_findings', 0)})\n"
             f"Tiers: P1={by_tier.get('P1', 0)} P1B={by_tier.get('P1B', 0)} P2={by_tier.get('P2', 0)} "
             f"P3={by_tier.get('P3', 0)} P4={by_tier.get('P4', 0)} | "
             f"{shadow_badge} | {inv_badge}\n"
@@ -863,6 +994,7 @@ class VppApp(App[None]):
             priority_tier=self.filter_priority,
             scoring_track=self.filter_track,
             in_kev=self.filter_kev,
+            pre_kev=self.filter_pre_kev,
             inventory_status=self.filter_inventory,
             search=self.search_query or None,
             limit=self.page_size,
@@ -876,6 +1008,7 @@ class VppApp(App[None]):
                 priority_tier=self.filter_priority,
                 scoring_track=self.filter_track,
                 in_kev=self.filter_kev,
+                pre_kev=self.filter_pre_kev,
                 inventory_status=self.filter_inventory,
                 search=self.search_query or None,
                 limit=self.page_size,
@@ -926,6 +1059,8 @@ class VppApp(App[None]):
             filters.append(f"track={_sanitize_tui_text(self.filter_track)}")
         if self.filter_kev is True:
             filters.append("kev=true")
+        if self.filter_pre_kev is True:
+            filters.append("pre_kev=true")
         if self.filter_inventory:
             filters.append(f"inventory={_sanitize_tui_text(self.filter_inventory)}")
         if self.search_query:
@@ -1024,6 +1159,72 @@ class VppApp(App[None]):
                 )
         self.query_one("#diff-panel", Static).update("\n".join(lines))
 
+    def _simulate_remediation_with_db(self, db: VppDatabase, action_ids: List[str]) -> Dict[str, Any]:
+        if not self.run_id:
+            return {}
+        from vulnparse_pin.mcp.tools import _invoke_simulate_remediation
+
+        return _invoke_simulate_remediation(db, self.run_id, action_ids)
+
+    def _render_remediation_panel(self) -> None:
+        rem_table = self.query_one("#remediation-table", DataTable)
+        rem_table.clear()
+        for act in self.remediation_actions:
+            aid = str(act.get("action_id") or "")
+            mark = "[x]" if aid in self.selected_remediation_ids else "[ ]"
+            rem_table.add_row(
+                Text(mark),
+                Text(str(act.get("rank") or "-")),
+                Text(_sanitize_tui_text(act.get("action_type") or "")[:18]),
+                Text(_sanitize_tui_text(act.get("target_key") or "")[:24]),
+                Text(str(act.get("finding_count") or 0)),
+                Text(str(act.get("kev_count") or 0)),
+                Text(str(act.get("pre_kev_count") or 0)),
+                Text(f"{float(act.get('operational_risk_reduced') or 0.0):.2f}"),
+                Text(_sanitize_tui_text(act.get("title") or "")[:40]),
+                key=aid,
+            )
+
+        banner = self.query_one("#remediation-sim-banner", Static)
+        if not self.remediation_actions:
+            banner.update("No Remediation@1.0 actions recorded for this run.")
+            return
+        if self.remediation_sim_result and self.selected_remediation_ids:
+            sr = self.remediation_sim_result
+            banner.update(
+                f"Simulation ({len(self.selected_remediation_ids)} selected): "
+                f"Risk {float(sr.get('total_risk_before', 0.0)):.2f} -> {float(sr.get('simulated_risk_after', 0.0)):.2f} "
+                f"(-{float(sr.get('risk_reduced', 0.0)):.2f}, {float(sr.get('risk_reduction_pct', 0.0)):.1f}%) | "
+                f"Resolved={int(sr.get('findings_resolved', 0))} (KEV={int(sr.get('kev_resolved', 0))}, "
+                f"Pre-KEV={int(sr.get('pre_kev_resolved', 0))})"
+            )
+        else:
+            banner.update(
+                f"Remediation@1.0 Actions ({len(self.remediation_actions)}): "
+                "Press Enter on any row to toggle counterfactual risk simulation."
+            )
+
+    def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
+        if event.data_table.id != "remediation-table":
+            return
+        if event.row_key is None or event.row_key.value is None or not self.run_id:
+            return
+        aid = str(event.row_key.value)
+        if aid in self.selected_remediation_ids:
+            self.selected_remediation_ids.remove(aid)
+        else:
+            self.selected_remediation_ids.add(aid)
+        try:
+            with VppDatabase(self.db_path, read_only=True) as db:
+                self.remediation_sim_result = (
+                    self._simulate_remediation_with_db(db, sorted(self.selected_remediation_ids))
+                    if self.selected_remediation_ids
+                    else None
+                )
+            self._render_remediation_panel()
+        except (duckdb.Error, OSError, ValueError) as exc:
+            self._set_status(f"[ERR] Failed to simulate remediation: {exc}")
+
     def on_data_table_row_highlighted(self, event: DataTable.RowHighlighted) -> None:
         if event.row_key is None or event.row_key.value is None or not self.run_id:
             return
@@ -1072,6 +1273,7 @@ class VppApp(App[None]):
         self.filter_priority = None
         self.filter_track = None
         self.filter_kev = None
+        self.filter_pre_kev = None
         self.filter_inventory = None
         self.search_query = ""
         self.page_offset = 0
@@ -1094,6 +1296,21 @@ class VppApp(App[None]):
         self.filter_kev = None if self.filter_kev is True else True
         self.page_offset = 0
         self._reload_findings()
+
+    def action_toggle_pre_kev(self) -> None:
+        self._ensure_findings_tab_focused()
+        self.filter_pre_kev = None if self.filter_pre_kev is True else True
+        self.page_offset = 0
+        self._reload_findings()
+
+    def action_toggle_remediation_view(self) -> None:
+        tabs = self.query_one("#main-tabs", TabbedContent)
+        if tabs.active == "tab-remediation":
+            tabs.active = "tab-findings"
+            self.query_one("#findings-table", DataTable).focus()
+        else:
+            tabs.active = "tab-remediation"
+            self.query_one("#remediation-table", DataTable).focus()
 
     def action_toggle_unmatched(self) -> None:
         self._ensure_findings_tab_focused()
@@ -1216,6 +1433,72 @@ class VppApp(App[None]):
             return
         self.push_screen(DeferralModal(finding=detail), callback=self._on_defer_saved)
 
+    def _resolve_active_config_bundle_and_paths(
+        self,
+        pfh: PermFileHandler,
+    ) -> Tuple[RuntimeConfigBundle, AppPaths]:
+        """Resolve active workspace/user config bundle without creating missing files or falling back on tamper."""
+        base = self.db_path.resolve().parent if str(self.db_path) != ":memory:" else Path.cwd()
+        paths = self.app_paths
+        if paths is None:
+            workspace_triplet = (
+                base / "config.yaml",
+                base / "scoring.json",
+                base / "tn_triage.json",
+            )
+            if any(os.path.lexists(str(p)) for p in workspace_triplet):
+                paths = AppPaths(
+                    portable=True,
+                    base_dir=base,
+                    config_dir=base,
+                    data_dir=base,
+                    cache_dir=base,
+                    log_dir=base,
+                    output_dir=self.output_dir.resolve(),
+                    nvd_dir=base,
+                    nvd_feeds_dir=base,
+                    kev_dir=base,
+                    epss_dir=base,
+                    exploitdb_dir=base,
+                )
+            else:
+                paths = AppPaths.resolve()
+
+        if self.config_bundle is not None:
+            return self.config_bundle, paths
+
+        files = ConfigFileSet(
+            global_yaml=paths.config_path_yaml(),
+            scoring_json=paths.config_path_scoring(),
+            topn_json=paths.config_path_topn(),
+        )
+        triplet = (files.global_yaml, files.scoring_json, files.topn_json)
+        present = [p for p in triplet if os.path.lexists(str(p))]
+        if not present:
+            return ConfigProjector.load_packaged_default_bundle(), paths
+
+        missing = [p.name for p in triplet if not os.path.lexists(str(p))]
+        if missing:
+            raise RuntimeError(
+                f"Incomplete workspace config in {paths.config_dir}: missing {', '.join(missing)}."
+            )
+
+        cfg_pfh = PermFileHandler(
+            logger=pfh.logger,
+            root_dir=paths.config_dir.resolve(),
+            allowed_roots=[paths.config_dir.resolve()],
+            forbid_symlinks_read=True,
+            forbid_symlinks_write=True,
+            enforce_roots_on_read=True,
+            enforce_roots_on_write=True,
+            file_mode=pfh.file_mode,
+            dir_mode=pfh.dir_mode,
+        )
+        tmp_ctx = RunContext(paths=paths, pfh=cfg_pfh, logger=pfh.logger)
+        raw_payloads = ConfigSource.read_payloads(tmp_ctx, files)
+        validation = ConfigValidator.validate(tmp_ctx, raw_payloads)
+        return ConfigProjector.project(validation), paths
+
     def _on_defer_saved(self, result: Optional[Dict[str, Any]]) -> None:
         if not result:
             self._set_status("Deferral cancelled.")
@@ -1248,24 +1531,13 @@ class VppApp(App[None]):
             reg = DecisionsRegistry.from_file(decisions_target, pfh=pfh)
 
             if self.run_id and self.db_path.exists():
-                cfg_bundle = ConfigProjector.load_packaged_default_bundle()
-                profile = (self.active_run_meta or {}).get("profile") or "default"
-                ui_logger = pfh.logger
-                base = self.db_path.resolve().parent
-                paths = AppPaths(
-                    portable=True,
-                    base_dir=base,
-                    config_dir=base,
-                    data_dir=base,
-                    cache_dir=base,
-                    log_dir=base,
-                    output_dir=self.output_dir.resolve(),
-                    nvd_dir=base,
-                    nvd_feeds_dir=base,
-                    kev_dir=base,
-                    epss_dir=base,
-                    exploitdb_dir=base,
+                cfg_bundle, paths = self._resolve_active_config_bundle_and_paths(pfh)
+                profile = (
+                    (self.active_run_meta or {}).get("profile")
+                    or getattr(cfg_bundle.triage_policy, "default_profile", None)
+                    or "default"
                 )
+                ui_logger = pfh.logger
                 with VppDatabase(self.db_path, read_only=False) as db:
                     services = Services(
                         db=db,
@@ -1287,6 +1559,7 @@ class VppApp(App[None]):
                         profile=profile,
                         decisions_registry=reg,
                     ).run(ctx)
+                    RemediationPass().run(ctx)
                     record_deferral_db_update(db, self.run_id, decisions_target, ctx, saved)
 
             self._reload_all()

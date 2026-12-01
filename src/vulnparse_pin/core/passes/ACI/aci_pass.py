@@ -330,6 +330,16 @@ def _has_exploit_for_confidence(finding: "Finding") -> bool:
 _EMPTY_FS: FrozenSet[str] = frozenset()
 
 
+def _parse_json_list_fast(raw_s: Optional[str]) -> Tuple[str, ...]:
+    if not raw_s or raw_s == "[]":
+        return ()
+    try:
+        parsed = json.loads(raw_s)
+        return tuple(str(x) for x in parsed if x) if isinstance(parsed, list) else ()
+    except Exception:
+        return ()
+
+
 def _evaluate_aci_signals_to_result(
     *,
     cfg: ACIConfig,
@@ -555,7 +565,8 @@ class AttackCapabilityInferencePass(Pass):
     version = "1.0"
     requires_passes: tuple[str, ...] = ("Scoring@2.0",)
 
-    def __init__(self, aci_config: Optional[Any] = None) -> None:
+    def __init__(self, aci_config: Optional[Any] = None, *, ml_policy: Optional[Any] = None) -> None:
+        self.ml_policy = ml_policy
         if isinstance(aci_config, ACIConfig):
             self.cfg = aci_config
         elif isinstance(aci_config, dict):
@@ -862,6 +873,19 @@ class AttackCapabilityInferencePass(Pass):
 
         min_conf_f = float(self.cfg.min_confidence)
 
+        from vulnparse_pin.ml import ACIModel, resolve_ml_policy
+        from vulnparse_pin.storage.repositories import ensure_v21_schema
+
+        ml_pol = resolve_ml_policy(self.ml_policy, ctx=ctx)
+        aci_ml_model = (
+            ACIModel.load(ml_pol.aci_model_path, provider=ml_pol.provider)
+            if ml_pol.mode != "off"
+            else None
+        )
+        ml_memo: Dict[Tuple[Any, ...], Tuple[str, str, Optional[float], Optional[str]]] = {}
+        ml_top_k = int(ml_pol.top_k_attributions)
+
+        ensure_v21_schema(conn)
         conn.execute("BEGIN TRANSACTION")
         try:
             conn.execute("DELETE FROM aci_signals WHERE run_id = ?", [run_id])
@@ -1065,6 +1089,48 @@ class AttackCapabilityInferencePass(Pass):
                                 toks_json_str,
                             ) = cached_res
 
+                        if aci_ml_model is not None:
+                            ml_key = (
+                                sigs_tuple,
+                                title or "",
+                                description or "",
+                                plugin_output or "",
+                                cwes_s,
+                                tags_s,
+                                refs_s,
+                                affected_port,
+                                has_exploit,
+                                in_kev,
+                            )
+                            ml_hit = ml_memo.get(ml_key)
+                            if ml_hit is None:
+                                raw_tags_ml = _parse_json_list_fast(tags_s) if tags_s != "[]" else ()
+                                raw_refs_ml = _parse_json_list_fast(refs_s) if refs_s != "[]" else ()
+                                pred_ml = aci_ml_model.predict_finding(
+                                    title=title or "",
+                                    description=description or "",
+                                    plugin_output=plugin_output or "",
+                                    tags=raw_tags_ml,
+                                    cwes=cwe_ids,
+                                    scanner_sigs=sigs_tuple,
+                                    references=raw_refs_ml,
+                                    affected_port=int(affected_port) if affected_port is not None else None,
+                                    has_exploit=has_exploit,
+                                    in_kev=in_kev,
+                                    top_k=ml_top_k,
+                                )
+                                ml_hit = (
+                                    json.dumps(pred_ml.capabilities, sort_keys=True, ensure_ascii=True),
+                                    json.dumps(pred_ml.attributions, ensure_ascii=True),
+                                    float(pred_ml.confidence),
+                                    pred_ml.model_id,
+                                )
+                                if len(ml_memo) < 100_000:
+                                    ml_memo[ml_key] = ml_hit
+                            ml_caps_json, ml_attr_json, ml_conf_val, ml_model_id_val = ml_hit
+                        else:
+                            ml_caps_json, ml_attr_json, ml_conf_val, ml_model_id_val = "{}", "[]", None, None
+
                         batch_rows.append(
                             (
                                 run_id,
@@ -1075,6 +1141,10 @@ class AttackCapabilityInferencePass(Pass):
                                 toks_json_str,
                                 confidence,
                                 rank_uplift,
+                                ml_caps_json,
+                                ml_attr_json,
+                                ml_conf_val,
+                                ml_model_id_val,
                             )
                         )
                         if len(batch_rows) >= 25_000:
@@ -1141,6 +1211,29 @@ class AttackCapabilityInferencePass(Pass):
         finally:
             try:
                 cursor.close()
+            except Exception:
+                pass
+
+        if aci_ml_model is not None:
+            try:
+                row_meta = conn.execute(
+                    "SELECT intel_metadata_json FROM runs WHERE run_id = ?",
+                    [run_id],
+                ).fetchone()
+                existing_meta: Dict[str, Any] = {}
+                if row_meta and row_meta[0]:
+                    parsed_meta = json.loads(str(row_meta[0]))
+                    if isinstance(parsed_meta, dict):
+                        existing_meta = parsed_meta
+                existing_meta["ml_mode"] = ml_pol.mode
+                existing_meta["ml_provider"] = ml_pol.provider
+                existing_meta["aci_model_id"] = aci_ml_model.artifact.model_id
+                existing_meta["aci_model_sha256"] = aci_ml_model.artifact.sha256
+                existing_meta["aci_model_path"] = str(aci_ml_model.artifact.path)
+                conn.execute(
+                    "UPDATE runs SET intel_metadata_json = ? WHERE run_id = ?",
+                    [json.dumps(existing_meta), run_id],
+                )
             except Exception:
                 pass
 
@@ -1364,4 +1457,12 @@ class ACIV2Pass(AttackCapabilityInferencePass):
 
     name = "ACI"
     version = "2.0"
+    requires_passes: tuple[str, ...] = ()
+
+
+class ACIV3Pass(AttackCapabilityInferencePass):
+    """DuckDB-first ACI@3.0 pass with calibrated distilled ML capability inference."""
+
+    name = "ACI"
+    version = "3.0"
     requires_passes: tuple[str, ...] = ()

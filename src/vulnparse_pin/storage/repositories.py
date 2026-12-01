@@ -384,7 +384,100 @@ def _default_signal_reliability(detection_mode: Optional[str], ingestion_confide
     return 0.7
 
 
+def _table_exists(conn: duckdb.DuckDBPyConnection, table_name: str) -> bool:
+    """Return True if a base table exists in the connected DuckDB workspace."""
+    row = conn.execute(
+        "SELECT 1 FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = ? LIMIT 1",
+        [str(table_name)],
+    ).fetchone()
+    return row is not None
+
+
+def _table_columns(conn: duckdb.DuckDBPyConnection, table_name: str) -> Set[str]:
+    """Return lowercase column names present on `table_name` in current schema."""
+    rows = conn.execute(
+        "SELECT LOWER(column_name) FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = ?",
+        [str(table_name)],
+    ).fetchall()
+    return {str(r[0]) for r in rows if r and r[0]}
+
+
+def ensure_v21_schema(db: Any) -> None:
+    """
+    Idempotently add VulnParse-Pin v2.1 columns (`enrichment_snapshots`, `aci_signals`)
+    and remediation tables (`remediation_actions`, `remediation_action_findings`) so
+    existing v2.0.x `.vpp.db` files migrate cleanly on write.
+    """
+    conn = _get_conn(db)
+    migrations = (
+        (
+            "enrichment_snapshots",
+            (
+                ("epss_delta_7d", "DOUBLE"),
+                ("epss_delta_30d", "DOUBLE"),
+                ("epss_slope", "DOUBLE"),
+                ("pre_kev_score", "DOUBLE"),
+                ("pre_kev_flag", "BOOLEAN DEFAULT FALSE"),
+                ("pre_kev_reasons_json", "VARCHAR DEFAULT '[]'"),
+            ),
+        ),
+        (
+            "aci_signals",
+            (
+                ("ml_capabilities_json", "VARCHAR DEFAULT '{}'"),
+                ("ml_attributions_json", "VARCHAR DEFAULT '[]'"),
+                ("ml_confidence", "DOUBLE"),
+                ("ml_model_id", "VARCHAR"),
+            ),
+        ),
+    )
+    for table_name, cols in migrations:
+        if not _table_exists(conn, table_name):
+            continue
+        existing = _table_columns(conn, table_name)
+        for col_name, col_ddl in cols:
+            if col_name.lower() not in existing:
+                conn.execute(f"ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS {col_name} {col_ddl}")
+
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS remediation_actions (
+            run_id VARCHAR NOT NULL,
+            action_id VARCHAR NOT NULL,
+            rank INTEGER NOT NULL,
+            action_type VARCHAR NOT NULL,
+            target_key VARCHAR NOT NULL,
+            title VARCHAR NOT NULL,
+            summary VARCHAR,
+            finding_count INTEGER NOT NULL DEFAULT 0,
+            asset_count INTEGER NOT NULL DEFAULT 0,
+            kev_count INTEGER NOT NULL DEFAULT 0,
+            p1_count INTEGER NOT NULL DEFAULT 0,
+            p2_count INTEGER NOT NULL DEFAULT 0,
+            pre_kev_count INTEGER NOT NULL DEFAULT 0,
+            operational_risk_reduced DOUBLE NOT NULL DEFAULT 0.0,
+            cumulative_risk_share DOUBLE NOT NULL DEFAULT 0.0,
+            metadata_json VARCHAR DEFAULT '{}',
+            PRIMARY KEY (run_id, action_id)
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS remediation_action_findings (
+            run_id VARCHAR NOT NULL,
+            action_id VARCHAR NOT NULL,
+            finding_id VARCHAR NOT NULL,
+            is_primary_action BOOLEAN NOT NULL DEFAULT TRUE,
+            PRIMARY KEY (run_id, action_id, finding_id)
+        )
+        """
+    )
+
+
 _RUN_SCOPED_CHILD_TABLES: Tuple[str, ...] = (
+    "remediation_action_findings",
+    "remediation_actions",
     "ledger_events",
     "triage_decisions",
     "scores",
@@ -401,6 +494,8 @@ _RUN_SCOPED_CHILD_TABLES: Tuple[str, ...] = (
 def _clear_run_children(conn: duckdb.DuckDBPyConnection, run_id: str) -> None:
     """Remove all run-scoped child rows for ``run_id`` prior to overwriting or deleting a run."""
     for table in _RUN_SCOPED_CHILD_TABLES:
+        if table in ("remediation_action_findings", "remediation_actions") and not _table_exists(conn, table):
+            continue
         conn.execute(f"DELETE FROM {table} WHERE run_id = ?", [run_id])
     conn.execute("DELETE FROM diff_events WHERE base_run_id = ? OR target_run_id = ?", [run_id, run_id])
 
@@ -1312,13 +1407,19 @@ def ingest_normalized_batches(
 
 
 def upsert_enrichment_snapshots(db: Any, run_id: str, snapshots: Sequence[Dict[str, Any]]) -> int:
-    """Bulk upsert CVE enrichment snapshots for a run."""
+    """Bulk upsert CVE enrichment snapshots for a run (with explicit v2.1 column mapping)."""
     if not snapshots:
         return 0
     conn = _get_conn(db)
+    ensure_v21_schema(conn)
     ensure_run(conn, run_id)
     rows: List[Tuple[Any, ...]] = []
     for s in snapshots:
+        raw_reasons = s.get("pre_kev_reasons")
+        if raw_reasons is None and isinstance(s.get("pre_kev_reasons_json"), str):
+            reasons_json = str(s["pre_kev_reasons_json"])
+        else:
+            reasons_json = json.dumps(raw_reasons or [], ensure_ascii=True)
         rows.append(
             (
                 run_id,
@@ -1343,6 +1444,12 @@ def upsert_enrichment_snapshots(db: Any, run_id: str, snapshots: Sequence[Dict[s
                 json.dumps(s.get("osv_ids") or [], ensure_ascii=True),
                 _safe_float(s.get("enrichment_confidence")),
                 json.dumps(s.get("sources") or [], ensure_ascii=True),
+                _safe_float(s.get("epss_delta_7d")),
+                _safe_float(s.get("epss_delta_30d")),
+                _safe_float(s.get("epss_slope")),
+                _safe_float(s.get("pre_kev_score")),
+                _safe_bool(s.get("pre_kev_flag")),
+                reasons_json,
             )
         )
     conn.execute("BEGIN TRANSACTION")
@@ -1356,7 +1463,9 @@ def upsert_enrichment_snapshots(db: Any, run_id: str, snapshots: Sequence[Dict[s
                 in_kev BOOLEAN, kev_date_added VARCHAR, kev_due_date VARCHAR,
                 kev_ransomware VARCHAR, kev_required_action VARCHAR, verified_exploit BOOLEAN,
                 heuristic_exploit_mention BOOLEAN, exploit_refs_json VARCHAR, ghsa_ids_json VARCHAR,
-                osv_ids_json VARCHAR, enrichment_confidence DOUBLE, sources_json VARCHAR
+                osv_ids_json VARCHAR, enrichment_confidence DOUBLE, sources_json VARCHAR,
+                epss_delta_7d DOUBLE, epss_delta_30d DOUBLE, epss_slope DOUBLE,
+                pre_kev_score DOUBLE, pre_kev_flag BOOLEAN, pre_kev_reasons_json VARCHAR
             )
             """
         )
@@ -1364,8 +1473,24 @@ def upsert_enrichment_snapshots(db: Any, run_id: str, snapshots: Sequence[Dict[s
             app.append_rows(rows)
         conn.execute(
             """
-            INSERT INTO enrichment_snapshots
-            SELECT * FROM _stg_enrich
+            INSERT INTO enrichment_snapshots (
+                run_id, cve_id, cvss_score, cvss_vector, cvss_version, cvss_provenance,
+                epss_score, epss_percentile, epss_model_version, epss_date, in_kev,
+                kev_date_added, kev_due_date, kev_ransomware, kev_required_action,
+                verified_exploit, heuristic_exploit_mention, exploit_refs_json,
+                ghsa_ids_json, osv_ids_json, enrichment_confidence, sources_json,
+                epss_delta_7d, epss_delta_30d, epss_slope, pre_kev_score,
+                pre_kev_flag, pre_kev_reasons_json
+            )
+            SELECT
+                run_id, cve_id, cvss_score, cvss_vector, cvss_version, cvss_provenance,
+                epss_score, epss_percentile, epss_model_version, epss_date, in_kev,
+                kev_date_added, kev_due_date, kev_ransomware, kev_required_action,
+                verified_exploit, heuristic_exploit_mention, exploit_refs_json,
+                ghsa_ids_json, osv_ids_json, enrichment_confidence, sources_json,
+                epss_delta_7d, epss_delta_30d, epss_slope, pre_kev_score,
+                pre_kev_flag, pre_kev_reasons_json
+            FROM _stg_enrich
             ON CONFLICT (run_id, cve_id) DO UPDATE SET
                 cvss_score = EXCLUDED.cvss_score,
                 cvss_vector = EXCLUDED.cvss_vector,
@@ -1386,7 +1511,13 @@ def upsert_enrichment_snapshots(db: Any, run_id: str, snapshots: Sequence[Dict[s
                 ghsa_ids_json = EXCLUDED.ghsa_ids_json,
                 osv_ids_json = EXCLUDED.osv_ids_json,
                 enrichment_confidence = EXCLUDED.enrichment_confidence,
-                sources_json = EXCLUDED.sources_json
+                sources_json = EXCLUDED.sources_json,
+                epss_delta_7d = EXCLUDED.epss_delta_7d,
+                epss_delta_30d = EXCLUDED.epss_delta_30d,
+                epss_slope = EXCLUDED.epss_slope,
+                pre_kev_score = EXCLUDED.pre_kev_score,
+                pre_kev_flag = EXCLUDED.pre_kev_flag,
+                pre_kev_reasons_json = EXCLUDED.pre_kev_reasons_json
             """
         )
         conn.execute("DROP TABLE _stg_enrich")
@@ -1401,23 +1532,41 @@ def upsert_enrichment_snapshots(db: Any, run_id: str, snapshots: Sequence[Dict[s
 
 
 def upsert_aci_signals(db: Any, run_id: str, signals: Sequence[Dict[str, Any]]) -> int:
-    """Bulk upsert ACI signals for a run."""
+    """Bulk upsert ACI signals for a run (with explicit v2.1 ML column mapping)."""
     if not signals:
         return 0
     conn = _get_conn(db)
-    rows = [
-        (
-            run_id,
-            s["finding_id"],
-            s["asset_id"],
-            json.dumps(s.get("capabilities") or [], ensure_ascii=True),
-            json.dumps(s.get("chains") or [], ensure_ascii=True),
-            json.dumps(s.get("matched_tokens") or [], ensure_ascii=True),
-            _safe_float(s.get("confidence")),
-            _safe_float(s.get("uplift_score")),
+    ensure_v21_schema(conn)
+    rows: List[Tuple[Any, ...]] = []
+    for s in signals:
+        ml_caps_raw = s.get("ml_capabilities")
+        ml_caps_json = (
+            str(s["ml_capabilities_json"])
+            if ml_caps_raw is None and isinstance(s.get("ml_capabilities_json"), str)
+            else json.dumps(ml_caps_raw or {}, ensure_ascii=True)
         )
-        for s in signals
-    ]
+        ml_attr_raw = s.get("ml_attributions")
+        ml_attr_json = (
+            str(s["ml_attributions_json"])
+            if ml_attr_raw is None and isinstance(s.get("ml_attributions_json"), str)
+            else json.dumps(ml_attr_raw or [], ensure_ascii=True)
+        )
+        rows.append(
+            (
+                run_id,
+                s["finding_id"],
+                s["asset_id"],
+                json.dumps(s.get("capabilities") or [], ensure_ascii=True),
+                json.dumps(s.get("chains") or [], ensure_ascii=True),
+                json.dumps(s.get("matched_tokens") or [], ensure_ascii=True),
+                _safe_float(s.get("confidence")),
+                _safe_float(s.get("uplift_score")),
+                ml_caps_json,
+                ml_attr_json,
+                _safe_float(s.get("ml_confidence")),
+                s.get("ml_model_id"),
+            )
+        )
     conn.execute("BEGIN TRANSACTION")
     try:
         conn.execute(
@@ -1425,7 +1574,9 @@ def upsert_aci_signals(db: Any, run_id: str, signals: Sequence[Dict[str, Any]]) 
             CREATE TEMP TABLE _stg_aci (
                 run_id VARCHAR, finding_id VARCHAR, asset_id VARCHAR,
                 capabilities_json VARCHAR, chains_json VARCHAR, matched_tokens_json VARCHAR,
-                confidence DOUBLE, uplift_score DOUBLE
+                confidence DOUBLE, uplift_score DOUBLE,
+                ml_capabilities_json VARCHAR, ml_attributions_json VARCHAR,
+                ml_confidence DOUBLE, ml_model_id VARCHAR
             )
             """
         )
@@ -1433,15 +1584,27 @@ def upsert_aci_signals(db: Any, run_id: str, signals: Sequence[Dict[str, Any]]) 
             app.append_rows(rows)
         conn.execute(
             """
-            INSERT INTO aci_signals
-            SELECT * FROM _stg_aci
+            INSERT INTO aci_signals (
+                run_id, finding_id, asset_id, capabilities_json, chains_json,
+                matched_tokens_json, confidence, uplift_score,
+                ml_capabilities_json, ml_attributions_json, ml_confidence, ml_model_id
+            )
+            SELECT
+                run_id, finding_id, asset_id, capabilities_json, chains_json,
+                matched_tokens_json, confidence, uplift_score,
+                ml_capabilities_json, ml_attributions_json, ml_confidence, ml_model_id
+            FROM _stg_aci
             ON CONFLICT (run_id, finding_id) DO UPDATE SET
                 asset_id = EXCLUDED.asset_id,
                 capabilities_json = EXCLUDED.capabilities_json,
                 chains_json = EXCLUDED.chains_json,
                 matched_tokens_json = EXCLUDED.matched_tokens_json,
                 confidence = EXCLUDED.confidence,
-                uplift_score = EXCLUDED.uplift_score
+                uplift_score = EXCLUDED.uplift_score,
+                ml_capabilities_json = EXCLUDED.ml_capabilities_json,
+                ml_attributions_json = EXCLUDED.ml_attributions_json,
+                ml_confidence = EXCLUDED.ml_confidence,
+                ml_model_id = EXCLUDED.ml_model_id
             """
         )
         conn.execute("DROP TABLE _stg_aci")
@@ -1656,6 +1819,7 @@ def query_findings_page(
     sla_bucket: Optional[str] = None,
     scoring_track: Optional[str] = None,
     in_kev: Optional[bool] = None,
+    pre_kev: Optional[bool] = None,
     inventory_status: Optional[str] = None,
     search: Optional[str] = None,
     limit: int = 100,
@@ -1668,6 +1832,10 @@ def query_findings_page(
     conn = _get_conn(db)
     bounded_limit = max(1, min(int(limit), 10_000))
     bounded_offset = max(0, int(offset))
+    snap_cols = _table_columns(conn, "enrichment_snapshots")
+    aci_cols = _table_columns(conn, "aci_signals")
+    has_pre_kev_col = "pre_kev_flag" in snap_cols
+    has_ml_aci_cols = "ml_attributions_json" in aci_cols
 
     clauses = ["f.run_id = ?"]
     params: List[Any] = [str(run_id)]
@@ -1690,6 +1858,12 @@ def query_findings_page(
             ") = ?"
         )
         params.append(bool(in_kev))
+    if pre_kev is not None:
+        if has_pre_kev_col:
+            clauses.append("COALESCE(e.pre_kev_flag, FALSE) = ?")
+        else:
+            clauses.append("FALSE = ?")
+        params.append(bool(pre_kev))
     if inventory_status is not None:
         clauses.append("a.inventory_status = ?")
         params.append(str(inventory_status))
@@ -1714,7 +1888,8 @@ def query_findings_page(
 
     where_sql = " AND ".join(clauses)
     need_a = (inventory_status is not None) or has_search
-    need_s_count = (in_kev is not None) or has_search
+    need_e_count = (in_kev is not None) or (pre_kev is not None and has_pre_kev_col)
+    need_s_count = need_e_count or has_search
     need_td_count = (priority_tier is not None) or (sla_bucket is not None)
 
     count_join_parts = ["FROM findings f"]
@@ -1723,11 +1898,12 @@ def query_findings_page(
         count_join_parts.append("LEFT JOIN assets a ON a.run_id = f.run_id AND a.asset_id = f.asset_id")
     if need_s_count:
         count_join_parts.append("LEFT JOIN scores s ON s.run_id = f.run_id AND s.finding_id = f.finding_id")
-    if in_kev is not None:
+    if need_e_count:
         count_join_parts.append(
             "LEFT JOIN enrichment_snapshots e ON e.run_id = f.run_id "
             f"AND UPPER(e.cve_id) = {_FAST_EFFECTIVE_PRIMARY_CVE_SQL}"
         )
+    if in_kev is not None:
         count_join_parts.append(
             "LEFT JOIN ("
             "SELECT DISTINCT fc.finding_id "
@@ -1796,6 +1972,18 @@ def query_findings_page(
         "LEFT JOIN aci_signals aci ON aci.run_id = f.run_id AND aci.finding_id = f.finding_id"
     )
 
+    pre_kev_select_sql = (
+        "e.epss_delta_7d, e.epss_delta_30d, e.epss_slope, e.pre_kev_score, "
+        "COALESCE(e.pre_kev_flag, FALSE) AS pre_kev_flag, e.pre_kev_reasons_json, "
+        if has_pre_kev_col
+        else "NULL AS epss_delta_7d, NULL AS epss_delta_30d, NULL AS epss_slope, NULL AS pre_kev_score, FALSE AS pre_kev_flag, '[]' AS pre_kev_reasons_json, "
+    )
+    ml_aci_select_sql = (
+        "aci.ml_capabilities_json, aci.ml_attributions_json, aci.ml_confidence, aci.ml_model_id "
+        if has_ml_aci_cols
+        else "'{}' AS ml_capabilities_json, '[]' AS ml_attributions_json, NULL AS ml_confidence, NULL AS ml_model_id "
+    )
+
     select_sql = (
         "WITH paged AS ("
         f"SELECT f.run_id, f.finding_id {paged_joins} "
@@ -1817,6 +2005,7 @@ def query_findings_page(
         "a.owner, a.env_tags_json, a.inventory_status, a.matched_rule_id, "
         "e.cvss_score, e.cvss_vector, e.cvss_version, e.cvss_provenance, "
         "e.epss_score, e.epss_percentile, "
+        f"{pre_kev_select_sql}"
         "(COALESCE(e.in_kev, FALSE) OR COALESCE(fc_agg.fc_in_kev, FALSE) OR COALESCE(TRY_CAST(json_extract(s.score_trace_json, '$.in_kev') AS BOOLEAN), FALSE)) AS in_kev, "
         "CASE WHEN (COALESCE(e.in_kev, FALSE) OR COALESCE(fc_agg.fc_in_kev, FALSE) OR COALESCE(TRY_CAST(json_extract(s.score_trace_json, '$.in_kev') AS BOOLEAN), FALSE)) "
         "THEN COALESCE(CASE WHEN COALESCE(e.in_kev, FALSE) THEN NULLIF(CAST(e.kev_date_added AS VARCHAR), '') END, NULLIF(json_extract_string(s.score_trace_json, '$.kev_date_added'), ''), fc_agg.fc_kev_date_added) "
@@ -1834,7 +2023,7 @@ def query_findings_page(
         "td.profile, td.priority_tier, td.oal_compat, td.ssvc_action, td.sla_bucket, "
         "td.sla_days, td.decision_status, td.decision_id, td.rationale_summary, "
         "aci.confidence AS aci_confidence, aci.uplift_score AS aci_uplift_score, "
-        "aci.capabilities_json, aci.chains_json "
+        f"aci.capabilities_json, aci.chains_json, {ml_aci_select_sql} "
         f"{outer_joins} "
         f"ORDER BY {_PRIORITY_ORDER_SQL}"
     )
@@ -1853,6 +2042,9 @@ def query_findings_page(
         item["env_tags"] = _json_loads_safe(item.pop("env_tags_json", None), {})
         item["capabilities"] = _json_loads_safe(item.pop("capabilities_json", None), [])
         item["chains"] = _json_loads_safe(item.pop("chains_json", None), [])
+        item["pre_kev_reasons"] = _json_loads_safe(item.pop("pre_kev_reasons_json", None), [])
+        item["ml_capabilities"] = _json_loads_safe(item.pop("ml_capabilities_json", None), {})
+        item["ml_attributions"] = _json_loads_safe(item.pop("ml_attributions_json", None), [])
         score_trace = _json_loads_safe(item.pop("score_trace_json", None), {})
         if not isinstance(score_trace, dict):
             score_trace = {}
@@ -1880,10 +2072,27 @@ def query_findings_page(
 
 
 def get_finding_detail(db: Any, run_id: str, finding_id: str) -> Optional[Dict[str, Any]]:
-    """Fetch complete detail for a single finding, including all raw evidence and CVEs."""
+    """Fetch complete detail for a single finding, including all raw evidence, CVEs, v2.1 ML/Pre-KEV, and remediation actions."""
     conn = _get_conn(db)
+    snap_cols = _table_columns(conn, "enrichment_snapshots")
+    aci_cols = _table_columns(conn, "aci_signals")
+    has_pre_kev_col = "pre_kev_flag" in snap_cols
+    has_ml_aci_cols = "ml_attributions_json" in aci_cols
+
+    pre_kev_select_sql = (
+        "e.epss_delta_7d, e.epss_delta_30d, e.epss_slope, e.pre_kev_score, "
+        "COALESCE(e.pre_kev_flag, FALSE) AS pre_kev_flag, e.pre_kev_reasons_json,"
+        if has_pre_kev_col
+        else "NULL AS epss_delta_7d, NULL AS epss_delta_30d, NULL AS epss_slope, NULL AS pre_kev_score, FALSE AS pre_kev_flag, '[]' AS pre_kev_reasons_json,"
+    )
+    ml_aci_select_sql = (
+        ", aci.ml_capabilities_json, aci.ml_attributions_json, aci.ml_confidence, aci.ml_model_id"
+        if has_ml_aci_cols
+        else ", '{}' AS ml_capabilities_json, '[]' AS ml_attributions_json, NULL AS ml_confidence, NULL AS ml_model_id"
+    )
+
     cursor = conn.execute(
-        """
+        f"""
         SELECT
             f.run_id, f.finding_id, f.asset_id, f.scoring_track,
             COALESCE(UPPER(NULLIF(json_extract_string(s.score_trace_json, '$.primary_cve'), '')), f.primary_cve) AS primary_cve,
@@ -1898,6 +2107,7 @@ def get_finding_detail(db: Any, run_id: str, finding_id: str) -> Optional[Dict[s
             a.owner, a.env_tags_json, a.inventory_status, a.matched_rule_id, a.open_ports_json,
             e.cvss_score, e.cvss_vector, e.cvss_version, e.cvss_provenance,
             e.epss_score, e.epss_percentile, e.epss_model_version, e.epss_date,
+            {pre_kev_select_sql}
             (
                 COALESCE(e.in_kev, FALSE)
                 OR COALESCE(fc_agg.fc_in_kev, FALSE)
@@ -1961,6 +2171,7 @@ def get_finding_detail(db: Any, run_id: str, finding_id: str) -> Optional[Dict[s
             td.rationale_summary,
             aci.capabilities_json, aci.chains_json, aci.matched_tokens_json,
             aci.confidence AS aci_confidence, aci.uplift_score AS aci_uplift_score
+            {ml_aci_select_sql}
         FROM findings f
         LEFT JOIN assets a ON a.run_id = f.run_id AND a.asset_id = f.asset_id
         LEFT JOIN scores s ON s.run_id = f.run_id AND s.finding_id = f.finding_id
@@ -2022,6 +2233,9 @@ def get_finding_detail(db: Any, run_id: str, finding_id: str) -> Optional[Dict[s
     detail["enriched_ghsa_ids"] = _json_loads_safe(detail.pop("enriched_ghsa_ids_json", None), [])
     detail["osv_ids"] = _json_loads_safe(detail.pop("osv_ids_json", None), [])
     detail["enrichment_sources"] = _json_loads_safe(detail.pop("sources_json", None), [])
+    detail["pre_kev_reasons"] = _json_loads_safe(detail.pop("pre_kev_reasons_json", None), [])
+    detail["ml_capabilities"] = _json_loads_safe(detail.pop("ml_capabilities_json", None), {})
+    detail["ml_attributions"] = _json_loads_safe(detail.pop("ml_attributions_json", None), [])
     detail["score_trace"] = _json_loads_safe(detail.pop("score_trace_json", None), {})
     score_trace_dict = detail["score_trace"] if isinstance(detail["score_trace"], dict) else {}
     eff_cvss, eff_prov, eff_ver, eff_vec = resolve_effective_cvss_fields(
@@ -2076,13 +2290,186 @@ def get_finding_detail(db: Any, run_id: str, finding_id: str) -> Optional[Dict[s
     else:
         detail["asset_aliases"] = []
 
+    detail["remediation_actions"] = get_remediation_for_finding(conn, str(run_id), str(finding_id))
     return detail
+
+
+def upsert_remediation_actions(
+    db: Any,
+    run_id: str,
+    actions: Sequence[Dict[str, Any]],
+    action_findings: Sequence[Dict[str, Any]],
+) -> int:
+    """Atomically replace and bulk-insert Remediation@1.0 actions and finding memberships for a run."""
+    conn = _get_conn(db)
+    ensure_v21_schema(conn)
+    ensure_run(conn, str(run_id))
+
+    action_rows: List[Tuple[Any, ...]] = []
+    for a in actions:
+        action_rows.append(
+            (
+                str(run_id),
+                str(a["action_id"]),
+                int(a.get("rank", 1)),
+                str(a.get("action_type") or "remediate_service"),
+                str(a.get("target_key") or ""),
+                str(a.get("title") or a.get("target_key") or a["action_id"]),
+                a.get("summary"),
+                int(a.get("finding_count") or 0),
+                int(a.get("asset_count") or 0),
+                int(a.get("kev_count") or 0),
+                int(a.get("p1_count") or 0),
+                int(a.get("p2_count") or 0),
+                int(a.get("pre_kev_count") or 0),
+                float(a.get("operational_risk_reduced") or 0.0),
+                float(a.get("cumulative_risk_share") or 0.0),
+                json.dumps(a.get("metadata") or {}, sort_keys=True, ensure_ascii=True),
+            )
+        )
+
+    link_rows: List[Tuple[Any, ...]] = [
+        (
+            str(run_id),
+            str(link["action_id"]),
+            str(link["finding_id"]),
+            bool(link.get("is_primary_action", True)),
+        )
+        for link in action_findings
+    ]
+
+    conn.execute("BEGIN TRANSACTION")
+    try:
+        conn.execute("DELETE FROM remediation_action_findings WHERE run_id = ?", [str(run_id)])
+        conn.execute("DELETE FROM remediation_actions WHERE run_id = ?", [str(run_id)])
+        if action_rows:
+            conn.execute(
+                """
+                CREATE TEMP TABLE _stg_remed_actions (
+                    run_id VARCHAR, action_id VARCHAR, rank INTEGER, action_type VARCHAR,
+                    target_key VARCHAR, title VARCHAR, summary VARCHAR,
+                    finding_count INTEGER, asset_count INTEGER, kev_count INTEGER,
+                    p1_count INTEGER, p2_count INTEGER, pre_kev_count INTEGER,
+                    operational_risk_reduced DOUBLE, cumulative_risk_share DOUBLE, metadata_json VARCHAR
+                )
+                """
+            )
+            with conn.appender("_stg_remed_actions") as app:
+                app.append_rows(action_rows)
+            conn.execute(
+                """
+                INSERT INTO remediation_actions (
+                    run_id, action_id, rank, action_type, target_key, title, summary,
+                    finding_count, asset_count, kev_count, p1_count, p2_count,
+                    pre_kev_count, operational_risk_reduced, cumulative_risk_share, metadata_json
+                )
+                SELECT
+                    run_id, action_id, rank, action_type, target_key, title, summary,
+                    finding_count, asset_count, kev_count, p1_count, p2_count,
+                    pre_kev_count, operational_risk_reduced, cumulative_risk_share, metadata_json
+                FROM _stg_remed_actions
+                """
+            )
+            conn.execute("DROP TABLE _stg_remed_actions")
+        if link_rows:
+            conn.execute(
+                """
+                CREATE TEMP TABLE _stg_remed_links (
+                    run_id VARCHAR, action_id VARCHAR, finding_id VARCHAR, is_primary_action BOOLEAN
+                )
+                """
+            )
+            with conn.appender("_stg_remed_links") as app:
+                app.append_rows(link_rows)
+            conn.execute(
+                """
+                INSERT INTO remediation_action_findings (run_id, action_id, finding_id, is_primary_action)
+                SELECT run_id, action_id, finding_id, is_primary_action FROM _stg_remed_links
+                """
+            )
+            conn.execute("DROP TABLE _stg_remed_links")
+        conn.execute("COMMIT")
+    except Exception:
+        try:
+            conn.execute("ROLLBACK")
+        except Exception:
+            pass
+        raise
+    return len(action_rows)
+
+
+def query_remediation_actions(
+    db: Any,
+    run_id: str,
+    *,
+    action_type: Optional[str] = None,
+    limit: int = 100,
+    offset: int = 0,
+) -> List[Dict[str, Any]]:
+    """Query ranked Remediation@1.0 actions for a run (gracefully returning [] on unmigrated RO DBs)."""
+    conn = _get_conn(db)
+    if not _table_exists(conn, "remediation_actions"):
+        return []
+    bounded_limit = max(1, min(int(limit), 10_000))
+    bounded_offset = max(0, int(offset))
+    clauses = ["run_id = ?"]
+    params: List[Any] = [str(run_id)]
+    if action_type is not None:
+        clauses.append("action_type = ?")
+        params.append(str(action_type))
+    where_sql = " AND ".join(clauses)
+    cursor = conn.execute(
+        f"""
+        SELECT
+            run_id, action_id, rank, action_type, target_key, title, summary,
+            finding_count, asset_count, kev_count, p1_count, p2_count,
+            pre_kev_count, operational_risk_reduced, cumulative_risk_share, metadata_json
+        FROM remediation_actions
+        WHERE {where_sql}
+        ORDER BY rank ASC, operational_risk_reduced DESC, action_id ASC
+        LIMIT ? OFFSET ?
+        """,
+        [*params, bounded_limit, bounded_offset],
+    )
+    cols = [d[0] for d in cursor.description]
+    out: List[Dict[str, Any]] = []
+    for raw in cursor.fetchall():
+        item = dict(zip(cols, raw))
+        item["metadata"] = _json_loads_safe(item.pop("metadata_json", None), {})
+        out.append(item)
+    return out
+
+
+def get_remediation_for_finding(db: Any, run_id: str, finding_id: str) -> List[Dict[str, Any]]:
+    """Return Remediation@1.0 action(s) linked to a single finding (empty list if unmigrated)."""
+    conn = _get_conn(db)
+    if not (_table_exists(conn, "remediation_actions") and _table_exists(conn, "remediation_action_findings")):
+        return []
+    cursor = conn.execute(
+        """
+        SELECT
+            ra.action_id, ra.rank, ra.action_type, ra.target_key, ra.title, ra.summary,
+            ra.finding_count, ra.asset_count, ra.kev_count, ra.p1_count, ra.p2_count,
+            ra.pre_kev_count, ra.operational_risk_reduced, ra.cumulative_risk_share,
+            raf.is_primary_action
+        FROM remediation_action_findings raf
+        JOIN remediation_actions ra
+          ON ra.run_id = raf.run_id AND ra.action_id = raf.action_id
+        WHERE raf.run_id = ? AND raf.finding_id = ?
+        ORDER BY raf.is_primary_action DESC, ra.rank ASC
+        """,
+        [str(run_id), str(finding_id)],
+    )
+    cols = [d[0] for d in cursor.description]
+    return [dict(zip(cols, r)) for r in cursor.fetchall()]
 
 
 def get_run_summary_counts(db: Any, run_id: str) -> Dict[str, Any]:
     """Return aggregate counts and breakdown buckets for a run."""
     conn = _get_conn(db)
     rid = str(run_id)
+    snap_cols = _table_columns(conn, "enrichment_snapshots")
+    has_pre_kev = "pre_kev_flag" in snap_cols
 
     asset_row = conn.execute(
         """
@@ -2094,6 +2481,29 @@ def get_run_summary_counts(db: Any, run_id: str) -> Dict[str, Any]:
         """,
         [rid],
     ).fetchone()
+
+    pre_kev_findings = 0
+    if has_pre_kev:
+        pk_row = conn.execute(
+            """
+            SELECT COUNT(DISTINCT f.finding_id)
+            FROM findings f
+            LEFT JOIN scores s ON s.run_id = f.run_id AND s.finding_id = f.finding_id
+            LEFT JOIN enrichment_snapshots e ON e.run_id = f.run_id
+              AND UPPER(e.cve_id) = COALESCE(UPPER(NULLIF(json_extract_string(s.score_trace_json, '$.primary_cve'), '')), UPPER(f.primary_cve))
+            WHERE f.run_id = ? AND COALESCE(e.pre_kev_flag, FALSE)
+            """,
+            [rid],
+        ).fetchone()
+        pre_kev_findings = int(pk_row[0] or 0) if pk_row else 0
+
+    remediation_action_count = 0
+    if _table_exists(conn, "remediation_actions"):
+        ra_row = conn.execute(
+            "SELECT COUNT(*) FROM remediation_actions WHERE run_id = ?",
+            [rid],
+        ).fetchone()
+        remediation_action_count = int(ra_row[0] or 0) if ra_row else 0
 
     finding_row = conn.execute(
         _KEV_CTES_SQL
@@ -2189,6 +2599,8 @@ def get_run_summary_counts(db: Any, run_id: str) -> Dict[str, Any]:
         "exposure_findings": int(finding_row[2] or 0),
         "deduplicated_findings": int(finding_row[3] or 0),
         "kev_findings": int(finding_row[4] or 0),
+        "pre_kev_findings": pre_kev_findings,
+        "remediation_action_count": remediation_action_count,
         "by_priority_tier": by_priority_tier,
         "by_sla_bucket": by_sla_bucket,
         "by_decision_status": by_decision_status,

@@ -45,6 +45,7 @@ Welcome to the VulnParse-Pin documentation index! This page serves as a comprehe
 - [ACI Feature Explanation](ACI%20Feature%20Explanation.md)
 - [ACI Rule Authoring Tutorial](ACI%20Rule%20Authoring%20Tutorial.md)
 - [ACI Technical Deep Dive](ACI%20Technical%20Deep%20Dive.md)
+- [ML Calibration and Benchmarks](ML%20Calibration%20and%20Benchmarks.md)
 
 ## Security and governance
 
@@ -55,6 +56,8 @@ Welcome to the VulnParse-Pin documentation index! This page serves as a comprehe
 - [ADR Template](adr/ADR-Template.md)
 - [ADR-0001: Config Seam Architecture](adr/ADR-0001-config-seam.md)
 - [ADR-0002: Enrichment Seam Architecture](adr/ADR-0002-enrichment-seam.md)
+- [ADR-0003: Agentic MCP Server & SEP-1865 Workbench Seam](adr/ADR-0003-mcp-agentic-seam.md)
+- [ADR-0004: Explainable Offline ML Seam](adr/ADR-0004-explainable-offline-ml.md)
 - [Architecture Review Checklist](Architecture%20Review%20Checklist.md)
 - [Deprecation and Versioning Policy](Deprecation%20and%20Versioning%20Policy.md)
 

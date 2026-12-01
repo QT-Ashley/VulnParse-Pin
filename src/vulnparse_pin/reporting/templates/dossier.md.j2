@@ -25,6 +25,9 @@
 | Validly Deferred / Accepted / Mitigated | {{ deferred_findings | length }} |
 | Invalidated Deferrals / Acceptances | {{ invalidated_findings | length }} |
 | CISA KEV Findings (Run) | {{ summary.kev_findings | default(0) }} |
+{% if summary.pre_kev_findings | default(0) > 0 %}
+| Pre-KEV Early Warning Findings (Run) | {{ summary.pre_kev_findings }} |
+{% endif %}
 | Unmatched Shadow Assets | {{ shadow_assets | length }} |
 
 ---
@@ -48,12 +51,21 @@ Findings below require scheduled remediation under the active triage profile (`{
 {% if f.rationale_summary %}
 - **Triage Rationale:** {{ f.rationale_summary | md_escape }}
 {% endif %}
-- **Risk Scoring & Track:** Track=`{{ f.scoring_track | md_escape }}`, Operational={{ f.operational_score | fmt_score }}/10, Raw={{ f.raw_risk_score | fmt_score }}, Band={{ (f.risk_band or 'N/A') | md_escape }}, Mode={{ (f.detection_mode or 'N/A') | md_escape }}, Signal Reliability={{ f.signal_reliability | fmt_score }}{% if f.sast_p1_capped %} (SAST P1-Cap Guardrail Applied){% endif %}
-- **CVSS & Provenance:** {% if f.effective_cvss is not none %}{{ f.effective_cvss | fmt_score(1) }} (v{{ (f.effective_cvss_version or '?') | md_escape }}, {{ f.effective_cvss_provenance | md_escape }}){% else %}Missing{% endif %}{% if f.effective_cvss_vector %} — `{{ f.effective_cvss_vector | md_escape }}`{% endif %}
+- **Risk Scoring & Track:** Track=`{{ f.scoring_track | inline_code_escape }}`, Operational={{ f.operational_score | fmt_score }}/10, Raw={{ f.raw_risk_score | fmt_score }}, Band={{ (f.risk_band or 'N/A') | md_escape }}, Mode={{ (f.detection_mode or 'N/A') | md_escape }}, Signal Reliability={{ f.signal_reliability | fmt_score }}{% if f.sast_p1_capped %} (SAST P1-Cap Guardrail Applied){% endif %}
+- **CVSS & Provenance:** {% if f.effective_cvss is not none %}{{ f.effective_cvss | fmt_score(1) }} (v{{ (f.effective_cvss_version or '?') | md_escape }}, {{ f.effective_cvss_provenance | md_escape }}){% else %}Missing{% endif %}{% if f.effective_cvss_vector %} — `{{ f.effective_cvss_vector | inline_code_escape }}`{% endif %}
 - **EPSS v5:** {{ f.epss_display | md_escape }}{% if f.epss_model_version or f.epss_date %} (model={{ (f.epss_model_version or 'N/A') | md_escape }}, date={{ (f.epss_date or 'N/A') | md_escape }}){% endif %}
 - **CISA KEV & Exploit Evidence:** in_kev={{ f.in_kev }}{% if f.in_kev %} (added={{ (f.kev_date_added or 'N/A') | md_escape }}, due={{ (f.kev_due_date or 'N/A') | md_escape }}, ransomware={{ (f.kev_ransomware or 'Unknown') | md_escape }}){% endif %}; verified_exploit={{ f.verified_exploit }}; heuristic_exploit_mention={{ f.heuristic_exploit_mention }}
+{% if f.pre_kev_flag or f.pre_kev_score is not none or f.epss_delta_7d is not none %}
+- **Pre-KEV Early Warning:** flagged={{ f.pre_kev_flag }}{% if f.pre_kev_score is not none %}, score={{ f.pre_kev_score | fmt_score }}{% endif %}{% if f.epss_delta_7d is not none %}, epss_7d={{ f.epss_delta_7d | fmt_score(3) }}{% endif %}{% if f.epss_delta_30d is not none %}, epss_30d={{ f.epss_delta_30d | fmt_score(3) }}{% endif %}{% if f.epss_slope is not none %}, slope={{ f.epss_slope | fmt_score(3) }}{% endif %}{% if f.pre_kev_reasons %}; reasons=[{{ f.pre_kev_reasons | join('; ') | md_escape }}]{% endif %}
+{% endif %}
 {% if f.capabilities or f.chains %}
 - **ACI Signals:** capabilities=[{{ f.capabilities | join(', ') | md_escape }}]; chains=[{{ f.chains | join(', ') | md_escape }}]; confidence={{ f.aci_confidence | fmt_score }}; uplift={{ f.aci_uplift_score | fmt_score }}
+{% endif %}
+{% if f.ml_attribution_displays or f.ml_capability_displays or f.ml_confidence is not none %}
+- **ACI@3.0 ML Feature Attributions:**{% if f.ml_model_id %} model=`{{ f.ml_model_id | inline_code_escape }}`{% endif %}{% if f.ml_confidence is not none %} confidence={{ f.ml_confidence | fmt_score }}{% endif %}{% if f.ml_capability_displays %}; ml_capabilities=[{{ f.ml_capability_displays | join(', ') | md_escape }}]{% endif %}{% if f.ml_attribution_displays %}; attributions=[{{ f.ml_attribution_displays | join(', ') | md_escape }}]{% endif %}
+{% endif %}
+{% if f.remediation_actions %}
+- **Minimum Patch Set Action(s):** {% for ra in f.remediation_actions %}#{{ ra.rank }} `{{ ra.action_id | inline_code_escape }}` ({{ ra.action_type | md_escape }}: {{ ra.title | md_escape }}{% if not ra.is_primary_action %}, secondary{% endif %}){% if not loop.last %}; {% endif %}{% endfor %}
 {% endif %}
 {% if f.score_breakdown %}
 - **Score Trace Breakdown:** {% for k, v in f.score_breakdown | dictsort %}{{ k | md_escape }}={{ v | md_escape }}{% if not loop.last %}, {% endif %}{% endfor %}
@@ -126,6 +138,42 @@ No non-prioritized findings in this scope.
 - **PCI DSS v4.0.1 (Requirements 6.3.1 & 11.3.1):** Risk-based prioritization combines authoritative CVSS provenance (`NVD > CNA > GHSA > OSV > Scanner-Supplied`), CISA KEV active exploitation status, FIRST EPSS v5 exploit prediction probabilities/percentiles, and asset exposure context. Documented deferrals carry explicit owners, compensating/environmental assumptions, and expiration dates, with automated stale-assumption re-evaluation on every scan.
 - **CISA BOD 26-04 / SSVC:** Remediation SLAs (`3-day + Forensic Triage`, `14-day`, `60-day`, `Fix on Upgrade`) follow Stakeholder-Specific Vulnerability Categorization (SSVC) decision trees over public exposure, exploitation maturity, automatability, and technical impact rather than raw scanner severity labels alone.
 
+{% if remediation_actions %}
+---
+
+## Top Remediation Actions ("Minimum Patch Sets")
+
+| Rank | Action ID | Type | Title | Target Key | Findings | Assets | KEV | P1 | Pre-KEV | Risk Reduced | Cum. Share |
+|------|-----------|------|-------|------------|----------|--------|-----|----|---------|--------------|------------|
+{% for ra in remediation_actions %}
+| {{ ra.rank }} | {{ ra.action_id | md_escape }} | {{ ra.action_type | md_escape }} | {{ ra.title | md_escape }} | {{ ra.target_key | md_escape }} | {{ ra.finding_count }} | {{ ra.asset_count }} | {{ ra.kev_count }} | {{ ra.p1_count }} | {{ ra.pre_kev_count }} | {{ ra.operational_risk_reduced | fmt_score }} | {{ ra.cumulative_risk_share | fmt_pct }} |
+{% endfor %}
+
+{% endif %}
+{% if pre_kev_findings %}
+---
+
+## Pre-KEV Breakouts
+
+| Finding ID | Asset | CVE | Tier | Op Score | Pre-KEV Score | EPSS (7d / 30d / Slope) | Reasons |
+|------------|-------|-----|------|----------|---------------|-------------------------|---------|
+{% for pk in pre_kev_findings %}
+| {{ pk.finding_id | md_escape }} | {{ pk.asset_display | md_escape }} | {{ (pk.primary_cve or 'N/A') | md_escape }} | {{ (pk.priority_tier or 'N/A') | md_escape }} | {{ pk.operational_score | fmt_score }} | {{ pk.pre_kev_score | fmt_score }} | {{ pk.epss_delta_7d | fmt_score(3) }} / {{ pk.epss_delta_30d | fmt_score(3) }} / {{ pk.epss_slope | fmt_score(3) }} | {{ (pk.pre_kev_reasons | join('; ') or 'Pre-KEV velocity threshold') | md_escape }} |
+{% endfor %}
+
+{% endif %}
+{% if ml_attributed_findings %}
+---
+
+## ACI@3.0 ML Feature Attributions
+
+| Finding ID | Asset | Model | ML Conf | ML Capabilities | Feature Attributions |
+|------------|-------|-------|---------|-----------------|----------------------|
+{% for mf in ml_attributed_findings %}
+| {{ mf.finding_id | md_escape }} | {{ mf.asset_display | md_escape }} | {{ (mf.ml_model_id or 'aci-ml') | md_escape }} | {{ mf.ml_confidence | fmt_score }} | {{ (mf.ml_capability_displays | join(', ') or 'N/A') | md_escape }} | {{ (mf.ml_attribution_displays | join('; ') or 'N/A') | md_escape }} |
+{% endfor %}
+
+{% endif %}
 ---
 
 ## Shadow / Unmatched Asset Disclosure

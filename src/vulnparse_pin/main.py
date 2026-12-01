@@ -37,6 +37,8 @@ from vulnparse_pin.cli.commands import (
     run_diff_command,
     run_export_command,
     run_intel_command,
+    run_mcp_command,
+    run_ml_command,
     run_scan_command,
     run_ui_command,
     run_verify_command,
@@ -344,6 +346,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "verify": run_verify_command,
         "defer": run_defer_command,
         "intel": run_intel_command,
+        "ml": run_ml_command,
+        "mcp": run_mcp_command,
     }
 
     handler = dispatch.get(getattr(args, "command", ""))

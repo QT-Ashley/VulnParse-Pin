@@ -2,9 +2,17 @@
 
 This document tracks shipped milestones and upcoming work for VulnParse-Pin (`vpp`).
 
-## Current Release: v2.0.0 (Apache-2.0, Phase 1 Complete)
+## Current Release: v2.1.0 (Apache-2.0 — Agentic MCP, Explainable Offline ML & Remediation@1.0)
 
-**Status**: Shipped (Clean forward relicense from AGPLv3+ to Apache-2.0 starting at `v2.0.0`)
+**Status**: Implemented (Unified Agentic MCP + Explainable Offline ML + Minimum-Patch Remediation Optimizer layered cleanly onto the `v2.0.0` / `v2.0.1` Apache-2.0 DuckDB baseline)
+
+- [done] **Agentic MCP Server (`vpp mcp`) & SEP-1865 Workbench UI** — First-party stdlib JSON-RPC 2.0 MCP server (`src/vulnparse_pin/mcp/`) running read-only by default (`VppDatabase(..., read_only=True)`) over `stdio` or hardened `streamable-http` (`127.0.0.1:8765`, non-loopback Bearer via `--auth-token-env` + `hmac.compare_digest`, `Host`/`Origin` DNS-rebinding & CSWSH checks). Exposes 7 read-only tools (`vpp_run_overview`, `vpp_query_findings`, `vpp_explain_finding`, `vpp_remediation_plan`, `vpp_simulate_remediation`, `vpp_diff_and_drift`, `vpp_verify_manifest`) plus 3 opt-in `--allow-write` tools (`vpp_scan_and_diff`, `vpp_propose_deferral` with hash-chained `MCP_DEFERRAL_PROPOSED` ledger audit, `vpp_export_dossier` with `PermFileHandler` confinement), a zero-CDN SEP-1865 `ui://vpp/workbench.html` interactive HTML UI, and a turn-key `plugins/vpp-mcp/` plugin bundle.
+- [done] **Explainable Offline ML (`ACI@3.0`), EPSS Velocity & Pre-KEV Breakout Detector** — Signed `< 2 MB` pure-Python distilled core models (`src/vulnparse_pin/resources/models/aci_v3_core.json` at `115,696` bytes, `pre_kev_v1_core.json` at `3,353` bytes, `.sig.json` SHA-256 / `VP_MODEL_HMAC_KEY` verification) plus optional `[ml]` (`onnxruntime`, MIT) and `[ml-train]` (`scikit-learn`, BSD-3-Clause) extras. Features `ml.mode: off | shadow | active` (`shadow` default preserving 100% `v2.0.x` baseline scores), top-K signed attributions in `score_trace["ml_aci"]`, 90-day `epss_history` velocity slopes (`epss_delta_7d`, `epss_delta_30d`, `epss_slope`), `vpp diff --fail-on pre-kev`, `vpp ml status|eval|calibrate|train` CLI, TUI `b` Pre-KEV filter, and `RunManifest` `ml_governance` (`model_hashes`) sealing. Strictly subordinated to hard CISA KEV `P1`, `BOD 26-04` SSVC, and `static_sast_p1_cap` rules.
+- [done] **Minimum-Patch-Set Optimizer (`Remediation@1.0`) & Counterfactual Simulator** — Greedy weighted set-cover optimizer (`src/vulnparse_pin/core/passes/Remediation/remediation_pass.py`) grouping active findings into ranked `upgrade_package`, `rebuild_image`, `remediate_service`, and `fix_code_location` actions persisted in `remediation_actions` / `remediation_action_findings`, read-only counterfactual simulation (`simulate_remediation` / TUI `a` view / `vpp_simulate_remediation`), and `vpp export --format remediation-json|remediation-md` alongside Decision Defense Dossiers & Executive Roadmaps.
+
+## Shipped Baseline: v2.0.0 – v2.0.1 (Apache-2.0, DuckDB Workspace & Hardening)
+
+**Status**: Shipped (Clean forward relicense from AGPLv3+ to Apache-2.0 starting at `v2.0.0`; `v2.0.1` production edge-case & security hardening)
 
 - [done] **Apache-2.0 Forward Cut & Zero-Copyleft Runtime** — Relicense `v2.0.0+` to `Apache-2.0` (`v1.0.0–v1.2.2` remain `AGPL-3.0-or-later`); replace LGPL `cvss` with clean-room Apache-2.0 CVSS v2/v3/v4 calculator; replace `defusedxml` with hardened streaming `lxml`; retire PyInstaller `--onefile` in favor of PEP 639 wheels, SLSA build provenance attestations, and isolated CycloneDX SBOM generation.
 - [done] **DuckDB Local Workspace (`.vpp.db`)** — Persistent 12-table columnar workspace (`runs`, `assets`, `asset_aliases`, `findings`, `finding_evidence`, `finding_cves`, `enrichment_snapshots`, `aci_signals`, `scores`, `triage_decisions`, `diff_events`, `ledger_events`) with `0o600` POSIX creation perms, symlink rejection, Appender bulk ingestion, deterministic cross-scanner deduplication, and parameterized paged UI queries.
@@ -12,18 +20,23 @@ This document tracks shipped milestones and upcoming work for VulnParse-Pin (`vp
 - [done] **Streaming Parsers & Bounded Sniffing** — 64 KB single-read `SchemaDetector` and UTF-8 BOM-safe streaming `FileInputValidator` (`--allow-large` up to 50 GiB); hardened `lxml.etree.iterparse` XML parsers (`nessus-xml`, `openvas-xml`, `qualys-xml`, `nmap-xml`); chunked UTF-8 C `JSONDecoder.raw_decode` + bounded `ijson` sniffing SARIF 2.1.0 (`sarif-2.1.0` for Trivy, Grype, Semgrep, CodeQL); streaming Nuclei JSONL (`nuclei-jsonl`); single-pass header-indexed CSV parsers.
 - [done] **Threat Intelligence v2 & Unified Provenance** — NVD CVSS v4.0/v3.1/v3.0/v2.0 with `NVD > CNA > GHSA > OSV > Scanner-Supplied > Missing` provenance; EPSS v5 `#model_version` + raw probability + percentile in signed `epss_cache.sqlite3`; full KEV metadata in `kev_cache.sqlite3`; GHSA `ghsa_package_index` PURL lookup; optional offline OSV cache (`osv_cache.sqlite3` with zip-traversal protection); negation-aware exploit heuristic separation (no KEV/Exploit double-count); DuckDB `populate_enrichment_snapshots()`.
 - [done] **Dual-Track Scoring (`Scoring@3.0`), `ACI@2.0`, `Triage@2.0` (`--profile bod-26-04`), `TopN@2.0`, `Summary@2.0`** — Monotonic EPSS v5 piecewise breakpoints, Track A (`cve_threat`) + Track B (`exposure_weakness`) weighted by `detection_mode` Signal Reliability, CISA BOD 26-04 SSVC action/SLA mapping (`3-day + Forensic Triage`, `14-day`, `60-day`, `Fix on Upgrade`), SAST P1-cap guardrail, and `run_v2_duckdb_pipeline()`.
-- [done] **Scan-over-Scan `DiffEngine` (`vpp diff`)** — Full outer join diffing across `.vpp.db` runs for new high-risk findings, threat-intel escalations, verified remediations, shadow-asset deltas, and stale-assumption deferral invalidations (`--fail-on p1|p2|kev|stale-assumption|none`, exit `2` on gate failure).
+- [done] **Scan-over-Scan `DiffEngine` (`vpp diff`)** — Full outer join diffing across `.vpp.db` runs for new high-risk findings, threat-intel escalations, verified remediations, shadow-asset deltas, and stale-assumption deferral invalidations (`--fail-on p1|p2|kev|pre-kev|stale-assumption|none`, exit `2` on gate failure, with `pre-kev` added in `v2.1.0`).
 - [done] **Decision Defense Dossiers, Client Executive Roadmaps & Subcommand CLI / Textual TUI** — Jinja2 self-contained HTML & Markdown Decision Defense Dossiers and Executive Roadmaps (`autoescape`, `md_escape`, zero external CDNs, custom `--template-dir`), streaming DuckDB CSV/JSON exporters, chunked `RunManifest` v2, subcommand CLI (`scan`, `demo`, `diff`, `ui`, `export`, `verify`, `defer`, `intel`) + legacy compat shim, 100% offline `vpp demo` pack, optional `vpp ui` (`vulnparse-pin[ui]`), CI templates (`examples/ci/`), and `benchmarks/bench_scale.py`.
 
 - [done] **Portable Multi-Arch OCI Container (`ghcr.io/qt-ashley/vulnparse-pin`)** — Multi-stage non-root `Dockerfile` (`uid=10001`, `--read-only` rootfs compatible, `[ui]` Textual support) published on releases to `ghcr.io/qt-ashley/vulnparse-pin` (`linux/amd64`, `linux/arm64`) with pre-push read-only container smoke checks, SBOMs, and GitHub artifact provenance attestations.
 
 ---
 
-## Phase 2 (`v2.1+`) — Planned
+## v2.2 — Planned (VEX Ingestion & Ecosystem Intelligence)
 
-- [planned] **CMDB & Cloud Inventory Compilers** — Declarative compilers translating AWS, GCP, Azure, NetBox, and ServiceNow asset exports into validated `assets.yaml` rules and alias mappings.
-- [planned] **Extended Threat Intelligence Overlays** — VulnCheck KEV++ exploit timelines and ENISA EUVD regional advisory overlays integrated into `enrichment_snapshots`.
 - [planned] **OpenVEX & CycloneDX VEX Ingestion** — Native VEX status parsing (`not_affected`, `affected`, `fixed`, `under_investigation`) with justification provenance fed into `Triage@2.0` and Decision Defense Dossiers.
+- [planned] **Extended Threat Intelligence Overlays** — VulnCheck KEV++ exploit timelines and ENISA EUVD regional advisory overlays integrated into `enrichment_snapshots`.
+- [planned] **CMDB & Cloud Inventory Compilers** — Declarative compilers translating AWS, GCP, Azure, NetBox, and ServiceNow asset exports into validated `assets.yaml` rules and alias mappings.
+
+---
+
+## v2.3 — Planned (Signed Enclave Bundles, GRC Packs & ITSM Adapters)
+
 - [planned] **Air-Gapped Wheelhouse Bundles & Cosign Container Signatures** — Pre-packaged offline wheelhouse release tarballs and optional keyless Cosign OCI signatures layered alongside existing GitHub attestations for restricted enclaves.
 - [planned] **`vpp bundle` Offline Evidence & Intel Bundles** — Cryptographically signed, portable archive bundles packaging `.vpp.db`, feed snapshots, and `RunManifest` verification chains for air-gapped handoff.
 - [planned] **GRC & Federal Compliance Export Profiles** — Native eMASS and FedRAMP POA&M export templates alongside existing Decision Defense Dossiers and Executive Roadmaps.

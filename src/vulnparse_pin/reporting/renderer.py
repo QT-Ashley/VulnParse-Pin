@@ -31,7 +31,14 @@ from vulnparse_pin.storage.db import (
     ensure_safe_dir_non_pfh,
     open_for_write_non_pfh,
 )
-from vulnparse_pin.storage.repositories import get_run_summary_counts, get_shadow_assets
+from vulnparse_pin.storage.repositories import (
+    _table_columns,
+    _table_exists,
+    get_remediation_for_finding,
+    get_run_summary_counts,
+    get_shadow_assets,
+    query_remediation_actions,
+)
 from vulnparse_pin.utils.cvss_utils import resolve_effective_cvss_fields
 
 
@@ -628,6 +635,115 @@ _FINDING_JOIN_SELECT = f"""
 """
 
 
+def _build_finding_join_select(conn: duckdb.DuckDBPyConnection) -> str:
+    """Build finding join SELECT safely introspecting v2.1 columns for v2.0.x RO compatibility."""
+    snap_cols = _table_columns(conn, "enrichment_snapshots")
+    aci_cols = _table_columns(conn, "aci_signals")
+    has_pre_kev = "pre_kev_flag" in snap_cols
+    has_ml_aci = "ml_attributions_json" in aci_cols
+
+    pre_kev_sql = (
+        "e.epss_delta_7d, e.epss_delta_30d, e.epss_slope, e.pre_kev_score, "
+        "COALESCE(e.pre_kev_flag, FALSE) AS pre_kev_flag, e.pre_kev_reasons_json,"
+        if has_pre_kev
+        else "NULL AS epss_delta_7d, NULL AS epss_delta_30d, NULL AS epss_slope, NULL AS pre_kev_score, FALSE AS pre_kev_flag, '[]' AS pre_kev_reasons_json,"
+    )
+    ml_aci_sql = (
+        ", aci.ml_capabilities_json, aci.ml_attributions_json, aci.ml_confidence, aci.ml_model_id"
+        if has_ml_aci
+        else ", '{}' AS ml_capabilities_json, '[]' AS ml_attributions_json, NULL AS ml_confidence, NULL AS ml_model_id"
+    )
+    return f"""
+    SELECT
+        f.run_id, f.finding_id, f.asset_id, f.scoring_track,
+        COALESCE(UPPER(NULLIF(json_extract_string(s.score_trace_json, '$.primary_cve'), '')), f.primary_cve) AS primary_cve,
+        f.cves_json, f.cwes_json, f.ghsa_ids_json, f.title, f.description, f.solution,
+        f.plugin_output, f.affected_port, f.protocol, f.service_name, f.location_uri,
+        f.line_number, f.package_purl, f.scanner_severity, f.scanner_cvss_score,
+        f.scanner_cvss_vector, f.detection_mode, f.signal_reliability,
+        f.ingestion_confidence, f.fidelity_tier, f.source_format, f.references_json,
+        f.tags_json, f.exploit_evidence, f.is_deduplicated, f.source_count,
+        a.canonical_key, a.hostname, a.ip_address, a.target_uri, a.image_or_repo,
+        a.os, a.declared_criticality, a.derived_criticality, a.internet_facing,
+        a.owner, a.env_tags_json, a.inventory_status, a.matched_rule_id, a.open_ports_json,
+        e.cvss_score, e.cvss_vector, e.cvss_version, e.cvss_provenance,
+        e.epss_score, e.epss_percentile, e.epss_model_version, e.epss_date,
+        {pre_kev_sql}
+        {_EFFECTIVE_IN_KEV_SQL} AS in_kev,
+        {_EFFECTIVE_KEV_DATE_ADDED_SQL} AS kev_date_added,
+        {_EFFECTIVE_KEV_DUE_DATE_SQL} AS kev_due_date,
+        {_EFFECTIVE_KEV_RANSOMWARE_SQL} AS kev_ransomware,
+        e.kev_required_action, {_EFFECTIVE_VERIFIED_EXPLOIT_SQL} AS verified_exploit, e.heuristic_exploit_mention,
+        e.exploit_refs_json, e.ghsa_ids_json AS enriched_ghsa_ids_json,
+        e.osv_ids_json, e.enrichment_confidence, e.sources_json,
+        s.raw_risk_score, s.operational_score, s.risk_band, s.score_trace_json,
+        td.profile AS triage_profile, td.priority_tier, td.oal_compat, td.ssvc_action,
+        td.sla_bucket, td.sla_days, td.decision_status, td.decision_id,
+        td.assumed_state_json, td.rationale_summary,
+        aci.capabilities_json, aci.chains_json, aci.matched_tokens_json,
+        aci.confidence AS aci_confidence, aci.uplift_score AS aci_uplift_score
+        {ml_aci_sql}
+    FROM findings f
+    LEFT JOIN assets a
+        ON a.run_id = f.run_id AND a.asset_id = f.asset_id
+    LEFT JOIN scores s
+        ON s.run_id = f.run_id AND s.finding_id = f.finding_id
+    {_ENRICHMENT_JOIN_SQL}
+    {_FINDING_CVE_AGG_JOIN_SQL}
+    LEFT JOIN triage_decisions td
+        ON td.run_id = f.run_id AND td.finding_id = f.finding_id
+    LEFT JOIN aci_signals aci
+        ON aci.run_id = f.run_id AND aci.finding_id = f.finding_id
+    """
+
+
+def _format_ml_capabilities(ml_caps: Any) -> List[str]:
+    if not isinstance(ml_caps, dict) or not ml_caps:
+        return []
+    items: List[Tuple[float, str, str]] = []
+    for k, v in ml_caps.items():
+        name = str(k).strip()
+        if not name:
+            continue
+        score = _safe_float(v)
+        if score is not None:
+            items.append((-score, name, f"{name} ({score:.2f})"))
+        else:
+            items.append((0.0, name, f"{name}={v}"))
+    items.sort(key=lambda t: (t[0], t[1]))
+    return [t[2] for t in items]
+
+
+def _format_ml_attributions(raw_attrs: Any) -> List[str]:
+    if not isinstance(raw_attrs, list) or not raw_attrs:
+        return []
+    out: List[str] = []
+    for entry in raw_attrs:
+        if isinstance(entry, dict):
+            feat = (
+                entry.get("feature")
+                or entry.get("name")
+                or entry.get("token")
+                or entry.get("signal")
+                or "feature"
+            )
+            cap = entry.get("capability")
+            weight = None
+            for w_key in ("contribution", "weight", "shap_value", "importance", "score", "value"):
+                if w_key in entry:
+                    weight = _safe_float(entry.get(w_key))
+                    if weight is not None:
+                        break
+            prefix = f"[{cap}] " if cap else ""
+            if weight is not None:
+                out.append(f"{prefix}{feat} ({weight:+.3f})")
+            else:
+                out.append(f"{prefix}{feat}")
+        elif entry is not None and str(entry).strip():
+            out.append(str(entry).strip())
+    return out
+
+
 def _enrich_finding_row(raw_row: Dict[str, Any], run_intel_meta: Dict[str, Any]) -> Dict[str, Any]:
     item = dict(raw_row)
     item["cves"] = _json_loads_safe(item.pop("cves_json", None), [])
@@ -641,6 +757,24 @@ def _enrich_finding_row(raw_row: Dict[str, Any], run_intel_meta: Dict[str, Any])
     item["enriched_ghsa_ids"] = _json_loads_safe(item.pop("enriched_ghsa_ids_json", None), [])
     item["osv_ids"] = _json_loads_safe(item.pop("osv_ids_json", None), [])
     item["enrichment_sources"] = _json_loads_safe(item.pop("sources_json", None), [])
+
+    pre_kev_reasons = _json_loads_safe(item.pop("pre_kev_reasons_json", None), [])
+    item["pre_kev_reasons"] = pre_kev_reasons if isinstance(pre_kev_reasons, list) else []
+    item["pre_kev_flag"] = bool(item.get("pre_kev_flag"))
+    item["pre_kev_score"] = _safe_float(item.get("pre_kev_score"))
+    item["epss_delta_7d"] = _safe_float(item.get("epss_delta_7d"))
+    item["epss_delta_30d"] = _safe_float(item.get("epss_delta_30d"))
+    item["epss_slope"] = _safe_float(item.get("epss_slope"))
+
+    ml_caps = _json_loads_safe(item.pop("ml_capabilities_json", None), {})
+    ml_attrs = _json_loads_safe(item.pop("ml_attributions_json", None), [])
+    item["ml_capabilities"] = ml_caps if isinstance(ml_caps, dict) else {}
+    item["ml_attributions"] = ml_attrs if isinstance(ml_attrs, list) else []
+    item["ml_confidence"] = _safe_float(item.get("ml_confidence"))
+    item["ml_model_id"] = str(item["ml_model_id"]) if item.get("ml_model_id") else None
+    item["ml_capability_displays"] = _format_ml_capabilities(item["ml_capabilities"])
+    item["ml_attribution_displays"] = _format_ml_attributions(item["ml_attributions"])
+
     score_trace = _json_loads_safe(item.pop("score_trace_json", None), {})
     if not isinstance(score_trace, dict):
         score_trace = {}
@@ -803,7 +937,47 @@ def _enrich_finding_row(raw_row: Dict[str, Any], run_intel_meta: Dict[str, Any])
     # Preserve defaults populated later by batch queries
     item.setdefault("evidence", [])
     item.setdefault("finding_cves", [])
+    item.setdefault("remediation_actions", [])
     return item
+
+
+def _attach_remediation_actions(
+    conn: duckdb.DuckDBPyConnection,
+    run_id: str,
+    findings: List[Dict[str, Any]],
+) -> None:
+    if not findings:
+        return
+    for f in findings:
+        f["remediation_actions"] = []
+    if not (_table_exists(conn, "remediation_actions") and _table_exists(conn, "remediation_action_findings")):
+        return
+    fids = [f["finding_id"] for f in findings]
+    by_fid: Dict[str, Dict[str, Any]] = {f["finding_id"]: f for f in findings}
+    chunk_size = 500
+    for i in range(0, len(fids), chunk_size):
+        chunk = fids[i : i + chunk_size]
+        placeholders = ", ".join("?" for _ in chunk)
+        cur = conn.execute(
+            f"""
+            SELECT
+                raf.finding_id, ra.action_id, ra.rank, ra.action_type,
+                ra.target_key, ra.title, raf.is_primary_action
+            FROM remediation_action_findings raf
+            JOIN remediation_actions ra
+              ON ra.run_id = raf.run_id AND ra.action_id = raf.action_id
+            WHERE raf.run_id = ? AND raf.finding_id IN ({placeholders})
+            ORDER BY raf.finding_id ASC, raf.is_primary_action DESC, ra.rank ASC
+            """,
+            [run_id, *chunk],
+        )
+        cols = [d[0] for d in cur.description]
+        for r in cur.fetchall():
+            rec = dict(zip(cols, r))
+            fid = rec.pop("finding_id")
+            target = by_fid.get(fid)
+            if target is not None:
+                target["remediation_actions"].append(rec)
 
 
 def _attach_evidence_and_cves(
@@ -867,9 +1041,10 @@ def _fetch_dossier_findings(
     findings for the Decision Defense Dossier.
     """
     rid = str(run_id)
+    join_select = _build_finding_join_select(conn)
     if finding_id is not None:
         cur = conn.execute(
-            f"{_FINDING_JOIN_SELECT} WHERE f.run_id = ? AND f.finding_id = ?",
+            f"{join_select} WHERE f.run_id = ? AND f.finding_id = ?",
             [rid, str(finding_id)],
         )
         cols = [d[0] for d in cur.description]
@@ -878,6 +1053,7 @@ def _fetch_dossier_findings(
             raise ValueError(f"Finding '{finding_id}' not found in run '{rid}'.")
         enriched = [_enrich_finding_row(dict(zip(cols, r)), run_intel_meta) for r in rows]
         _attach_evidence_and_cves(conn, rid, enriched)
+        _attach_remediation_actions(conn, rid, enriched)
         prioritized = [f for f in enriched if f["is_prioritized"]]
         invalidated = [f for f in enriched if f["is_invalidated"]]
         deferred = [f for f in enriched if f["is_validly_suppressed"]]
@@ -886,7 +1062,7 @@ def _fetch_dossier_findings(
 
     # Full run mode: bounded SQL queries to remain fast even on 500k+ DBs
     prio_sql = f"""
-        {_FINDING_JOIN_SELECT}
+        {join_select}
         WHERE f.run_id = ?
           AND (
             LOWER(COALESCE(td.decision_status, 'active')) IN ('deferred_invalidated', 'accepted_invalidated', 'mitigated_invalidated')
@@ -915,7 +1091,7 @@ def _fetch_dossier_findings(
     prio_rows = [_enrich_finding_row(dict(zip(prio_cols, r)), run_intel_meta) for r in prio_cur.fetchall()]
 
     supp_sql = f"""
-        {_FINDING_JOIN_SELECT}
+        {join_select}
         WHERE f.run_id = ?
           AND LOWER(COALESCE(td.decision_status, 'active')) IN (
             'deferred_invalidated', 'accepted_invalidated', 'mitigated_invalidated',
@@ -932,7 +1108,7 @@ def _fetch_dossier_findings(
     supp_rows = [_enrich_finding_row(dict(zip(supp_cols, r)), run_intel_meta) for r in supp_cur.fetchall()]
 
     dep_sql = f"""
-        {_FINDING_JOIN_SELECT}
+        {join_select}
         WHERE f.run_id = ?
           AND LOWER(COALESCE(td.decision_status, 'active')) NOT IN (
             'deferred_invalidated', 'accepted_invalidated', 'mitigated_invalidated',
@@ -961,6 +1137,7 @@ def _fetch_dossier_findings(
         all_by_id.setdefault(row["finding_id"], row)
     unique_rows = list(all_by_id.values())
     _attach_evidence_and_cves(conn, rid, unique_rows)
+    _attach_remediation_actions(conn, rid, unique_rows)
 
     invalidated = [r for r in supp_rows if r["is_invalidated"]]
     deferred = [r for r in supp_rows if r["is_validly_suppressed"]]
@@ -972,6 +1149,60 @@ def _fetch_dossier_findings(
             prio_ids.add(inv["finding_id"])
 
     return unique_rows, prio_rows, invalidated, deferred, dep_rows
+
+
+def _fetch_pre_kev_findings(
+    conn: duckdb.DuckDBPyConnection,
+    run_id: str,
+    run_intel_meta: Dict[str, Any],
+    *,
+    limit: int = 50,
+) -> List[Dict[str, Any]]:
+    snap_cols = _table_columns(conn, "enrichment_snapshots")
+    if "pre_kev_flag" not in snap_cols:
+        return []
+    join_select = _build_finding_join_select(conn)
+    cur = conn.execute(
+        f"""
+        {join_select}
+        WHERE f.run_id = ?
+          AND COALESCE(e.pre_kev_flag, FALSE)
+        ORDER BY e.pre_kev_score DESC NULLS LAST, s.operational_score DESC NULLS LAST, f.finding_id ASC
+        LIMIT ?
+        """,
+        [str(run_id), max(1, int(limit))],
+    )
+    cols = [d[0] for d in cur.description]
+    return [_enrich_finding_row(dict(zip(cols, r)), run_intel_meta) for r in cur.fetchall()]
+
+
+def _fetch_ml_attributed_findings(
+    conn: duckdb.DuckDBPyConnection,
+    run_id: str,
+    run_intel_meta: Dict[str, Any],
+    *,
+    limit: int = 50,
+) -> List[Dict[str, Any]]:
+    aci_cols = _table_columns(conn, "aci_signals")
+    if "ml_attributions_json" not in aci_cols:
+        return []
+    join_select = _build_finding_join_select(conn)
+    cur = conn.execute(
+        f"""
+        {join_select}
+        WHERE f.run_id = ?
+          AND (
+            aci.ml_confidence IS NOT NULL
+            OR (aci.ml_attributions_json IS NOT NULL AND TRIM(aci.ml_attributions_json) NOT IN ('', '[]'))
+            OR (aci.ml_capabilities_json IS NOT NULL AND TRIM(aci.ml_capabilities_json) NOT IN ('', '{{}}'))
+          )
+        ORDER BY aci.ml_confidence DESC NULLS LAST, s.operational_score DESC NULLS LAST, f.finding_id ASC
+        LIMIT ?
+        """,
+        [str(run_id), max(1, int(limit))],
+    )
+    cols = [d[0] for d in cur.description]
+    return [_enrich_finding_row(dict(zip(cols, r)), run_intel_meta) for r in cur.fetchall()]
 
 
 def _build_dossier_context(
@@ -1000,6 +1231,21 @@ def _build_dossier_context(
         or str(f.get("scanner_severity") or "").strip().lower() in ("critical", "high")
     ]
 
+    if finding_id is not None:
+        remediation_actions = get_remediation_for_finding(conn, rid, str(finding_id))
+        pre_kev_findings = [f for f in all_findings if f.get("pre_kev_flag")]
+    else:
+        remediation_actions = query_remediation_actions(conn, rid, limit=25)
+        pre_kev_findings = _fetch_pre_kev_findings(conn, rid, run_ctx["intel_metadata"], limit=50)
+
+    ml_attributed_findings = [
+        f
+        for f in all_findings
+        if f.get("ml_attributions") or f.get("ml_capabilities") or f.get("ml_confidence") is not None
+    ]
+    if finding_id is None and not ml_attributed_findings:
+        ml_attributed_findings = _fetch_ml_attributed_findings(conn, rid, run_ctx["intel_metadata"], limit=50)
+
     return {
         "generated_at_utc": _utc_now_z(),
         "run": run_ctx,
@@ -1013,6 +1259,9 @@ def _build_dossier_context(
         "deferred_findings": deferred,
         "deprioritized_findings": deprioritized,
         "high_cvss_deprioritized": high_cvss_deprioritized,
+        "remediation_actions": remediation_actions,
+        "pre_kev_findings": pre_kev_findings,
+        "ml_attributed_findings": ml_attributed_findings,
         "diff": _coerce_diff_report(diff_report),
     }
 
@@ -1241,9 +1490,10 @@ def _build_roadmap_context(
         quick_wins.append(item)
 
     # Invalidated findings list
+    join_select = _build_finding_join_select(conn)
     inv_cur = conn.execute(
         f"""
-        {_FINDING_JOIN_SELECT}
+        {join_select}
         WHERE f.run_id = ?
           AND LOWER(COALESCE(td.decision_status, 'active')) IN ('deferred_invalidated', 'accepted_invalidated', 'mitigated_invalidated')
         ORDER BY s.operational_score DESC NULLS LAST, f.finding_id ASC
@@ -1254,6 +1504,10 @@ def _build_roadmap_context(
     inv_cols = [d[0] for d in inv_cur.description]
     invalidated_findings = [_enrich_finding_row(dict(zip(inv_cols, r)), run_ctx["intel_metadata"]) for r in inv_cur.fetchall()]
 
+    remediation_actions = query_remediation_actions(conn, rid, limit=25)
+    pre_kev_findings = _fetch_pre_kev_findings(conn, rid, run_ctx["intel_metadata"], limit=50)
+    ml_attributed_findings = _fetch_ml_attributed_findings(conn, rid, run_ctx["intel_metadata"], limit=50)
+
     kpis = {
         "total_assets": summary.get("total_assets", 0),
         "matched_assets": summary.get("matched_assets", 0),
@@ -1262,6 +1516,8 @@ def _build_roadmap_context(
         "cve_findings": summary.get("cve_findings", 0),
         "exposure_findings": summary.get("exposure_findings", 0),
         "kev_findings": summary.get("kev_findings", 0),
+        "pre_kev_findings": summary.get("pre_kev_findings", len(pre_kev_findings)),
+        "remediation_action_count": summary.get("remediation_action_count", len(remediation_actions)),
         "verified_exploit_findings": verified_exploit_findings,
         "p1_count": int(by_tier.get("P1", 0) + by_tier.get("P1B", 0)),
         "p2_count": int(by_tier.get("P2", 0)),
@@ -1283,6 +1539,9 @@ def _build_roadmap_context(
         "sla_roadmap": sla_roadmap,
         "owner_batches": owner_batches,
         "quick_wins": quick_wins,
+        "remediation_actions": remediation_actions,
+        "pre_kev_findings": pre_kev_findings,
+        "ml_attributed_findings": ml_attributed_findings,
         "shadow_assets": shadow_assets,
         "invalidated_findings": invalidated_findings,
         "diff": _coerce_diff_report(diff_report),
@@ -1359,6 +1618,160 @@ def render_diff_pr_comment(
         {"generated_at_utc": _utc_now_z(), "diff": diff_ctx},
         template_dir=template_dir,
     )
+
+
+def _fetch_remediation_action_links(
+    conn: duckdb.DuckDBPyConnection,
+    run_id: str,
+) -> Dict[str, Dict[str, List[str]]]:
+    if not _table_exists(conn, "remediation_action_findings"):
+        return {}
+    links: Dict[str, Dict[str, List[str]]] = {}
+    rows = conn.execute(
+        """
+        SELECT action_id, finding_id, is_primary_action
+        FROM remediation_action_findings
+        WHERE run_id = ?
+        ORDER BY action_id ASC, is_primary_action DESC, finding_id ASC
+        """,
+        [str(run_id)],
+    ).fetchall()
+    for aid, fid, is_primary in rows:
+        bucket = links.setdefault(str(aid), {"finding_ids": [], "primary_finding_ids": []})
+        fid_s = str(fid)
+        bucket["finding_ids"].append(fid_s)
+        if bool(is_primary):
+            bucket["primary_finding_ids"].append(fid_s)
+    return links
+
+
+def render_remediation_json(db: Any, run_id: str, *, limit: int = 1000) -> str:
+    """Render Remediation@1.0 Minimum Patch Sets as structured JSON for `vpp export --format remediation-json`."""
+    conn = _get_conn(db)
+    rid = str(run_id)
+    run_ctx = _load_run_context(conn, rid)
+    actions = query_remediation_actions(conn, rid, limit=limit)
+    links = _fetch_remediation_action_links(conn, rid)
+
+    enriched_actions: List[Dict[str, Any]] = []
+    for action in actions:
+        aid = str(action["action_id"])
+        link_info = links.get(aid, {})
+        item = dict(action)
+        item["finding_ids"] = list(link_info.get("finding_ids", []))
+        item["primary_finding_ids"] = list(link_info.get("primary_finding_ids", []))
+        enriched_actions.append(item)
+
+    total_findings_covered = sum(int(a.get("finding_count") or 0) for a in enriched_actions)
+    total_kev_covered = sum(int(a.get("kev_count") or 0) for a in enriched_actions)
+    total_p1_covered = sum(int(a.get("p1_count") or 0) for a in enriched_actions)
+    total_p2_covered = sum(int(a.get("p2_count") or 0) for a in enriched_actions)
+    total_pre_kev_covered = sum(int(a.get("pre_kev_count") or 0) for a in enriched_actions)
+    total_risk_reduced = round(
+        sum(float(a.get("operational_risk_reduced") or 0.0) for a in enriched_actions),
+        4,
+    )
+    max_cum_share = (
+        max(float(a.get("cumulative_risk_share") or 0.0) for a in enriched_actions)
+        if enriched_actions
+        else 0.0
+    )
+
+    payload = {
+        "schema_version": "remediation.v1",
+        "generated_at_utc": _utc_now_z(),
+        "run_id": rid,
+        "profile": run_ctx.get("profile") or "default",
+        "summary": {
+            "action_count": len(enriched_actions),
+            "total_findings_covered": total_findings_covered,
+            "total_kev_covered": total_kev_covered,
+            "total_p1_covered": total_p1_covered,
+            "total_p2_covered": total_p2_covered,
+            "total_pre_kev_covered": total_pre_kev_covered,
+            "total_operational_risk_reduced": total_risk_reduced,
+            "max_cumulative_risk_share": round(max_cum_share, 6),
+        },
+        "actions": enriched_actions,
+    }
+    return json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=True)
+
+
+def render_remediation_markdown(db: Any, run_id: str, *, limit: int = 1000) -> str:
+    """Render Remediation@1.0 Minimum Patch Sets as sanitized Markdown for `vpp export --format remediation-md`."""
+    conn = _get_conn(db)
+    rid = str(run_id)
+    run_ctx = _load_run_context(conn, rid)
+    actions = query_remediation_actions(conn, rid, limit=limit)
+
+    total_findings = sum(int(a.get("finding_count") or 0) for a in actions)
+    total_kev = sum(int(a.get("kev_count") or 0) for a in actions)
+    total_p1 = sum(int(a.get("p1_count") or 0) for a in actions)
+    total_p2 = sum(int(a.get("p2_count") or 0) for a in actions)
+    total_pre_kev = sum(int(a.get("pre_kev_count") or 0) for a in actions)
+    total_risk = round(sum(float(a.get("operational_risk_reduced") or 0.0) for a in actions), 4)
+    max_share = max((float(a.get("cumulative_risk_share") or 0.0) for a in actions), default=0.0)
+
+    lines: List[str] = [
+        "# VulnParse-Pin Minimum Patch Set Remediation Plan",
+        "",
+        f"- **Run ID:** {md_escape(rid)}",
+        f"- **Profile:** {md_escape(run_ctx.get('profile') or 'default')}",
+        f"- **Generated At (UTC):** {md_escape(_utc_now_z())}",
+        "",
+        "## Remediation Summary",
+        "",
+        "| Metric | Value |",
+        "|--------|-------|",
+        f"| Minimum Patch Actions | {len(actions)} |",
+        f"| Active Findings Covered | {total_findings} |",
+        f"| CISA KEV / P1 / Pre-KEV / P2 Covered | {total_kev} / {total_p1} / {total_pre_kev} / {total_p2} |",
+        f"| Total Operational Risk Reduced | {_fmt_score(total_risk)} |",
+        f"| Cumulative Risk Share Covered | {_fmt_pct(max_share)} |",
+        "",
+        "## Top Remediation Actions (Minimum Patch Sets)",
+        "",
+    ]
+
+    if not actions:
+        lines.append("No Remediation@1.0 minimum patch set actions recorded for this run.")
+        return "\n".join(lines) + "\n"
+
+    lines.extend(
+        [
+            "| Rank | Action ID | Type | Title | Target Key | Findings | Assets | KEV | P1 | Pre-KEV | P2 | Risk Reduced | Cum. Share |",
+            "|------|-----------|------|-------|------------|----------|--------|-----|----|---------|----|--------------|------------|",
+        ]
+    )
+    for a in actions:
+        lines.append(
+            f"| {int(a.get('rank') or 0)} "
+            f"| {md_escape(a.get('action_id'))} "
+            f"| {md_escape(a.get('action_type'))} "
+            f"| {md_escape(a.get('title'))} "
+            f"| {md_escape(a.get('target_key'))} "
+            f"| {int(a.get('finding_count') or 0)} "
+            f"| {int(a.get('asset_count') or 0)} "
+            f"| {int(a.get('kev_count') or 0)} "
+            f"| {int(a.get('p1_count') or 0)} "
+            f"| {int(a.get('pre_kev_count') or 0)} "
+            f"| {int(a.get('p2_count') or 0)} "
+            f"| {_fmt_score(a.get('operational_risk_reduced'))} "
+            f"| {_fmt_pct(a.get('cumulative_risk_share'))} |"
+        )
+
+    lines.extend(["", "## Action Details", ""])
+    for a in actions:
+        lines.append(
+            f"### {int(a.get('rank') or 0)}. {md_escape(a.get('title'))} (`{_inline_code_escape(a.get('action_id'))}`)"
+        )
+        lines.append(f"- **Action Type:** `{_inline_code_escape(a.get('action_type'))}`")
+        lines.append(f"- **Target Key:** `{_inline_code_escape(a.get('target_key'))}`")
+        if a.get("summary"):
+            lines.append(f"- **Impact:** {md_escape(a.get('summary'))}")
+        lines.append("")
+
+    return "\n".join(lines)
 
 
 def export_dossier_bundle(

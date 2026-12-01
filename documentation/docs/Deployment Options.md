@@ -1,6 +1,6 @@
 # Deployment Options
 
-VulnParse-Pin (`vpp`) v2.0.0 is licensed under **Apache-2.0** with zero copyleft Python runtime dependencies, allowing unrestricted internal SOC, MSSP/consulting, CI/CD, and commercial enclave deployment.
+VulnParse-Pin (`vpp`) v2.1.0 is licensed under **Apache-2.0** with zero copyleft Python runtime dependencies, allowing unrestricted internal SOC, MSSP/consulting, CI/CD, agentic MCP, and commercial enclave deployment.
 
 ## Deployment Matrix
 
@@ -20,14 +20,14 @@ VulnParse-Pin (`vpp`) v2.0.0 is licensed under **Apache-2.0** with zero copyleft
 For workstations and jump hosts, isolate `vpp` dependencies from the system Python:
 
 ```bash
-# Using pipx (with interactive Textual TUI)
-pipx install "vulnparse-pin[ui]"
+# Using pipx (with interactive Textual TUI + MCP server extras)
+pipx install "vulnparse-pin[ui,mcp]"
 
-# Using pipx (minimal headless CLI for automation/CI)
+# Using pipx (minimal headless CLI for automation/CI; includes stdlib MCP & core ML)
 pipx install vulnparse-pin
 
 # Using uv tool
-uv tool install "vulnparse-pin[ui]"
+uv tool install "vulnparse-pin[ui,mcp]"
 # or headless:
 uv tool install vulnparse-pin
 ```
@@ -93,16 +93,16 @@ Tagged releases publish attested multi-arch (`linux/amd64`, `linux/arm64`) OCI i
 
 ```bash
 # 1. Pull the multi-arch GHCR image
-docker pull ghcr.io/qt-ashley/vulnparse-pin:2.0.0
+docker pull ghcr.io/qt-ashley/vulnparse-pin:2.1.0
 
-# 2. Or build directly from this repository checkout (root Dockerfile)
-docker build -t vulnparse-pin:2.0.0 .
+# 2. Or build directly from this repository checkout (root Dockerfile defaults to EXTRAS="ui,mcp")
+docker build -t vulnparse-pin:2.1.0 .
 
-# Minimal headless image without Textual TUI extras
-docker build --build-arg EXTRAS="" -t vulnparse-pin:2.0.0-headless .
+# Minimal headless image without TUI/MCP extras
+docker build --build-arg EXTRAS="" -t vulnparse-pin:2.1.0-headless .
 
 # Or build standalone from PyPI / offline wheelhouse without cloning repo source
-docker build -t vulnparse-pin:2.0.0-pypi -f examples/deploy/Dockerfile .
+docker build -t vulnparse-pin:2.1.0-pypi -f examples/deploy/Dockerfile .
 ```
 
 The image runs as non-root `vpp` (`uid=10001`, `gid=10001`), sets `HOME=/work` and `XDG_*` under `/cache`, and operates cleanly with `--read-only` rootfs:
@@ -115,7 +115,15 @@ docker run --rm \
   --tmpfs /tmp:rw,noexec,nosuid \
   -v "$PWD:/work" \
   -v "vpp-cache:/cache" \
-  vulnparse-pin:2.0.0 demo --no-ui --output-dir /work/vpp_demo_output --db /work/.vpp-demo.db
+  vulnparse-pin:2.1.0 demo --no-ui --output-dir /work/vpp_demo_output --db /work/.vpp-demo.db
+```
+
+For containerized `vpp mcp --transport streamable-http` usage on a bound interface, always supply a >= 16-character secret via `--auth-token-env`:
+
+```bash
+docker run --rm -i --read-only --cap-drop=ALL --security-opt=no-new-privileges:true \
+  --tmpfs /tmp:rw,noexec,nosuid -v "$PWD:/work" -v "vpp-cache:/cache" \
+  vulnparse-pin:2.1.0 mcp --transport stdio --db /work/.vpp.db
 ```
 
 ### Docker Compose Stack
@@ -152,7 +160,7 @@ Both workflows restore `.vpp.db` from runner cache, scan Trivy SARIF with `--ass
 | --- | --- | --- |
 | `0` | Success / gate passed | Scan, export, verify, intel sync, or `vpp diff` passed with zero policy violations |
 | `1` | Runtime, I/O, or integrity failure | Missing/corrupt input file, `RunManifest` verification failure, DuckDB symlink/path-policy error, unhandled exception |
-| `2` | Policy breach or invalid invocation | `vpp diff --fail-on <p1\|p2\|kev\|stale-assumption>` triggered; `--no-csv-sanitize` without `--confirm-unsafe-csv`; invalid CLI flags (`argparse`); `--offline` with HTTP feed URL |
+| `2` | Policy breach or invalid invocation | `vpp diff --fail-on <p1\|p2\|kev\|pre-kev\|stale-assumption>` triggered; `--no-csv-sanitize` without `--confirm-unsafe-csv`; invalid CLI flags (`argparse`); `--offline` with HTTP feed URL |
 
 ---
 
@@ -164,7 +172,7 @@ Both workflows restore `.vpp.db` from runner cache, scan Trivy SARIF with `--ass
 - `PersistentVolumeClaim` (`vpp-workspace-pvc`) persisting `.vpp.db`, `decisions.yaml`, outputs, and `/cache`.
 - `CronJob` (`vpp-kev-drift-check`) with `runAsNonRoot: true`, `runAsUser: 10001`, `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, `capabilities: {drop: ["ALL"]}`, `seccompProfile: {type: RuntimeDefault}`, and an `emptyDir` mounted at `/tmp`.
 
-Using `ghcr.io/qt-ashley/vulnparse-pin:2.0.0` (or mirroring/pushing a local build from `Dockerfile` to a private enclave registry), update the `Secret` values, seed `.vpp.db` + `decisions.yaml` onto the PVC, and apply:
+Using `ghcr.io/qt-ashley/vulnparse-pin:2.1.0` (or mirroring/pushing a local build from `Dockerfile` to a private enclave registry), update the `Secret` values, seed `.vpp.db` + `decisions.yaml` onto the PVC, and apply:
 
 ```bash
 kubectl apply -f examples/deploy/k8s-cronjob-vpp-drift.yaml

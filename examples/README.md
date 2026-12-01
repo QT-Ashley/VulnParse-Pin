@@ -1,6 +1,6 @@
-# VulnParse-Pin v2.0.0 Runnable Examples
+# VulnParse-Pin v2.1.0 Runnable Examples
 
-Ready-to-use configuration files, CI pipelines, workflow scripts, and deployment manifests for **VulnParse-Pin (`vpp`)**.
+Ready-to-use configuration files, CI pipelines, workflow scripts, and deployment manifests for **VulnParse-Pin (`vpp`)**. See [`../plugins/vpp-mcp/README.md`](../plugins/vpp-mcp/README.md) for the MCP server plugin configuration (`vpp mcp`).
 
 ## Directory Map
 

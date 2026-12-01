@@ -18,13 +18,13 @@ Using [`pipx`](https://pipx.pypa.io/) or [`uv`](https://docs.astral.sh/uv/) inst
 
 ### With `pipx`
 
-- **With interactive Textual TUI support (`[ui]` extra):**
+- **With interactive Textual TUI & MCP extras (`[ui,mcp]`):**
 
   ```bash
-  pipx install "vulnparse-pin[ui]"
+  pipx install "vulnparse-pin[ui,mcp]"
   ```
 
-- **Core headless CLI only (minimal dependencies for CI/automation):**
+- **Core headless CLI only (minimal dependencies for CI/automation; includes stdlib MCP & core ML inference):**
 
   ```bash
   pipx install vulnparse-pin
@@ -32,10 +32,10 @@ Using [`pipx`](https://pipx.pypa.io/) or [`uv`](https://docs.astral.sh/uv/) inst
 
 ### With `uv`
 
-- **With interactive Textual TUI support (`[ui]` extra):**
+- **With interactive Textual TUI & MCP extras (`[ui,mcp]`):**
 
   ```bash
-  uv tool install "vulnparse-pin[ui]"
+  uv tool install "vulnparse-pin[ui,mcp]"
   ```
 
 - **Core headless CLI only:**
@@ -61,7 +61,7 @@ Using [`pipx`](https://pipx.pypa.io/) or [`uv`](https://docs.astral.sh/uv/) inst
 2. Install VulnParse-Pin:
 
    ```bash
-   pip install "vulnparse-pin[ui]"
+   pip install "vulnparse-pin[ui,mcp,ml]"
    ```
 
    Or for headless CLI-only usage:
@@ -70,11 +70,19 @@ Using [`pipx`](https://pipx.pypa.io/) or [`uv`](https://docs.astral.sh/uv/) inst
    pip install vulnparse-pin
    ```
 
-3. For local development, testing, and CycloneDX SBOM generation:
+3. For local development, testing, offline ML training (`[ml-train]`), and CycloneDX SBOM generation:
 
    ```bash
-   pip install -e ".[dev,ui,sbom]"
+   pip install -e ".[dev,ui,mcp,ml,ml-train,sbom]"
    ```
+
+| Optional Extra | Packages | Purpose |
+| --- | --- | --- |
+| `[ui]` | `textual>=2.1.0` | Interactive terminal TUI (`vpp ui`) |
+| `[mcp]` | `mcp>=1.6.0` | Optional MCP SDK ecosystem interop (core `vpp mcp` also runs with pure stdlib) |
+| `[ml]` | `onnxruntime>=1.20.0` (MIT) | Optional ONNX Runtime acceleration (`provider: onnx`) |
+| `[ml-train]` | `scikit-learn>=1.5.0` (BSD-3-Clause) | Optional scikit-learn ML training helpers alongside pure-Python trainer |
+| `[sbom]` | `cyclonedx-bom>=7.3.0` | CycloneDX SBOM generation |
 
 ## Verify Installation
 
@@ -110,6 +118,7 @@ VulnParse-Pin supports the following environment variables across runtime storag
 | `VP_GHSA_TK` | GitHub personal access token used by online `--ghsa` enrichment lookups (configured via `enrichment.ghsa_token_env` in `config.yaml`) | Unset; falls back to `GITHUB_TOKEN` if unset or invalid (`src/vulnparse_pin/utils/ghsa_enrichment.py`) |
 | `GITHUB_TOKEN` | Standard GitHub Actions / CLI token fallback for online `--ghsa` lookups when `VP_GHSA_TK` is unset | Unset; increases GitHub API rate limits when querying GHSA online |
 | `VP_WEBHOOK_HMAC_KEY` | HMAC-SHA256 signing secret for outbound scan-complete webhook payloads (configured via `webhook.signing_key_env` in `config.yaml`) | Unset; required when delivering signed webhooks (`--webhook-endpoint` or `webhook.enabled: true` in `config.yaml`) |
+| `VP_MODEL_HMAC_KEY` | Optional HMAC-SHA256 signing/verification secret for custom or enclave ML `.sig.json` model sidecars (`src/vulnparse_pin/ml/registry.py`) | Unset (falls back to SHA-256 verification on `.sig.json`); set to enforce HMAC authentication on model artifacts |
 
 > [!NOTE]
 > If you enable `VP_SQLITE_HMAC_KEY` or `VP_FEED_CACHE_HMAC_KEY` on a workspace that previously generated unsigned SHA-256 caches, refresh or re-sync your local caches with `vpp intel sync --refresh` (or `--allow-regen` for local sidecar regeneration) so `vpp intel status` validates cleanly under the HMAC key.

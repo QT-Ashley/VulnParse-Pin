@@ -7,7 +7,9 @@ from dataclasses import dataclass
 import concurrent.futures as cf
 from datetime import datetime, timezone
 import json
-from typing import Any, Dict, Iterable, List, Optional, Set
+import os
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 from vulnparse_pin.core.classes.dataclass import ScanResult, RunContext
 from vulnparse_pin.core.classes.decision_reasons import DecisionReasonCodes
@@ -211,6 +213,11 @@ def populate_enrichment_snapshots(
     `enrichment_snapshots` table (plus update `runs.intel_metadata_json`).
     """
     conn = _resolve_duckdb_conn(db)
+    from vulnparse_pin.ml import PreKEVModel, compute_epss_velocity, resolve_ml_policy
+    from vulnparse_pin.storage.repositories import ensure_v21_schema
+    from vulnparse_pin.utils.enricher import EPSSFeedCache
+
+    ensure_v21_schema(conn)
 
     # 1. Resolve target CVEs from parameter or .vpp.db tables
     raw_cves: Set[str] = set()
@@ -253,17 +260,19 @@ def populate_enrichment_snapshots(
     # each finding resolves its own scanner_cvss_score/scanner_cvss_vector independently.
     heuristic_by_cve: Dict[str, bool] = {}
     purls_by_cve: Dict[str, Set[str]] = {}
+    cwes_by_cve: Dict[str, Set[str]] = {}
+    text_by_cve: Dict[str, str] = {}
     try:
         rows = conn.execute(
             """
-            SELECT fc.cve_id, f.title, f.description, f.plugin_output, f.package_purl
+            SELECT fc.cve_id, f.title, f.description, f.plugin_output, f.package_purl, f.cwes_json
             FROM finding_cves fc
             JOIN findings f ON f.run_id = fc.run_id AND f.finding_id = fc.finding_id
             WHERE fc.run_id = ?
             """,
             [run_id],
         ).fetchall()
-        for cve_val, title, desc, plugin_out, purl_val in rows:
+        for cve_val, title, desc, plugin_out, purl_val, cwes_raw in rows:
             if not isinstance(cve_val, str) or not _is_valid_cve_id(cve_val):
                 continue
             c_up = cve_val.strip().upper()
@@ -271,8 +280,21 @@ def populate_enrichment_snapshots(
                 combined_text = "\n".join(str(x) for x in (title, desc, plugin_out) if x)
                 if is_heuristic_exploit_mention(combined_text):
                     heuristic_by_cve[c_up] = True
+            if c_up not in text_by_cve:
+                snippet = " ".join(str(x) for x in (title, desc) if x).strip()
+                if snippet:
+                    text_by_cve[c_up] = snippet[:512]
             if isinstance(purl_val, str) and purl_val.strip():
                 purls_by_cve.setdefault(c_up, set()).add(purl_val.strip())
+            if isinstance(cwes_raw, str) and cwes_raw != "[]":
+                try:
+                    parsed_cwes = json.loads(cwes_raw)
+                    if isinstance(parsed_cwes, list):
+                        for item in parsed_cwes:
+                            if item:
+                                cwes_by_cve.setdefault(c_up, set()).add(str(item).strip().upper())
+                except Exception:
+                    pass
     except Exception:
         pass
 
@@ -329,10 +351,12 @@ def populate_enrichment_snapshots(
         elif v:
             kev_records.setdefault(cu, {"cve_id": cu})
 
+    source_summary = _extract_source_value(sources, "sources", default={}) or {}
     epss_scores: Dict[str, float] = {}
     epss_percentiles: Dict[str, Optional[float]] = {}
-    epss_model_version = getattr(epss_data, "model_version", None)
-    epss_score_date = getattr(epss_data, "score_date", None)
+    epss_dates_by_cve: Dict[str, str] = {}
+    epss_model_version = getattr(epss_data, "model_version", None) or source_summary.get("epss_model_version")
+    epss_score_date = getattr(epss_data, "score_date", None) or source_summary.get("epss_score_date")
     if isinstance(getattr(epss_data, "percentiles", None), dict):
         for c, pct in epss_data.percentiles.items():
             pct_val = _parse_bounded_prob(pct, allow_percent=True)
@@ -349,10 +373,78 @@ def populate_enrichment_snapshots(
             p_val = _parse_bounded_prob(p_raw, allow_percent=True)
             if p_val is not None:
                 epss_percentiles[cu] = p_val
+            d_raw = val.get("epss_date") or val.get("score_date")
+            if isinstance(d_raw, str) and d_raw.strip():
+                epss_dates_by_cve[cu] = d_raw.strip()[:10]
         elif val is not None:
             s_val = _parse_bounded_prob(val, allow_percent=False)
             if s_val is not None:
                 epss_scores[cu] = s_val
+
+    # Gather EPSS trailing history from signed SQLite cache + prior DuckDB snapshots fallback
+    epss_history_by_cve: Dict[str, List[Tuple[str, float, Optional[float]]]] = {}
+    explicit_history = _extract_source_value(sources, "epss_history")
+    if isinstance(explicit_history, dict):
+        for c, items in explicit_history.items():
+            if isinstance(items, list):
+                epss_history_by_cve[str(c).strip().upper()] = list(items)
+
+    if raw_cves:
+        cache_dir = getattr(getattr(ctx, "paths", None), "cache_dir", None)
+        if cache_dir and isinstance(cache_dir, (str, os.PathLike)):
+            epss_sq_path = Path(cache_dir) / "epss_cache.sqlite3"
+            if os.path.lexists(str(epss_sq_path)) and getattr(ctx, "pfh", None) is not None:
+                try:
+                    sqlite_hist = EPSSFeedCache(ctx).query_history(raw_cves)
+                    for c_up, pts in sqlite_hist.items():
+                        if c_up not in epss_history_by_cve:
+                            epss_history_by_cve[c_up] = list(pts)
+                        else:
+                            seen_dates = {str(p[0])[:10] for p in epss_history_by_cve[c_up]}
+                            for pt in pts:
+                                if str(pt[0])[:10] not in seen_dates:
+                                    epss_history_by_cve[c_up].append(pt)
+                except Exception:
+                    pass
+
+        need_duckdb_hist = [
+            c for c in raw_cves if len({str(p[0])[:10] for p in epss_history_by_cve.get(c, ())}) < 2
+        ]
+        if need_duckdb_hist:
+            try:
+                placeholders = ",".join("?" for _ in need_duckdb_hist)
+                prior_rows = conn.execute(
+                    f"""
+                    SELECT UPPER(e.cve_id) AS cve_id,
+                           COALESCE(NULLIF(substr(e.epss_date, 1, 10), ''), substr(r.created_at_utc, 1, 10)) AS score_date,
+                           e.epss_score,
+                           e.epss_percentile
+                    FROM enrichment_snapshots e
+                    LEFT JOIN runs r ON r.run_id = e.run_id
+                    WHERE e.run_id != ?
+                      AND e.epss_score IS NOT NULL
+                      AND UPPER(e.cve_id) IN ({placeholders})
+                    ORDER BY score_date ASC
+                    """,
+                    [run_id, *need_duckdb_hist],
+                ).fetchall()
+                for c_up, s_date, s_val, p_val in prior_rows:
+                    if not c_up or not s_date or s_val is None:
+                        continue
+                    pts = epss_history_by_cve.setdefault(str(c_up), [])
+                    day_key = str(s_date)[:10]
+                    if all(str(pt[0])[:10] != day_key for pt in pts):
+                        pts.append((day_key, float(s_val), float(p_val) if p_val is not None else None))
+            except Exception:
+                pass
+
+    ml_pol = resolve_ml_policy(_extract_source_value(sources, "ml_policy"), ctx=ctx)
+    pre_kev_model = (
+        PreKEVModel.load(ml_pol.pre_kev_model_path, provider=ml_pol.provider)
+        if ml_pol.mode != "off"
+        else None
+    )
+    pre_kev_flagged_count = 0
 
     # 3. Build bulk rows for matched CVEs ONLY
     sorted_cves = sorted(raw_cves)
@@ -423,6 +515,36 @@ def populate_enrichment_snapshots(
             ghsa_advisory_count=len(ghsa_advs),
         )
 
+        cve_epss_date = epss_dates_by_cve.get(cve) or epss_score_date
+        velocity = compute_epss_velocity(
+            epss_history_by_cve.get(cve, ()),
+            current_score=epss_score,
+            current_percentile=epss_pct,
+            current_date=cve_epss_date,
+        )
+        if pre_kev_model is not None and epss_score is not None:
+            pk_pred = pre_kev_model.predict_cve(
+                velocity=velocity,
+                in_kev=in_kev,
+                cvss_score=snap_cvss_score,
+                verified_exploit=verified_exploit,
+                heuristic_exploit=heuristic_mention,
+                has_advisory=bool(ghsa_ids or osv_ids),
+                cwes=sorted(cwes_by_cve.get(cve, ())),
+                text=text_by_cve.get(cve, ""),
+                threshold=ml_pol.pre_kev_threshold,
+                top_k=ml_pol.top_k_attributions,
+            )
+            pre_kev_score: Optional[float] = pk_pred.pre_kev_score
+            pre_kev_flag = bool(pk_pred.pre_kev_flag)
+            pre_kev_reasons = pk_pred.pre_kev_reasons
+            if pre_kev_flag:
+                pre_kev_flagged_count += 1
+        else:
+            pre_kev_score = None
+            pre_kev_flag = False
+            pre_kev_reasons = []
+
         snapshot_rows.append(
             (
                 run_id,
@@ -434,7 +556,7 @@ def populate_enrichment_snapshots(
                 epss_score,
                 epss_pct,
                 epss_model_version,
-                epss_score_date,
+                cve_epss_date,
                 in_kev,
                 kev_rec.get("date_added") if in_kev else None,
                 kev_rec.get("due_date") if in_kev else None,
@@ -447,6 +569,12 @@ def populate_enrichment_snapshots(
                 json.dumps(osv_ids),
                 confidence,
                 json.dumps(used_sources),
+                velocity.epss_delta_7d,
+                velocity.epss_delta_30d,
+                velocity.epss_slope,
+                pre_kev_score,
+                pre_kev_flag,
+                json.dumps(pre_kev_reasons, ensure_ascii=True),
             )
         )
 
@@ -462,7 +590,9 @@ def populate_enrichment_snapshots(
                     in_kev BOOLEAN, kev_date_added VARCHAR, kev_due_date VARCHAR,
                     kev_ransomware BOOLEAN, kev_required_action VARCHAR, verified_exploit BOOLEAN,
                     heuristic_exploit_mention BOOLEAN, exploit_refs_json VARCHAR, ghsa_ids_json VARCHAR,
-                    osv_ids_json VARCHAR, enrichment_confidence DOUBLE, sources_json VARCHAR
+                    osv_ids_json VARCHAR, enrichment_confidence DOUBLE, sources_json VARCHAR,
+                    epss_delta_7d DOUBLE, epss_delta_30d DOUBLE, epss_slope DOUBLE,
+                    pre_kev_score DOUBLE, pre_kev_flag BOOLEAN, pre_kev_reasons_json VARCHAR
                 )
                 """
             )
@@ -470,8 +600,24 @@ def populate_enrichment_snapshots(
                 app.append_rows(snapshot_rows)
             conn.execute(
                 """
-                INSERT OR REPLACE INTO enrichment_snapshots
-                SELECT * FROM _stg_enrich_snap
+                INSERT OR REPLACE INTO enrichment_snapshots (
+                    run_id, cve_id, cvss_score, cvss_vector, cvss_version, cvss_provenance,
+                    epss_score, epss_percentile, epss_model_version, epss_date, in_kev,
+                    kev_date_added, kev_due_date, kev_ransomware, kev_required_action,
+                    verified_exploit, heuristic_exploit_mention, exploit_refs_json,
+                    ghsa_ids_json, osv_ids_json, enrichment_confidence, sources_json,
+                    epss_delta_7d, epss_delta_30d, epss_slope, pre_kev_score,
+                    pre_kev_flag, pre_kev_reasons_json
+                )
+                SELECT
+                    run_id, cve_id, cvss_score, cvss_vector, cvss_version, cvss_provenance,
+                    epss_score, epss_percentile, epss_model_version, epss_date, in_kev,
+                    kev_date_added, kev_due_date, kev_ransomware, kev_required_action,
+                    verified_exploit, heuristic_exploit_mention, exploit_refs_json,
+                    ghsa_ids_json, osv_ids_json, enrichment_confidence, sources_json,
+                    epss_delta_7d, epss_delta_30d, epss_slope, pre_kev_score,
+                    pre_kev_flag, pre_kev_reasons_json
+                FROM _stg_enrich_snap
                 """
             )
             conn.execute("DROP TABLE _stg_enrich_snap")
@@ -483,7 +629,6 @@ def populate_enrichment_snapshots(
                 pass
             raise
 
-    source_summary = _extract_source_value(sources, "sources", default={}) or {}
     intel_metadata = {
         "epss_model_version": epss_model_version or source_summary.get("epss_model_version"),
         "epss_score_date": epss_score_date or source_summary.get("epss_score_date"),
@@ -495,13 +640,29 @@ def populate_enrichment_snapshots(
         "ghsa_enabled": bool(ghsa_data or ghsa_source_obj is not None),
         "osv_enabled": bool(osv_data or osv_source_obj is not None),
         "populated_cves": len(snapshot_rows),
+        "pre_kev_flagged_cves": pre_kev_flagged_count,
+        "ml_mode": ml_pol.mode,
+        "ml_provider": ml_pol.provider,
+        "pre_kev_model_id": pre_kev_model.artifact.model_id if pre_kev_model is not None else None,
+        "pre_kev_model_sha256": pre_kev_model.artifact.sha256 if pre_kev_model is not None else None,
+        "pre_kev_model_path": str(pre_kev_model.artifact.path) if pre_kev_model is not None else None,
         "updated_at_utc": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
     }
 
     try:
+        row_meta = conn.execute(
+            "SELECT intel_metadata_json FROM runs WHERE run_id = ?",
+            [run_id],
+        ).fetchone()
+        merged_meta: Dict[str, Any] = {}
+        if row_meta and row_meta[0]:
+            parsed_meta = json.loads(str(row_meta[0]))
+            if isinstance(parsed_meta, dict):
+                merged_meta.update(parsed_meta)
+        merged_meta.update(intel_metadata)
         conn.execute(
             "UPDATE runs SET intel_metadata_json = ? WHERE run_id = ?",
-            [json.dumps(intel_metadata), run_id],
+            [json.dumps(merged_meta), run_id],
         )
     except Exception:
         pass

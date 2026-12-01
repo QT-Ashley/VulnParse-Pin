@@ -46,6 +46,9 @@ keywords = ["vulnerability", "vm", "vulnerability-management", "security-tools",
 
 [project.optional-dependencies]
 ui = ["textual>=2.1.0"]
+mcp = ["mcp>=1.6.0"]
+ml = ["onnxruntime>=1.20.0"]
+ml-train = ["scikit-learn>=1.5.0"]
 dev = ["pytest>=9.0.3", "pytest-asyncio>=0.25.0", "build>=1.2.2"]
 sbom = ["cyclonedx-bom>=7.3.0"]
 
@@ -67,6 +70,7 @@ vulnparse_pin = [
     "resources/*.yaml",
     "resources/*.json",
     "resources/*.xml",
+    "resources/models/*.json",
     "resources/demo/*.nessus",
     "resources/demo/*.sarif",
     "resources/demo/*.jsonl",

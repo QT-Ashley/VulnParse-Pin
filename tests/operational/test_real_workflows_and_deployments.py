@@ -1347,7 +1347,7 @@ def test_root_dockerfile_dockerignore_and_release_ghcr_contract() -> None:
     for expected in (
         "FROM python:3.12-slim AS builder",
         "FROM python:3.12-slim AS runtime",
-        'ARG EXTRAS="ui"',
+        'ARG EXTRAS="ui,mcp"',
         "COPY pyproject.toml README.md LICENSE NOTICE ./",
         "COPY src/ ./src/",
         'HOME="/work"',

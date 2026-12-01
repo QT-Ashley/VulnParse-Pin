@@ -42,6 +42,8 @@ nav:
     - ADR Template: adr/ADR-Template.md
     - ADR-0001: adr/ADR-0001-config-seam.md
     - ADR-0002: adr/ADR-0002-enrichment-seam.md
+    - ADR-0003: adr/ADR-0003-mcp-agentic-seam.md
+    - ADR-0004: adr/ADR-0004-explainable-offline-ml.md
     - Architecture Review Checklist: Architecture Review Checklist.md
     - Deprecation and Versioning Policy: Deprecation and Versioning Policy.md
     - Security: Security Features.md
@@ -57,6 +59,7 @@ nav:
     - ACI Feature Explanation: ACI Feature Explanation.md
     - ACI Rule Authoring Tutorial: ACI Rule Authoring Tutorial.md
     - ACI Technical Deep Dive: ACI Technical Deep Dive.md
+    - ML Calibration and Benchmarks: ML Calibration and Benchmarks.md
     - Presentation Overlays: Presentation Overlays.md
   - Performance:
     - Benchmarks: Benchmarks.md

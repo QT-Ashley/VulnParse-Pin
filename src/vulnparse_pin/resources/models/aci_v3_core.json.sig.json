@@ -1,0 +1,9 @@
+{
+  "digest": "fa5073bd390b1b7e2f5b20a483ff8c02ef3a37cb4af8f1e9bf15e022f4f6cd2e",
+  "mode": "sha256",
+  "model_id": "aci_v3_core",
+  "schema": 1,
+  "signature": "fa5073bd390b1b7e2f5b20a483ff8c02ef3a37cb4af8f1e9bf15e022f4f6cd2e",
+  "updated_at": "2026-11-30T22:54:55.715934Z",
+  "version": "3.0.0"
+}
