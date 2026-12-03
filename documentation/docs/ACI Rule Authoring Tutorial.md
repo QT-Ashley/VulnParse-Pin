@@ -1,6 +1,6 @@
 # ACI Rule Authoring Tutorial
 
-This tutorial shows how to design, configure, validate, and inspect Attack Capability Inference (`ACI@2.0`) rules in VulnParse-Pin v2.0.
+This tutorial shows how to design, configure, validate, and inspect Attack Capability Inference (`ACI@2.0`) rules in VulnParse-Pin v2.1.0.
 
 Use this guide when you want to:
 
@@ -23,7 +23,7 @@ If validation fails under strict config checks, startup fails; in non-strict mod
 
 ## Step 1: Review `aci` Defaults in `tn_triage.json`
 
-`ACI@2.0` is enabled by default in v2.0.0:
+`ACI@2.0` is enabled by default in v2.1.0:
 
 ```json
 "aci": {
@@ -126,7 +126,7 @@ In `Triage@2.0`, findings with matched `aci_chains` automatically qualify for at
 
 ## Step 5: Run a Scan and Inspect ACI Outputs
 
-Run an offline v2.0 scan across any supported scanner input (Nessus, OpenVAS, Qualys, SARIF, Nuclei JSONL) into a `.vpp.db` workspace and export artifacts:
+Run an offline v2.1.0 scan across any supported scanner input (Nessus, OpenVAS, Qualys, SARIF, Nuclei JSONL) into a `.vpp.db` workspace and export artifacts:
 
 ```bash
 vpp scan scan.nessus \

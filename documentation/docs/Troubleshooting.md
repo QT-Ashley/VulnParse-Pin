@@ -1,6 +1,6 @@
 # Troubleshooting
 
-This guide helps diagnose and resolve common runtime, permission, cache, CLI, and TUI issues in VulnParse-Pin **v2.0.0**.
+This guide helps diagnose and resolve common runtime, permission, cache, CLI, HTTP workbench, and TUI issues in VulnParse-Pin **v2.1.0**.
 
 ## Fast Triage Flow
 
@@ -11,7 +11,7 @@ This guide helps diagnose and resolve common runtime, permission, cache, CLI, an
 
 ---
 
-## v2.0 Common Issues & Fixes
+## v2.1.0 Common Issues & Fixes
 
 ### 1. DuckDB `.vpp.db` Symlink or Permission (`0o600` / `0o700`) Errors
 
@@ -86,16 +86,18 @@ vpp intel status --json
   vpp export --db .vpp.db --format csv --output raw.csv --no-csv-sanitize --confirm-unsafe-csv
   ```
 
-### 6. `vpp diff --fail-on` Exits with Code `2` in CI
+### 6. `vpp diff --fail-on` or `vpp assets audit --fail-on` Exits with Code `2` in CI
 
 **Symptoms:**
 - `vpp diff` prints the delta summary and exits with code `2`.
+- `vpp assets audit` prints coverage and shadow/stale-rule counts and exits with code `2`.
 
 **Cause:**
-- Exit code `2` from `vpp diff --fail-on <p1|p2|kev|stale-assumption>` is an intentional **policy/drift gate trigger** (for example, a deferred CVE entered CISA KEV or crossed EPSS thresholds), whereas exit code `1` indicates a runtime, missing-DB, or invalid-run error.
+- Exit code `2` from `vpp diff --fail-on <p1|p2|kev|pre-kev|stale-assumption>` or `vpp assets audit --fail-on <shadow|stale-rules|any>` is an intentional **policy/drift gate trigger** (for example, a deferred CVE entered CISA KEV, crossed EPSS thresholds, triggered a Pre-KEV breakout alert, or an unmatched shadow asset / stale `assets.yaml` rule appeared), whereas exit code `1` indicates a runtime, missing-DB, or invalid-run error.
 
 **Fix:**
-- Inspect the delta output or `--output-pr-comment` / `--output-json` report to review newly introduced high-risk findings or invalidated deferrals (`decisions.yaml`).
+- Inspect `--output-pr-comment` / `--output-json` (for `vpp diff`) or `--output-md` / `--json` (for `vpp assets audit`) to review invalidated deferrals, Pre-KEV breakouts, or unmatched shadow assets.
+- Use `vpp assets bootstrap --db .vpp.db --merge assets.yaml --output assets.yaml` to generate reviewable stubs for shadow assets.
 - In CI/cron scripts, branch explicitly on exit code `2` vs `1` (see [Workflow Examples](Workflow%20Examples.md)).
 
 ### 7. `vpp verify` Fails on Listed Output Artifacts
@@ -162,6 +164,35 @@ vpp intel status --json
 - **Qualys CSV metadata preambles:** `QualysCSVParser` skips up to 25 non-empty report header lines to locate the real `qid` header row; if a custom export has a longer preamble, trim excess title rows above the `QID` column header.
 - **Nmap port-only XML vs. `--nmap`:** Passing `nmap.xml` positionally (`vpp scan nmap.xml`) emits `Informational` open-port findings; pass `--nmap nmap.xml` alongside primary Nessus/Qualys/Trivy/Nuclei scans to enrich exposure and open-port tiebreaking.
 - **Signed webhook fails closed:** Setting `--webhook-endpoint` (or `webhook.enabled: true`) without `VP_WEBHOOK_HMAC_KEY` exported fails closed rather than sending unsigned payloads. Export `VP_WEBHOOK_HMAC_KEY` before running `vpp scan`.
+
+### 12. `vpp gui` and `vpp mcp` HTTP `401` / `403` / `415` / `501` Errors
+
+**Symptoms:**
+- HTTP client or browser requests to `vpp gui` or `vpp mcp --transport streamable-http` fail with `401`, `403`, `415`, or `501`, or startup refuses a non-loopback `--host`.
+
+**Causes & Fixes:**
+- **Startup refuses non-loopback `--host`:** Binding outside loopback (`127.0.0.1`, `::1`, `localhost`) requires `--auth-token-env <ENV_VAR>` pointing to an environment variable at least `16` characters long.
+- **`401 Unauthorized`:** Missing or incorrect `Authorization: Bearer <token>` header when `--auth-token-env` is active.
+- **`403 Forbidden`:**
+  - `Host` header does not match the bound host/port (DNS-rebinding protection).
+  - `Origin` header is present and does not match the bound origin/port (CSWSH protection).
+  - Missing or mismatched `X-VPP-CSRF` header on `POST /api/rpc` in `vpp gui`.
+  - Write-gated operation (`gui_propose_deferral` or `gui_promote_shadow_asset`) invoked without `--allow-write` on `vpp gui`.
+- **`415 Unsupported Media Type`:** `POST /api/rpc` (`vpp gui`) or `POST /mcp` (`vpp mcp`) received a `Content-Type` other than `application/json`.
+- **`501 Not Implemented`:** Request included `Transfer-Encoding` (chunked/encoded request bodies are intentionally rejected; send a fixed `Content-Length` instead).
+
+### 13. `vpp assets` Errors (`64 MiB` Cap, `--column-map`, Positional Args)
+
+**Symptoms & Fixes:**
+- **`exceeds 67108864 byte limit` (`64 MiB`):** `vpp assets compile` enforces a `64 MiB` hard cap per offline inventory export file. Split oversized exports by region, account, or site before compiling.
+- **CSV headers not recognized:** Pass repeatable `--column-map FIELD=HEADER` overrides (for example `--column-map hostname=FQDN --column-map owner=AppTeam`). Each value must follow `FIELD=HEADER` with non-empty left and right sides.
+- **`does not accept positional input files` on `audit` / `bootstrap`:** Only `vpp assets compile` accepts positional input files (and requires at least one). For `vpp assets audit` and `vpp assets bootstrap`, pass `--db .vpp.db` (and `--assets assets.yaml` for `audit`) without positional files.
+
+### 14. `vpp simulate` Selector & Validation Errors
+
+**Symptoms & Fixes:**
+- **`--target-risk-pct requires --goal risk-pct`:** `--target-risk-pct` is only valid when paired with `--goal risk-pct` (and must be in `(0.0, 100.0]`; omitting it with `--goal risk-pct` defaults to `80.0%`).
+- **`--top must be between 1 and 500`:** Pass a positive integer `1..500` to `--top`. (If no selector flags are passed at all, `vpp simulate` defaults to `--top 3` at runtime.)
 
 ---
 

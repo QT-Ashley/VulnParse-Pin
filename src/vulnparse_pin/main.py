@@ -32,14 +32,17 @@ from vulnparse_pin.cli.args import (
 from vulnparse_pin.cli.commands import (
     EPSS_FEED,
     KEV_FEED,
+    run_assets_command,
     run_defer_command,
     run_demo_command,
     run_diff_command,
     run_export_command,
+    run_gui_command,
     run_intel_command,
     run_mcp_command,
     run_ml_command,
     run_scan_command,
+    run_simulate_command,
     run_ui_command,
     run_verify_command,
 )
@@ -214,7 +217,7 @@ def write_output(ctx: "RunContext", data: Any, file_path: PathLike, pretty_print
                     )
                     _stream_json_dump(data, f, indent=4)
                 else:
-                    json.dump(data, f, indent=4, default=_json_default)
+                    json.dump(data, f, indent=4, default=_json_default, allow_nan=False)
                 ctx.logger.print_success(f"Parsed results are stored in: {target}", label="Output")
             except Exception as e:
                 ctx.logger.print_error(f"Error attempt to dump to JSON: {e}", label="Output")
@@ -234,16 +237,16 @@ def _estimate_dict_size(data: Any, sample_size: int = 100) -> int:
     if not isinstance(data, dict):
         return 0
     if len(data) <= sample_size:
-        return len(json.dumps(data, default=_json_default).encode("utf-8"))
+        return len(json.dumps(data, default=_json_default, allow_nan=False).encode("utf-8"))
     sample_keys = list(data.keys())[:sample_size]
     sample_data = {k: data[k] for k in sample_keys}
-    sample_bytes = len(json.dumps(sample_data, default=_json_default).encode("utf-8"))
+    sample_bytes = len(json.dumps(sample_data, default=_json_default, allow_nan=False).encode("utf-8"))
     return int((sample_bytes / sample_size) * len(data))
 
 
 def _stream_json_dump(data: Any, file_obj, indent=None):
     if not isinstance(data, dict):
-        encoder = json.JSONEncoder(indent=indent, default=_json_default)
+        encoder = json.JSONEncoder(indent=indent, default=_json_default, allow_nan=False)
         for chunk in encoder.iterencode(data):
             file_obj.write(chunk)
         file_obj.write("\n")
@@ -255,12 +258,12 @@ def _stream_json_dump(data: Any, file_obj, indent=None):
         if not first_item:
             file_obj.write(",")
         first_item = False
-        file_obj.write(json.dumps(key, default=_json_default))
+        file_obj.write(json.dumps(key, default=_json_default, allow_nan=False))
         file_obj.write(":")
         if indent is not None:
             file_obj.write("\n")
             file_obj.write(" " * indent)
-        json.dump(value, file_obj, indent=indent, default=_json_default)
+        json.dump(value, file_obj, indent=indent, default=_json_default, allow_nan=False)
     if indent is not None:
         file_obj.write("\n")
     file_obj.write("}")
@@ -342,12 +345,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "demo": run_demo_command,
         "diff": run_diff_command,
         "ui": run_ui_command,
+        "gui": run_gui_command,
         "export": run_export_command,
         "verify": run_verify_command,
         "defer": run_defer_command,
         "intel": run_intel_command,
         "ml": run_ml_command,
         "mcp": run_mcp_command,
+        "assets": run_assets_command,
+        "simulate": run_simulate_command,
     }
 
     handler = dispatch.get(getattr(args, "command", ""))

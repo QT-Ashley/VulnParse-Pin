@@ -13,27 +13,30 @@ vpp [--version | -v] [--help | -h] COMMAND ...
 | Subcommand | Purpose |
 | --- | --- |
 | `vpp scan` | Stream, normalize, enrich, score, triage, optimize remediation, persist to `.vpp.db`, and export reports |
-| `vpp demo` | Run the 100% offline bundled multi-scanner demo pack and optional TUI |
+| `vpp demo` | Run the 100% offline bundled multi-scanner demo pack and optional TUI or browser GUI |
 | `vpp diff` | Compare two runs in `.vpp.db` (or two scan files) and evaluate CI fail gates |
 | `vpp ui` | Launch the interactive Textual TUI workbench over `.vpp.db` (requires `[ui]` extra) |
-| `vpp export` | Export Decision Defense Dossiers, Executive Roadmaps, Remediation Plans, CSV, or JSON from `.vpp.db` |
+| `vpp gui` | Launch the zero-dependency 7-tab local browser GUI workbench over `.vpp.db` (included in core install) |
+| `vpp export` | Export Decision Defense Dossiers, Executive Roadmaps, Remediation Plans, Simulator HTML, CSV, or JSON from `.vpp.db` |
 | `vpp verify` | Read-only verification of `RunManifest` schema, digest, ledger chain, and listed outputs |
 | `vpp defer` | Upsert a deferral, acceptance, or mitigation entry in `decisions.yaml` (and optionally refresh `.vpp.db`) |
 | `vpp intel` | Inspect local threat-intel cache integrity/freshness (`status`) or sync feeds (`sync`) |
 | `vpp ml` | Inspect, evaluate, calibrate, or train offline `ACI@3.0` and `Pre-KEV` models |
 | `vpp mcp` | Run the VulnParse-Pin MCP server (read-only by default) over `stdio` or `streamable-http` |
+| `vpp assets` | Compile CMDB/cloud/Nmap exports to `assets.yaml`, audit drift against `.vpp.db`, or bootstrap Shadow-IT stubs |
+| `vpp simulate` | Run read-only counterfactual `Remediation@1.0` what-if simulations and QBR exports |
 
 ## Exit Codes
 
 | Exit Code | Meaning |
 | --- | --- |
-| `0` | Success (including `vpp diff` when the `--fail-on` gate passes) |
+| `0` | Success (including `vpp diff` and `vpp assets audit` when the `--fail-on` gate passes) |
 | `1` | Runtime error, input/parser failure, path/symlink policy error (`FilePathError` / `FilePermissionError`), missing `.vpp.db` or `[ui]` extra, invalid model integrity, or `vpp verify` integrity failure |
-| `2` | CLI argument/usage error, `--no-csv-sanitize` without `--confirm-unsafe-csv`, invalid `--offline` URL override, or `vpp diff --fail-on` policy/drift gate breach (`p1`, `p2`, `kev`, `pre-kev`, `stale-assumption`) |
+| `2` | CLI argument/usage error, `--no-csv-sanitize` without `--confirm-unsafe-csv`, invalid `--offline` URL override, `vpp diff --fail-on` policy/drift gate breach (`p1`, `p2`, `kev`, `pre-kev`, `stale-assumption`), or `vpp assets audit --fail-on` drift breach (`shadow`, `stale-rules`, `any`) |
 
 ## Shared Runtime, Security & Portability Flags
 
-Every subcommand (`scan`, `demo`, `diff`, `ui`, `export`, `verify`, `defer`, `intel`, `ml`, `mcp`) accepts these shared options:
+Every subcommand (`scan`, `demo`, `diff`, `ui`, `gui`, `export`, `verify`, `defer`, `intel`, `ml`, `mcp`, `assets`, `simulate`) accepts these shared options:
 
 ### General Options
 
@@ -162,8 +165,9 @@ vpp demo [OPTIONS]
 | `--db PATH` | `.vpp-demo.db` | Demo DuckDB workspace path. |
 | `--profile {default,bod-26-04}` | `default` | Triage decision profile. |
 | `--ml-mode {off,shadow,active}` | `None` | Override `v2.1` ML mode (`off`, `shadow`, `active`). |
-| `--no-ui` | `False` | Skip launching the interactive Textual TUI after exporting demo artifacts (also skipped automatically if stdout is not a TTY or `[ui]` is absent). |
-| `--output-dir DIR` | `vpp_demo_output` | Output directory for `dossier.md`, `dossier.html`, `executive_roadmap.html`, and `runmanifest.json`. |
+| `--no-ui` | `False` | Skip launching the interactive Textual TUI after exporting demo artifacts (also skipped automatically if stdout is not a TTY or `[ui]` is absent). Cannot be combined with `--gui`. |
+| `--gui` | `False` | Launch the built-in local browser GUI (`vpp gui` on `127.0.0.1:8787`, read-only) after exporting demo artifacts. Works on the core install; cannot be combined with `--no-ui`. |
+| `--output-dir DIR` | `vpp_demo_output` | Output directory for `dossier.md`, `dossier.html`, `executive_roadmap.html`, `remediation_simulator.html`, and `runmanifest.json`. |
 | `--template-dir DIR` | `None` | Custom Jinja2 reporting templates directory. |
 
 ---
@@ -237,7 +241,41 @@ Keyboard shortcuts inside `vpp ui`:
 
 ---
 
-### 5. `vpp export`
+### 5. `vpp gui`
+
+Launch the built-in, zero-dependency local browser GUI workbench over `.vpp.db` (included in the core install — zero optional `[ui]` or `[mcp]` extras required). Uses Python's stdlib HTTP server (`ThreadingHTTPServer`) and serves the unified zero-CDN 7-tab HTML/JS workbench (`Overview`, `What-If Simulator`, `Findings & Trace`, `Assets & Shadow IT`, `Deferrals & Waivers`, `Diff & Drift`, `Exports & Proof`), read-only by default.
+
+```bash
+vpp gui [OPTIONS]
+```
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--db PATH` | `.vpp.db` | DuckDB workspace database path. |
+| `--run-id ID` | Latest populated run | Target `run_id` to load on startup. |
+| `--host HOST` | `127.0.0.1` | HTTP bind host (non-loopback refuses startup without `--auth-token-env` holding at least `16` characters). |
+| `--port PORT` | `8787` | HTTP listen port (`0..65535`; `0` selects an ephemeral OS-assigned port). |
+| `--no-open` | `False` | Do not automatically open a web browser on startup. |
+| `--allow-write` | `False` | Enable write-gated GUI actions: falsifiable deferrals (`GUI_DEFERRAL_RECORDED` ledger event) and Shadow-IT rule promotion (`GUI_ASSET_RULE_PROMOTED` ledger event). |
+| `--auth-token-env ENV_VAR` | `None` | Environment variable holding a Bearer token (required and `>= 16` chars for non-loopback binds; checked via `hmac.compare_digest`). |
+| `--assets PATH` | `None` | Optional `assets.yaml` for inventory audit (`Assets & Shadow IT` tab) and Shadow-IT promotion. |
+| `--decisions PATH` | `None` | Optional `decisions.yaml` for write-gated deferral recording. |
+| `--workspace-root DIR` | `None` | Explicit workspace root directory for `PermFileHandler` path confinement. |
+| `--template-dir DIR` | `None` | Custom Jinja2 reporting templates directory for GUI exports. |
+
+Examples:
+
+```bash
+# Read-only local browser workbench on core install
+vpp gui --db .vpp.db --assets assets.yaml
+
+# Write-enabled local session for deferrals & shadow-asset promotion without auto-opening a tab
+vpp gui --db .vpp.db --assets assets.yaml --decisions decisions.yaml --allow-write --no-open
+```
+
+---
+
+### 6. `vpp export`
 
 Export reports or data views directly from an existing `.vpp.db` run without re-parsing scanner inputs.
 
@@ -247,11 +285,11 @@ vpp export --format FORMAT [OPTIONS]
 
 | Flag | Default | Description |
 | --- | --- | --- |
-| `--format {dossier-md,dossier-html,roadmap-md,roadmap-html,remediation-json,remediation-md,csv,json}` | **Required** | Artifact format to export (`remediation-*` emits `Remediation@1.0` action plans). |
+| `--format {dossier-md,dossier-html,roadmap-md,roadmap-html,remediation-json,remediation-md,simulator-html,csv,json}` | **Required** | Artifact format to export (`remediation-*` emits `Remediation@1.0` action plans; `simulator-html` emits the offline interactive What-If Remediation Simulator). |
 | `--db PATH` | `.vpp.db` | DuckDB workspace path. |
 | `--run-id ID` | Latest run | Target `run_id`. |
 | `--finding-id ID` | `None` | Optional single `finding_id` for `dossier-md` / `dossier-html`. |
-| `--output PATH`, `-o PATH` | stdout (`dossier-*`/`roadmap-*`/`remediation-*`) or `vpp_<run_id>.<ext>` | Output file path. |
+| `--output PATH`, `-o PATH` | stdout (`dossier-*`/`roadmap-*`/`remediation-*`/`simulator-html`) or `vpp_<run_id>.<ext>` | Output file path. |
 | `--template-dir DIR` | `None` | Custom Jinja2 templates directory. |
 | `--csv-profile {full,analyst,audit}` | `full` | CSV export column profile (`--format csv`). |
 | `--overlay-mode {flatten,namespace}` | `namespace` | JSON presentation mode (`--format json`). |
@@ -259,9 +297,12 @@ vpp export --format FORMAT [OPTIONS]
 | `--no-csv-sanitize`, `-noC` | `False` | Disable CSV cell sanitization (requires `--confirm-unsafe-csv`, else exit `2`). |
 | `--confirm-unsafe-csv` | `False` | Explicitly confirm disabling CSV sanitization. |
 
+> [!NOTE]
+> `simulator-html` is supported on CLI `vpp export` and GUI `gui_render_export` (`7` formats). The MCP write tool `vpp_export_dossier` keeps `8` file-export formats (`dossier-md`, `dossier-html`, `roadmap-md`, `roadmap-html`, `remediation-json`, `remediation-md`, `csv`, `json`) without `simulator-html`.
+
 ---
 
-### 6. `vpp verify`
+### 7. `vpp verify`
 
 Verify a `RunManifest` JSON file's schema, `verification.manifest_digest`, SHA-256 hash-chained decision ledger, and all non-null listed output artifacts (`outputs` + `output_hashes` / `outputs_sha256`).
 
@@ -276,7 +317,7 @@ vpp verify [OPTIONS] runmanifest
 
 ---
 
-### 7. `vpp defer`
+### 8. `vpp defer`
 
 Create or update a deferral, acceptance, or mitigation rule in `decisions.yaml` (preserving YAML comments via `ruamel.yaml`) and optionally re-evaluate triage decisions in `.vpp.db`.
 
@@ -299,11 +340,12 @@ vpp defer --asset PATTERN --id CVE_OR_RULE --status STATUS --rationale TEXT --ow
 | `--max-cvss FLOAT` | `None` | Assumption predicate: max CVSS base score `[0.0–10.0]`. |
 | `--decision-id ID` | Auto-generated | Explicit decision identifier. |
 | `--decisions PATH` | `decisions.yaml` | Target decisions YAML path. |
-| `--db PATH` | `None` | Optional `.vpp.db` to immediately refresh `triage_decisions` for the latest run. |
+| `--db PATH` | `None` | Optional `.vpp.db` to immediately refresh `triage_decisions` and `remediation_actions`. |
+| `--run-id ID` | Latest run | Optional target `run_id` when refreshing `--db`. |
 
 ---
 
-### 8. `vpp intel`
+### 9. `vpp intel`
 
 Inspect local threat-intelligence cache freshness, row counts, and HMAC/SHA-256 integrity (`status`), or sync feeds (`sync`) for connected staging or offline prep.
 
@@ -334,7 +376,7 @@ vpp intel sync --feed nvd --years 2021-2026
 
 ---
 
-### 9. `vpp ml`
+### 10. `vpp ml`
 
 Inspect bundled or custom signed ML artifacts (`status`), evaluate calibration and ranking metrics against a labeled JSON/JSONL corpus (`eval`), run offline Platt scaling recalibration (`calibrate`), or train a signed model offline (`train`).
 
@@ -364,7 +406,7 @@ vpp ml eval --model aci --corpus holdout_aci.jsonl --json
 
 ---
 
-### 10. `vpp mcp`
+### 11. `vpp mcp`
 
 Run the VulnParse-Pin Model Context Protocol (MCP) server over `stdio` (default) or hardened `streamable-http`, exposing `.vpp.db` read-only (`read_only=True`) with 7 inspection/simulation tools by default and 3 opt-in write tools behind `--allow-write`, plus the zero-CDN SEP-1865 UI (`ui://vpp/workbench.html`).
 
@@ -377,12 +419,22 @@ vpp mcp [OPTIONS]
 | `--db PATH` | `.vpp.db` | DuckDB workspace database path. |
 | `--transport {stdio,streamable-http}` | `stdio` | MCP transport mode (`stdio` isolates all diagnostics to `stderr`). |
 | `--host HOST` | `127.0.0.1` | HTTP bind host (non-loopback refuses startup without `--auth-token-env`). |
-| `--port PORT` | `8765` | HTTP listen port for `streamable-http`. |
+| `--port PORT` | `8765` | HTTP listen port for `streamable-http` (`1..65535`). |
 | `--auth-token-env ENV_VAR` | `None` | Environment variable holding the Bearer token (required and `>= 16` chars for non-loopback HTTP binds; verified via `hmac.compare_digest`). |
 | `--allow-write` | `False` | Enable opt-in write tools (`vpp_scan_and_diff`, `vpp_propose_deferral`, `vpp_export_dossier`). |
 | `--assets PATH` | `None` | Optional `assets.yaml` for MCP scan operations. |
 | `--decisions PATH` | `None` | Optional `decisions.yaml` for MCP deferral/scan operations. |
 | `--workspace-root DIR` | `None` | Explicit workspace root directory for `PermFileHandler` confinement. |
+
+**Upgraded `vpp_simulate_remediation` MCP Tool Parameters (read-only):**
+
+- `action_ids`: optional list of specific `Remediation@1.0` `action_id` strings (`maxItems: 500`)
+- `run_id`: optional target `run_id` (defaults to latest populated run)
+- `top_n`: optional integer (`1..500`) selecting the top-ranked candidate actions
+- `action_types`: optional list from `upgrade_package`, `rebuild_image`, `remediate_service`, `fix_code_location`
+- `target_filter`: optional case-insensitive substring or glob on `target_key`/`title` (`maxLength: 256`)
+- `goal`: optional optimization goal (`clear-kev`, `clear-p1`, `clear-3day`, `clear-pre-kev`, `risk-pct`)
+- `target_risk_pct`: optional target risk reduction percentage (`0.1..100.0`) used when `goal` is `risk-pct`
 
 Examples:
 
@@ -392,6 +444,86 @@ vpp mcp --db .vpp.db
 
 # Authenticated HTTP server bound to an interface
 vpp mcp --db .vpp.db --transport streamable-http --host 127.0.0.1 --port 8765 --auth-token-env VPP_MCP_TOKEN
+```
+
+---
+
+### 12. `vpp assets`
+
+Compile offline CMDB, cloud, or Nmap inventory exports into schema-validated `assets.yaml` rules (`compile`), audit inventory coverage and stale rules against `.vpp.db` (`audit`), or generate reviewable Shadow-IT rule stubs from `.vpp.db` (`bootstrap`).
+
+```bash
+vpp assets {compile|audit|bootstrap} [inputs ...] [OPTIONS]
+```
+
+- **`compile`** requires one or more positional `inputs` files (`64 MiB` max per file, symlink-rejected).
+- **`audit`** and **`bootstrap`** reject positional `inputs` (use `--db` and optional `--assets`).
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `action` (positional) | **Required** | Inventory action: `compile`, `audit`, or `bootstrap`. |
+| `inputs` (positional) | `[]` | Offline inventory export file(s) for `compile` only. |
+| `--source {auto,netbox-json,netbox-csv,aws-ec2,gcp-compute,azure-vm,csv,nmap-xml}` | `auto` | Input inventory format for `compile` (auto-detects by default). |
+| `--assets PATH` | `None` | Existing `assets.yaml` path for `audit`. |
+| `--merge PATH` | `None` | Idempotently merge `compile` or `bootstrap` rules into an existing `assets.yaml` while preserving defaults, inline decisions, hand-authored rules, and pinned fields. |
+| `--output PATH`, `-o PATH` | stdout | Output `assets.yaml` path (prints YAML to stdout if omitted). |
+| `--db PATH` | `.vpp.db` | DuckDB workspace path for `audit` and `bootstrap`. |
+| `--run-id ID` | Latest run | Target `run_id` in `.vpp.db`. |
+| `--column-map FIELD=HEADER` | `[]` | Override CSV column header mapping during `compile` (repeatable, e.g., `--column-map owner=TeamOwner`). |
+| `--overwrite-pinned` | `False` | Allow `--merge` to overwrite manually pinned `criticality`, `internet_facing`, or `owner` fields. |
+| `--include-inactive` | `False` | Include stopped, offline, or decommissioned assets during `compile`. |
+| `--all-assets` | `False` | Include matched assets in addition to `unmatched_shadow` assets during `bootstrap`. |
+| `--default-private-exposure true\|false` | `None` (`internet_facing: null`) | Optional fallback `internet_facing` value for private-only cloud/CMDB assets when exposure is not explicitly tagged. |
+| `--fail-on {none,shadow,stale-rules,any}` | `none` | Exit with code `2` during `audit` when shadow assets or stale `assets.yaml` rules are detected. |
+| `--output-md PATH` | `None` | Write Markdown coverage audit report during `audit`. |
+| `--json` | `False` | Emit structured JSON output. |
+
+Examples:
+
+```bash
+# Compile AWS EC2 + NetBox exports and merge safely into existing assets.yaml
+vpp assets compile ec2_instances.json netbox_devices.csv --merge assets.yaml --output assets.yaml
+
+# Audit workspace coverage and fail CI (exit 2) on unmatched shadow assets or stale rules
+vpp assets audit --db .vpp.db --assets assets.yaml --fail-on any --output-md out/assets_audit.md
+
+# Bootstrap reviewable YAML stubs for unmatched shadow assets
+vpp assets bootstrap --db .vpp.db --merge assets.yaml --output assets.yaml
+```
+
+---
+
+### 13. `vpp simulate`
+
+Run read-only counterfactual `Remediation@1.0` what-if simulations against `.vpp.db` and export QBR/outbrief Markdown, structured JSON, or an offline interactive HTML simulator without mutating the database.
+
+```bash
+vpp simulate [OPTIONS]
+```
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--db PATH` | `.vpp.db` | DuckDB workspace path. |
+| `--run-id ID` | Latest populated run | Target `run_id`. |
+| `--action-id ACTION_ID` | `[]` | Specific `Remediation@1.0` `action_id` to simulate (repeatable). |
+| `--top N` | `None` (defaults to `3` at runtime if no selector is given) | Simulate applying the top `N` ranked remediation actions (`1..500`). |
+| `--action-type {upgrade_package,rebuild_image,remediate_service,fix_code_location}` | `[]` | Filter candidate actions by remediation type (repeatable). |
+| `--target GLOB` | `None` | Filter candidate actions by case-insensitive substring or glob on `target_key`/`title`. |
+| `--goal {clear-kev,clear-p1,clear-3day,clear-pre-kev,risk-pct}` | `None` | Select minimal ranked actions needed to achieve a remediation goal. |
+| `--target-risk-pct PCT` | `None` (defaults to `80.0` at runtime when `--goal risk-pct` is set) | Target operational risk reduction percent in `(0.0, 100.0]`; requires `--goal risk-pct`. |
+| `--output-md PATH` | `None` | Write QBR / pentest outbrief Markdown scenario report. |
+| `--output-json PATH` | `None` | Write structured simulation JSON report. |
+| `--output-html PATH` | `None` | Write standalone client-shareable interactive simulator HTML. |
+| `--json` | `False` | Print simulation payload as JSON to stdout. |
+
+Examples:
+
+```bash
+# Simulate clearing all CISA KEV findings and generate QBR Markdown + HTML simulator
+vpp simulate --db .vpp.db --goal clear-kev --output-md out/qbr_kev.md --output-html out/remediation_simulator.html
+
+# Simulate reaching 80% operational risk reduction using only package upgrades
+vpp simulate --db .vpp.db --goal risk-pct --target-risk-pct 80 --action-type upgrade_package --json
 ```
 
 ---

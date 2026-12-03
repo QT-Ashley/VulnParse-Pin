@@ -3,17 +3,31 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import date, datetime, time, timezone
 import fnmatch
+import hashlib
 from importlib import resources
+import io
 import ipaddress
 import json
 import math
 import os
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+import re
+import secrets
+import stat
+import threading
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 from urllib.parse import urlsplit
+
+fcntl: Any
+try:
+    import fcntl as _fcntl
+    fcntl = _fcntl
+except ImportError:  # pragma: no cover - Windows fallback
+    fcntl = None
 
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import ValidationError as JsonSchemaValidationError
@@ -27,10 +41,61 @@ from vulnparse_pin.core.id import (
     normalize_ip_value,
     normalize_target_uri,
 )
-from vulnparse_pin.storage.db import open_for_write_non_pfh
+from vulnparse_pin.storage.db import _check_no_symlinks_or_loops, open_for_write_non_pfh
 
 _GLOB_CHARS = frozenset("*?[")
 _SAFE_YAML = YAML(typ="safe", pure=True)
+_MAX_YAML_CONFIG_BYTES = 32 * 1024 * 1024
+
+
+def make_deterministic_decision_id(cve_or_rule_id: str, asset_pattern: str) -> str:
+    """Generate a deterministic, collision-resistant decision ID with a short SHA-256 suffix."""
+    raw_key = f"{str(cve_or_rule_id).strip().lower()}|{str(asset_pattern).strip().lower()}"
+    digest = hashlib.sha256(raw_key.encode("utf-8")).hexdigest()[:8]
+    raw_slug = re.sub(
+        r"[^a-z0-9]+",
+        "-",
+        f"{cve_or_rule_id}-{asset_pattern}".lower(),
+    ).strip("-")[:36]
+    if raw_slug:
+        return f"dec-{raw_slug}-{digest}"
+    return f"dec-{digest}"
+
+
+def _read_yaml_non_pfh_safe(path: Path, *, label: str) -> str:
+    """Read a YAML config without PFH while rejecting symlinks, non-regular files, and >32 MiB files."""
+    _check_no_symlinks_or_loops(path, label=label)
+    if not os.path.lexists(str(path)):
+        raise FileNotFoundError(f"{label} does not exist: {path}")
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode):
+        raise ValueError(f"Refusing symlink {label}: {path}")
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"Refusing non-regular file for {label}: {path}")
+    if st.st_size > _MAX_YAML_CONFIG_BYTES:
+        raise ValueError(f"{label} exceeds {_MAX_YAML_CONFIG_BYTES} byte limit: {path}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(path), flags)
+    try:
+        fh = os.fdopen(fd, "r", encoding="utf-8")
+    except Exception:
+        os.close(fd)
+        raise
+    with fh:
+        data = fh.read(_MAX_YAML_CONFIG_BYTES + 1)
+    if len(data.encode("utf-8")) > _MAX_YAML_CONFIG_BYTES:
+        raise ValueError(f"{label} exceeds {_MAX_YAML_CONFIG_BYTES} byte limit: {path}")
+    return data
+
+
+def _parse_finite_float_strict(value: Any) -> Optional[float]:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    return num if math.isfinite(num) else None
 
 
 def _to_json_compatible(value: Any) -> Any:
@@ -206,6 +271,8 @@ class AssetContextMatcher:
         self.inline_decisions: List[Dict[str, Any]] = [
             _to_json_compatible(d) for d in (cfg.get("decisions") or []) if isinstance(d, dict)
         ]
+        for inline_dec in self.inline_decisions:
+            _validate_decision_entry(inline_dec)
 
         # Lookup structures for deterministic precedence matching
         self._rule_by_explicit_id: Dict[str, AssetRule] = {}
@@ -314,7 +381,7 @@ class AssetContextMatcher:
             with pfh.open_for_read(p, mode="r", encoding="utf-8", label="Assets Config") as handle:
                 text = handle.read()
         else:
-            text = p.read_text(encoding="utf-8")
+            text = _read_yaml_non_pfh_safe(p, label="Assets Config")
         return cls.from_yaml_text(text)
 
     def inline_decisions_registry(self) -> "DecisionsRegistry":
@@ -635,7 +702,7 @@ class DecisionsRegistry:
             with pfh.open_for_read(p, mode="r", encoding="utf-8", label="Decisions Config") as handle:
                 text = handle.read()
         else:
-            text = p.read_text(encoding="utf-8")
+            text = _read_yaml_non_pfh_safe(p, label="Decisions Config")
         return cls.from_yaml_text(text)
 
     @staticmethod
@@ -662,8 +729,10 @@ class DecisionsRegistry:
         aid = _get_field(asset_context, "asset_id")
         rule_id = _get_field(asset_context, "matched_rule_id")
         if entry.asset_id:
-            entry_aid = entry.asset_id.strip()
-            if aid == entry_aid or (rule_id and rule_id == entry_aid):
+            entry_aid = entry.asset_id.strip().lower()
+            aid_norm = str(aid).strip().lower() if aid is not None else ""
+            rule_norm = str(rule_id).strip().lower() if rule_id is not None else ""
+            if (aid_norm and aid_norm == entry_aid) or (rule_norm and rule_norm == entry_aid):
                 return True, 3
             return False, 0
 
@@ -777,21 +846,33 @@ class DecisionsRegistry:
                 reasons.append(f"kev_flipped: expected in_kev={expected_kev}, actual={actual_kev}")
 
         if assumptions.get("max_epss") is not None:
-            actual_epss = _get_field(finding_facts, "epss_score", "epss")
-            if actual_epss is not None and float(actual_epss) > float(assumptions["max_epss"]):
-                violated.append("epss_exceeded")
-                reasons.append(
-                    f"epss_exceeded: epss={float(actual_epss):.4f} > max_epss={float(assumptions['max_epss']):.4f}"
-                )
+            actual_epss_raw = _get_field(finding_facts, "epss_score", "epss")
+            if actual_epss_raw is not None:
+                actual_epss = _parse_finite_float_strict(actual_epss_raw)
+                if actual_epss is None:
+                    violated.append("epss_invalid")
+                    reasons.append(f"epss_invalid: non-finite or malformed epss_score={actual_epss_raw!r}")
+                elif actual_epss > float(assumptions["max_epss"]):
+                    violated.append("epss_exceeded")
+                    reasons.append(
+                        f"epss_exceeded: epss={actual_epss:.4f} > max_epss={float(assumptions['max_epss']):.4f}"
+                    )
 
         if assumptions.get("max_epss_percentile") is not None:
-            actual_pct = _get_field(finding_facts, "epss_percentile")
-            if actual_pct is not None and float(actual_pct) > float(assumptions["max_epss_percentile"]):
-                violated.append("epss_percentile_exceeded")
-                reasons.append(
-                    f"epss_percentile_exceeded: percentile={float(actual_pct):.4f} > "
-                    f"max_epss_percentile={float(assumptions['max_epss_percentile']):.4f}"
-                )
+            actual_pct_raw = _get_field(finding_facts, "epss_percentile")
+            if actual_pct_raw is not None:
+                actual_pct = _parse_finite_float_strict(actual_pct_raw)
+                if actual_pct is None:
+                    violated.append("epss_percentile_invalid")
+                    reasons.append(
+                        f"epss_percentile_invalid: non-finite or malformed epss_percentile={actual_pct_raw!r}"
+                    )
+                elif actual_pct > float(assumptions["max_epss_percentile"]):
+                    violated.append("epss_percentile_exceeded")
+                    reasons.append(
+                        f"epss_percentile_exceeded: percentile={actual_pct:.4f} > "
+                        f"max_epss_percentile={float(assumptions['max_epss_percentile']):.4f}"
+                    )
 
         if assumptions.get("internet_facing") is not None:
             expected_facing = bool(assumptions["internet_facing"])
@@ -805,12 +886,17 @@ class DecisionsRegistry:
                 )
 
         if assumptions.get("max_cvss") is not None:
-            actual_cvss = _get_field(finding_facts, "cvss_score", "cvss")
-            if actual_cvss is not None and float(actual_cvss) > float(assumptions["max_cvss"]):
-                violated.append("cvss_exceeded")
-                reasons.append(
-                    f"cvss_exceeded: cvss={float(actual_cvss):.1f} > max_cvss={float(assumptions['max_cvss']):.1f}"
-                )
+            actual_cvss_raw = _get_field(finding_facts, "cvss_score", "cvss")
+            if actual_cvss_raw is not None:
+                actual_cvss = _parse_finite_float_strict(actual_cvss_raw)
+                if actual_cvss is None:
+                    violated.append("cvss_invalid")
+                    reasons.append(f"cvss_invalid: non-finite or malformed cvss_score={actual_cvss_raw!r}")
+                elif actual_cvss > float(assumptions["max_cvss"]):
+                    violated.append("cvss_exceeded")
+                    reasons.append(
+                        f"cvss_exceeded: cvss={actual_cvss:.1f} > max_cvss={float(assumptions['max_cvss']):.1f}"
+                    )
 
         status = "valid" if not violated else "invalidated"
         return DecisionEvaluation(
@@ -827,6 +913,46 @@ class DecisionsRegistry:
         )
 
 
+def merge_decisions_registries(
+    primary: Optional[DecisionsRegistry],
+    secondary: Optional[DecisionsRegistry],
+) -> Optional[DecisionsRegistry]:
+    """Deterministically merge two DecisionsRegistry instances (primary overrides duplicate IDs)."""
+    if primary is None and secondary is None:
+        return None
+    if primary is None:
+        return secondary
+    if secondary is None:
+        return primary
+    merged_by_id: Dict[str, Dict[str, Any]] = {}
+    ordered_ids: List[str] = []
+    for reg in (secondary, primary):
+        for entry in reg.entries:
+            eid = entry.id.strip()
+            raw: Dict[str, Any] = {
+                "id": entry.id,
+                "cve_or_rule_id": entry.cve_or_rule_id,
+                "status": entry.status,
+                "rationale": entry.rationale,
+            }
+            if entry.asset_id is not None:
+                raw["asset_id"] = entry.asset_id
+            if entry.asset_pattern is not None:
+                raw["asset_pattern"] = entry.asset_pattern
+            if entry.owner is not None:
+                raw["owner"] = entry.owner
+            if entry.created_at is not None:
+                raw["created_at"] = entry.created_at
+            if entry.expires_at is not None:
+                raw["expires_at"] = entry.expires_at
+            if entry.assumptions:
+                raw["assumptions"] = dict(entry.assumptions)
+            if eid not in merged_by_id:
+                ordered_ids.append(eid)
+            merged_by_id[eid] = raw
+    return DecisionsRegistry([merged_by_id[eid] for eid in ordered_ids])
+
+
 def _update_commented_mapping_in_place(target_map: Any, new_values: Dict[str, Any]) -> None:
     """Update a ruamel.yaml mapping in-place so existing inline/block comments survive."""
     for stale_key in [k for k in list(target_map.keys()) if k not in new_values]:
@@ -838,63 +964,243 @@ def _update_commented_mapping_in_place(target_map: Any, new_values: Dict[str, An
             target_map[k] = v
 
 
+@contextmanager
+def locked_yaml_file(
+    path: Union[Path, str],
+    *,
+    label: str = "YAML Config",
+    pfh: Optional[Any] = None,
+) -> Iterator[Path]:
+    """
+    Acquire an exclusive, fail-closed POSIX file lock (`.<name>.lock`) for a YAML
+    config file, creating non-symlink parent directories first and never leaking
+    file descriptors or falling through unlocked on error.
+    """
+    raw_str = str(path)
+    if "\x00" in raw_str or not raw_str.strip():
+        raise ValueError(f"{label} path must be a non-empty string without NUL bytes.")
+    p = Path(raw_str).expanduser()
+    _check_no_symlinks_or_loops(p, label=label)
+
+    if pfh is not None:
+        p = Path(pfh.ensure_writable_file(p, label=label, create_parents=True, overwrite=True))
+    else:
+        _check_no_symlinks_or_loops(p.parent, label=label)
+        if not p.parent.exists():
+            os.makedirs(p.parent, mode=0o700, exist_ok=True)
+        _check_no_symlinks_or_loops(p.parent, label=label)
+        if not p.parent.is_dir():
+            raise ValueError(f"Parent path for {label} is not a directory: {p.parent}")
+
+    if fcntl is None:  # pragma: no cover - Windows fallback
+        yield p
+        return
+
+    lock_path = p.parent / f".{p.name}.lock"
+    if os.path.islink(str(lock_path)):
+        raise ValueError(f"Refusing symlink lock file for {label}: {lock_path}")
+
+    lock_fd = os.open(
+        str(lock_path),
+        os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0),
+        0o600,
+    )
+    lock_fh = None
+    try:
+        fst = os.fstat(lock_fd)
+        if not stat.S_ISREG(fst.st_mode):
+            raise ValueError(f"Refusing non-regular lock file for {label}: {lock_path}")
+        if hasattr(os, "fchmod"):
+            os.fchmod(lock_fd, 0o600)
+        lock_fh = os.fdopen(lock_fd, "r+")
+        lock_fd = -1
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+    except Exception:
+        if lock_fd >= 0:
+            try:
+                os.close(lock_fd)
+            except OSError:
+                pass
+        if lock_fh is not None:
+            try:
+                lock_fh.close()
+            except OSError:
+                pass
+        raise
+
+    try:
+        yield p
+    finally:
+        unlock_err: Optional[OSError] = None
+        try:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+        except OSError as exc:
+            unlock_err = exc
+        finally:
+            try:
+                lock_fh.close()
+            except OSError:
+                pass
+        if unlock_err is not None:
+            raise unlock_err
+
+
+def atomic_write_yaml_bytes(
+    path: Union[Path, str],
+    data: bytes,
+    *,
+    label: str = "YAML Config",
+    pfh: Optional[Any] = None,
+) -> Path:
+    """
+    Atomically write `data` to `path` via a unique sibling temp file (`O_EXCL | O_NOFOLLOW`),
+    `os.fsync`, `fchmod`, and `os.replace`, honoring `PermFileHandler` policies when supplied.
+    """
+    raw_str = str(path)
+    if "\x00" in raw_str or not raw_str.strip():
+        raise ValueError(f"{label} path must be a non-empty string without NUL bytes.")
+    p = Path(raw_str).expanduser()
+    _check_no_symlinks_or_loops(p, label=label)
+
+    if pfh is not None:
+        p = Path(pfh.ensure_writable_file(p, label=label, create_parents=True, overwrite=True))
+        file_mode = int(getattr(pfh, "file_mode", 0o600) or 0o600)
+    else:
+        _check_no_symlinks_or_loops(p.parent, label=label)
+        if not p.parent.exists():
+            os.makedirs(p.parent, mode=0o700, exist_ok=True)
+        _check_no_symlinks_or_loops(p.parent, label=label)
+        file_mode = 0o600
+
+    if os.path.islink(str(p)):
+        raise ValueError(f"Refusing symlink target for {label}: {p}")
+
+    tmp_path = p.parent / f".{p.name}.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(6)}.tmp"
+    fd = os.open(
+        str(tmp_path),
+        os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0),
+        file_mode,
+    )
+    fh = None
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            raise ValueError(f"Refusing non-regular temp file for {label}: {tmp_path}")
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, file_mode)
+        fh = os.fdopen(fd, "wb")
+        fd = -1
+        fh.write(data)
+        fh.flush()
+        os.fsync(fh.fileno())
+        fh.close()
+        fh = None
+
+        if os.path.islink(str(p)):
+            raise ValueError(f"Refusing symlink target for {label}: {p}")
+        os.replace(tmp_path, p)
+    except Exception:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if fh is not None:
+            try:
+                fh.close()
+            except OSError:
+                pass
+        if os.path.lexists(str(tmp_path)):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
+
+    # Best-effort parent directory fsync for crash durability
+    if os.name == "posix":
+        dir_fd = -1
+        try:
+            dir_fd = os.open(str(p.parent), os.O_RDONLY)
+            os.fsync(dir_fd)
+        except OSError:
+            pass
+        finally:
+            if dir_fd >= 0:
+                try:
+                    os.close(dir_fd)
+                except OSError:
+                    pass
+    return p
+
+
 def upsert_decision(
     path: Union[Path, str],
     entry: Dict[str, Any],
     *,
     pfh: Optional[Any] = None,
+    hold_lock: bool = True,
 ) -> Dict[str, Any]:
     """
     Safely insert or update a decision entry in decisions.yaml using ruamel.yaml,
-    validating against decisions.schema.json before writing.
+    validating against decisions.schema.json before writing atomically under a lock.
     """
     clean_entry = _to_json_compatible(entry)
     _validate_decision_entry(clean_entry)
 
     p = Path(path)
+    if pfh is None:
+        _check_no_symlinks_or_loops(p, label="Decisions Config")
     rt_yaml = YAML(typ="rt")
     rt_yaml.preserve_quotes = True
     rt_yaml.indent(mapping=2, sequence=4, offset=2)
 
-    data: Any = None
-    if p.exists():
-        if pfh is not None:
-            with pfh.open_for_read(p, mode="r", encoding="utf-8", label="Decisions Config") as handle:
-                raw_text = handle.read()
-        else:
-            raw_text = p.read_text(encoding="utf-8")
-        if raw_text.strip():
-            # Verify safe load structure first, then load round-trip to preserve comments
-            safe_obj = _SAFE_YAML.load(raw_text)
-            if safe_obj is not None and not isinstance(safe_obj, dict):
-                raise ValueError("decisions.yaml root must be a mapping/object.")
-            data = rt_yaml.load(raw_text)
+    lock_cm = locked_yaml_file(p, label="Decisions Config", pfh=pfh) if hold_lock else nullcontext(p)
+    with lock_cm as target_p:
+        data: Any = None
+        if os.path.lexists(str(target_p)):
+            if pfh is not None:
+                with pfh.open_for_read(target_p, mode="r", encoding="utf-8", label="Decisions Config") as handle:
+                    raw_text = handle.read()
+            else:
+                raw_text = _read_yaml_non_pfh_safe(target_p, label="Decisions Config")
+            if raw_text.strip():
+                safe_obj = _SAFE_YAML.load(raw_text)
+                if safe_obj is not None and not isinstance(safe_obj, dict):
+                    raise ValueError("decisions.yaml root must be a mapping/object.")
+                data = rt_yaml.load(raw_text)
 
-    if data is None:
-        data = {"version": "v2", "decisions": []}
-    if "version" not in data:
-        data["version"] = "v2"
-    if "decisions" not in data or data["decisions"] is None:
-        data["decisions"] = []
+        if data is None:
+            data = {"version": "v2", "decisions": []}
+        if not isinstance(data, dict):
+            raise ValueError("decisions.yaml root must be a mapping/object.")
+        if "version" not in data:
+            data["version"] = "v2"
+        if "decisions" not in data or data["decisions"] is None:
+            data["decisions"] = []
+        if not isinstance(data["decisions"], list):
+            raise ValueError("decisions.yaml 'decisions' field must be a list.")
 
-    decisions_list = data["decisions"]
-    entry_id = str(clean_entry["id"]).strip()
-    replaced = False
-    for idx, existing in enumerate(decisions_list):
-        if isinstance(existing, dict) and str(existing.get("id", "")).strip() == entry_id:
-            _update_commented_mapping_in_place(existing, clean_entry)
-            replaced = True
-            break
-    if not replaced:
-        decisions_list.append(clean_entry)
+        decisions_list = data["decisions"]
+        entry_id = str(clean_entry["id"]).strip()
+        replaced = False
+        for idx, existing in enumerate(decisions_list):
+            if isinstance(existing, dict) and str(existing.get("id", "")).strip() == entry_id:
+                _update_commented_mapping_in_place(existing, clean_entry)
+                replaced = True
+                break
+        if not replaced:
+            decisions_list.append(clean_entry)
 
-    _validate_against_schema(dict(data), "decisions.schema.json", "Decisions config")
+        _validate_against_schema(dict(data), "decisions.schema.json", "Decisions config")
 
-    if pfh is not None:
-        with pfh.open_for_write(p, mode="w", encoding="utf-8", label="Decisions Config") as handle:
-            rt_yaml.dump(data, handle)
-    else:
-        with open_for_write_non_pfh(p, label="Decisions Config") as handle:
-            rt_yaml.dump(data, handle)
+        buf = io.StringIO()
+        rt_yaml.dump(data, buf)
+        atomic_write_yaml_bytes(
+            target_p,
+            buf.getvalue().encode("utf-8"),
+            label="Decisions Config",
+            pfh=pfh,
+        )
 
     return clean_entry

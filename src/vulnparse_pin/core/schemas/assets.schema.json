@@ -14,8 +14,8 @@
       "additionalProperties": false,
       "properties": {
         "criticality": {
-          "type": "string",
-          "enum": ["critical", "high", "medium", "low"]
+          "type": ["string", "null"],
+          "enum": ["critical", "high", "medium", "low", null]
         },
         "internet_facing": {
           "type": ["boolean", "null"]
@@ -58,12 +58,14 @@
         "id": {
           "type": "string",
           "minLength": 1,
-          "maxLength": 128
+          "maxLength": 128,
+          "pattern": "\\S"
         },
         "asset_id": {
           "type": ["string", "null"],
           "minLength": 1,
-          "maxLength": 128
+          "maxLength": 128,
+          "pattern": "\\S"
         },
         "aliases": {
           "type": "array",
@@ -93,8 +95,8 @@
           "type": ["boolean", "null"]
         },
         "criticality": {
-          "type": "string",
-          "enum": ["critical", "high", "medium", "low"]
+          "type": ["string", "null"],
+          "enum": ["critical", "high", "medium", "low", null]
         },
         "owner": {
           "type": ["string", "null"]
@@ -117,12 +119,12 @@
       "additionalProperties": false,
       "required": ["id", "cve_or_rule_id", "status", "rationale"],
       "properties": {
-        "id": {"type": "string", "minLength": 1, "maxLength": 128},
+        "id": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "\\S"},
         "asset_id": {"type": ["string", "null"]},
         "asset_pattern": {"type": ["string", "null"]},
-        "cve_or_rule_id": {"type": "string", "minLength": 1, "maxLength": 256},
+        "cve_or_rule_id": {"type": "string", "minLength": 1, "maxLength": 256, "pattern": "\\S"},
         "status": {"type": "string", "enum": ["deferred", "accepted", "mitigated"]},
-        "rationale": {"type": "string", "minLength": 1},
+        "rationale": {"type": "string", "minLength": 1, "pattern": "\\S"},
         "owner": {"type": ["string", "null"]},
         "created_at": {"type": ["string", "null"]},
         "expires_at": {"type": ["string", "null"]},

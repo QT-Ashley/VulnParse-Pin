@@ -1,6 +1,6 @@
 # Enrichment Seam Contract
 
-This document defines the v2.0.0 seam contract separating threat-intelligence source loading, finding/snapshot enrichment application, and downstream pipeline handoff.
+This document defines the v2.1.0 seam contract separating threat-intelligence source loading, finding/snapshot enrichment application, and downstream pipeline handoff.
 
 ## Objective
 
@@ -10,7 +10,7 @@ Isolate enrichment concerns across explicit module boundaries:
 2. **Enrichment application & DuckDB snapshot hydration** (`src/vulnparse_pin/app/enrichment.py`)
 3. **Post-enrichment indexing & handoff** (`src/vulnparse_pin/app/index_builder.py`, `src/vulnparse_pin/app/enrichment_handoff.py`)
 
-## Implemented v2.0 Architecture
+## Implemented v2.1.0 Architecture
 
 ### Contract A: Source Loader (`EnrichmentSourceLoader`)
 
@@ -27,7 +27,7 @@ It returns `EnrichmentSourceResult`, encapsulating loaded lookup objects/dicts, 
 
 ### Contract B: DuckDB Snapshot Hydration (`populate_enrichment_snapshots`) & `EnrichmentApplicator`
 
-- **v2.0 DuckDB path (`populate_enrichment_snapshots`):** Queries `.vpp.db` (`finding_cves`, `findings`) for only the matched CVEs and `package_purl`s in the active `run_id`, applies `resolve_cvss_with_provenance()` (`NVD > CNA > GHSA > OSV > Scanner-Supplied > Missing`), merges KEV, EPSS v5, and Exploit-DB/negation-aware heuristic flags, and bulk-inserts rows into `enrichment_snapshots` while updating `runs.intel_metadata_json`.
+- **v2.1.0 DuckDB path (`populate_enrichment_snapshots`):** Queries `.vpp.db` (`finding_cves`, `findings`) for only the matched CVEs and `package_purl`s in the active `run_id`, applies `resolve_cvss_with_provenance()` (`NVD > CNA > GHSA > OSV > Scanner-Supplied > Missing`), merges KEV, EPSS v5, and Exploit-DB/negation-aware heuristic flags, computes trailing EPSS velocity (`epss_delta_7d`, `epss_delta_30d`, `epss_slope`) from `epss_cache.sqlite3` (`epss_history`) / prior DuckDB snapshots, runs `PreKEVModel` (`pre_kev_v1_core`, hydrating `pre_kev_score`, `pre_kev_flag`, `pre_kev_reasons_json` when `ml_pol.mode != "off"` and `epss_score` is present), and bulk-inserts rows into `enrichment_snapshots` while updating `runs.intel_metadata_json`.
 - **Legacy `ScanResult` path (`EnrichmentApplicator.apply`):** Applies loaded sources and `apply_heuristic_exploit_tags_batch()` in-memory for `ScanResult` callers, returning `EnrichmentApplyResult(scan_result, stats_summary)`.
 
 ### Contract C: Post-Enrichment Index & Handoff
@@ -51,7 +51,7 @@ Affected modules:
 4. `src/vulnparse_pin/app/index_builder.py`
 5. `src/vulnparse_pin/utils/{enricher.py,feed_cache.py,nvdcacher.py,ghsa_enrichment.py,osv_enrichment.py,exploit_enrichment_service.py}`
 
-Both `run_enrichment_pipeline()` (for legacy `ScanResult` callers) and `populate_enrichment_snapshots()` (for v2.0 `.vpp.db` pipelines) share `EnrichmentSourceLoader` and `resolve_cvss_with_provenance()`.
+Both `run_enrichment_pipeline()` (for legacy `ScanResult` callers) and `populate_enrichment_snapshots()` (for v2.1.0 `.vpp.db` pipelines) share `EnrichmentSourceLoader` and `resolve_cvss_with_provenance()`.
 
 ## Related Docs
 

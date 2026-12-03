@@ -1,0 +1,1707 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Executive Remediation Roadmap — lab-wave-2</title>
+  <style>
+    :root {
+      --bg: #f8fafc;
+      --surface: #ffffff;
+      --border: #cbd5e1;
+      --text: #0f172a;
+      --muted: #475569;
+      --accent: #1d4ed8;
+      --p1: #991b1b;
+      --p1-bg: #fee2e2;
+      --p2: #9a3412;
+      --p2-bg: #ffedd5;
+      --p3: #854d0e;
+      --p3-bg: #fef9c3;
+      --ok: #166534;
+      --ok-bg: #dcfce7;
+      --warn-bg: #fef2f2;
+      --warn-border: #b91c1c;
+      --shadow-bg: #fffbeb;
+      --shadow-border: #d97706;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 24px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+      font-size: 14px;
+    }
+    .container { max-width: 1200px; margin: 0 auto; }
+    header {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-top: 4px solid var(--accent);
+      border-radius: 8px;
+      padding: 20px 24px;
+      margin-bottom: 20px;
+    }
+    h1 { margin: 0 0 8px 0; font-size: 24px; }
+    h2 {
+      margin: 26px 0 12px 0;
+      padding-bottom: 6px;
+      border-bottom: 2px solid var(--border);
+      font-size: 19px;
+    }
+    h3 { margin: 16px 0 8px 0; font-size: 15px; }
+    .meta-row { display: flex; flex-wrap: wrap; gap: 12px 24px; color: var(--muted); font-size: 13px; }
+    .alert {
+      padding: 12px 16px;
+      border-radius: 6px;
+      margin-bottom: 14px;
+      border-left: 5px solid;
+    }
+    .alert-danger { background: var(--warn-bg); border-color: var(--warn-border); color: #7f1d1d; }
+    .alert-warning { background: var(--shadow-bg); border-color: var(--shadow-border); color: #78350f; }
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+      gap: 12px;
+      margin-bottom: 22px;
+    }
+    .kpi-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 14px 16px;
+    }
+    .kpi-label { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.03em; }
+    .kpi-val { font-size: 24px; font-weight: 700; margin-top: 4px; }
+    .kpi-sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 16px 20px;
+      margin-bottom: 16px;
+    }
+    .badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      text-transform: uppercase;
+    }
+    .badge-p1 { background: var(--p1-bg); color: var(--p1); }
+    .badge-p2 { background: var(--p2-bg); color: var(--p2); }
+    .badge-p3 { background: var(--p3-bg); color: var(--p3); }
+    .badge-ok { background: var(--ok-bg); color: var(--ok); }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 10px 0 16px 0;
+      background: var(--surface);
+      font-size: 13px;
+    }
+    th, td {
+      border: 1px solid var(--border);
+      padding: 7px 10px;
+      text-align: left;
+      vertical-align: top;
+      word-break: break-word;
+    }
+    th { background: #f1f5f9; font-weight: 600; }
+    code {
+      background: #f1f5f9;
+      padding: 1px 5px;
+      border-radius: 4px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 12px;
+    }
+    footer {
+      margin-top: 24px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 14px 18px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    @media print {
+      body { background: #ffffff; padding: 0; font-size: 11px; }
+      .card, header, .kpi-card, table { page-break-inside: avoid; }
+      h2 { page-break-after: avoid; }
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <h1>Executive Vulnerability Summary &amp; Client Remediation Roadmap</h1>
+      <div class="meta-row">
+        <div><strong>Run ID:</strong> <code>lab-wave-2</code></div>
+        <div><strong>Profile:</strong> <code>bod-26-04</code></div>
+        <div><strong>Generated (UTC):</strong> 2026-12-03T03:58:47.569862Z</div>
+        <div><strong>RunManifest Digest:</strong> <code>sha256:7edf27d736177a1f8d7908c3f72343b1d7b9638f3ac6ff0ca14db0e7f8966e44</code></div>
+      </div>
+    </header>
+    <section class="card" aria-label="Executive Reader Summary">
+      <h3>Executive Reader Summary — Wave 2 Executive Remediation Roadmap</h3>
+      <ul>
+        <li><strong>What You Are Looking At:</strong> A sanitized 6-scanner offline triage of 243 findings across 5 targets (3 managed assets and 2 Shadow IT hosts), grouped under CISA BOD 26-04 SLAs.</li>
+        <li><strong>Fastest Path to Risk Reduction:</strong> 243 findings collapse into 14 ranked actions. Just 2 rebuilds clear 100% of CISA KEVs (54.9% risk cut), and the Top 3 rebuilds cut 95.8% of total risk.</li>
+        <li><strong>Urgent Governance Alerts:</strong> 4 active CISA KEVs, 2 Pre-KEV breakout alerts, and 2 invalidated deferrals that automatically reopened when real-world exploitation changed.</li>
+      </ul>
+    </section>
+
+
+    <div class="alert alert-danger">
+      <strong>ALERT — 2 INVALIDATED DEFERRAL(S):</strong>
+      Previously deferred or accepted findings have violated their assumption predicates and require immediate re-triage.
+    </div>
+
+    <div class="alert alert-warning">
+      <strong>INVENTORY GAP WARNING — 2 UNMATCHED SHADOW ASSET(S):</strong>
+      Findings appeared on assets outside <code>assets.yaml</code>. Assign owners to prevent unmonitored exposure.
+    </div>
+
+    <section class="kpi-grid">
+      <div class="kpi-card">
+        <div class="kpi-label">Assets Scanned</div>
+        <div class="kpi-val">5</div>
+        <div class="kpi-sub">3 matched / 2 shadow</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Total Findings</div>
+        <div class="kpi-val">243</div>
+        <div class="kpi-sub">161 CVE / 82 Exposure</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Immediate P1 / P2</div>
+        <div class="kpi-val">27 / 12</div>
+        <div class="kpi-sub">P3: 175 | P4: 29</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">CISA KEV / Exploits</div>
+        <div class="kpi-val">4</div>
+        <div class="kpi-sub">5 verified exploit(s) | 2 Pre-KEV</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Invalidated Alerts</div>
+        <div class="kpi-val">2</div>
+        <div class="kpi-sub">Stale-assumption triggers</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Operational Risk</div>
+        <div class="kpi-val">5.15</div>
+        <div class="kpi-sub">Max: 10.00 / 10.00</div>
+      </div>
+    </section>
+
+    <section>
+      <h2>BOD 26-04 / Priority SLA Remediation Roadmap</h2>
+      <table>
+        <thead>
+          <tr><th>SLA Bucket</th><th>SSVC Action</th><th>Active Findings</th><th>Assets</th><th>KEV Listed</th><th>Max Op Score</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>3-day + Forensic Triage</strong></td>
+            <td><span class="badge badge-p1">Act</span></td>
+            <td>6</td>
+            <td>3</td>
+            <td>3</td>
+            <td>10.00</td>
+          </tr>
+          <tr>
+            <td><strong>14-day</strong></td>
+            <td><span class="badge badge-p1">Act</span></td>
+            <td>21</td>
+            <td>3</td>
+            <td>1</td>
+            <td>10.00</td>
+          </tr>
+          <tr>
+            <td><strong>60-day</strong></td>
+            <td><span class="badge badge-p2">Attend</span></td>
+            <td>12</td>
+            <td>2</td>
+            <td>0</td>
+            <td>9.68</td>
+          </tr>
+          <tr>
+            <td><strong>Fix on Upgrade</strong></td>
+            <td><span class="badge badge-p3">Track</span></td>
+            <td>204</td>
+            <td>5</td>
+            <td>0</td>
+            <td>10.00</td>
+          </tr>
+        </tbody>
+      </table>
+      <div class="card">
+        <h3>3-day + Forensic Triage — Act (6 findings)</h3>
+        <table>
+          <thead><tr><th>Finding ID</th><th>Asset</th><th>CVE / Title</th><th>Owner</th><th>Tier</th><th>Op Score</th><th>KEV</th><th>Status</th></tr></thead>
+          <tbody>
+            <tr>
+              <td><code>fid_v2_17b3afa558e70329ecba</code></td>
+              <td>edge-api.example.invalid</td>
+              <td>CVE-2021-44228</td>
+              <td>platform-sec@secops.example.invalid</td>
+              <td>P1</td>
+              <td>10.00</td>
+              <td>Yes</td>
+              <td>active</td>
+            </tr>
+            <tr>
+              <td><code>fid_v2_77e0b463926be704de7f</code></td>
+              <td>edge-api.example.invalid</td>
+              <td>CVE-2024-3094</td>
+              <td>platform-sec@secops.example.invalid</td>
+              <td>P1</td>
+              <td>10.00</td>
+              <td>Yes</td>
+              <td>active</td>
+            </tr>
+            <tr>
+              <td><code>fid_v2_e5e1f25822b04c93b736</code></td>
+              <td>edge-api.example.invalid</td>
+              <td>CVE-2021-33503</td>
+              <td>platform-sec@secops.example.invalid</td>
+              <td>P1</td>
+              <td>10.00</td>
+              <td>Yes</td>
+              <td>deferred_invalidated</td>
+            </tr>
+            <tr>
+              <td><code>fid_v2_ebd76ca15cd8a090e43a</code></td>
+              <td>shadow-rogue.example.invalid</td>
+              <td>VPP Lab Shadow Rogue Unauthenticated Admin Console</td>
+              <td>Unassigned</td>
+              <td>P1</td>
+              <td>10.00</td>
+              <td>No</td>
+              <td>active</td>
+            </tr>
+            <tr>
+              <td><code>fid_v2_4491bf069b68bdede1cc</code></td>
+              <td>juice-shop.example.invalid</td>
+              <td>Command Injection in marsdb</td>
+              <td>appsec@secops.example.invalid</td>
+              <td>P1</td>
+              <td>8.35</td>
+              <td>No</td>
+              <td>active</td>
+            </tr>
+            <tr>
+              <td><code>fid_v2_261a248f081f2f59afa5</code></td>
+              <td>edge-api.example.invalid</td>
+              <td>GHSA-35jh-r3h4-6jhm high vulnerability for lodash package</td>
+              <td>platform-sec@secops.example.invalid</td>
+              <td>P1</td>
+              <td>6.86</td>
+              <td>No</td>
+              <td>active</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="card">
+        <h3>14-day — Act (21 findings)</h3>
+        <table>
+          <thead><tr><th>Finding ID</th><th>Asset</th><th>CVE / Title</th><th>Owner</th><th>Tier</th><th>Op Score</th><th>KEV</th><th>Status</th></tr></thead>
+          <tbody>
+            <tr>
+              <td><code>fid_v2_e4cc52ca7d88ccb7f58c</code></td>
+              <td>edge-api.example.invalid</td>
+              <td>CVE-2023-43804</td>
+              <td>platform-sec@secops.example.invalid</td>
+              <td>P1</td>
+              <td>10.00</td>
+              <td>No</td>
+              <td>active</td>
+            </tr>
+            <tr>
+              <td><code>fid_v2_1e518f499e9792b2612c</code></td>
+              <td>internal-svc.example.invalid</td>
+              <td>CVE-2021-33503</td>
+              <td>core-infra@secops.example.invalid</td>
+              <td>P1</td>
+              <td>10.00</td>
+              <td>Yes</td>
+              <td>deferred_invalidated</td>
+            </tr>
+            <tr>
+              <td><code>fid_v2_dd96111398997d1449be</code></td>
+              <td>edge-api.example.invalid</td>
+              <td>CVE-2021-23337</td>
+              <td>platform-sec@secops.example.invalid</td>
+              <td>P1</td>
+              <td>8.79</td>
+              <td>No</td>
+              <td>active</td>
+            </tr>
+            <tr>
+              <td><code>fid_v2_97df41c3c6f44cb48ae9</code></td>
+              <td>edge-api.example.invalid</td>
+              <td>VPP Lab Exposed Spring Actuator Env</td>
+              <td>platform-sec@secops.example.invalid</td>
+              <td>P1</td>
+              <td>8.12</td>
+              <td>No</td>
+              <td>active</td>
+            </tr>
+            <tr>
+              <td><code>fid_v2_bebd923672ec07e4ef6a</code></td>
+              <td>edge-api.example.invalid</td>
+              <td>CVE-2024-56201</td>
+              <td>platform-sec@secops.example.invalid</td>
+              <td>P1</td>
+              <td>7.16</td>
+              <td>No</td>
+              <td>active</td>
+            </tr>
+            <tr>
+              <td><code>fid_v2_df3acd0bd0d70d7d3f1a</code></td>
+              <td>juice-shop.example.invalid</td>
+              <td>CVE-2021-23337</td>
+              <td>appsec@secops.example.invalid</td>
+              <td>P1</td>
+              <td>6.74</td>
+              <td>No</td>
+              <td>active</td>
+            </tr>
+            <tr>
+              <td><code>fid_v2_f2e39257bc777a2144e3</code></td>
+              <td>edge-api.example.invalid</td>
+              <td>CVE-2024-56326</td>
+              <td>platform-sec@secops.example.invalid</td>
+              <td>P1</td>
+              <td>6.51</td>
+              <td>No</td>
+              <td>active</td>
+            </tr>
+            <tr>
+              <td><code>fid_v2_66eb0a40e9acac7f490d</code></td>
+              <td>edge-api.example.invalid</td>
+              <td>CVE-2021-44832</td>
+              <td>platform-sec@secops.example.invalid</td>
+              <td>P1</td>
+              <td>6.27</td>
+              <td>No</td>
+              <td>active</td>
+            </tr>
+            <tr>
+              <td><code>fid_v2_24b943623691161d37a4</code></td>
+              <td>edge-api.example.invalid</td>
+              <td>CVE-2026-21441</td>
+              <td>platform-sec@secops.example.invalid</td>
+              <td>P1</td>
+              <td>6.09</td>
+              <td>No</td>
+              <td>active</td>
+            </tr>
+            <tr>
+              <td><code>fid_v2_abd7835347cc4b5578e2</code></td>
+              <td>edge-api.example.invalid</td>
+              <td>CVE-2023-49083</td>
+              <td>platform-sec@secops.example.invalid</td>
+              <td>P1</td>
+              <td>6.09</td>
+              <td>No</td>
+              <td>active</td>
+            </tr>
+            <tr>
+              <td><code>fid_v2_22a69e77ef517398da72</code></td>
+              <td>juice-shop.example.invalid</td>
+              <td>CVE-2026-87018</td>
+              <td>appsec@secops.example.invalid</td>
+              <td>P1</td>
+              <td>5.78</td>
+              <td>No</td>
+              <td>active</td>
+            </tr>
+            <tr>
+              <td><code>fid_v2_4a770b9710b64ef9424d</code></td>
+              <td>edge-api.example.invalid</td>
+              <td>Opengrep Finding: sast.rules.vpp-python-shell-injection</td>
+              <td>platform-sec@secops.example.invalid</td>
+              <td>P1</td>
+              <td>5.36</td>
+              <td>No</td>
+              <td>active</td>
+            </tr>
+            <tr>
+              <td><code>fid_v2_b626c5cec9e7f835ef0d</code></td>
+              <td>edge-api.example.invalid</td>
+              <td>CVE-2025-27516</td>
+              <td>platform-sec@secops.example.invalid</td>
+              <td>P1</td>
+              <td>5.14</td>
+              <td>No</td>
+              <td>active</td>
+            </tr>
+            <tr>
+              <td><code>fid_v2_ac554e8375fb4968f508</code></td>
+              <td>juice-shop.example.invalid</td>
+              <td>CVE-2026-126346</td>
+              <td>appsec@secops.example.invalid</td>
+              <td>P1</td>
+              <td>4.78</td>
+              <td>No</td>
+              <td>active</td>
+            </tr>
+            <tr>
+              <td><code>fid_v2_799c008e5abe5256433f</code></td>
+              <td>juice-shop.example.invalid</td>
+              <td>CVE-2026-101910</td>
+              <td>appsec@secops.example.invalid</td>
+              <td>P1</td>
+              <td>4.53</td>
+              <td>No</td>
+              <td>active</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="card">
+        <h3>60-day — Attend (12 findings)</h3>
+        <table>
+          <thead><tr><th>Finding ID</th><th>Asset</th><th>CVE / Title</th><th>Owner</th><th>Tier</th><th>Op Score</th><th>KEV</th><th>Status</th></tr></thead>
+          <tbody>
+            <tr>
+              <td><code>fid_v2_dd38a945499c3717ff93</code></td>
+              <td>internal-svc.example.invalid</td>
+              <td>CVE-2023-43804</td>
+              <td>core-infra@secops.example.invalid</td>
+              <td>P2</td>
+              <td>9.68</td>
+              <td>No</td>
+              <td>active</td>
+            </tr>
+            <tr>
+              <td><code>fid_v2_92a3d093a1b1286524d1</code></td>
+              <td>edge-api.example.invalid</td>
+              <td>CVE-2023-26136</td>
+              <td>platform-sec@secops.example.invalid</td>
+              <td>P2</td>
+              <td>7.44</td>
+              <td>No</td>
+              <td>active</td>
+            </tr>
+            <tr>
+              <td><code>fid_v2_657ccc3f87a2bc9d3ebd</code></td>
+              <td>edge-api.example.invalid</td>
+              <td>GHSA-9hjg-9r4m-mvj7 medium vulnerability for requests package</td>
+              <td>platform-sec@secops.example.invalid</td>
+              <td>P2</td>
+              <td>5.51</td>
+              <td>No</td>
+              <td>active</td>
+            </tr>
+            <tr>
+              <td><code>fid_v2_b01bb506ddc4cd9eabc9</code></td>
+              <td>edge-api.example.invalid</td>
+              <td>CVE-2023-32681</td>
+              <td>platform-sec@secops.example.invalid</td>
+              <td>P2</td>
+              <td>5.22</td>
+              <td>No</td>
+              <td>active</td>
+            </tr>
+            <tr>
+              <td><code>fid_v2_e413c5098e6039a668f2</code></td>
+              <td>edge-api.example.invalid</td>
+              <td>Opengrep Finding: sast.rules.vpp-python-sqli-fstring</td>
+              <td>platform-sec@secops.example.invalid</td>
+              <td>P2</td>
+              <td>4.94</td>
+              <td>No</td>
+              <td>active</td>
+            </tr>
+            <tr>
+              <td><code>fid_v2_76cadebfc5775f5ebe1c</code></td>
+              <td>edge-api.example.invalid</td>
+              <td>CVE-2024-47081</td>
+              <td>platform-sec@secops.example.invalid</td>
+              <td>P2</td>
+              <td>4.72</td>
+              <td>No</td>
+              <td>active</td>
+            </tr>
+            <tr>
+              <td><code>fid_v2_5e6a9e74cdbc2f8563dd</code></td>
+              <td>internal-svc.example.invalid</td>
+              <td>CVE-2026-21441</td>
+              <td>core-infra@secops.example.invalid</td>
+              <td>P2</td>
+              <td>4.69</td>
+              <td>No</td>
+              <td>active</td>
+            </tr>
+            <tr>
+              <td><code>fid_v2_001d24615a285e967343</code></td>
+              <td>edge-api.example.invalid</td>
+              <td>Opengrep Finding: sast.rules.vpp-python-hardcoded-secret</td>
+              <td>platform-sec@secops.example.invalid</td>
+              <td>P2</td>
+              <td>4.36</td>
+              <td>No</td>
+              <td>active</td>
+            </tr>
+            <tr>
+              <td><code>fid_v2_8a48e286820bc80e6ec8</code></td>
+              <td>internal-svc.example.invalid</td>
+              <td>CVE-2023-32681</td>
+              <td>core-infra@secops.example.invalid</td>
+              <td>P2</td>
+              <td>3.81</td>
+              <td>No</td>
+              <td>active</td>
+            </tr>
+            <tr>
+              <td><code>fid_v2_860a8bb30fe82b2769c4</code></td>
+              <td>internal-svc.example.invalid</td>
+              <td>CVE-2024-47081</td>
+              <td>core-infra@secops.example.invalid</td>
+              <td>P2</td>
+              <td>3.31</td>
+              <td>No</td>
+              <td>active</td>
+            </tr>
+            <tr>
+              <td><code>fid_v2_97151d109dd473d6e62b</code></td>
+              <td>internal-svc.example.invalid</td>
+              <td>CVE-2023-45803</td>
+              <td>core-infra@secops.example.invalid</td>
+              <td>P2</td>
+              <td>2.93</td>
+              <td>No</td>
+              <td>active</td>
+            </tr>
+            <tr>
+              <td><code>fid_v2_484195116314bbfd519b</code></td>
+              <td>internal-svc.example.invalid</td>
+              <td>CVE-2024-37891</td>
+              <td>core-infra@secops.example.invalid</td>
+              <td>P2</td>
+              <td>2.75</td>
+              <td>No</td>
+              <td>active</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="card">
+        <h3>Fix on Upgrade — Track (204 findings)</h3>
+        <table>
+          <thead><tr><th>Finding ID</th><th>Asset</th><th>CVE / Title</th><th>Owner</th><th>Tier</th><th>Op Score</th><th>KEV</th><th>Status</th></tr></thead>
+          <tbody>
+            <tr>
+              <td><code>fid_v2_6bea85946e95be073d4c</code></td>
+              <td>edge-api.example.invalid</td>
+              <td>CVE-2020-14343</td>
+              <td>platform-sec@secops.example.invalid</td>
+              <td>P3</td>
+              <td>10.00</td>
+              <td>No</td>
+              <td>active</td>
+            </tr>
+            <tr>
+              <td><code>fid_v2_f8508291f9ffd9019312</code></td>
+              <td>juice-shop.example.invalid</td>
+              <td>CVE-2026-106446</td>
+              <td>appsec@secops.example.invalid</td>
+              <td>P3</td>
+              <td>9.36</td>
+              <td>No</td>
+              <td>active</td>
+            </tr>
+            <tr>
+              <td><code>fid_v2_ba784abb39c5fc1c6a3c</code></td>
+              <td>edge-api.example.invalid</td>
+              <td>CVE-2020-25659</td>
+              <td>platform-sec@secops.example.invalid</td>
+              <td>P3</td>
+              <td>7.73</td>
+              <td>No</td>
+              <td>active</td>
+            </tr>
+            <tr>
+              <td><code>fid_v2_7cfe8fbe7dc7fc840824</code></td>
+              <td>juice-shop.example.invalid</td>
+              <td>CVE-2022-24785</td>
+              <td>appsec@secops.example.invalid</td>
+              <td>P3</td>
+              <td>7.42</td>
+              <td>No</td>
+              <td>active</td>
+            </tr>
+            <tr>
+              <td><code>fid_v2_d1bb07622c003242a03f</code></td>
+              <td>juice-shop.example.invalid</td>
+              <td>CVE-2016-4055</td>
+              <td>appsec@secops.example.invalid</td>
+              <td>P3</td>
+              <td>7.42</td>
+              <td>No</td>
+              <td>active</td>
+            </tr>
+            <tr>
+              <td><code>fid_v2_8b32c6f0601fc924fcff</code></td>
+              <td>juice-shop.example.invalid</td>
+              <td>CVE-2015-9235</td>
+              <td>appsec@secops.example.invalid</td>
+              <td>P3</td>
+              <td>7.42</td>
+              <td>No</td>
+              <td>active</td>
+            </tr>
+            <tr>
+              <td><code>fid_v2_4faa58f9e8981704bca0</code></td>
+              <td>juice-shop.example.invalid</td>
+              <td>CVE-2026-90711</td>
+              <td>appsec@secops.example.invalid</td>
+              <td>P3</td>
+              <td>7.32</td>
+              <td>No</td>
+              <td>active</td>
+            </tr>
+            <tr>
+              <td><code>fid_v2_23d0e4662e93abeb9c65</code></td>
+              <td>edge-api.example.invalid</td>
+              <td>CVE-2020-36242</td>
+              <td>platform-sec@secops.example.invalid</td>
+              <td>P3</td>
+              <td>7.09</td>
+              <td>No</td>
+              <td>active</td>
+            </tr>
+            <tr>
+              <td><code>fid_v2_5d7808e4b3ef37886170</code></td>
+              <td>juice-shop.example.invalid</td>
+              <td>CVE-2026-106445</td>
+              <td>appsec@secops.example.invalid</td>
+              <td>P3</td>
+              <td>7.03</td>
+              <td>No</td>
+              <td>active</td>
+            </tr>
+            <tr>
+              <td><code>fid_v2_40e35ffc6d3282bde385</code></td>
+              <td>juice-shop.example.invalid</td>
+              <td>CVE-2019-10744</td>
+              <td>appsec@secops.example.invalid</td>
+              <td>P3</td>
+              <td>6.78</td>
+              <td>No</td>
+              <td>active</td>
+            </tr>
+            <tr>
+              <td><code>fid_v2_4a0614b24dcf0476a2b3</code></td>
+              <td>juice-shop.example.invalid</td>
+              <td>CVE-2023-46233</td>
+              <td>appsec@secops.example.invalid</td>
+              <td>P3</td>
+              <td>6.78</td>
+              <td>No</td>
+              <td>active</td>
+            </tr>
+            <tr>
+              <td><code>fid_v2_850191be1dbb0b4e8474</code></td>
+              <td>juice-shop.example.invalid</td>
+              <td>CVE-2026-71851</td>
+              <td>appsec@secops.example.invalid</td>
+              <td>P3</td>
+              <td>6.78</td>
+              <td>No</td>
+              <td>active</td>
+            </tr>
+            <tr>
+              <td><code>fid_v2_c79a159822ef1671a56d</code></td>
+              <td>edge-api.example.invalid</td>
+              <td>CVE-2021-45105</td>
+              <td>platform-sec@secops.example.invalid</td>
+              <td>P3</td>
+              <td>6.78</td>
+              <td>No</td>
+              <td>active</td>
+            </tr>
+            <tr>
+              <td><code>fid_v2_d3da1b81e7e81e009637</code></td>
+              <td>edge-api.example.invalid</td>
+              <td>GHSA-jfh8-c2jp-5v3q critical vulnerability for log4j-core package</td>
+              <td>platform-sec@secops.example.invalid</td>
+              <td>P3</td>
+              <td>6.74</td>
+              <td>No</td>
+              <td>active</td>
+            </tr>
+            <tr>
+              <td><code>fid_v2_d470d91ea4cee44bd2e3</code></td>
+              <td>juice-shop.example.invalid</td>
+              <td>CVE-2026-23950</td>
+              <td>appsec@secops.example.invalid</td>
+              <td>P3</td>
+              <td>6.59</td>
+              <td>No</td>
+              <td>active</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section>
+      <h2>Owner-Grouped Remediation Batches</h2>
+      <table>
+        <thead>
+          <tr><th>Owner</th><th>Assets</th><th>Active Findings</th><th>P1</th><th>P2</th><th>KEV</th><th>Invalidated</th><th>Max Op Score</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>platform-sec@secops.example.invalid</strong></td>
+            <td>1</td>
+            <td>120</td>
+            <td>17</td>
+            <td>6</td>
+            <td>3</td>
+            <td>1</td>
+            <td>10.00</td>
+          </tr>
+          <tr>
+            <td><strong>appsec@secops.example.invalid</strong></td>
+            <td>1</td>
+            <td>97</td>
+            <td>8</td>
+            <td>0</td>
+            <td>0</td>
+            <td>0</td>
+            <td>9.36</td>
+          </tr>
+          <tr>
+            <td><strong>core-infra@secops.example.invalid</strong></td>
+            <td>1</td>
+            <td>18</td>
+            <td>1</td>
+            <td>6</td>
+            <td>1</td>
+            <td>1</td>
+            <td>10.00</td>
+          </tr>
+          <tr>
+            <td><strong>Unassigned / Shadow Assets</strong></td>
+            <td>2</td>
+            <td>8</td>
+            <td>1</td>
+            <td>0</td>
+            <td>0</td>
+            <td>0</td>
+            <td>10.00</td>
+          </tr>
+        </tbody>
+      </table>
+      <div class="card">
+        <h3>Owner: platform-sec@secops.example.invalid (120 finding(s) across 1 asset(s))</h3>
+        <ul>
+          <li><code>fid_v2_17b3afa558e70329ecba</code> on <strong>edge-api.example.invalid</strong> — CVE-2021-44228 (Tier=P1, SLA=3-day + Forensic Triage, Op=10.00, <strong>KEV</strong>)</li>
+          <li><code>fid_v2_77e0b463926be704de7f</code> on <strong>edge-api.example.invalid</strong> — CVE-2024-3094 (Tier=P1, SLA=3-day + Forensic Triage, Op=10.00, <strong>KEV</strong>)</li>
+          <li><code>fid_v2_e4cc52ca7d88ccb7f58c</code> on <strong>edge-api.example.invalid</strong> — CVE-2023-43804 (Tier=P1, SLA=14-day, Op=10.00)</li>
+          <li><code>fid_v2_e5e1f25822b04c93b736</code> on <strong>edge-api.example.invalid</strong> — CVE-2021-33503 (Tier=P1, SLA=3-day + Forensic Triage, Op=10.00, <strong>KEV</strong>)</li>
+          <li><code>fid_v2_dd96111398997d1449be</code> on <strong>edge-api.example.invalid</strong> — CVE-2021-23337 (Tier=P1, SLA=14-day, Op=8.79)</li>
+          <li><code>fid_v2_97df41c3c6f44cb48ae9</code> on <strong>edge-api.example.invalid</strong> — VPP Lab Exposed Spring Actuator Env (Tier=P1, SLA=14-day, Op=8.12)</li>
+          <li><code>fid_v2_bebd923672ec07e4ef6a</code> on <strong>edge-api.example.invalid</strong> — CVE-2024-56201 (Tier=P1, SLA=14-day, Op=7.16)</li>
+          <li><code>fid_v2_261a248f081f2f59afa5</code> on <strong>edge-api.example.invalid</strong> — GHSA-35jh-r3h4-6jhm high vulnerability for lodash package (Tier=P1, SLA=3-day + Forensic Triage, Op=6.86)</li>
+          <li><code>fid_v2_f2e39257bc777a2144e3</code> on <strong>edge-api.example.invalid</strong> — CVE-2024-56326 (Tier=P1, SLA=14-day, Op=6.51)</li>
+          <li><code>fid_v2_66eb0a40e9acac7f490d</code> on <strong>edge-api.example.invalid</strong> — CVE-2021-44832 (Tier=P1, SLA=14-day, Op=6.27)</li>
+        </ul>
+      </div>
+      <div class="card">
+        <h3>Owner: appsec@secops.example.invalid (97 finding(s) across 1 asset(s))</h3>
+        <ul>
+          <li><code>fid_v2_4491bf069b68bdede1cc</code> on <strong>juice-shop.example.invalid</strong> — Command Injection in marsdb (Tier=P1, SLA=3-day + Forensic Triage, Op=8.35)</li>
+          <li><code>fid_v2_df3acd0bd0d70d7d3f1a</code> on <strong>juice-shop.example.invalid</strong> — CVE-2021-23337 (Tier=P1, SLA=14-day, Op=6.74)</li>
+          <li><code>fid_v2_22a69e77ef517398da72</code> on <strong>juice-shop.example.invalid</strong> — CVE-2026-87018 (Tier=P1, SLA=14-day, Op=5.78)</li>
+          <li><code>fid_v2_ac554e8375fb4968f508</code> on <strong>juice-shop.example.invalid</strong> — CVE-2026-126346 (Tier=P1, SLA=14-day, Op=4.78)</li>
+          <li><code>fid_v2_799c008e5abe5256433f</code> on <strong>juice-shop.example.invalid</strong> — CVE-2026-101910 (Tier=P1, SLA=14-day, Op=4.53)</li>
+          <li><code>fid_v2_686d3eac01f9aecd7d8b</code> on <strong>juice-shop.example.invalid</strong> — CVE-2024-21501 (Tier=P1, SLA=14-day, Op=4.41)</li>
+          <li><code>fid_v2_1163f19fb310316c0b40</code> on <strong>juice-shop.example.invalid</strong> — CVE-2026-16728 (Tier=P1, SLA=14-day, Op=4.09)</li>
+          <li><code>fid_v2_d2421e6d30fb1ae18dfb</code> on <strong>juice-shop.example.invalid</strong> — CVE-2026-18540 (Tier=P1, SLA=14-day, Op=3.41)</li>
+          <li><code>fid_v2_f8508291f9ffd9019312</code> on <strong>juice-shop.example.invalid</strong> — CVE-2026-106446 (Tier=P3, SLA=Fix on Upgrade, Op=9.36)</li>
+          <li><code>fid_v2_7cfe8fbe7dc7fc840824</code> on <strong>juice-shop.example.invalid</strong> — CVE-2022-24785 (Tier=P3, SLA=Fix on Upgrade, Op=7.42)</li>
+        </ul>
+      </div>
+      <div class="card">
+        <h3>Owner: core-infra@secops.example.invalid (18 finding(s) across 1 asset(s))</h3>
+        <ul>
+          <li><code>fid_v2_1e518f499e9792b2612c</code> on <strong>internal-svc.example.invalid</strong> — CVE-2021-33503 (Tier=P1, SLA=14-day, Op=10.00, <strong>KEV</strong>)</li>
+          <li><code>fid_v2_dd38a945499c3717ff93</code> on <strong>internal-svc.example.invalid</strong> — CVE-2023-43804 (Tier=P2, SLA=60-day, Op=9.68)</li>
+          <li><code>fid_v2_5e6a9e74cdbc2f8563dd</code> on <strong>internal-svc.example.invalid</strong> — CVE-2026-21441 (Tier=P2, SLA=60-day, Op=4.69)</li>
+          <li><code>fid_v2_8a48e286820bc80e6ec8</code> on <strong>internal-svc.example.invalid</strong> — CVE-2023-32681 (Tier=P2, SLA=60-day, Op=3.81)</li>
+          <li><code>fid_v2_860a8bb30fe82b2769c4</code> on <strong>internal-svc.example.invalid</strong> — CVE-2024-47081 (Tier=P2, SLA=60-day, Op=3.31)</li>
+          <li><code>fid_v2_97151d109dd473d6e62b</code> on <strong>internal-svc.example.invalid</strong> — CVE-2023-45803 (Tier=P2, SLA=60-day, Op=2.93)</li>
+          <li><code>fid_v2_484195116314bbfd519b</code> on <strong>internal-svc.example.invalid</strong> — CVE-2024-37891 (Tier=P2, SLA=60-day, Op=2.75)</li>
+          <li><code>fid_v2_6424b74dc34b742a2dc4</code> on <strong>internal-svc.example.invalid</strong> — CVE-2026-97687 (Tier=P3, SLA=Fix on Upgrade, Op=5.00)</li>
+          <li><code>fid_v2_7f8a08c1093cd4ac126f</code> on <strong>internal-svc.example.invalid</strong> — CVE-2025-66471 (Tier=P3, SLA=Fix on Upgrade, Op=5.00)</li>
+          <li><code>fid_v2_9efa7d127a3f53130ad0</code> on <strong>internal-svc.example.invalid</strong> — CVE-2026-97689 (Tier=P3, SLA=Fix on Upgrade, Op=5.00)</li>
+        </ul>
+      </div>
+      <div class="card">
+        <h3>Owner: Unassigned / Shadow Assets (8 finding(s) across 2 asset(s))</h3>
+        <ul>
+          <li><code>fid_v2_ebd76ca15cd8a090e43a</code> on <strong>shadow-rogue.example.invalid</strong> — VPP Lab Shadow Rogue Unauthenticated Admin Console (Tier=P1, SLA=3-day + Forensic Triage, Op=10.00)</li>
+          <li><code>fid_v2_a222266ffbe8c0ba15d0</code> on <strong>shadow-rogue.example.invalid</strong> — CVE-2003-1567 (Tier=P3, SLA=Fix on Upgrade, Op=6.36)</li>
+          <li><code>fid_v2_1b9131e30324b666bf79</code> on <strong>shadow-rogue.example.invalid</strong> — CVE-2008-0149 (Tier=P3, SLA=Fix on Upgrade, Op=5.80)</li>
+          <li><code>fid_v2_5d5999183ce29be4e280</code> on <strong>shadow-rogue.example.invalid</strong> — EasyPHP Webserver &lt;= 12.1 Multiple Vulnerabilities (HTTP) - Active Check (Tier=P3, SLA=Fix on Upgrade, Op=4.78)</li>
+          <li><code>fid_v2_1907ca2bb211fb15beba</code> on <strong>shadow-rogue.example.invalid</strong> — TCP Timestamps Information Disclosure (Tier=P4, SLA=Fix on Upgrade, Op=3.24)</li>
+          <li><code>fid_v2_831dc450da1fcf938631</code> on <strong>dvwa.example.invalid</strong> — TCP Timestamps Information Disclosure (Tier=P4, SLA=Fix on Upgrade, Op=3.24)</li>
+          <li><code>fid_v2_aee0bc3c0d40a4ea587e</code> on <strong>shadow-rogue.example.invalid</strong> — CVE-1999-0524 (Tier=P4, SLA=Fix on Upgrade, Op=2.26)</li>
+          <li><code>fid_v2_c7ff3322fc133ec48e1e</code> on <strong>dvwa.example.invalid</strong> — CVE-1999-0524 (Tier=P4, SLA=Fix on Upgrade, Op=2.26)</li>
+        </ul>
+      </div>
+    </section>
+
+    <section>
+      <h2>Top Remediation Actions (&ldquo;Minimum Patch Sets&rdquo;)</h2>
+      <table>
+        <thead>
+          <tr><th>Rank</th><th>Action ID</th><th>Type</th><th>Title</th><th>Target Key</th><th>Findings</th><th>Assets</th><th>KEV</th><th>P1</th><th>Pre-KEV</th><th>Risk Reduced</th><th>Cum. Share</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>1</td>
+            <td><code>rem_6669fca5a4b5</code></td>
+            <td><code>rebuild_image</code></td>
+            <td>Rebuild and redeploy image app/edge-api</td>
+            <td><code>app/edge-api</code></td>
+            <td>117</td>
+            <td>1</td>
+            <td>3</td>
+            <td>16</td>
+            <td>1</td>
+            <td>610.92</td>
+            <td>48.8%</td>
+          </tr>
+          <tr>
+            <td>2</td>
+            <td><code>rem_93e0e7f60740</code></td>
+            <td><code>rebuild_image</code></td>
+            <td>Rebuild and redeploy image app/internal-svc</td>
+            <td><code>app/internal-svc</code></td>
+            <td>18</td>
+            <td>1</td>
+            <td>1</td>
+            <td>1</td>
+            <td>1</td>
+            <td>76.48</td>
+            <td>54.9%</td>
+          </tr>
+          <tr>
+            <td>3</td>
+            <td><code>rem_8b17be4b4d76</code></td>
+            <td><code>rebuild_image</code></td>
+            <td>Rebuild and redeploy image app/juice-shop</td>
+            <td><code>app/juice-shop</code></td>
+            <td>97</td>
+            <td>1</td>
+            <td>0</td>
+            <td>8</td>
+            <td>0</td>
+            <td>511.85</td>
+            <td>95.8%</td>
+          </tr>
+          <tr>
+            <td>4</td>
+            <td><code>rem_8aa55a6f73ef</code></td>
+            <td><code>fix_code_location</code></td>
+            <td>Fix CWE-306 in http://198.51.100.99:8888/admin/console</td>
+            <td><code>http://198.51.100.99:8888/admin/console|CWE-306</code></td>
+            <td>1</td>
+            <td>1</td>
+            <td>0</td>
+            <td>1</td>
+            <td>0</td>
+            <td>10.00</td>
+            <td>96.6%</td>
+          </tr>
+          <tr>
+            <td>5</td>
+            <td><code>rem_eed00286729f</code></td>
+            <td><code>fix_code_location</code></td>
+            <td>Fix CWE-78 in app/edge-api/vuln_handlers.py</td>
+            <td><code>app/edge-api/vuln_handlers.py|CWE-78</code></td>
+            <td>1</td>
+            <td>1</td>
+            <td>0</td>
+            <td>1</td>
+            <td>0</td>
+            <td>5.36</td>
+            <td>97.0%</td>
+          </tr>
+          <tr>
+            <td>6</td>
+            <td><code>rem_a2f918d0c718</code></td>
+            <td><code>fix_code_location</code></td>
+            <td>Fix CWE-89 in app/edge-api/vuln_handlers.py</td>
+            <td><code>app/edge-api/vuln_handlers.py|CWE-89</code></td>
+            <td>1</td>
+            <td>1</td>
+            <td>0</td>
+            <td>0</td>
+            <td>0</td>
+            <td>4.94</td>
+            <td>97.4%</td>
+          </tr>
+          <tr>
+            <td>7</td>
+            <td><code>rem_32fa37ff8bcd</code></td>
+            <td><code>fix_code_location</code></td>
+            <td>Fix CWE-798 in app/edge-api/vuln_handlers.py</td>
+            <td><code>app/edge-api/vuln_handlers.py|CWE-798</code></td>
+            <td>1</td>
+            <td>1</td>
+            <td>0</td>
+            <td>0</td>
+            <td>0</td>
+            <td>4.36</td>
+            <td>97.8%</td>
+          </tr>
+          <tr>
+            <td>8</td>
+            <td><code>rem_f204d704a3d1</code></td>
+            <td><code>remediate_service</code></td>
+            <td>Remediate tcp/8888: Disable the TRACE and TRACK methods in your web server configuration. Please ...</td>
+            <td><code>aid_v2_f5abd38bc2af20a821c8|8888|tcp|disable the trace and track methods in your web server configuration. pl#92b80d54</code></td>
+            <td>1</td>
+            <td>1</td>
+            <td>0</td>
+            <td>0</td>
+            <td>0</td>
+            <td>6.36</td>
+            <td>98.3%</td>
+          </tr>
+          <tr>
+            <td>9</td>
+            <td><code>rem_6a6ac4d6582b</code></td>
+            <td><code>remediate_service</code></td>
+            <td>Remediate tcp/8888: Delete the listed files or restrict access to them.</td>
+            <td><code>aid_v2_f5abd38bc2af20a821c8|8888|tcp|delete the listed files or restrict access to them</code></td>
+            <td>1</td>
+            <td>1</td>
+            <td>0</td>
+            <td>0</td>
+            <td>0</td>
+            <td>5.80</td>
+            <td>98.7%</td>
+          </tr>
+          <tr>
+            <td>10</td>
+            <td><code>rem_a1e45ad3d789</code></td>
+            <td><code>remediate_service</code></td>
+            <td>Remediate tcp/8888: No known solution was made available for at least one year since the disclosu...</td>
+            <td><code>aid_v2_f5abd38bc2af20a821c8|8888|tcp|no known solution was made available for at least one year since the dis#718288dc</code></td>
+            <td>1</td>
+            <td>1</td>
+            <td>0</td>
+            <td>0</td>
+            <td>0</td>
+            <td>4.78</td>
+            <td>99.1%</td>
+          </tr>
+          <tr>
+            <td>11</td>
+            <td><code>rem_49927ba20053</code></td>
+            <td><code>remediate_service</code></td>
+            <td>Remediate service: To disable TCP timestamps on linux add the line &#39;net.ipv4.tcp_timestamps = 0&#39;...</td>
+            <td><code>aid_v2_0759cdd5ddad327131ec|0|tcp|to disable tcp timestamps on linux add the line &#39;net.ipv4.tcp_timestamps#3285edcd</code></td>
+            <td>1</td>
+            <td>1</td>
+            <td>0</td>
+            <td>0</td>
+            <td>0</td>
+            <td>3.24</td>
+            <td>99.4%</td>
+          </tr>
+          <tr>
+            <td>12</td>
+            <td><code>rem_1269a4a3ceaf</code></td>
+            <td><code>remediate_service</code></td>
+            <td>Remediate service: To disable TCP timestamps on linux add the line &#39;net.ipv4.tcp_timestamps = 0&#39;...</td>
+            <td><code>aid_v2_f5abd38bc2af20a821c8|0|tcp|to disable tcp timestamps on linux add the line &#39;net.ipv4.tcp_timestamps#3285edcd</code></td>
+            <td>1</td>
+            <td>1</td>
+            <td>0</td>
+            <td>0</td>
+            <td>0</td>
+            <td>3.24</td>
+            <td>99.6%</td>
+          </tr>
+          <tr>
+            <td>13</td>
+            <td><code>rem_896ed50ea034</code></td>
+            <td><code>remediate_service</code></td>
+            <td>Remediate service: Various mitigations are possible: - Disable the support for ICMP timestamp on...</td>
+            <td><code>aid_v2_f5abd38bc2af20a821c8|0|icmp|various mitigations are possible: - disable the support for icmp timesta#65a301f3</code></td>
+            <td>1</td>
+            <td>1</td>
+            <td>0</td>
+            <td>0</td>
+            <td>0</td>
+            <td>2.26</td>
+            <td>99.8%</td>
+          </tr>
+          <tr>
+            <td>14</td>
+            <td><code>rem_2e1276781a0f</code></td>
+            <td><code>remediate_service</code></td>
+            <td>Remediate service: Various mitigations are possible: - Disable the support for ICMP timestamp on...</td>
+            <td><code>aid_v2_0759cdd5ddad327131ec|0|icmp|various mitigations are possible: - disable the support for icmp timesta#65a301f3</code></td>
+            <td>1</td>
+            <td>1</td>
+            <td>0</td>
+            <td>0</td>
+            <td>0</td>
+            <td>2.26</td>
+            <td>100.0%</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section>
+      <h2>Pre-KEV Breakouts</h2>
+      <table>
+        <thead>
+          <tr><th>Finding ID</th><th>Asset</th><th>CVE</th><th>Tier</th><th>Op Score</th><th>Pre-KEV Score</th><th>EPSS (7d / 30d / Slope)</th><th>Reasons</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>fid_v2_e4cc52ca7d88ccb7f58c</code></td>
+            <td>edge-api.example.invalid</td>
+            <td><code>CVE-2023-43804</code></td>
+            <td>P1</td>
+            <td>10.00</td>
+            <td>0.95</td>
+            <td>0.560 / 0.605 / 0.138</td>
+            <td>velocity_surge (positive, contrib=+1.944); verified_exploit=True (positive, contrib=+1.499); high_epss (positive, contrib=+1.298); epss_percentile=0.9850 (positive, contrib=+0.784); cvss_score=9.1 (positive, contrib=+0.502)</td>
+          </tr>
+          <tr>
+            <td><code>fid_v2_dd38a945499c3717ff93</code></td>
+            <td>internal-svc.example.invalid</td>
+            <td><code>CVE-2023-43804</code></td>
+            <td>P2</td>
+            <td>9.68</td>
+            <td>0.95</td>
+            <td>0.560 / 0.605 / 0.138</td>
+            <td>velocity_surge (positive, contrib=+1.944); verified_exploit=True (positive, contrib=+1.499); high_epss (positive, contrib=+1.298); epss_percentile=0.9850 (positive, contrib=+0.784); cvss_score=9.1 (positive, contrib=+0.502)</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section>
+      <h2>ACI@3.0 ML Feature Attributions</h2>
+      <table>
+        <thead>
+          <tr><th>Finding ID</th><th>Asset</th><th>Model</th><th>ML Conf</th><th>ML Capabilities</th><th>Feature Attributions</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>fid_v2_666a632c04f057e92e4e</code></td>
+            <td>juice-shop.example.invalid</td>
+            <td><code>aci_v3_core</code></td>
+            <td>0.98</td>
+            <td>initial_access (0.98), remote_execution (0.39), auth_bypass (0.06), negated_false_positive (0.05), ssrf (0.02), deserialization (0.02), privilege_escalation (0.01), sql_injection (0.01), command_execution (0.01)</td>
+            <td>unauthenticated (+1.394); request (+0.947); code (+0.920); default (+0.801); in (+0.702)</td>
+          </tr>
+          <tr>
+            <td><code>fid_v2_66eb0a40e9acac7f490d</code></td>
+            <td>edge-api.example.invalid</td>
+            <td><code>aci_v3_core</code></td>
+            <td>0.97</td>
+            <td>initial_access (0.97), remote_execution (0.95), command_execution (0.03), deserialization (0.03), sql_injection (0.02), auth_bypass (0.02), privilege_escalation (0.01), ssrf (0.01), negated_false_positive (0.01)</td>
+            <td>rce (+1.310); bg:code_execution (+0.920); bg:remote_code (+0.920); code (+0.920); execution (+0.848)</td>
+          </tr>
+          <tr>
+            <td><code>fid_v2_0d2b9c39846cabef9834</code></td>
+            <td>juice-shop.example.invalid</td>
+            <td><code>aci_v3_core</code></td>
+            <td>0.97</td>
+            <td>initial_access (0.97), remote_execution (0.25), auth_bypass (0.04), negated_false_positive (0.04), ssrf (0.03), deserialization (0.02), sql_injection (0.02), privilege_escalation (0.01), command_execution (0.01)</td>
+            <td>unauthenticated (+1.394); request (+0.947); code (+0.920); default (+0.801); in (+0.702)</td>
+          </tr>
+          <tr>
+            <td><code>fid_v2_4a770b9710b64ef9424d</code></td>
+            <td>edge-api.example.invalid</td>
+            <td><code>aci_v3_core</code></td>
+            <td>0.96</td>
+            <td>command_execution (0.96), remote_execution (0.62), initial_access (0.13), sql_injection (0.02), auth_bypass (0.02), negated_false_positive (0.02), deserialization (0.02), privilege_escalation (0.02), ssrf (0.01)</td>
+            <td>command (+1.486); execution (+1.208); bg:command_injection (+0.989); bg:command_execution (+0.822); injection (+0.743)</td>
+          </tr>
+          <tr>
+            <td><code>fid_v2_211b2dddca6a0205a6a4</code></td>
+            <td>juice-shop.example.invalid</td>
+            <td><code>aci_v3_core</code></td>
+            <td>0.93</td>
+            <td>initial_access (0.93), auth_bypass (0.31), ssrf (0.05), remote_execution (0.04), sql_injection (0.03), negated_false_positive (0.03), deserialization (0.02), privilege_escalation (0.02), command_execution (0.01)</td>
+            <td>bypass (+1.245); request (+0.947); default (+0.801); in (+0.702); to (+0.278)</td>
+          </tr>
+          <tr>
+            <td><code>fid_v2_030c742ab92e1ba16104</code></td>
+            <td>juice-shop.example.invalid</td>
+            <td><code>aci_v3_core</code></td>
+            <td>0.92</td>
+            <td>initial_access (0.92), negated_false_positive (0.36), auth_bypass (0.13), remote_execution (0.05), ssrf (0.02), privilege_escalation (0.01), deserialization (0.01), command_execution (0.01), sql_injection (0.01)</td>
+            <td>unauthenticated (+1.394); bypass (+1.245); request (+0.947); default (+0.801); in (+0.702)</td>
+          </tr>
+          <tr>
+            <td><code>fid_v2_6bea85946e95be073d4c</code></td>
+            <td>edge-api.example.invalid</td>
+            <td><code>aci_v3_core</code></td>
+            <td>0.89</td>
+            <td>initial_access (0.89), remote_execution (0.65), command_execution (0.05), deserialization (0.04), negated_false_positive (0.03), auth_bypass (0.02), privilege_escalation (0.02), sql_injection (0.02), ssrf (0.02)</td>
+            <td>bg:code_execution (+0.920); code (+0.920); execution (+0.848); in (+0.702); arbitrary (+0.421)</td>
+          </tr>
+          <tr>
+            <td><code>fid_v2_c29ab26a08e371bff7e1</code></td>
+            <td>juice-shop.example.invalid</td>
+            <td><code>aci_v3_core</code></td>
+            <td>0.88</td>
+            <td>initial_access (0.88), remote_execution (0.38), negated_false_positive (0.05), ssrf (0.04), auth_bypass (0.03), sql_injection (0.03), privilege_escalation (0.02), deserialization (0.02), command_execution (0.01)</td>
+            <td>unauthenticated (+1.394); request (+0.947); in (+0.702); remote (+0.642); to (+0.278)</td>
+          </tr>
+          <tr>
+            <td><code>fid_v2_3b21435458bfba5c4a09</code></td>
+            <td>juice-shop.example.invalid</td>
+            <td><code>aci_v3_core</code></td>
+            <td>0.85</td>
+            <td>initial_access (0.85), auth_bypass (0.21), ssrf (0.04), remote_execution (0.04), sql_injection (0.03), negated_false_positive (0.03), deserialization (0.02), privilege_escalation (0.02), command_execution (0.01)</td>
+            <td>bypass (+1.245); request (+0.947); in (+0.702); credential (+0.379); to (+0.278)</td>
+          </tr>
+          <tr>
+            <td><code>fid_v2_4faa58f9e8981704bca0</code></td>
+            <td>juice-shop.example.invalid</td>
+            <td><code>aci_v3_core</code></td>
+            <td>0.85</td>
+            <td>initial_access (0.85), remote_execution (0.23), auth_bypass (0.04), ssrf (0.04), sql_injection (0.02), negated_false_positive (0.02), deserialization (0.02), privilege_escalation (0.02), command_execution (0.02)</td>
+            <td>unauthenticated (+1.394); request (+0.947); in (+0.702); version (-0.454); access (+0.294)</td>
+          </tr>
+          <tr>
+            <td><code>fid_v2_4e5c18cdebfbe5acbd1f</code></td>
+            <td>juice-shop.example.invalid</td>
+            <td><code>aci_v3_core</code></td>
+            <td>0.83</td>
+            <td>initial_access (0.83), remote_execution (0.51), ssrf (0.04), negated_false_positive (0.03), deserialization (0.03), sql_injection (0.03), auth_bypass (0.03), privilege_escalation (0.02), command_execution (0.02)</td>
+            <td>unauthenticated (+1.394); request (+0.947); remote (+0.819); version (-0.454); enables (+0.421)</td>
+          </tr>
+          <tr>
+            <td><code>fid_v2_2844b0865f49133fbcb8</code></td>
+            <td>edge-api.example.invalid</td>
+            <td><code>aci_v3_core</code></td>
+            <td>0.80</td>
+            <td>initial_access (0.80), remote_execution (0.35), sql_injection (0.14), auth_bypass (0.14), command_execution (0.06), deserialization (0.03), negated_false_positive (0.02), privilege_escalation (0.02), ssrf (0.02)</td>
+            <td>bypass (+1.245); code (+0.920); injection (-0.871); in (+0.702); input (+0.421)</td>
+          </tr>
+          <tr>
+            <td><code>fid_v2_8b32c6f0601fc924fcff</code></td>
+            <td>juice-shop.example.invalid</td>
+            <td><code>aci_v3_core</code></td>
+            <td>0.75</td>
+            <td>initial_access (0.75), auth_bypass (0.24), negated_false_positive (0.06), remote_execution (0.05), sql_injection (0.04), deserialization (0.03), ssrf (0.03), privilege_escalation (0.03), command_execution (0.02)</td>
+            <td>bypass (+1.245); in (+0.702); to (+0.278); is (-0.229); verification (+0.136)</td>
+          </tr>
+          <tr>
+            <td><code>fid_v2_c55b3bc3118a9a0afb33</code></td>
+            <td>juice-shop.example.invalid</td>
+            <td><code>aci_v3_core</code></td>
+            <td>0.73</td>
+            <td>initial_access (0.73), remote_execution (0.27), sql_injection (0.04), negated_false_positive (0.04), auth_bypass (0.04), ssrf (0.03), deserialization (0.03), command_execution (0.02), privilege_escalation (0.02)</td>
+            <td>unauthenticated (+1.394); in (+0.702); triggers (+0.296); to (+0.278); service (-0.250)</td>
+          </tr>
+          <tr>
+            <td><code>fid_v2_ebd76ca15cd8a090e43a</code></td>
+            <td>shadow-rogue.example.invalid</td>
+            <td><code>aci_v3_core</code></td>
+            <td>0.73</td>
+            <td>initial_access (0.73), remote_execution (0.67), command_execution (0.10), auth_bypass (0.06), negated_false_positive (0.05), deserialization (0.03), privilege_escalation (0.02), sql_injection (0.02), ssrf (0.01)</td>
+            <td>unauthenticated (+1.394); execution (+0.848); shell (+0.421); admin (+0.297); tag:panel (+0.125)</td>
+          </tr>
+          <tr>
+            <td><code>fid_v2_405228bdd1eacbb065be</code></td>
+            <td>juice-shop.example.invalid</td>
+            <td><code>aci_v3_core</code></td>
+            <td>0.72</td>
+            <td>initial_access (0.72), auth_bypass (0.17), remote_execution (0.08), negated_false_positive (0.06), sql_injection (0.04), deserialization (0.02), privilege_escalation (0.02), ssrf (0.02), command_execution (0.02)</td>
+            <td>bypass (+1.245); in (+0.702); handler (+0.421); to (+0.278); is (-0.229)</td>
+          </tr>
+          <tr>
+            <td><code>fid_v2_993a7bfee6603b30a19b</code></td>
+            <td>juice-shop.example.invalid</td>
+            <td><code>aci_v3_core</code></td>
+            <td>0.72</td>
+            <td>initial_access (0.72), auth_bypass (0.37), negated_false_positive (0.06), sql_injection (0.04), remote_execution (0.03), deserialization (0.02), ssrf (0.02), privilege_escalation (0.02), command_execution (0.02)</td>
+            <td>bypass (+1.245); default (+0.801); in (+0.702); version (-0.454); to (+0.278)</td>
+          </tr>
+          <tr>
+            <td><code>fid_v2_b9da67f725c3ebe7828c</code></td>
+            <td>juice-shop.example.invalid</td>
+            <td><code>aci_v3_core</code></td>
+            <td>0.71</td>
+            <td>initial_access (0.71), remote_execution (0.49), sql_injection (0.09), ssrf (0.04), negated_false_positive (0.03), command_execution (0.03), auth_bypass (0.02), deserialization (0.02), privilege_escalation (0.02)</td>
+            <td>unauthenticated (+1.394); request (+0.947); injection (-0.871); in (+0.702); remote (+0.642)</td>
+          </tr>
+          <tr>
+            <td><code>fid_v2_dfcdf3459c65a0ca1739</code></td>
+            <td>edge-api.example.invalid</td>
+            <td><code>aci_v3_core</code></td>
+            <td>0.69</td>
+            <td>initial_access (0.69), remote_execution (0.20), auth_bypass (0.05), sql_injection (0.05), deserialization (0.04), negated_false_positive (0.04), privilege_escalation (0.02), ssrf (0.02), command_execution (0.02)</td>
+            <td>code (+0.920); in (+0.702); access (+0.294); to (+0.278); is (-0.229)</td>
+          </tr>
+          <tr>
+            <td><code>fid_v2_b626c5cec9e7f835ef0d</code></td>
+            <td>edge-api.example.invalid</td>
+            <td><code>aci_v3_core</code></td>
+            <td>0.69</td>
+            <td>initial_access (0.69), remote_execution (0.30), sql_injection (0.04), deserialization (0.04), auth_bypass (0.04), negated_false_positive (0.04), privilege_escalation (0.02), command_execution (0.02), ssrf (0.02)</td>
+            <td>code (+0.920); in (+0.702); to (+0.278); is (-0.229); untrusted (+0.170)</td>
+          </tr>
+          <tr>
+            <td><code>fid_v2_e413c5098e6039a668f2</code></td>
+            <td>edge-api.example.invalid</td>
+            <td><code>aci_v3_core</code></td>
+            <td>0.69</td>
+            <td>sql_injection (0.69), remote_execution (0.09), negated_false_positive (0.05), command_execution (0.05), auth_bypass (0.04), initial_access (0.04), deserialization (0.03), privilege_escalation (0.02), ssrf (0.01)</td>
+            <td>bg:sql_injection (+1.444); sql (+1.444); injection (+1.167); with (-0.027)</td>
+          </tr>
+          <tr>
+            <td><code>fid_v2_b4a3866b9abfc4d94ac0</code></td>
+            <td>juice-shop.example.invalid</td>
+            <td><code>aci_v3_core</code></td>
+            <td>0.67</td>
+            <td>initial_access (0.67), auth_bypass (0.15), remote_execution (0.12), negated_false_positive (0.08), sql_injection (0.03), privilege_escalation (0.03), command_execution (0.03), deserialization (0.02), ssrf (0.02)</td>
+            <td>bypass (+1.245); in (+0.702); false (-0.432); unsanitized (+0.421); to (+0.278)</td>
+          </tr>
+          <tr>
+            <td><code>fid_v2_d3da1b81e7e81e009637</code></td>
+            <td>edge-api.example.invalid</td>
+            <td><code>aci_v3_core</code></td>
+            <td>0.67</td>
+            <td>remote_execution (0.67), initial_access (0.67), sql_injection (0.14), command_execution (0.04), deserialization (0.03), auth_bypass (0.03), privilege_escalation (0.02), negated_false_positive (0.02), ssrf (0.01)</td>
+            <td>bg:remote_code (+0.920); code (+0.920); injection (-0.871); remote (+0.819); in (+0.702)</td>
+          </tr>
+          <tr>
+            <td><code>fid_v2_bebd923672ec07e4ef6a</code></td>
+            <td>edge-api.example.invalid</td>
+            <td><code>aci_v3_core</code></td>
+            <td>0.66</td>
+            <td>initial_access (0.66), remote_execution (0.31), sql_injection (0.05), deserialization (0.04), negated_false_positive (0.04), auth_bypass (0.04), privilege_escalation (0.03), command_execution (0.02), ssrf (0.02)</td>
+            <td>code (+0.920); in (+0.702); to (+0.278); is (-0.229); untrusted (+0.170)</td>
+          </tr>
+          <tr>
+            <td><code>fid_v2_5fc25e2249b65dac5a33</code></td>
+            <td>juice-shop.example.invalid</td>
+            <td><code>aci_v3_core</code></td>
+            <td>0.66</td>
+            <td>initial_access (0.66), auth_bypass (0.18), remote_execution (0.10), sql_injection (0.04), command_execution (0.03), privilege_escalation (0.02), deserialization (0.02), ssrf (0.02), negated_false_positive (0.02)</td>
+            <td>bypass (+1.245); in (+0.702); version (-0.454); to (+0.278); arbitrary (+0.142)</td>
+          </tr>
+          <tr>
+            <td><code>fid_v2_4088e01ed53196f02c4c</code></td>
+            <td>juice-shop.example.invalid</td>
+            <td><code>aci_v3_core</code></td>
+            <td>0.66</td>
+            <td>initial_access (0.66), remote_execution (0.14), auth_bypass (0.13), sql_injection (0.04), negated_false_positive (0.03), deserialization (0.03), command_execution (0.03), privilege_escalation (0.03), ssrf (0.02)</td>
+            <td>default (+0.801); in (+0.702); access (+0.294); to (+0.278); is (-0.229)</td>
+          </tr>
+          <tr>
+            <td><code>fid_v2_001d24615a285e967343</code></td>
+            <td>edge-api.example.invalid</td>
+            <td><code>aci_v3_core</code></td>
+            <td>0.65</td>
+            <td>initial_access (0.65), remote_execution (0.25), auth_bypass (0.08), negated_false_positive (0.04), deserialization (0.04), sql_injection (0.04), privilege_escalation (0.03), command_execution (0.02), ssrf (0.02)</td>
+            <td>code (+0.920); in (+0.702); hardcoded (+0.125); tag:cwe-798 (+0.125); detected (+0.000)</td>
+          </tr>
+          <tr>
+            <td><code>fid_v2_f2e39257bc777a2144e3</code></td>
+            <td>edge-api.example.invalid</td>
+            <td><code>aci_v3_core</code></td>
+            <td>0.65</td>
+            <td>initial_access (0.65), remote_execution (0.29), sql_injection (0.04), deserialization (0.04), negated_false_positive (0.04), auth_bypass (0.03), privilege_escalation (0.02), ssrf (0.02), command_execution (0.02)</td>
+            <td>code (+0.920); in (+0.702); to (+0.278); is (-0.229); untrusted (+0.170)</td>
+          </tr>
+          <tr>
+            <td><code>fid_v2_1f5e60091713ea768e35</code></td>
+            <td>juice-shop.example.invalid</td>
+            <td><code>aci_v3_core</code></td>
+            <td>0.63</td>
+            <td>initial_access (0.63), auth_bypass (0.09), negated_false_positive (0.09), ssrf (0.05), remote_execution (0.04), sql_injection (0.03), privilege_escalation (0.02), deserialization (0.02), command_execution (0.01)</td>
+            <td>request (+0.947); default (+0.801); in (+0.702); false (-0.432); to (+0.278)</td>
+          </tr>
+          <tr>
+            <td><code>fid_v2_4491bf069b68bdede1cc</code></td>
+            <td>juice-shop.example.invalid</td>
+            <td><code>aci_v3_core</code></td>
+            <td>0.63</td>
+            <td>remote_execution (0.63), command_execution (0.35), initial_access (0.19), sql_injection (0.11), negated_false_positive (0.02), deserialization (0.02), privilege_escalation (0.02), auth_bypass (0.02), ssrf (0.02)</td>
+            <td>bg:command_injection (+0.989); injection (+0.513); arbitrary (+0.421); command (+0.382); unsanitized (+0.248)</td>
+          </tr>
+          <tr>
+            <td><code>fid_v2_1a3b2dedd8dad6f330fd</code></td>
+            <td>juice-shop.example.invalid</td>
+            <td><code>aci_v3_core</code></td>
+            <td>0.61</td>
+            <td>initial_access (0.61), remote_execution (0.29), negated_false_positive (0.03), auth_bypass (0.03), sql_injection (0.03), deserialization (0.02), privilege_escalation (0.02), ssrf (0.01), command_execution (0.01)</td>
+            <td>unauthenticated (+1.394); in (+0.702); remote (+0.642); server (-0.554); to (+0.278)</td>
+          </tr>
+          <tr>
+            <td><code>fid_v2_ab561f1e01af01c43d83</code></td>
+            <td>edge-api.example.invalid</td>
+            <td><code>aci_v3_core</code></td>
+            <td>0.61</td>
+            <td>initial_access (0.61), remote_execution (0.24), ssrf (0.05), deserialization (0.04), sql_injection (0.04), auth_bypass (0.04), negated_false_positive (0.04), privilege_escalation (0.03), command_execution (0.02)</td>
+            <td>request (+0.947); remote (+0.642); to (+0.278); information (-0.165); host (-0.064)</td>
+          </tr>
+          <tr>
+            <td><code>fid_v2_68b61e0bd732ace7b979</code></td>
+            <td>juice-shop.example.invalid</td>
+            <td><code>aci_v3_core</code></td>
+            <td>0.61</td>
+            <td>initial_access (0.61), remote_execution (0.24), ssrf (0.05), deserialization (0.04), sql_injection (0.04), auth_bypass (0.04), negated_false_positive (0.04), privilege_escalation (0.03), command_execution (0.02)</td>
+            <td>request (+0.947); remote (+0.642); to (+0.278); information (-0.165); host (-0.064)</td>
+          </tr>
+          <tr>
+            <td><code>fid_v2_aee0bc3c0d40a4ea587e</code></td>
+            <td>shadow-rogue.example.invalid</td>
+            <td><code>aci_v3_core</code></td>
+            <td>0.61</td>
+            <td>initial_access (0.61), remote_execution (0.24), ssrf (0.05), deserialization (0.04), sql_injection (0.04), auth_bypass (0.04), negated_false_positive (0.04), privilege_escalation (0.03), command_execution (0.02)</td>
+            <td>request (+0.947); remote (+0.642); to (+0.278); information (-0.165); host (-0.064)</td>
+          </tr>
+          <tr>
+            <td><code>fid_v2_c7ff3322fc133ec48e1e</code></td>
+            <td>dvwa.example.invalid</td>
+            <td><code>aci_v3_core</code></td>
+            <td>0.61</td>
+            <td>initial_access (0.61), remote_execution (0.24), ssrf (0.05), deserialization (0.04), sql_injection (0.04), auth_bypass (0.04), negated_false_positive (0.04), privilege_escalation (0.03), command_execution (0.02)</td>
+            <td>request (+0.947); remote (+0.642); to (+0.278); information (-0.165); host (-0.064)</td>
+          </tr>
+          <tr>
+            <td><code>fid_v2_b93618a9485fc528253b</code></td>
+            <td>internal-svc.example.invalid</td>
+            <td><code>aci_v3_core</code></td>
+            <td>0.61</td>
+            <td>initial_access (0.61), remote_execution (0.24), ssrf (0.05), deserialization (0.04), sql_injection (0.04), auth_bypass (0.04), negated_false_positive (0.04), privilege_escalation (0.03), command_execution (0.02)</td>
+            <td>request (+0.947); remote (+0.642); to (+0.278); information (-0.165); host (-0.064)</td>
+          </tr>
+          <tr>
+            <td><code>fid_v2_f0aa53d5f943db07c285</code></td>
+            <td>juice-shop.example.invalid</td>
+            <td><code>aci_v3_core</code></td>
+            <td>0.60</td>
+            <td>initial_access (0.60), auth_bypass (0.17), negated_false_positive (0.11), remote_execution (0.05), sql_injection (0.03), deserialization (0.03), privilege_escalation (0.02), ssrf (0.02), command_execution (0.02)</td>
+            <td>bypass (+1.245); in (+0.702); access (+0.294); to (+0.278); not (-0.269)</td>
+          </tr>
+          <tr>
+            <td><code>fid_v2_dd96111398997d1449be</code></td>
+            <td>edge-api.example.invalid</td>
+            <td><code>aci_v3_core</code></td>
+            <td>0.60</td>
+            <td>remote_execution (0.60), command_execution (0.41), sql_injection (0.08), initial_access (0.05), negated_false_positive (0.03), deserialization (0.03), auth_bypass (0.03), privilege_escalation (0.03), ssrf (0.02)</td>
+            <td>bg:command_injection (+0.989); injection (+0.513); command (+0.382); to (-0.221); bg:via_template (+0.173)</td>
+          </tr>
+          <tr>
+            <td><code>fid_v2_47f14d3d915810dd3649</code></td>
+            <td>juice-shop.example.invalid</td>
+            <td><code>aci_v3_core</code></td>
+            <td>0.60</td>
+            <td>initial_access (0.60), remote_execution (0.37), sql_injection (0.03), negated_false_positive (0.03), deserialization (0.02), auth_bypass (0.02), privilege_escalation (0.02), ssrf (0.02), command_execution (0.02)</td>
+            <td>unauthenticated (+1.394); in (+0.702); remote (+0.642); server (-0.554); to (+0.278)</td>
+          </tr>
+          <tr>
+            <td><code>fid_v2_df3acd0bd0d70d7d3f1a</code></td>
+            <td>juice-shop.example.invalid</td>
+            <td><code>aci_v3_core</code></td>
+            <td>0.59</td>
+            <td>remote_execution (0.59), command_execution (0.41), sql_injection (0.08), initial_access (0.06), negated_false_positive (0.03), deserialization (0.03), auth_bypass (0.03), privilege_escalation (0.03), ssrf (0.02)</td>
+            <td>bg:command_injection (+0.989); injection (+0.513); command (+0.382); to (-0.221); bg:via_template (+0.173)</td>
+          </tr>
+          <tr>
+            <td><code>fid_v2_2c0f801d14c03d9b15b0</code></td>
+            <td>juice-shop.example.invalid</td>
+            <td><code>aci_v3_core</code></td>
+            <td>0.59</td>
+            <td>initial_access (0.59), auth_bypass (0.23), negated_false_positive (0.09), remote_execution (0.06), deserialization (0.04), sql_injection (0.03), privilege_escalation (0.03), ssrf (0.02), command_execution (0.02)</td>
+            <td>bypass (+1.245); to (+0.278); is (-0.229); verification (+0.136); with (+0.125)</td>
+          </tr>
+          <tr>
+            <td><code>fid_v2_ba784abb39c5fc1c6a3c</code></td>
+            <td>edge-api.example.invalid</td>
+            <td><code>aci_v3_core</code></td>
+            <td>0.59</td>
+            <td>initial_access (0.59), remote_execution (0.26), sql_injection (0.06), auth_bypass (0.05), deserialization (0.05), negated_false_positive (0.04), ssrf (0.03), privilege_escalation (0.03), command_execution (0.03)</td>
+            <td>in (+0.702); remote (+0.642); to (+0.278); fixed (-0.014)</td>
+          </tr>
+          <tr>
+            <td><code>fid_v2_9898927e518e9b7d1f80</code></td>
+            <td>juice-shop.example.invalid</td>
+            <td><code>aci_v3_core</code></td>
+            <td>0.58</td>
+            <td>initial_access (0.58), auth_bypass (0.23), negated_false_positive (0.09), remote_execution (0.06), deserialization (0.04), sql_injection (0.03), privilege_escalation (0.03), ssrf (0.02), command_execution (0.02)</td>
+            <td>bypass (+1.245); to (+0.278); is (-0.229); verification (+0.136); with (+0.125)</td>
+          </tr>
+          <tr>
+            <td><code>fid_v2_d34ebb82b5e0061afa1f</code></td>
+            <td>juice-shop.example.invalid</td>
+            <td><code>aci_v3_core</code></td>
+            <td>0.58</td>
+            <td>initial_access (0.58), auth_bypass (0.14), negated_false_positive (0.06), remote_execution (0.05), sql_injection (0.03), deserialization (0.02), privilege_escalation (0.02), ssrf (0.02), command_execution (0.02)</td>
+            <td>bypass (+1.245); in (+0.702); to (+0.278); is (-0.229); via (-0.137)</td>
+          </tr>
+          <tr>
+            <td><code>fid_v2_833f66c10123dc7dcbba</code></td>
+            <td>edge-api.example.invalid</td>
+            <td><code>aci_v3_core</code></td>
+            <td>0.56</td>
+            <td>initial_access (0.56), remote_execution (0.38), command_execution (0.07), deserialization (0.04), auth_bypass (0.03), sql_injection (0.03), ssrf (0.02), privilege_escalation (0.02), negated_false_positive (0.02)</td>
+            <td>in (+0.702); remote (+0.642); version (-0.454); to (+0.278); bg:to_remote (+0.170)</td>
+          </tr>
+          <tr>
+            <td><code>fid_v2_fdd38c72a34107454ff3</code></td>
+            <td>juice-shop.example.invalid</td>
+            <td><code>aci_v3_core</code></td>
+            <td>0.55</td>
+            <td>initial_access (0.55), remote_execution (0.13), negated_false_positive (0.08), deserialization (0.04), sql_injection (0.03), auth_bypass (0.03), ssrf (0.03), privilege_escalation (0.02), command_execution (0.01)</td>
+            <td>code (+0.920); in (+0.702); version (-0.454); input (+0.421); to (+0.278)</td>
+          </tr>
+          <tr>
+            <td><code>fid_v2_c62d671fef819e9156a5</code></td>
+            <td>juice-shop.example.invalid</td>
+            <td><code>aci_v3_core</code></td>
+            <td>0.55</td>
+            <td>initial_access (0.55), remote_execution (0.19), negated_false_positive (0.05), deserialization (0.03), sql_injection (0.03), auth_bypass (0.03), ssrf (0.02), privilege_escalation (0.02), command_execution (0.02)</td>
+            <td>in (+0.702); remote (+0.642); input (+0.421); to (+0.278); service (-0.250)</td>
+          </tr>
+          <tr>
+            <td><code>fid_v2_24187d1b0ca7a51d19ed</code></td>
+            <td>edge-api.example.invalid</td>
+            <td><code>aci_v3_core</code></td>
+            <td>0.53</td>
+            <td>initial_access (0.53), auth_bypass (0.16), sql_injection (0.12), remote_execution (0.05), deserialization (0.04), ssrf (0.03), privilege_escalation (0.02), negated_false_positive (0.02), command_execution (0.02)</td>
+            <td>bypass (+1.245); in (+0.702); version (-0.454); to (+0.278); leads (-0.213)</td>
+          </tr>
+          <tr>
+            <td><code>fid_v2_f0121c6bb37b040da49a</code></td>
+            <td>edge-api.example.invalid</td>
+            <td><code>aci_v3_core</code></td>
+            <td>0.53</td>
+            <td>initial_access (0.53), auth_bypass (0.18), negated_false_positive (0.07), privilege_escalation (0.05), deserialization (0.03), sql_injection (0.02), ssrf (0.02), remote_execution (0.02), command_execution (0.01)</td>
+            <td>bypass (+1.245); in (+0.702); version (-0.454); local (-0.347); access (+0.294)</td>
+          </tr>
+          <tr>
+            <td><code>fid_v2_f732a7eb0f45e477b76c</code></td>
+            <td>internal-svc.example.invalid</td>
+            <td><code>aci_v3_core</code></td>
+            <td>0.53</td>
+            <td>initial_access (0.53), auth_bypass (0.18), negated_false_positive (0.07), privilege_escalation (0.05), deserialization (0.03), sql_injection (0.02), ssrf (0.02), remote_execution (0.02), command_execution (0.01)</td>
+            <td>bypass (+1.245); in (+0.702); version (-0.454); local (-0.347); access (+0.294)</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section>
+      <h2>Top Quick-Win Fixes</h2>
+      <table>
+        <thead>
+          <tr><th>#</th><th>Root Cause / CVE</th><th>Findings</th><th>Assets Affected</th><th>KEV</th><th>Priority / SLA</th><th>Max Op Score</th><th>Recommended Action</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>1</td>
+            <td><strong>CVE-2021-33503</strong> — python-urllib3: ReDoS in the parsing of authority part of URL</td>
+            <td>2</td>
+            <td>2</td>
+            <td>Yes</td>
+            <td>P1 / 14-day</td>
+            <td>10.00</td>
+            <td>Vulnerability CVE-2021-33503
+Severity: HIGH
+Package: urllib3
+Fixed Version: 1.26.5
+Link: [CVE-2021-33503](https://avd.aquasec.com/nvd/cve-2021-33503)
+An issue was discovered in urllib3 before 1.26.5. When provided with a URL containing many @ characters in the authority component, the authority regular expression exhibits catastrophic backtracking, causing a denial of service if a URL were passed as a parameter or redirected to via an HTTP redirect.</td>
+          </tr>
+          <tr>
+            <td>2</td>
+            <td><strong>CVE-2021-44228</strong> — VPP Lab Edge Log4j2 JNDI Marker (CVE-2021-44228)</td>
+            <td>1</td>
+            <td>1</td>
+            <td>Yes</td>
+            <td>P1 / 3-day + Forensic Triage</td>
+            <td>10.00</td>
+            <td>Vulnerability CVE-2021-44228
+Severity: CRITICAL
+Package: org.apache.logging.log4j:log4j-core
+Fixed Version: 2.15.0, 2.3.1, 2.12.2
+Link: [CVE-2021-44228](https://avd.aquasec.com/nvd/cve-2021-44228)
+Apache Log4j2 2.0-beta9 through 2.15.0 (excluding security releases 2.12.2, 2.12.3, and 2.3.1) JNDI features used in configuration, log messages, and parameters do not protect against attacker controlled LDAP and other JNDI related endpoints. An attacker who can control log messages or log message parameters can execute arbitrary code loaded from LDAP servers when message lookup substitution is enabled. From log4j 2.15.0, this behavior has been disabled by default. From version 2.16.0 (along with 2.12.2, 2.12.3, and 2.3.1), this functionality has been completely removed. Note that this vulnerability is specific to log4j-core and does not affect log4net, log4cxx, or other Apache Logging Services projects.</td>
+          </tr>
+          <tr>
+            <td>3</td>
+            <td><strong>CVE-2024-3094</strong> — VPP Lab Wave 2 Legacy XZ Stream Probe (CVE-2024-3094)</td>
+            <td>1</td>
+            <td>1</td>
+            <td>Yes</td>
+            <td>P1 / 3-day + Forensic Triage</td>
+            <td>10.00</td>
+            <td>Apply vendor patch or mitigate exposure</td>
+          </tr>
+          <tr>
+            <td>4</td>
+            <td><strong>TCP Timestamps Information Disclosure</strong> — TCP Timestamps Information Disclosure</td>
+            <td>5</td>
+            <td>5</td>
+            <td>No</td>
+            <td>P4 / Fix on Upgrade</td>
+            <td>3.24</td>
+            <td>To disable TCP timestamps on linux add the line &#39;net.ipv4.tcp_timestamps = 0&#39; to sysctl.conf. Execute &#39;sysctl -p&#39; to apply the settings at runtime. To disable TCP timestamps on Windows execute &#39;netsh int tcp set global timestamps=disabled&#39; Starting with Windows Server 2008 and Vista, the timestamp can not be completely disabled. The default behavior of the TCP/IP stack on this Systems is to not use the Timestamp options when initiating TCP connections, but use them if the TCP peer that is initiating communication includes them in their synchronize (SYN) segment. See the references for more information.</td>
+          </tr>
+          <tr>
+            <td>5</td>
+            <td><strong>CVE-1999-0524</strong> — ICMP Timestamp Reply Information Disclosure</td>
+            <td>5</td>
+            <td>5</td>
+            <td>No</td>
+            <td>P4 / Fix on Upgrade</td>
+            <td>2.89</td>
+            <td>Various mitigations are possible: - Disable the support for ICMP timestamp on the remote host completely - Protect the remote host by a firewall, and block ICMP packets passing through the firewall in either direction (either completely or only for untrusted networks)</td>
+          </tr>
+          <tr>
+            <td>6</td>
+            <td><strong>CVE-2023-43804</strong> — python-urllib3: Cookie request header isn&#39;t stripped during cross-origin redirects</td>
+            <td>2</td>
+            <td>2</td>
+            <td>No</td>
+            <td>P1 / 14-day</td>
+            <td>10.00</td>
+            <td>Vulnerability CVE-2023-43804
+Severity: HIGH
+Package: urllib3
+Fixed Version: 2.0.6, 1.26.17
+Link: [CVE-2023-43804](https://avd.aquasec.com/nvd/cve-2023-43804)
+urllib3 is a user-friendly HTTP client library for Python. urllib3 doesn&#39;t treat the `Cookie` HTTP header special or provide any helpers for managing cookies over HTTP, that is the responsibility of the user. However, it is possible for a user to specify a `Cookie` header and unknowingly leak information via HTTP redirects to a different origin if that user doesn&#39;t disable redirects explicitly. This issue has been patched in urllib3 version 1.26.17 or 2.0.5.</td>
+          </tr>
+          <tr>
+            <td>7</td>
+            <td><strong>CVE-2021-23337</strong> — nodejs-lodash: command injection via template</td>
+            <td>2</td>
+            <td>2</td>
+            <td>No</td>
+            <td>P1 / 14-day</td>
+            <td>8.79</td>
+            <td>Vulnerability CVE-2021-23337
+Severity: HIGH
+Package: lodash
+Fixed Version: 4.17.21
+Link: [CVE-2021-23337](https://avd.aquasec.com/nvd/cve-2021-23337)
+Lodash versions prior to 4.17.21 are vulnerable to Command Injection via the template function.</td>
+          </tr>
+          <tr>
+            <td>8</td>
+            <td><strong>CVE-2025-66418</strong> — urllib3: urllib3: Unbounded decompression chain leads to resource exhaustion</td>
+            <td>2</td>
+            <td>2</td>
+            <td>No</td>
+            <td>P3 / Fix on Upgrade</td>
+            <td>6.41</td>
+            <td>Vulnerability CVE-2025-66418
+Severity: HIGH
+Package: urllib3
+Fixed Version: 2.6.0
+Link: [CVE-2025-66418](https://avd.aquasec.com/nvd/cve-2025-66418)
+urllib3 is a user-friendly HTTP client library for Python. Starting in version 1.24 and prior to 2.6.0, the number of links in the decompression chain was unbounded allowing a malicious server to insert a virtually unlimited number of compression steps leading to high CPU usage and massive memory allocation for the decompressed data. This vulnerability is fixed in 2.6.0.</td>
+          </tr>
+          <tr>
+            <td>9</td>
+            <td><strong>CVE-2025-66471</strong> — urllib3: urllib3 Streaming API improperly handles highly compressed data</td>
+            <td>2</td>
+            <td>2</td>
+            <td>No</td>
+            <td>P3 / Fix on Upgrade</td>
+            <td>6.41</td>
+            <td>Vulnerability CVE-2025-66471
+Severity: HIGH
+Package: urllib3
+Fixed Version: 2.6.0
+Link: [CVE-2025-66471](https://avd.aquasec.com/nvd/cve-2025-66471)
+urllib3 is a user-friendly HTTP client library for Python. Starting in version 1.0 and prior to 2.6.0, the Streaming API improperly handles highly compressed data. urllib3&#39;s streaming API is designed for the efficient handling of large HTTP responses by reading the content in chunks, rather than loading the entire response body into memory at once. When streaming a compressed response, urllib3 can perform decoding or decompression based on the HTTP Content-Encoding header (e.g., gzip, deflate, br, or zstd). The library must read compressed data from the network and decompress it until the requested chunk size is met. Any resulting decompressed data that exceeds the requested amount is held in an internal buffer for the next read operation. The decompression logic could cause urllib3 to fully decode a small amount of highly compressed data in a single operation. This can result in excessive resource consumption (high CPU usage and massive memory allocation for the decompressed data.</td>
+          </tr>
+          <tr>
+            <td>10</td>
+            <td><strong>CVE-2026-97687</strong> — urllib3: urllib3: Traffic interception via HTTPS proxy TLS configuration override</td>
+            <td>2</td>
+            <td>2</td>
+            <td>No</td>
+            <td>P3 / Fix on Upgrade</td>
+            <td>6.41</td>
+            <td>Vulnerability CVE-2026-97687
+Severity: HIGH
+Package: urllib3
+Fixed Version: 2.8.0
+Link: [CVE-2026-97687](https://avd.aquasec.com/nvd/cve-2026-97687)
+urllib3 is an HTTP client library for Python. From 1.26.0 until 2.8.0, the proxy_ssl_context, proxy_assert_hostname, proxy_assert_fingerprint, ssl_context, cert_reqs, verify_mode, use_forwarding_for_https=True, and CERT_NONE configuration paths fail to remain separated because target-server TLS settings are incorrectly applied to the HTTPS proxy connection. The trigger is that an application uses an HTTPS proxy and configures target-server TLS settings that must remain separate from the proxy TLS handshake, including HTTPS forwarding with target-specific identity or credentials. Applying cert_reqs=CERT_NONE can overwrite proxy_ssl_context.verify_mode in place, and the mutation persists so later connections reusing the same context may connect to the HTTPS proxy without certificate verification. The attack mechanism is that an attacker intercepts and impersonates the HTTPS proxy after the effective proxy policy accepts the attacker&#39;s certificate. The impact is that the attacker can observe or modify forwarded traffic or receive a target TLS client certificate, while CONNECT tunneling still preserves the separate end-to-end target TLS connection. This issue is fixed in version 2.8.0.</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section>
+      <h2>Scan-over-Scan Remediation Velocity (<code>lab-wave-1</code> &rarr; <code>lab-wave-2</code>)</h2>
+      <table>
+        <thead><tr><th>Velocity Metric</th><th>Count</th></tr></thead>
+        <tbody>
+          <tr><td>Baseline Total Findings</td><td>242</td></tr>
+          <tr><td>Target Total Findings</td><td>243</td></tr>
+          <tr><td>Persisting Findings</td><td>242</td></tr>
+          <tr><td>Newly Introduced High-Risk (All New)</td><td>1 (1)</td></tr>
+          <tr><td>Threat-Intel Escalated</td><td>4</td></tr>
+          <tr><td>Verified Remediated (Patched / Asset Missing)</td><td>0 (0 / 0)</td></tr>
+          <tr><td>Invalidated Assumptions</td><td>2</td></tr>
+          <tr><td>Shadow Assets New / Resolved</td><td>0 / 0</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section>
+      <h2>Shadow / Unmatched Asset Disclosure</h2>
+      <table>
+        <thead><tr><th>Asset ID</th><th>Host / IP / Target</th><th>Exposed</th><th>Findings</th><th>KEV</th><th>Max Op Score</th></tr></thead>
+        <tbody>
+          <tr>
+            <td><code>aid_v2_f5abd38bc2af20a821c8</code></td>
+            <td>shadow-rogue.example.invalid</td>
+            <td>Yes</td>
+            <td>6</td>
+            <td>0</td>
+            <td>10.00</td>
+          </tr>
+          <tr>
+            <td><code>aid_v2_0759cdd5ddad327131ec</code></td>
+            <td>dvwa.example.invalid</td>
+            <td>Yes</td>
+            <td>2</td>
+            <td>0</td>
+            <td>3.24</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <footer>
+      <div><strong>Run ID:</strong> <code>lab-wave-2</code> | <strong>Created (UTC):</strong> 2026-12-03T03:58:41.234180Z | <strong>RunManifest Digest:</strong> <code>sha256:7edf27d736177a1f8d7908c3f72343b1d7b9638f3ac6ff0ca14db0e7f8966e44</code></div>
+      <div><strong>Intel Provenance:</strong> EPSS=v2025.03.14 (2026-11-30T00:00:00+0000) | KEV=2026.11.30 (2026-11-30T00:00:00Z) | NVD=Offline (5 CVEs)</div>
+    </footer>
+  </div>
+</body>
+</html>

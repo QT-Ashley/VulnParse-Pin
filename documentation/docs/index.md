@@ -22,6 +22,7 @@ Welcome to the VulnParse-Pin documentation index! This page serves as a comprehe
 - [Why VulnParse-Pin Exists](Why%20VulnParse-Pin%20Exists.md)
 - [Mission Statement](Mission%20Statement.md)
 - [How Does it Bring Value (Value Proof Analysis)](Value_Proof_Analysis.md)
+- [Operational Lab Validation (6-Scanner Case Study)](Operational_Validation_Case_Study.md)
 - [CVSS vs VulnParse Scoring Comparison](CVSS_vs_VulnParse_Scoring_Comparison.md)
 - [Value Proposition One Pager](Value_Proposition_One_Pager.md)
 - [Licensing](Licensing.md)

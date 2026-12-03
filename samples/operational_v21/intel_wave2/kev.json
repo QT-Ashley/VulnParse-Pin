@@ -1,0 +1,41 @@
+{
+  "title": "CISA Catalog of Known Exploited Vulnerabilities (Lab Wave 2)",
+  "catalogVersion": "2026.11.30",
+  "dateReleased": "2026-11-30T00:00:00Z",
+  "count": 3,
+  "vulnerabilities": [
+    {
+      "cveID": "CVE-2021-44228",
+      "vendorProject": "Apache",
+      "product": "Log4j2",
+      "vulnerabilityName": "Apache Log4j2 Remote Code Execution Vulnerability",
+      "dateAdded": "2021-12-10",
+      "shortDescription": "Apache Log4j2 JNDI features allow remote code execution.",
+      "requiredAction": "Apply updates per vendor instructions.",
+      "dueDate": "2021-12-24",
+      "knownRansomwareCampaignUse": "Known"
+    },
+    {
+      "cveID": "CVE-2021-33503",
+      "vendorProject": "urllib3",
+      "product": "urllib3",
+      "vulnerabilityName": "urllib3 Regular Expression Denial of Service",
+      "dateAdded": "2026-11-28",
+      "shortDescription": "Active exploitation observed targeting legacy urllib3 1.26.4 gateways.",
+      "requiredAction": "Upgrade urllib3 to 1.26.5 or later.",
+      "dueDate": "2026-12-12",
+      "knownRansomwareCampaignUse": "Unknown"
+    },
+    {
+      "cveID": "CVE-2024-3094",
+      "vendorProject": "Tukaani",
+      "product": "XZ Utils",
+      "vulnerabilityName": "XZ Utils Malicious Code Supply Chain Backdoor",
+      "dateAdded": "2026-10-30",
+      "shortDescription": "Supply chain compromise in liblzma impacting OpenSSH authentication.",
+      "requiredAction": "Immediately rebuild affected base images and rotate host keys.",
+      "dueDate": "2026-11-02",
+      "knownRansomwareCampaignUse": "Unknown"
+    }
+  ]
+}

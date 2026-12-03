@@ -641,8 +641,23 @@ def ingest_normalized_batches(
     existing_asset_ids: Set[str] = set()
     existing_shadow_asset_ids: Set[str] = set()
     existing_asset_ports: Dict[str, Set[int]] = {}
+    shadow_ip_host_to_aid: Dict[Tuple[str, str], str] = {}
+    shadow_ip_nameless_aid: Dict[str, str] = {}
+    shadow_ip_aids: Dict[str, List[str]] = {}
+    shadow_aid_real_host: Dict[str, Optional[str]] = {}
+    shadow_aid_has_img: Set[str] = set()
     alias_set: Set[Tuple[str, str, str]] = set()
     existing_alias_set: Set[Tuple[str, str, str]] = set()
+
+    def _real_non_ip_host(raw_h: Optional[str]) -> Optional[str]:
+        if not raw_h:
+            return None
+        if normalize_ip_value(raw_h) is not None:
+            return None
+        nh = normalize_hostname_value(raw_h)
+        if not nh or normalize_ip_value(nh) is not None:
+            return None
+        return nh
 
     # Track deduplicated findings (keyed by finding_id)
     findings_map: Dict[str, _PendingFinding] = {}
@@ -651,11 +666,28 @@ def ingest_normalized_batches(
     ev_next_idx: Dict[str, int] = {}
 
     if incremental:
-        for row in conn.execute("SELECT asset_id, open_ports_json, inventory_status FROM assets WHERE run_id = ?", [run_id]).fetchall():
-            existing_asset_ids.add(row[0])
+        for row in conn.execute(
+            "SELECT asset_id, open_ports_json, inventory_status, ip_address, hostname, image_or_repo "
+            "FROM assets WHERE run_id = ? ORDER BY asset_id ASC",
+            [run_id],
+        ).fetchall():
+            aid_ex = row[0]
+            existing_asset_ids.add(aid_ex)
             if row[2] == "unmatched_shadow":
-                existing_shadow_asset_ids.add(row[0])
-            existing_asset_ports[row[0]] = {
+                existing_shadow_asset_ids.add(aid_ex)
+                if row[5]:
+                    shadow_aid_has_img.add(aid_ex)
+                elif row[3]:
+                    nip_ex = normalize_ip_value(row[3])
+                    if nip_ex:
+                        real_h_ex = _real_non_ip_host(row[4])
+                        shadow_aid_real_host[aid_ex] = real_h_ex
+                        shadow_ip_aids.setdefault(nip_ex, []).append(aid_ex)
+                        if real_h_ex is not None:
+                            shadow_ip_host_to_aid.setdefault((nip_ex, real_h_ex), aid_ex)
+                        else:
+                            shadow_ip_nameless_aid.setdefault(nip_ex, aid_ex)
+            existing_asset_ports[aid_ex] = {
                 int(p) for p in _json_loads_safe(row[1], []) if _safe_int(p) is not None
             }
         for row in conn.execute(
@@ -791,6 +823,47 @@ def ingest_normalized_batches(
                 "rule_aliases": [],
             }
 
+        host_ip_norm = normalize_ip_value(raw_host) if raw_host else (
+            normalize_ip_value(info["hostname"]) if info["hostname"] else None
+        )
+        if host_ip_norm is not None:
+            info["hostname"] = host_ip_norm
+
+        if (
+            explicit_aid is None
+            and info["inventory_status"] == "unmatched_shadow"
+            and info["ip_address"]
+            and not info["image_or_repo"]
+        ):
+            nip = info["ip_address"]
+            cur_real_host = _real_non_ip_host(raw_host or info["hostname"])
+            if cur_real_host is not None:
+                existing_vhost_aid = shadow_ip_host_to_aid.get((nip, cur_real_host))
+                if existing_vhost_aid is not None and existing_vhost_aid not in shadow_aid_has_img:
+                    info["asset_id"] = existing_vhost_aid
+                elif nip in shadow_ip_nameless_aid and shadow_ip_nameless_aid[nip] not in shadow_aid_has_img:
+                    claimed_aid = shadow_ip_nameless_aid.pop(nip)
+                    info["asset_id"] = claimed_aid
+                    shadow_aid_real_host[claimed_aid] = cur_real_host
+                    shadow_ip_host_to_aid[(nip, cur_real_host)] = claimed_aid
+                else:
+                    new_aid = info["asset_id"]
+                    shadow_aid_real_host[new_aid] = cur_real_host
+                    shadow_ip_host_to_aid[(nip, cur_real_host)] = new_aid
+                    if new_aid not in shadow_ip_aids.get(nip, ()):
+                        shadow_ip_aids.setdefault(nip, []).append(new_aid)
+            else:
+                if nip in shadow_ip_nameless_aid and shadow_ip_nameless_aid[nip] not in shadow_aid_has_img:
+                    info["asset_id"] = shadow_ip_nameless_aid[nip]
+                elif len(shadow_ip_aids.get(nip, ())) == 1 and shadow_ip_aids[nip][0] not in shadow_aid_has_img:
+                    info["asset_id"] = shadow_ip_aids[nip][0]
+                else:
+                    new_aid = info["asset_id"]
+                    shadow_ip_nameless_aid[nip] = new_aid
+                    shadow_aid_real_host[new_aid] = None
+                    if new_aid not in shadow_ip_aids.get(nip, ()):
+                        shadow_ip_aids.setdefault(nip, []).append(new_aid)
+
         asset_resolve_cache[cache_key] = info
         return info
 
@@ -861,8 +934,15 @@ def ingest_normalized_batches(
                                 if pair not in existing_alias_set:
                                     alias_set.add(pair)
                         else:
-                            if not asset_rec["hostname"] and (ainfo["hostname"] or raw_host):
-                                asset_rec["hostname"] = ainfo["hostname"] or raw_host
+                            cand_host = ainfo["hostname"] or raw_host
+                            if cand_host and (
+                                not asset_rec["hostname"]
+                                or (
+                                    normalize_ip_value(asset_rec["hostname"]) is not None
+                                    and normalize_ip_value(cand_host) is None
+                                )
+                            ):
+                                asset_rec["hostname"] = cand_host
                             if not asset_rec["ip_address"] and (ainfo["ip_address"] or raw_ip):
                                 asset_rec["ip_address"] = ainfo["ip_address"] or raw_ip
                             if not asset_rec["target_uri"] and (ainfo["target_uri"] or raw_uri):
@@ -1207,7 +1287,12 @@ def ingest_normalized_batches(
                 INSERT INTO assets
                 SELECT * FROM _stg_assets
                 ON CONFLICT (run_id, asset_id) DO UPDATE SET
-                    hostname = COALESCE(assets.hostname, EXCLUDED.hostname),
+                    hostname = COALESCE(
+                        NULLIF(assets.hostname, assets.ip_address),
+                        NULLIF(EXCLUDED.hostname, EXCLUDED.ip_address),
+                        assets.hostname,
+                        EXCLUDED.hostname
+                    ),
                     ip_address = COALESCE(assets.ip_address, EXCLUDED.ip_address),
                     target_uri = COALESCE(assets.target_uri, EXCLUDED.target_uri),
                     image_or_repo = COALESCE(assets.image_or_repo, EXCLUDED.image_or_repo),
@@ -1812,6 +1897,24 @@ def insert_diff_events(
     return len(rows)
 
 
+_ALLOWED_EXACT_DECISION_STATUSES = frozenset(
+    {
+        "active",
+        "deferred_valid",
+        "accepted_valid",
+        "mitigated",
+        "deferred_invalidated",
+        "accepted_invalidated",
+        "mitigated_invalidated",
+        "deferred",
+        "accepted",
+    }
+)
+_ALLOWED_DECISION_STATUS_FILTERS = _ALLOWED_EXACT_DECISION_STATUSES | frozenset(
+    {"waived", "invalidated", "non_active"}
+)
+
+
 def query_findings_page(
     db: Any,
     run_id: str,
@@ -1821,6 +1924,7 @@ def query_findings_page(
     in_kev: Optional[bool] = None,
     pre_kev: Optional[bool] = None,
     inventory_status: Optional[str] = None,
+    decision_status: Optional[str] = None,
     search: Optional[str] = None,
     limit: int = 100,
     offset: int = 0,
@@ -1867,6 +1971,28 @@ def query_findings_page(
     if inventory_status is not None:
         clauses.append("a.inventory_status = ?")
         params.append(str(inventory_status))
+    if decision_status is not None:
+        ds_norm = str(decision_status).strip().lower()
+        if ds_norm not in _ALLOWED_DECISION_STATUS_FILTERS:
+            raise ValueError(
+                f"Unsupported decision_status filter '{decision_status}'. "
+                f"Allowed: {', '.join(sorted(_ALLOWED_DECISION_STATUS_FILTERS))}."
+            )
+        if ds_norm == "waived":
+            clauses.append(
+                "LOWER(TRIM(COALESCE(td.decision_status, 'active'))) IN "
+                "('deferred_valid', 'accepted_valid', 'mitigated', 'deferred', 'accepted')"
+            )
+        elif ds_norm == "invalidated":
+            clauses.append(
+                "LOWER(TRIM(COALESCE(td.decision_status, 'active'))) IN "
+                "('deferred_invalidated', 'accepted_invalidated', 'mitigated_invalidated')"
+            )
+        elif ds_norm == "non_active":
+            clauses.append("LOWER(TRIM(COALESCE(td.decision_status, 'active'))) != 'active'")
+        else:
+            clauses.append("LOWER(TRIM(COALESCE(td.decision_status, 'active'))) = ?")
+            params.append(ds_norm)
     has_search = search is not None and bool(str(search).strip())
     if has_search:
         needle = str(search).strip().lower()
@@ -1890,7 +2016,7 @@ def query_findings_page(
     need_a = (inventory_status is not None) or has_search
     need_e_count = (in_kev is not None) or (pre_kev is not None and has_pre_kev_col)
     need_s_count = need_e_count or has_search
-    need_td_count = (priority_tier is not None) or (sla_bucket is not None)
+    need_td_count = (priority_tier is not None) or (sla_bucket is not None) or (decision_status is not None)
 
     count_join_parts = ["FROM findings f"]
     count_prefix_params: List[Any] = []

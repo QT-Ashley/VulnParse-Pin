@@ -1,12 +1,45 @@
 # Upgrade and Migration
 
-This guide covers upgrading to **v2.0.0** from **`v1.2.x`** as well as historical `v1.0.x -> v1.1.x` migration notes.
+This guide explains how to upgrade to **v2.1.0** from **`v2.0.x`** (and covers migrating older **`v1.2.x`** or `v1.0.x` setups).
+
+---
+
+## Upgrading from v2.0.x to v2.1.0
+
+`v2.1.0` is an additive, backward-compatible release. Existing configurations, scan pipelines, and `.vpp.db` workspaces continue working without manual conversion.
+
+### What Is New in v2.1.0
+
+1. **Five New CLI Subcommands (13 Total):** Alongside the original `v2.0.0` subcommands (`scan`, `demo`, `diff`, `ui`, `export`, `verify`, `defer`, `intel`), `v2.1.0` adds:
+   - `vpp gui` — Launches the built-in browser workbench over `.vpp.db` (read-only by default).
+   - `vpp ml` — Inspects, evaluates, calibrates, or trains offline `ACI@3.0` and Pre-KEV models (`status`, `eval`, `calibrate`, `train`).
+   - `vpp mcp` — Runs the read-only-by-default MCP server (`stdio` or `streamable-http`).
+   - `vpp assets` — Compiles CMDB/cloud/Nmap exports into `assets.yaml`, audits `.vpp.db` coverage drift, or bootstraps Shadow-IT stubs (`compile`, `audit`, `bootstrap`).
+   - `vpp simulate` — Runs read-only counterfactual `Remediation@1.0` what-if simulations and exports client-shareable reports.
+2. **Automatic DuckDB Workspace Migration (12 -> 14 Tables):** Opening an existing `v2.0.x` `.vpp.db` workspace in read-write mode automatically runs `ensure_v21_schema()` (`src/vulnparse_pin/storage/repositories.py`). This idempotently adds `remediation_actions` and `remediation_action_findings` (bringing the workspace to **14 tables**), plus the v2.1.0 columns on `enrichment_snapshots` (EPSS velocity and Pre-KEV signals) and `aci_signals` (ML capability predictions and attributions). Read-only inspection commands (`vpp gui`, `vpp simulate`, `vpp mcp` without `--allow-write`) remain compatible with unmigrated `v2.0.x` databases.
+3. **Zero New Mandatory Dependencies:** Core installation size and required packages stay unchanged. `vpp gui` runs directly on the core install with zero external JavaScript/CSS CDNs thanks to PEP 562 lazy loading in `src/vulnparse_pin/ui/__init__.py` (so `vpp ui` still uses `[ui]` only when launched). Optional extras in `pyproject.toml` are `[ui]`, `[mcp]`, `[ml]` (`onnxruntime`), `[ml-train]` (`scikit-learn`), `[sbom]`, and `[dev]`.
+4. **Safe-by-Default `ml.mode: shadow`:** `v2.1.0` defaults `ml.mode` to `shadow`. It computes and records explainable `ACI@3.0` capability predictions, Pre-KEV early-warning scores, and feature attributions in DuckDB and `RunManifest` (`ml_governance`) without changing `Scoring@3.0` numerical scores unless you explicitly opt into `ml.mode: active` (or pass `--ml-mode active` on `vpp scan` / `vpp demo`).
+5. **`Remediation@1.0` Minimum Patch Sets & New Exports:** `vpp scan` and `vpp demo` automatically group active findings into ranked remediation actions. `vpp export --format` adds `remediation-json`, `remediation-md`, and `simulator-html`, and `vpp simulate` supports `--output-html`, `--output-md`, and `--output-json`.
+6. **Pre-KEV CI Gate:** `vpp diff` now accepts `--fail-on pre-kev` to fail CI builds (exit code `2`) when newly detected or re-enriched CVEs trigger Pre-KEV breakout warnings.
+
+### Quick `v2.0.x -> v2.1.0` Upgrade Steps
+
+1. Upgrade your installation (`pip install --upgrade vulnparse-pin` or `pipx upgrade vulnparse-pin`; add optional extras like `[ui,ml]` if needed).
+2. Run a quick offline smoke test:
+   ```bash
+   vpp demo --no-ui
+   ```
+3. Run a scan or open your existing workspace in the built-in browser workbench:
+   ```bash
+   vpp gui --db .vpp.db
+   ```
+4. If you automate `assets.yaml` upkeep or CI gates, try `vpp assets audit --db .vpp.db --assets assets.yaml` and `vpp diff --db .vpp.db --fail-on pre-kev`.
 
 ---
 
 ## v1.2.x -> v2.0.0 Migration Guide
 
-`v2.0.0` is a major platform upgrade introducing permissive `Apache-2.0` licensing, a persistent DuckDB workspace (`.vpp.db`), streaming XML/SARIF/Nuclei parsers, dual-track `Scoring@3.0`, `ACI@2.0`, `Triage@2.0` (`--profile bod-26-04`), scan-over-scan `vpp diff`, Decision Defense Dossiers, Executive Roadmaps, an optional Textual TUI (`vpp ui`), and a subcommand CLI.
+`v2.0.0` was the major platform transition introducing permissive `Apache-2.0` licensing, a persistent DuckDB workspace (`.vpp.db`), streaming XML/SARIF/Nuclei parsers, dual-track `Scoring@3.0`, `ACI@2.0`, `Triage@2.0` (`--profile bod-26-04`), scan-over-scan `vpp diff`, Decision Defense Dossiers, Executive Roadmaps, an optional Textual TUI (`vpp ui`), and a subcommand CLI.
 
 ### 1. Clean License Cut (`AGPL-3.0-or-later` -> `Apache-2.0`)
 
@@ -21,7 +54,7 @@ This guide covers upgrading to **v2.0.0** from **`v1.2.x`** as well as historica
 
 ### 3. CLI Subcommand Migration
 
-`v2.0.0` moves from top-level flags to purpose-built subcommands (`scan`, `demo`, `diff`, `ui`, `export`, `verify`, `defer`, `intel`). Top-level `v1.x` invocations still run through a compatibility shim with `[DEPRECATED]` stderr warnings, but all scripts and CI jobs should migrate:
+`v2.0.0` moved from top-level flags to purpose-built subcommands (8 in `v2.0.0`, expanded to **13** in `v2.1.0`: `scan`, `demo`, `diff`, `ui`, `gui`, `export`, `verify`, `defer`, `intel`, `ml`, `mcp`, `assets`, `simulate`). Top-level `v1.x` invocations still run through a compatibility shim with `[DEPRECATED]` stderr warnings, but all scripts and CI jobs should migrate:
 
 | `v1.2.x` Invocation | `v2.0.0` Replacement | Notes |
 | --- | --- | --- |
@@ -43,7 +76,7 @@ Additional CLI behavior changes:
 
 ### 4. Persistent DuckDB Store (`.vpp.db`) & Canonical v2 Identity (`aid_v2_` / `fid_v2_`)
 
-- Scans now persist into `.vpp.db` (12 tables, `0o600` POSIX permissions, symlink-checked).
+- Scans persist into `.vpp.db` (**12** tables in `v2.0.x`, expanded to **14** tables in `v2.1.0` via automatic `ensure_v21_schema()`, `0o600` POSIX permissions, symlink-checked).
 - Cross-scanner findings on the same host/service/CVE or non-CVE key are deduplicated deterministically while retaining all scanner-specific rows in `finding_evidence`.
 - **Canonical v2 Identity**: Assets and findings in `.vpp.db` and v2 passes use `aid_v2_` and `fid_v2_` prefixes (`canonicalize_target_key()` normalizing IPs, FQDNs, URIs, and container images/repos). Legacy `aid_v1_` / `fid_v1_` helpers remain for in-memory `ScanResult` compatibility.
 

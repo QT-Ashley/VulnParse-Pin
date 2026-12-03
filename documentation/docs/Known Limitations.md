@@ -26,6 +26,7 @@ VulnParse-Pin does **not** perform static AST source-code call-graph reachabilit
 - **No Shodan live API:** Automated Shodan enrichment is not included in `v2.1.0`.
 - **Explainable ML calibration scope:** Bundled `aci_v3_core` and `pre_kev_v1_core` weights provide deterministic offline Platt-calibrated baselines trained on open/synthetic corpora (`benchmarks/ml/scorecard.json`); `ml.mode` defaults to `shadow` so `v2.0.x` numeric scores are unchanged until operators evaluate or recalibrate on local corpora (`vpp ml eval` / `vpp ml calibrate`) and opt into `active`. Pre-KEV velocity requires historical observations accumulated in `epss_history` across syncs (zero-prior cold snapshots report zero trailing delta).
 - **MCP write tools require opt-in:** `vpp mcp` runs strictly read-only (`read_only=True`) over 7 inspection/simulation tools by default; `vpp_scan_and_diff`, `vpp_propose_deferral`, and `vpp_export_dossier` remain disabled unless `--allow-write` is supplied. Non-loopback `streamable-http` refuses startup unless `--auth-token-env` specifies a 16+ character secret.
+- **Browser GUI (`vpp gui`) & static `simulator-html` scope:** `vpp gui` is a single-operator local HTTP workbench serialized through `_exec_lock` over a local `.vpp.db` file and is read-only by default (requiring `--allow-write` for deferral/asset promotion modals and `--auth-token-env` for non-loopback binds); it is not a multi-user SaaS portal. Exported `simulator-html` (`vpp.simulator.v1`) is a point-in-time, offline read-only snapshot for client-side what-if exploration and does not write back to `.vpp.db`, `decisions.yaml`, or `assets.yaml`.
 
 ## Storage, Auditability, Concurrency, & Platform Semantics
 
@@ -40,7 +41,7 @@ Per [ROADMAP.md](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/ROADMAP.md
 
 - **`v2.2` — OpenVEX & CycloneDX VEX ingestion** (`not_affected`, `affected`, `fixed`, `under_investigation` fed into `Triage@2.0` and Dossiers)
 - **`v2.2` — Extended threat-intel overlays** (VulnCheck KEV++ and ENISA EUVD regional advisories)
-- **`v2.2` — CMDB & cloud inventory compilers** (AWS, GCP, Azure, NetBox, ServiceNow exports -> `assets.yaml`)
+- **`v2.2` — Live CMDB / SaaS inventory connectors:** Offline compilers for **AWS EC2, GCP Compute, Azure VM, NetBox JSON/CSV, generic CSV, and Nmap XML** shipped in `v2.1.0` via `vpp assets compile|audit|bootstrap`; live ServiceNow and SaaS API connectors remain outside `v2.1.0` scope and are planned for `v2.2`.
 - **`v2.3` — Cosign OCI signatures & pre-built air-gapped wheelhouse tarballs** (`release.yml` publishes attested multi-arch `ghcr.io/qt-ashley/vulnparse-pin` images; Cosign container signatures and bundled release wheelhouse archives remain planned for `v2.3`)
 - **`v2.3` — `vpp bundle` signed offline evidence/intel archives**
 - **`v2.3` — Federal GRC export profiles** (native eMASS and FedRAMP POA&M templates)

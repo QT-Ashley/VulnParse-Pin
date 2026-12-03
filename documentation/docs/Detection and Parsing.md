@@ -1,6 +1,6 @@
 # Detection and Parsing
 
-This document explains how VulnParse-Pin v2.0.0 (`Apache-2.0`) validates input files, selects parsers safely in O(1) bounded memory, and streams normalized records into the DuckDB workspace (`.vpp.db`).
+This document explains how VulnParse-Pin v2.1.0 (`Apache-2.0`) validates input files, selects parsers safely in O(1) bounded memory, and streams normalized records into the DuckDB workspace (`.vpp.db`).
 
 ## Input validation (`FileInputValidator`)
 
@@ -11,7 +11,7 @@ Before parser selection, `validate_scanner_input()` (`src/vulnparse_pin/app/norm
   - Default maximum file size: **500 MiB** (`max_size_mb = 500`).
   - Large-report ceiling with `--allow-large` (`-al`): **50 GiB** (`50 * 1024 * 1024 * 1024` bytes).
 - **Streaming format & safety checks:**
-  - **XML / `.nessus`:** Detects BOM and BOM-less UTF-16LE/BE or UTF-32 encodings and validates the XML prolog up to 1 MiB via `inspect_xml_prolog()`.
+  - **XML / `.nessus`:** `FileInputValidator._validate_xml_stream()` detects and rejects BOM-less UTF-16LE/BE XML (UTF-16 inputs require a BOM, otherwise UTF-8 must be provided) and validates the XML prolog up to 1 MiB via `inspect_xml_prolog()`.
   - **JSON / `.sarif`:** Strips UTF-8 BOM (`\xef\xbb\xbf`), detects accidental JSONL payloads, runs full `ijson.basic_parse` for files `<= 2 MiB`, and bounded prefix `ijson` + `IncompleteJSONError` sniffing (256 KiB prefix) for larger files.
   - **JSONL / `.ndjson`:** Validates up to 16 non-empty lines with a per-line cap of **8 MiB** (`_MAX_JSONL_LINE_BYTES`).
   - **CSV:** Rejects NUL bytes (`\x00`), XML/JSON prefixes, and headers without recognized delimiters (`,`, `;`, `\t`, `|`).
@@ -47,7 +47,7 @@ Schema detection lives in `src/vulnparse_pin/core/schema_detector.py`, with regi
 
 ## Hardened streaming XML parsing (`_xml_security.py`)
 
-VulnParse-Pin v2.0.0 does **not** use `defusedxml`. All XML parsers (`nessus-xml`, `openvas-xml`, `qualys-xml`, `nmap-xml`, and `NmapAdapterPass`) use hardened streaming `lxml.etree.iterparse` and `lxml.etree.XMLPullParser` helpers in `src/vulnparse_pin/parsers/_xml_security.py`:
+VulnParse-Pin v2.1.0 does **not** use `defusedxml`. All XML parsers (`nessus-xml`, `openvas-xml`, `qualys-xml`, `nmap-xml`, and `NmapAdapterPass`) use hardened streaming `lxml.etree.iterparse` and `lxml.etree.XMLPullParser` helpers in `src/vulnparse_pin/parsers/_xml_security.py`:
 
 - **XML prolog inspection (`inspect_xml_prolog`, `_PrologGuardedStream`):**
   - Bounds prolog bytes before the root element to `MAX_XML_PROLOG_BYTES = 1 MiB`.
@@ -84,7 +84,7 @@ VulnParse-Pin v2.0.0 does **not** use `defusedxml`. All XML parsers (`nessus-xml
   - **Qualys CSV report preambles:** Scans up to the first 25 non-empty CSV rows in both `detect_file` and `_stream_batches` to skip Qualys VMDR report metadata preamble lines until locating the real header row (`qid` + host/IP/DNS + title/severity/type/vuln status), applies per-row `CVSS3.1 Base > CVSS3 Base > CVSS Base` precedence, and recognizes plural `Results` as plugin output.
 - **Nmap port-only XML vs. `--nmap` exposure context:**
   - Passing an Nmap XML file as a **primary positional input** (`vpp scan nmap.xml`) invokes `NmapXMLParser` (`nmap-xml`, `detection_mode = "network_probe"`), emitting `Informational` open-port findings for port-only scans and `High` findings only when NSE scripts report CVEs or `"vulnerable"`.
-  - Passing an Nmap XML file via **`--nmap nmap.xml`** alongside primary scanners (`vpp scan nessus.xml --nmap nmap.xml`) invokes `NmapAdapterPass` (`NmapAdapter@1.0`) to reconcile open ports onto matching `.vpp.db` assets, surface `unmatched_shadow` hosts, and inform TopN port tiebreaking (`port_tiebreak_enabled`) / `scoring_port_bonus` without creating informational port findings. See [Nmap Context Deep Dive](Nmap%20Context%20Deep%20Dive.md).
+  - Passing an Nmap XML file via **`--nmap nmap.xml`** alongside primary scanners (`vpp scan nessus.xml --nmap nmap.xml`) invokes `NmapAdapterPass` (`NmapAdapter@1.0`) to enrich `.vpp.db` `assets` (`open_ports_json`, `internet_facing`, `os`), reconcile multi-scanner shadow-IP assets, and surface `unmatched_shadow` hosts without creating informational port findings (`port_tiebreak_enabled` / `scoring_port_bonus` apply only to legacy `TopN@1.0` / `Scoring@2.0`). See [Nmap Context Deep Dive](Nmap%20Context%20Deep%20Dive.md).
 
 ## Ingestion quality metadata & batch gates
 

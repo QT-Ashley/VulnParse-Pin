@@ -94,16 +94,26 @@ Controls `TopN@2.0` / `TopNPass` (`decay` starting at `1.0`, non-increasing in `
 
 ## `assets.yaml` Reference (`assets.schema.json`)
 
-Passed via `vpp scan --assets <PATH>` (or `vpp diff --assets <PATH>`):
+Passed via `vpp scan --assets <PATH>`, `vpp diff --assets <PATH>`, `vpp assets audit --assets <PATH>`, `vpp gui --assets <PATH>`, or `vpp mcp --assets <PATH>` (and generated or maintained with `vpp assets compile|audit|bootstrap`):
 
 - `version`: `"v1"` | `"v2"`
-- `defaults`: fallback `criticality` (`critical|high|medium|low`), `internet_facing`, `owner`, `env`, `tags`
-- `rules[]`: ordered pattern entries (`id` required; optional `asset_id`, `aliases[]`, `cidrs[]`, `hostnames[]`, `uris[]`, `images[]`, `repos[]`, `internet_facing`, `criticality`, `owner`, `env`, `tags`) matched via 5-tier precedence (`alias` -> `exact` -> longest-prefix `cidr` -> `glob` -> `unmatched_shadow`)
+- `defaults`: fallback `criticality` (`critical|high|medium|low|null`), `internet_facing` (`boolean|null`), `owner`, `env`, `tags`
+- `rules[]`: ordered pattern entries (`id` required; optional `asset_id`, `aliases[]`, `cidrs[]`, `hostnames[]`, `uris[]`, `images[]`, `repos[]`, `internet_facing` (`boolean|null`), `criticality` (`critical|high|medium|low|null`), `owner`, `env`, `tags`) matched via 5-tier precedence (`alias` -> `exact` -> longest-prefix `cidr` -> `glob` -> `unmatched_shadow`)
 - `decisions[]`: optional inline decision entries evaluated alongside `decisions.yaml`
+
+### Automated `assets.yaml` Compilation & Merge (`vpp assets`)
+
+`vpp assets compile` translates offline CMDB/cloud/Nmap exports (`netbox-json`, `netbox-csv`, `aws-ec2`, `gcp-compute`, `azure-vm`, `csv`, `nmap-xml`) into schema-valid `v2` `assets.yaml` documents (enforcing a `64 MiB` input cap and rejecting symlinks):
+
+- `--default-private-exposure true|false`: optional fallback for private-only cloud/CMDB assets when exposure is not explicitly tagged (default `None` leaves `internet_facing: null` so unknown posture stays visible in `vpp assets audit`).
+- `--column-map FIELD=HEADER`: repeatable CSV header override (for example `--column-map owner=TeamOwner`).
+- `--include-inactive`: include stopped, offline, or decommissioned records during `compile`.
+- `--merge <PATH>`: idempotently merge `compile` or `bootstrap` rules into an existing `assets.yaml`, preserving `defaults`, inline `decisions`, hand-authored rules, and manually pinned `criticality`/`internet_facing`/`owner` fields unless `--overwrite-pinned` is passed.
+- `vpp gui --assets <PATH>` (with `--allow-write`) can also promote unmatched shadow assets directly into `assets.yaml`, recording a hash-chained `GUI_ASSET_RULE_PROMOTED` ledger event.
 
 ## `decisions.yaml` Reference (`decisions.schema.json`)
 
-Passed via `vpp scan --decisions <PATH>`, `vpp diff --decisions <PATH>`, `vpp ui --decisions <PATH>`, or updated via `vpp defer`:
+Passed via `vpp scan --decisions <PATH>`, `vpp diff --decisions <PATH>`, `vpp ui --decisions <PATH>`, `vpp gui --decisions <PATH>`, or `vpp mcp --decisions <PATH>`, or updated via `vpp defer` (`--run-id` targets a specific run when refreshing `--db`, defaulting to the latest run):
 
 - `version`: `"v1"` | `"v2"`
 - `decisions[]`: entries with `id`, `cve_or_rule_id`, `status` (`deferred|accepted|mitigated`), `rationale`, optional `asset_id` / `asset_pattern` (glob), `owner`, `created_at`, `expires_at`, and `assumptions`:

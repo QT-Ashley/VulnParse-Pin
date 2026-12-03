@@ -651,7 +651,7 @@ _HELP_SHORTCUTS_TEXT = "\n".join(
         "/ / Esc   Focus search / Return focus to findings table",
         "[ / ]     Previous / Next findings page",
         "i         Toggle focus between table & Inspector (Esc=table)",
-        "d         Toggle Findings <-> Diff & Stale Assumptions tab",
+        "d / w     Toggle Diff & Drift / Deferrals & Waivers tabs",
         "r         Cycle active scan run in DuckDB",
         "f         Record deferral/acceptance/mitigation (decisions.yaml)",
         "e / E     Export selected finding / full run dossier",
@@ -708,6 +708,7 @@ class VppApp(App[None]):
         Binding("right_square_bracket", "next_page", "Next", key_display="]", priority=False),
         Binding("i", "toggle_inspector_focus", "Inspector", priority=False),
         Binding("d", "switch_diff_tab", "Diff", priority=False),
+        Binding("w", "switch_deferrals_tab", "Waivers", priority=False),
         Binding("r", "cycle_run", "Run", priority=False),
         Binding("e", "export_selected_dossier", "Export Finding", priority=False),
         Binding("E", "export_full_dossier", "Export Run", priority=False),
@@ -730,6 +731,7 @@ class VppApp(App[None]):
         "next_page",
         "toggle_inspector_focus",
         "switch_diff_tab",
+        "switch_deferrals_tab",
         "cycle_run",
         "export_selected_dossier",
         "export_full_dossier",
@@ -825,6 +827,9 @@ class VppApp(App[None]):
             with TabPane("Remediation Actions", id="tab-remediation"):
                 yield Static("Select action row(s) with Enter to simulate counterfactual risk reduction.", id="remediation-sim-banner", markup=False)
                 yield DataTable(id="remediation-table", cursor_type="row")
+            with TabPane("Deferrals & Waivers", id="tab-deferrals"):
+                with VerticalScroll(id="deferrals-scroll"):
+                    yield Static("Loading deferrals & waivers...", id="deferrals-panel", markup=False)
         yield Footer()
 
     def on_mount(self) -> None:
@@ -858,6 +863,7 @@ class VppApp(App[None]):
         self.query_one("#findings-table", DataTable).clear()
         self.query_one("#finding-inspector", Static).update(_sanitize_tui_text(inspector, single_line=False))
         self.query_one("#diff-panel", Static).update(_sanitize_tui_text(diff_msg, single_line=False))
+        self.query_one("#deferrals-panel", Static).update("No workspace loaded.")
 
     def _load_decisions_registry(self) -> Optional[DecisionsRegistry]:
         if self.decisions_path is not None and self.decisions_path.exists():
@@ -929,6 +935,7 @@ class VppApp(App[None]):
                 self._reload_findings_with_db(db)
                 self._render_diff_panel()
                 self._render_remediation_panel()
+                self._render_deferrals_panel(db)
         except (duckdb.Error, OSError, ValueError, RuntimeError) as exc:
             self._set_unavailable_state(
                 f"Workspace unavailable: {self.db_path}",
@@ -1353,6 +1360,68 @@ class VppApp(App[None]):
             self.page_offset += self.page_size
             self._reload_findings()
 
+    def _render_deferrals_panel(self, db: VppDatabase) -> None:
+        panel = self.query_one("#deferrals-panel", Static)
+        if not self.run_id:
+            panel.update("No active scan run loaded.")
+            return
+        rows, total = query_findings_page(
+            db,
+            self.run_id,
+            decision_status="non_active",
+            limit=200,
+            offset=0,
+        )
+        reg: Optional[DecisionsRegistry] = None
+        try:
+            reg = self._load_decisions_registry()
+        except Exception:
+            reg = None
+
+        lines: List[str] = [
+            f"Deferrals & Waivers — Run: {_sanitize_tui_text(self.run_id)}",
+            "=" * 64,
+            f"Tagged Findings in Run ({total}):",
+        ]
+        if not rows:
+            lines.append("  (No deferred, accepted, mitigated, or invalidated findings in this run.)")
+        else:
+            for item in rows[:100]:
+                st_raw = str(item.get("decision_status") or "active").lower()
+                tag_map = {
+                    "deferred_valid": "[DEFERRED]",
+                    "deferred": "[DEFERRED]",
+                    "accepted_valid": "[ACCEPTED]",
+                    "accepted": "[ACCEPTED]",
+                    "mitigated": "[MITIGATED]",
+                    "deferred_invalidated": "[INVALIDATED]",
+                    "accepted_invalidated": "[INVALIDATED]",
+                    "mitigated_invalidated": "[INVALIDATED]",
+                }
+                tag = tag_map.get(st_raw, f"[{st_raw.upper()}]")
+                cve = _sanitize_tui_text(item.get("primary_cve") or item.get("finding_id") or "")
+                asset = _sanitize_tui_text(
+                    item.get("hostname") or item.get("ip_address") or item.get("asset_id") or "n/a"
+                )
+                did = _sanitize_tui_text(item.get("decision_id") or "-")
+                rat = _sanitize_tui_text(item.get("rationale_summary") or "")[:90]
+                lines.append(f"  {tag:14s} {cve:18s} | {asset:24s} | id={did} | {rat}")
+
+        lines.append("")
+        if reg is not None and reg.entries:
+            lines.append(f"Decisions Registry ({len(reg.entries)} rule(s) from {_sanitize_tui_text(str(self.decisions_path))}):")
+            for ent in reg.entries[:100]:
+                pat = _sanitize_tui_text(ent.asset_pattern or ent.asset_id or "(all assets)")
+                owner = _sanitize_tui_text(ent.owner or "-")
+                exp = _sanitize_tui_text(ent.expires_at or "-")
+                lines.append(
+                    f"  - [{_sanitize_tui_text(ent.status).upper()}] {_sanitize_tui_text(ent.id)} "
+                    f"cve={_sanitize_tui_text(ent.cve_or_rule_id)} asset={pat} owner={owner} expires={exp}"
+                )
+        else:
+            lines.append("Decisions Registry: (no decisions.yaml rules loaded)")
+        panel.update("\n".join(lines))
+
     def action_switch_diff_tab(self) -> None:
         tabs = self.query_one("#main-tabs", TabbedContent)
         if tabs.active == "tab-diff":
@@ -1361,6 +1430,15 @@ class VppApp(App[None]):
         else:
             tabs.active = "tab-diff"
             self.query_one("#diff-scroll", VerticalScroll).focus()
+
+    def action_switch_deferrals_tab(self) -> None:
+        tabs = self.query_one("#main-tabs", TabbedContent)
+        if tabs.active == "tab-deferrals":
+            tabs.active = "tab-findings"
+            self.query_one("#findings-table", DataTable).focus()
+        else:
+            tabs.active = "tab-deferrals"
+            self.query_one("#deferrals-scroll", VerticalScroll).focus()
 
     def action_cycle_run(self) -> None:
         if len(self.available_runs) <= 1:

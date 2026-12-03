@@ -6,7 +6,8 @@ RunManifest v2 is VulnParse-Pin's provenance, integrity, and audit-defense artif
 - SHA-256 input & configuration fingerprints (`inputs.input_files_sha256`, `config_hashes`).
 - Output file paths and SHA-256 digests (`outputs`, `output_hashes`) across the exported artifact bundle.
 - Threat-intelligence metadata & snapshot statistics (`enrichment_summary`).
-- Per-pass summaries (`NmapAdapter`, `ACI@2.0`, `Scoring@3.0`, `Triage@2.0`, `Summary@2.0`) including multi-CVE KEV parity.
+- Per-pass summaries (`ACI@2.0`, `Scoring@3.0`, `Triage@2.0`, `Summary@2.0`) built from DuckDB tables with multi-CVE KEV parity.
+- ML governance metadata (`ml_governance`) recording the active ML mode, provider, model IDs, and SHA-256 model hashes.
 - An append-only, SHA-256 hash-chained `decision_ledger` backed by DuckDB `ledger_events`.
 - Deterministic `verification.manifest_digest` for offline tamper detection.
 
@@ -35,6 +36,7 @@ Top-level sections (`runManifest.schema.json`, Draft 2020-12):
 - `enrichment_summary` (`kev_enabled`, `epss_enabled`, `nvd_enabled`, `exploit_enabled`, `ghsa_enabled`, `osv_enabled`, `intel_metadata`, `stats`)
 - `pass_summaries`
 - `decision_ledger`
+- `ml_governance` (`ml_mode` [`off` | `shadow` | `active`], `provider` [`auto` | `core` | `onnx`], `model_ids[]`, `model_hashes{}` mapping each model ID to its `sha256:...` digest)
 - `verification` (`canonicalization: "json-c14n-v1"`, `volatile_fields_excluded`, `manifest_digest`)
 
 ## Decision Ledger at a Glance

@@ -1,0 +1,601 @@
+{
+  "schema_version": "vpp.validation_showcase.v1",
+  "vpp_version": "2.1.0",
+  "sanitization_profile": {
+    "network_cidr": "198.51.100.0/24",
+    "domain_suffix": "example.invalid",
+    "assets_total": 5,
+    "assets_matched": 3,
+    "assets_shadow": 2
+  },
+  "wave1_summary": {
+    "run_id": "lab-wave-1",
+    "total_assets": 5,
+    "matched_assets": 3,
+    "shadow_assets": 2,
+    "total_findings": 242,
+    "cve_findings": 160,
+    "exposure_findings": 82,
+    "deduplicated_findings": 15,
+    "kev_findings": 1,
+    "pre_kev_findings": 0,
+    "remediation_action_count": 14,
+    "by_priority_tier": {
+      "P4": 29,
+      "P2": 12,
+      "P1": 24,
+      "P3": 177
+    },
+    "by_sla_bucket": {
+      "14-day": 20,
+      "60-day": 12,
+      "Fix on Upgrade": 206,
+      "3-day + Forensic Triage": 4
+    },
+    "by_decision_status": {
+      "active": 240,
+      "deferred_valid": 2
+    },
+    "by_risk_band": {
+      "Low": 41,
+      "High": 46,
+      "Informational": 7,
+      "Critical": 8,
+      "Medium": 140
+    },
+    "by_severity": {
+      "High": 87,
+      "Medium": 112,
+      "Critical": 16,
+      "Low": 27
+    },
+    "by_scoring_track": {
+      "exposure_weakness": 82,
+      "cve_threat": 160
+    },
+    "deferred_invalidated": 0
+  },
+  "wave2_summary": {
+    "run_id": "lab-wave-2",
+    "total_assets": 5,
+    "matched_assets": 3,
+    "shadow_assets": 2,
+    "total_findings": 243,
+    "cve_findings": 161,
+    "exposure_findings": 82,
+    "deduplicated_findings": 15,
+    "kev_findings": 4,
+    "pre_kev_findings": 2,
+    "remediation_action_count": 14,
+    "by_priority_tier": {
+      "P2": 12,
+      "P1": 27,
+      "P4": 29,
+      "P3": 175
+    },
+    "by_sla_bucket": {
+      "14-day": 21,
+      "3-day + Forensic Triage": 6,
+      "Fix on Upgrade": 204,
+      "60-day": 12
+    },
+    "by_decision_status": {
+      "active": 241,
+      "deferred_invalidated": 2
+    },
+    "by_risk_band": {
+      "Low": 41,
+      "High": 50,
+      "Informational": 7,
+      "Critical": 12,
+      "Medium": 133
+    },
+    "by_severity": {
+      "Low": 27,
+      "High": 87,
+      "Medium": 112,
+      "Critical": 17
+    },
+    "by_scoring_track": {
+      "exposure_weakness": 82,
+      "cve_threat": 161
+    },
+    "deferred_invalidated": 2
+  },
+  "raw_evidence_by_format": [
+    {
+      "source_format": "sarif-2.1.0",
+      "raw_evidence_rows": 238,
+      "distinct_findings": 223
+    },
+    {
+      "source_format": "openvas-xml",
+      "raw_evidence_rows": 14,
+      "distinct_findings": 14
+    },
+    {
+      "source_format": "nuclei-jsonl",
+      "raw_evidence_rows": 7,
+      "distinct_findings": 7
+    }
+  ],
+  "assets": [
+    {
+      "asset_id": "aid_v2_59b171925c7e8ae3cc4d",
+      "canonical_key": "image=app/edge-api",
+      "ip_address": "198.51.100.10",
+      "inventory_status": "matched",
+      "internet_facing": true,
+      "open_ports": [
+        8080,
+        8081
+      ],
+      "finding_count": 120
+    },
+    {
+      "asset_id": "aid_v2_ea9390db3c98ad20b2f4",
+      "canonical_key": "image=app/juice-shop",
+      "ip_address": "198.51.100.30",
+      "inventory_status": "matched",
+      "internet_facing": true,
+      "open_ports": [
+        3000
+      ],
+      "finding_count": 97
+    },
+    {
+      "asset_id": "aid_v2_13fe40711e50f5682291",
+      "canonical_key": "image=app/internal-svc",
+      "ip_address": "198.51.100.20",
+      "inventory_status": "matched",
+      "internet_facing": false,
+      "open_ports": [
+        9000
+      ],
+      "finding_count": 18
+    },
+    {
+      "asset_id": "aid_v2_f5abd38bc2af20a821c8",
+      "canonical_key": "host=shadow-rogue.example.invalid|ip=198.51.100.99",
+      "ip_address": "198.51.100.99",
+      "inventory_status": "unmatched_shadow",
+      "internet_facing": true,
+      "open_ports": [
+        8888
+      ],
+      "finding_count": 6
+    },
+    {
+      "asset_id": "aid_v2_0759cdd5ddad327131ec",
+      "canonical_key": "host=dvwa.example.invalid|ip=198.51.100.31",
+      "ip_address": "198.51.100.31",
+      "inventory_status": "unmatched_shadow",
+      "internet_facing": true,
+      "open_ports": [
+        80
+      ],
+      "finding_count": 2
+    }
+  ],
+  "bod_26_04_sla_breakdown": [
+    {
+      "priority_tier": "P3",
+      "ssvc_action": "Track",
+      "sla_bucket": "Fix on Upgrade",
+      "count": 175
+    },
+    {
+      "priority_tier": "P4",
+      "ssvc_action": "Track",
+      "sla_bucket": "Fix on Upgrade",
+      "count": 29
+    },
+    {
+      "priority_tier": "P1",
+      "ssvc_action": "Act",
+      "sla_bucket": "14-day",
+      "count": 21
+    },
+    {
+      "priority_tier": "P2",
+      "ssvc_action": "Attend",
+      "sla_bucket": "60-day",
+      "count": 12
+    },
+    {
+      "priority_tier": "P1",
+      "ssvc_action": "Act",
+      "sla_bucket": "3-day + Forensic Triage",
+      "count": 6
+    }
+  ],
+  "static_sast_guardrail": [
+    {
+      "finding_id": "fid_v2_001d24615a285e967343",
+      "title": "Opengrep Finding: sast.rules.vpp-python-hardcoded-secret",
+      "detection_mode": "static_sast",
+      "signal_reliability": 0.55,
+      "priority_tier": "P2",
+      "location_uri": "app/edge-api/vuln_handlers.py",
+      "line_number": 8
+    },
+    {
+      "finding_id": "fid_v2_4a770b9710b64ef9424d",
+      "title": "Opengrep Finding: sast.rules.vpp-python-shell-injection",
+      "detection_mode": "static_sast",
+      "signal_reliability": 0.55,
+      "priority_tier": "P1",
+      "location_uri": "app/edge-api/vuln_handlers.py",
+      "line_number": 13
+    },
+    {
+      "finding_id": "fid_v2_e413c5098e6039a668f2",
+      "title": "Opengrep Finding: sast.rules.vpp-python-sqli-fstring",
+      "detection_mode": "static_sast",
+      "signal_reliability": 0.55,
+      "priority_tier": "P2",
+      "location_uri": "app/edge-api/vuln_handlers.py",
+      "line_number": 21
+    }
+  ],
+  "pre_kev_and_kev": [
+    {
+      "cve_id": "CVE-2021-33503",
+      "epss_score": 0.42,
+      "epss_delta_7d": 0.395,
+      "epss_delta_30d": 0.408,
+      "epss_slope": 0.115267,
+      "pre_kev_score": 0.935,
+      "pre_kev_flag": false,
+      "pre_kev_reasons": [
+        "velocity_surge (positive, contrib=+1.944)",
+        "verified_exploit=True (positive, contrib=+1.499)",
+        "high_epss (positive, contrib=+1.298)",
+        "epss_percentile=0.9600 (positive, contrib=+0.764)",
+        "cvss_score=7.5 (positive, contrib=+0.413)"
+      ],
+      "in_kev": true
+    },
+    {
+      "cve_id": "CVE-2024-3094",
+      "epss_score": 0.854,
+      "epss_delta_7d": 0.839,
+      "epss_delta_30d": 0.849,
+      "epss_slope": 0.197072,
+      "pre_kev_score": 0.8957,
+      "pre_kev_flag": false,
+      "pre_kev_reasons": [
+        "velocity_surge (positive, contrib=+1.944)",
+        "high_epss (positive, contrib=+1.298)",
+        "epss_percentile=0.9962 (positive, contrib=+0.792)",
+        "epss_delta_30d=+0.8490 (positive, contrib=+0.699)",
+        "epss_score=0.8540 (positive, contrib=+0.606)"
+      ],
+      "in_kev": true
+    },
+    {
+      "cve_id": "CVE-2021-44228",
+      "epss_score": 0.9721,
+      "epss_delta_7d": 0.0,
+      "epss_delta_30d": 0.0,
+      "epss_slope": 0.0,
+      "pre_kev_score": 0.6217,
+      "pre_kev_flag": false,
+      "pre_kev_reasons": [
+        "verified_exploit=True (positive, contrib=+1.499)",
+        "high_epss (positive, contrib=+1.298)",
+        "epss_percentile=0.9999 (positive, contrib=+0.795)",
+        "epss_score=0.9721 (positive, contrib=+0.690)",
+        "cvss_score=10.0 (positive, contrib=+0.551)"
+      ],
+      "in_kev": true
+    },
+    {
+      "cve_id": "CVE-2023-43804",
+      "epss_score": 0.62,
+      "epss_delta_7d": 0.56,
+      "epss_delta_30d": 0.605,
+      "epss_slope": 0.138111,
+      "pre_kev_score": 0.9542,
+      "pre_kev_flag": true,
+      "pre_kev_reasons": [
+        "velocity_surge (positive, contrib=+1.944)",
+        "verified_exploit=True (positive, contrib=+1.499)",
+        "high_epss (positive, contrib=+1.298)",
+        "epss_percentile=0.9850 (positive, contrib=+0.784)",
+        "cvss_score=9.1 (positive, contrib=+0.502)"
+      ],
+      "in_kev": false
+    }
+  ],
+  "remediation_action_count": 14,
+  "remediation_actions": [
+    {
+      "rank": 1,
+      "action_id": "rem_6669fca5a4b5",
+      "action_type": "rebuild_image",
+      "target_key": "app/edge-api",
+      "title": "Rebuild and redeploy image app/edge-api",
+      "finding_count": 117,
+      "asset_count": 1,
+      "kev_count": 3,
+      "p1_count": 16,
+      "pre_kev_count": 1,
+      "operational_risk_reduced": 610.9172,
+      "cumulative_risk_share": 0.488016
+    },
+    {
+      "rank": 2,
+      "action_id": "rem_93e0e7f60740",
+      "action_type": "rebuild_image",
+      "target_key": "app/internal-svc",
+      "title": "Rebuild and redeploy image app/internal-svc",
+      "finding_count": 18,
+      "asset_count": 1,
+      "kev_count": 1,
+      "p1_count": 1,
+      "pre_kev_count": 1,
+      "operational_risk_reduced": 76.4777,
+      "cumulative_risk_share": 0.549108
+    },
+    {
+      "rank": 3,
+      "action_id": "rem_8b17be4b4d76",
+      "action_type": "rebuild_image",
+      "target_key": "app/juice-shop",
+      "title": "Rebuild and redeploy image app/juice-shop",
+      "finding_count": 97,
+      "asset_count": 1,
+      "kev_count": 0,
+      "p1_count": 8,
+      "pre_kev_count": 0,
+      "operational_risk_reduced": 511.8474,
+      "cumulative_risk_share": 0.957985
+    },
+    {
+      "rank": 4,
+      "action_id": "rem_8aa55a6f73ef",
+      "action_type": "fix_code_location",
+      "target_key": "http://198.51.100.99:8888/admin/console|CWE-306",
+      "title": "Fix CWE-306 in http://198.51.100.99:8888/admin/console",
+      "finding_count": 1,
+      "asset_count": 1,
+      "kev_count": 0,
+      "p1_count": 1,
+      "pre_kev_count": 0,
+      "operational_risk_reduced": 10.0,
+      "cumulative_risk_share": 0.965973
+    },
+    {
+      "rank": 5,
+      "action_id": "rem_eed00286729f",
+      "action_type": "fix_code_location",
+      "target_key": "app/edge-api/vuln_handlers.py|CWE-78",
+      "title": "Fix CWE-78 in app/edge-api/vuln_handlers.py",
+      "finding_count": 1,
+      "asset_count": 1,
+      "kev_count": 0,
+      "p1_count": 1,
+      "pre_kev_count": 0,
+      "operational_risk_reduced": 5.3569,
+      "cumulative_risk_share": 0.970252
+    },
+    {
+      "rank": 6,
+      "action_id": "rem_a2f918d0c718",
+      "action_type": "fix_code_location",
+      "target_key": "app/edge-api/vuln_handlers.py|CWE-89",
+      "title": "Fix CWE-89 in app/edge-api/vuln_handlers.py",
+      "finding_count": 1,
+      "asset_count": 1,
+      "kev_count": 0,
+      "p1_count": 0,
+      "pre_kev_count": 0,
+      "operational_risk_reduced": 4.9354,
+      "cumulative_risk_share": 0.974195
+    },
+    {
+      "rank": 7,
+      "action_id": "rem_32fa37ff8bcd",
+      "action_type": "fix_code_location",
+      "target_key": "app/edge-api/vuln_handlers.py|CWE-798",
+      "title": "Fix CWE-798 in app/edge-api/vuln_handlers.py",
+      "finding_count": 1,
+      "asset_count": 1,
+      "kev_count": 0,
+      "p1_count": 0,
+      "pre_kev_count": 0,
+      "operational_risk_reduced": 4.3624,
+      "cumulative_risk_share": 0.97768
+    },
+    {
+      "rank": 8,
+      "action_id": "rem_f204d704a3d1",
+      "action_type": "remediate_service",
+      "target_key": "aid_v2_f5abd38bc2af20a821c8|8888|tcp|disable the trace and track methods in your web server configuration. pl#92b80d54",
+      "title": "Remediate tcp/8888: Disable the TRACE and TRACK methods in your web server configuration. Please ...",
+      "finding_count": 1,
+      "asset_count": 1,
+      "kev_count": 0,
+      "p1_count": 0,
+      "pre_kev_count": 0,
+      "operational_risk_reduced": 6.3569,
+      "cumulative_risk_share": 0.982758
+    },
+    {
+      "rank": 9,
+      "action_id": "rem_6a6ac4d6582b",
+      "action_type": "remediate_service",
+      "target_key": "aid_v2_f5abd38bc2af20a821c8|8888|tcp|delete the listed files or restrict access to them",
+      "title": "Remediate tcp/8888: Delete the listed files or restrict access to them.",
+      "finding_count": 1,
+      "asset_count": 1,
+      "kev_count": 0,
+      "p1_count": 0,
+      "pre_kev_count": 0,
+      "operational_risk_reduced": 5.8009,
+      "cumulative_risk_share": 0.987392
+    },
+    {
+      "rank": 10,
+      "action_id": "rem_a1e45ad3d789",
+      "action_type": "remediate_service",
+      "target_key": "aid_v2_f5abd38bc2af20a821c8|8888|tcp|no known solution was made available for at least one year since the dis#718288dc",
+      "title": "Remediate tcp/8888: No known solution was made available for at least one year since the disclosu...",
+      "finding_count": 1,
+      "asset_count": 1,
+      "kev_count": 0,
+      "p1_count": 0,
+      "pre_kev_count": 0,
+      "operational_risk_reduced": 4.7812,
+      "cumulative_risk_share": 0.991211
+    },
+    {
+      "rank": 11,
+      "action_id": "rem_49927ba20053",
+      "action_type": "remediate_service",
+      "target_key": "aid_v2_0759cdd5ddad327131ec|0|tcp|to disable tcp timestamps on linux add the line 'net.ipv4.tcp_timestamps#3285edcd",
+      "title": "Remediate service: To disable TCP timestamps on linux add the line 'net.ipv4.tcp_timestamps = 0'...",
+      "finding_count": 1,
+      "asset_count": 1,
+      "kev_count": 0,
+      "p1_count": 0,
+      "pre_kev_count": 0,
+      "operational_risk_reduced": 3.2406,
+      "cumulative_risk_share": 0.9938
+    },
+    {
+      "rank": 12,
+      "action_id": "rem_1269a4a3ceaf",
+      "action_type": "remediate_service",
+      "target_key": "aid_v2_f5abd38bc2af20a821c8|0|tcp|to disable tcp timestamps on linux add the line 'net.ipv4.tcp_timestamps#3285edcd",
+      "title": "Remediate service: To disable TCP timestamps on linux add the line 'net.ipv4.tcp_timestamps = 0'...",
+      "finding_count": 1,
+      "asset_count": 1,
+      "kev_count": 0,
+      "p1_count": 0,
+      "pre_kev_count": 0,
+      "operational_risk_reduced": 3.2406,
+      "cumulative_risk_share": 0.996388
+    },
+    {
+      "rank": 13,
+      "action_id": "rem_896ed50ea034",
+      "action_type": "remediate_service",
+      "target_key": "aid_v2_f5abd38bc2af20a821c8|0|icmp|various mitigations are possible: - disable the support for icmp timesta#65a301f3",
+      "title": "Remediate service: Various mitigations are possible: - Disable the support for ICMP timestamp on...",
+      "finding_count": 1,
+      "asset_count": 1,
+      "kev_count": 0,
+      "p1_count": 0,
+      "pre_kev_count": 0,
+      "operational_risk_reduced": 2.2607,
+      "cumulative_risk_share": 0.998194
+    },
+    {
+      "rank": 14,
+      "action_id": "rem_2e1276781a0f",
+      "action_type": "remediate_service",
+      "target_key": "aid_v2_0759cdd5ddad327131ec|0|icmp|various mitigations are possible: - disable the support for icmp timesta#65a301f3",
+      "title": "Remediate service: Various mitigations are possible: - Disable the support for ICMP timestamp on...",
+      "finding_count": 1,
+      "asset_count": 1,
+      "kev_count": 0,
+      "p1_count": 0,
+      "pre_kev_count": 0,
+      "operational_risk_reduced": 2.2607,
+      "cumulative_risk_share": 1.0
+    }
+  ],
+  "wave1_to_wave2_diff": {
+    "exit_code": 2,
+    "fail_on": "stale-assumption",
+    "summary": {
+      "base_run_id": "lab-wave-1",
+      "target_run_id": "lab-wave-2",
+      "base_total_findings": 242,
+      "target_total_findings": 243,
+      "persisting_findings": 242,
+      "newly_introduced_all": 1,
+      "newly_introduced_high_risk": 1,
+      "threat_intel_escalated": 4,
+      "verified_remediated": 0,
+      "verified_remediated_confirmed": 0,
+      "verified_remediated_asset_missing": 0,
+      "invalidated_assumptions": 2,
+      "shadow_assets_new": 0,
+      "shadow_assets_resolved": 0,
+      "new_pre_kev_count": 2
+    }
+  },
+  "simulations": {
+    "clear_kev": {
+      "goal": "clear-kev",
+      "selected_action_count": 2,
+      "before": {
+        "finding_count": 243,
+        "kev_count": 4,
+        "p1_count": 27,
+        "p2_count": 12,
+        "pre_kev_count": 2,
+        "total_operational_risk": 1251.8386
+      },
+      "after": {
+        "finding_count": 108,
+        "kev_count": 0,
+        "p1_count": 10,
+        "p2_count": 2,
+        "pre_kev_count": 0,
+        "total_operational_risk": 564.4437
+      },
+      "delta": {
+        "finding_count": 135,
+        "kev_count": 4,
+        "p1_count": 17,
+        "p2_count": 10,
+        "pre_kev_count": 2,
+        "total_operational_risk": 687.3949
+      },
+      "risk_reduction_pct": 54.91,
+      "goal_summary": {
+        "goal": "clear-kev",
+        "goal_met": true,
+        "selected_count": 2,
+        "target_risk_pct": null
+      }
+    },
+    "top_3": {
+      "top": 3,
+      "selected_action_count": 3,
+      "before": {
+        "finding_count": 243,
+        "kev_count": 4,
+        "p1_count": 27,
+        "p2_count": 12,
+        "pre_kev_count": 2,
+        "total_operational_risk": 1251.8386
+      },
+      "after": {
+        "finding_count": 11,
+        "kev_count": 0,
+        "p1_count": 2,
+        "p2_count": 2,
+        "pre_kev_count": 0,
+        "total_operational_risk": 52.5963
+      },
+      "delta": {
+        "finding_count": 232,
+        "kev_count": 4,
+        "p1_count": 25,
+        "p2_count": 10,
+        "pre_kev_count": 2,
+        "total_operational_risk": 1199.2423
+      },
+      "risk_reduction_pct": 95.8
+    }
+  },
+  "runmanifest": {
+    "verify_status": "PASS",
+    "manifest_digest": "sha256:7edf27d736177a1f8d7908c3f72343b1d7b9638f3ac6ff0ca14db0e7f8966e44"
+  }
+}

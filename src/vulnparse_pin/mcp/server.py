@@ -11,8 +11,12 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
 import json
+import logging
 import os
+import re
+import socket
 import sys
+import threading
 from typing import Any, BinaryIO, Dict, List, Optional, Set, Tuple
 from urllib.parse import urlsplit
 
@@ -26,6 +30,14 @@ from vulnparse_pin.mcp.ui_app import (
 )
 
 MAX_MESSAGE_BYTES = 4 * 1024 * 1024
+MAX_BATCH_ITEMS = 64
+MAX_JSON_DEPTH = 64
+MAX_HTTP_CONCURRENCY = 32
+HTTP_SOCKET_TIMEOUT = 15.0
+MAX_STDIO_HEADERS = 32
+MAX_STDIO_DRAIN_BYTES = 16 * 1024 * 1024
+_ASCII_DIGITS_RE = re.compile(r"^[0-9]+$")
+_SERVER_LOGGER = logging.getLogger("vulnparse_pin.mcp.server")
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 SUPPORTED_PROTOCOL_VERSIONS = (
     "2025-11-25",
@@ -114,6 +126,15 @@ def validate_http_security(
     return None
 
 
+def _parse_ascii_uint(raw: Optional[str]) -> Optional[int]:
+    if raw is None:
+        return None
+    s = str(raw).strip()
+    if not s or not _ASCII_DIGITS_RE.match(s):
+        return None
+    return int(s)
+
+
 def _parse_host_header(raw_host: str) -> Tuple[Optional[str], Optional[int]]:
     val = str(raw_host or "").strip()
     if not val:
@@ -128,15 +149,19 @@ def _parse_host_header(raw_host: str) -> Tuple[Optional[str], Optional[int]]:
             return hostname, None
         if not rest.startswith(":"):
             return None, None
-        port_str = rest[1:]
-        if not port_str.isdigit():
+        port_val = _parse_ascii_uint(rest[1:])
+        if port_val is None or port_val < 1 or port_val > 65535:
             return None, None
-        return hostname, int(port_str)
+        return hostname, port_val
+    if val.count(":") > 1:
+        # Unbracketed IPv6 literal is invalid in HTTP Host header (RFC 9110)
+        return None, None
     if ":" in val:
         host_part, port_str = val.rsplit(":", 1)
-        if not host_part or not port_str.isdigit():
+        port_val = _parse_ascii_uint(port_str)
+        if not host_part or port_val is None or port_val < 1 or port_val > 65535:
             return None, None
-        return host_part.lower(), int(port_str)
+        return host_part.lower(), port_val
     return val.lower(), None
 
 
@@ -156,7 +181,9 @@ class HttpSecurityPolicy:
         hostname, port = _parse_host_header(raw_host)
         if not hostname or hostname not in self.allowed_hosts:
             return False
-        if port is not None and port != self.listen_port:
+        if port is None:
+            return self.listen_port in (80, 443)
+        if port != self.listen_port:
             return False
         return True
 
@@ -276,7 +303,8 @@ class VppMcpServer:
                     data={"isError": True, "tool": tool_name.strip()},
                 )
             except Exception as exc:
-                return _jsonrpc_error(req_id, -32603, f"Internal error executing tool '{tool_name}': {exc}")
+                _SERVER_LOGGER.exception("Internal error executing MCP tool '%s': %s", tool_name, exc)
+                return _jsonrpc_error(req_id, -32603, "Internal error executing tool.")
 
         if method == "resources/list":
             return _jsonrpc_result(
@@ -314,20 +342,61 @@ class VppMcpServer:
 
         return _jsonrpc_error(req_id, -32601, f"Method not found: {method}")
 
+    @staticmethod
+    def _dump_json_bytes(obj: Any) -> bytes:
+        try:
+            return json.dumps(obj, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode("utf-8")
+        except (ValueError, TypeError) as exc:
+            _SERVER_LOGGER.error("Failed to serialize JSON-RPC payload: %s", exc)
+            err = _jsonrpc_error(None, -32603, "Internal serialization error.")
+            return json.dumps(err, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode("utf-8")
+
+    @staticmethod
+    def _exceeds_json_depth(text: str, max_depth: int = MAX_JSON_DEPTH) -> bool:
+        depth = 0
+        in_str = False
+        escaped = False
+        for ch in text:
+            if in_str:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == '"':
+                    in_str = False
+                continue
+            if ch == '"':
+                in_str = True
+            elif ch in "{[":
+                depth += 1
+                if depth > max_depth:
+                    return True
+            elif ch in "}]":
+                depth = max(0, depth - 1)
+        return False
+
     def handle_raw_bytes(self, raw_bytes: bytes) -> Optional[bytes]:
         if len(raw_bytes) > MAX_MESSAGE_BYTES:
             err = _jsonrpc_error(None, -32600, f"Message exceeds {MAX_MESSAGE_BYTES} byte limit.")
-            return json.dumps(err, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+            return self._dump_json_bytes(err)
         try:
-            decoded = json.loads(raw_bytes.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            err = _jsonrpc_error(None, -32700, f"Parse error: {exc}")
-            return json.dumps(err, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+            raw_text = raw_bytes.decode("utf-8")
+            if self._exceeds_json_depth(raw_text, MAX_JSON_DEPTH):
+                err = _jsonrpc_error(None, -32700, f"Parse error: payload nesting exceeds {MAX_JSON_DEPTH} levels.")
+                return self._dump_json_bytes(err)
+            decoded = json.loads(raw_text)
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+            msg = "Parse error: payload nesting too deep." if isinstance(exc, RecursionError) else f"Parse error: {exc}"
+            err = _jsonrpc_error(None, -32700, msg)
+            return self._dump_json_bytes(err)
 
         if isinstance(decoded, list):
             if not decoded:
                 err = _jsonrpc_error(None, -32600, "Invalid Request: empty batch.")
-                return json.dumps(err, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+                return self._dump_json_bytes(err)
+            if len(decoded) > MAX_BATCH_ITEMS:
+                err = _jsonrpc_error(None, -32600, f"Invalid Request: batch exceeds {MAX_BATCH_ITEMS} items.")
+                return self._dump_json_bytes(err)
             responses: List[Dict[str, Any]] = []
             for item in decoded:
                 resp = self.handle_message(item)
@@ -335,12 +404,12 @@ class VppMcpServer:
                     responses.append(resp)
             if not responses:
                 return None
-            return json.dumps(responses, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+            return self._dump_json_bytes(responses)
 
         resp = self.handle_message(decoded)
         if resp is None:
             return None
-        return json.dumps(resp, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+        return self._dump_json_bytes(resp)
 
     def serve_stdio(
         self,
@@ -364,38 +433,54 @@ class VppMcpServer:
                     if not drain or drain.endswith(b"\n"):
                         break
                 err = _jsonrpc_error(None, -32600, f"Message exceeds {MAX_MESSAGE_BYTES} byte limit.")
-                _write_line(json.dumps(err, separators=(",", ":"), ensure_ascii=True).encode("utf-8"))
+                _write_line(self._dump_json_bytes(err))
                 continue
 
             stripped = raw_line.strip()
             if not stripped:
                 continue
 
-            # Support optional Content-Length header framing in addition to NDJSON
-            if stripped.lower().startswith(b"content-length:"):
+            # Support optional Content-Length/Content-Type header framing in addition to NDJSON
+            low_line = stripped.lower()
+            if low_line.startswith((b"content-length:", b"content-type:")):
                 content_length: Optional[int] = None
+                cl_seen = 0
+                header_count = 0
                 header_line = stripped
                 bad_header = False
+                eof_in_headers = False
                 while header_line:
-                    if b":" in header_line:
+                    header_count += 1
+                    if header_count > MAX_STDIO_HEADERS:
+                        bad_header = True
+                    elif b":" in header_line:
                         h_name, h_val = header_line.split(b":", 1)
                         if h_name.strip().lower() == b"content-length":
-                            try:
-                                content_length = int(h_val.strip())
-                            except ValueError:
+                            cl_seen += 1
+                            parsed_cl = _parse_ascii_uint(h_val.decode("ascii", errors="replace"))
+                            if parsed_cl is None or cl_seen > 1:
                                 bad_header = True
+                            else:
+                                content_length = parsed_cl
+                    else:
+                        bad_header = True
                     next_hdr = in_bin.readline(8192)
                     if not next_hdr:
+                        eof_in_headers = True
                         break
                     header_line = next_hdr.strip()
 
                 if bad_header or content_length is None or content_length < 0:
                     err = _jsonrpc_error(None, -32600, "Invalid Content-Length frame header.")
-                    _write_line(json.dumps(err, separators=(",", ":"), ensure_ascii=True).encode("utf-8"))
+                    _write_line(self._dump_json_bytes(err))
+                    if eof_in_headers or header_count > MAX_STDIO_HEADERS:
+                        break
                     continue
                 if content_length > MAX_MESSAGE_BYTES:
                     err = _jsonrpc_error(None, -32600, f"Message exceeds {MAX_MESSAGE_BYTES} byte limit.")
-                    _write_line(json.dumps(err, separators=(",", ":"), ensure_ascii=True).encode("utf-8"))
+                    _write_line(self._dump_json_bytes(err))
+                    if content_length <= MAX_STDIO_DRAIN_BYTES and _drain_exact(in_bin, content_length):
+                        continue
                     break
                 body = _read_exact(in_bin, content_length)
                 if body is None:
@@ -408,6 +493,16 @@ class VppMcpServer:
                 _write_line(resp_bytes)
 
         return 0
+
+
+def _drain_exact(stream: BinaryIO, n_bytes: int) -> bool:
+    remaining = n_bytes
+    while remaining > 0:
+        chunk = stream.read(min(65536, remaining))
+        if not chunk:
+            return False
+        remaining -= len(chunk)
+    return True
 
 
 def _read_exact(stream: BinaryIO, n_bytes: int) -> Optional[bytes]:
@@ -433,9 +528,14 @@ class VppMcpHttpServer(ThreadingHTTPServer):
         server_address: Tuple[str, int],
         mcp_server: VppMcpServer,
         policy: HttpSecurityPolicy,
+        *,
+        max_concurrency: int = MAX_HTTP_CONCURRENCY,
+        request_timeout: float = HTTP_SOCKET_TIMEOUT,
     ) -> None:
         self.mcp_server = mcp_server
         self.security_policy = policy
+        self._conn_sem = threading.BoundedSemaphore(max(1, int(max_concurrency)))
+        self.request_timeout = float(request_timeout)
         super().__init__(server_address, _VppMcpHttpHandler)
         # Update policy listen_port with resolved port when bound to ephemeral port 0
         self.security_policy = HttpSecurityPolicy(
@@ -446,9 +546,45 @@ class VppMcpHttpServer(ThreadingHTTPServer):
             max_body_bytes=policy.max_body_bytes,
         )
 
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self._conn_sem.acquire(blocking=False):
+            try:
+                body = b'{"error":"Server busy: concurrency limit reached."}'
+                resp = (
+                    b"HTTP/1.1 503 Service Unavailable\r\n"
+                    b"Content-Type: application/json; charset=utf-8\r\n"
+                    b"Connection: close\r\n"
+                    + f"Content-Length: {len(body)}\r\n\r\n".encode("ascii")
+                    + body
+                )
+                request.sendall(resp)
+            except OSError:
+                pass
+            finally:
+                self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._conn_sem.release()
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._conn_sem.release()
+
 
 class _VppMcpHttpHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    timeout = HTTP_SOCKET_TIMEOUT
+
+    def setup(self) -> None:
+        srv_timeout = getattr(self.server, "request_timeout", None)
+        if isinstance(srv_timeout, (int, float)) and srv_timeout > 0:
+            self.timeout = float(srv_timeout)
+        super().setup()
 
     def log_message(self, format: str, *args: Any) -> None:
         # Suppress default stderr HTTP access noise unless explicitly debugging
@@ -468,20 +604,47 @@ class _VppMcpHttpHandler(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
     def _send_http_error(self, status: HTTPStatus, message: str, extra_headers: Optional[Dict[str, str]] = None) -> None:
-        payload = json.dumps({"error": message}, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
-        self._send_json(int(status), payload, extra_headers=extra_headers)
+        self.close_connection = True
+        headers = dict(extra_headers or {})
+        headers.setdefault("Connection", "close")
+        payload = json.dumps({"error": message}, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode("utf-8")
+        self._send_json(int(status), payload, extra_headers=headers)
+
+    def _check_single_header(self, name: str) -> Tuple[bool, Optional[str]]:
+        vals = self.headers.get_all(name) or []
+        if len(vals) > 1:
+            return False, None
+        return True, (vals[0] if vals else None)
 
     def _enforce_security(self) -> bool:
         srv = self.server
         policy = srv.security_policy
 
-        if not policy.check_host(self.headers.get("Host")):
+        if self.headers.get_all("Transfer-Encoding"):
+            self._send_http_error(HTTPStatus.NOT_IMPLEMENTED, "Transfer-Encoding is not supported.")
+            return False
+
+        ok_host, host_val = self._check_single_header("Host")
+        if not ok_host:
+            self._send_http_error(HTTPStatus.BAD_REQUEST, "Bad Request: duplicate Host header.")
+            return False
+        if not policy.check_host(host_val):
             self._send_http_error(HTTPStatus.FORBIDDEN, "Forbidden: invalid or mismatched Host header.")
             return False
-        if not policy.check_origin(self.headers.get("Origin")):
+
+        ok_origin, origin_val = self._check_single_header("Origin")
+        if not ok_origin:
+            self._send_http_error(HTTPStatus.BAD_REQUEST, "Bad Request: duplicate Origin header.")
+            return False
+        if not policy.check_origin(origin_val):
             self._send_http_error(HTTPStatus.FORBIDDEN, "Forbidden: untrusted Origin header.")
             return False
-        if not policy.check_bearer(self.headers.get("Authorization")):
+
+        ok_auth, auth_val = self._check_single_header("Authorization")
+        if not ok_auth:
+            self._send_http_error(HTTPStatus.BAD_REQUEST, "Bad Request: duplicate Authorization header.")
+            return False
+        if not policy.check_bearer(auth_val):
             self._send_http_error(
                 HTTPStatus.UNAUTHORIZED,
                 "Unauthorized: missing or invalid Bearer token.",
@@ -490,11 +653,25 @@ class _VppMcpHttpHandler(BaseHTTPRequestHandler):
             return False
         return True
 
+    def _reject_body_headers_on_bodyless(self) -> bool:
+        cl_vals = self.headers.get_all("Content-Length") or []
+        if cl_vals:
+            if len(cl_vals) > 1:
+                self._send_http_error(HTTPStatus.BAD_REQUEST, "Duplicate Content-Length header.")
+                return False
+            parsed_cl = _parse_ascii_uint(cl_vals[0])
+            if parsed_cl is None or parsed_cl > 0:
+                self._send_http_error(HTTPStatus.BAD_REQUEST, "Request body not permitted on this method.")
+                return False
+        return True
+
     def do_GET(self) -> None:
         if not self._enforce_security():
             return
+        if not self._reject_body_headers_on_bodyless():
+            return
         if self.path.split("?", 1)[0] == "/healthz":
-            payload = json.dumps({"status": "ok", "version": __version__}).encode("utf-8")
+            payload = json.dumps({"status": "ok", "version": __version__}, allow_nan=False).encode("utf-8")
             self._send_json(int(HTTPStatus.OK), payload)
             return
         self._send_http_error(
@@ -505,6 +682,8 @@ class _VppMcpHttpHandler(BaseHTTPRequestHandler):
 
     def do_DELETE(self) -> None:
         if not self._enforce_security():
+            return
+        if not self._reject_body_headers_on_bodyless():
             return
         self._send_http_error(HTTPStatus.METHOD_NOT_ALLOWED, "Method Not Allowed.", extra_headers={"Allow": "POST"})
 
@@ -517,30 +696,43 @@ class _VppMcpHttpHandler(BaseHTTPRequestHandler):
             self._send_http_error(HTTPStatus.NOT_FOUND, f"Unknown endpoint: {req_path}")
             return
 
-        raw_cl = self.headers.get("Content-Length")
-        if raw_cl is None:
+        ok_ct, raw_ct = self._check_single_header("Content-Type")
+        if not ok_ct:
+            self._send_http_error(HTTPStatus.BAD_REQUEST, "Duplicate Content-Type header.")
+            return
+        media_type = str(raw_ct or "").split(";", 1)[0].strip().lower()
+        if media_type != "application/json":
+            self._send_http_error(
+                HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
+                "Unsupported Media Type: Content-Type must be application/json.",
+            )
+            return
+
+        cl_vals = self.headers.get_all("Content-Length") or []
+        if not cl_vals:
             self._send_http_error(HTTPStatus.LENGTH_REQUIRED, "Content-Length header is required.")
             return
-        try:
-            content_length = int(raw_cl.strip())
-        except ValueError:
-            self._send_http_error(HTTPStatus.BAD_REQUEST, "Invalid Content-Length header.")
+        if len(cl_vals) > 1:
+            self._send_http_error(HTTPStatus.BAD_REQUEST, "Duplicate Content-Length header.")
             return
-        if content_length < 0:
-            self._send_http_error(HTTPStatus.BAD_REQUEST, "Negative Content-Length is invalid.")
+        content_length = _parse_ascii_uint(cl_vals[0])
+        if content_length is None:
+            self._send_http_error(HTTPStatus.BAD_REQUEST, "Invalid Content-Length header.")
             return
 
         srv = self.server
         if content_length > srv.security_policy.max_body_bytes:
-            self.close_connection = True
             self._send_http_error(
                 HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
                 f"Request body exceeds {srv.security_policy.max_body_bytes} byte limit.",
-                extra_headers={"Connection": "close"},
             )
             return
 
-        body = self.rfile.read(content_length)
+        try:
+            body = self.rfile.read(content_length)
+        except (socket.timeout, TimeoutError, OSError):
+            self._send_http_error(HTTPStatus.REQUEST_TIMEOUT, "Timed out reading request body.")
+            return
         if len(body) != content_length:
             self._send_http_error(HTTPStatus.BAD_REQUEST, "Incomplete request body.")
             return
@@ -568,7 +760,7 @@ def create_http_server(
     expected_token = validate_http_security(host=host, port=port, auth_token_env=auth_token_env)
     norm_host = _normalize_host_literal(host)
     if is_loopback_host(norm_host):
-        allowed_hosts = set(LOOPBACK_HOSTS)
+        allowed_hosts = set(LOOPBACK_HOSTS) | {norm_host}
     else:
         allowed_hosts = {norm_host}
     policy = HttpSecurityPolicy(

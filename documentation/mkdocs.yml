@@ -12,6 +12,7 @@ nav:
     - Why VulnParse-Pin Exists: Why VulnParse-Pin Exists.md
     - Mission Statement: Mission Statement.md
     - How Does it Bring Value: Value_Proof_Analysis.md
+    - Operational Lab Validation: Operational_Validation_Case_Study.md
     - CVSS vs VulnParse Scoring Comparison: CVSS_vs_VulnParse_Scoring_Comparison.md
     - Value Proposition One Pager: Value_Proposition_One_Pager.md
     - Known Limitations: Known Limitations.md

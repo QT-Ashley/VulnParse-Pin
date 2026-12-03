@@ -25,11 +25,21 @@ from uuid import uuid4
 import duckdb
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import ValidationError as JsonSchemaValidationError
+from ruamel.yaml import YAMLError
 
 from vulnparse_pin import __version__
 from vulnparse_pin.app.output import _append_rechained_ledger_events_to_db
+from vulnparse_pin.cli.errors import VppError
 from vulnparse_pin.core.apppaths import AppPaths
-from vulnparse_pin.core.assets_context import AssetContextMatcher, DecisionsRegistry, upsert_decision
+from vulnparse_pin.core.assets_context import (
+    AssetContextMatcher,
+    DecisionsRegistry,
+    atomic_write_yaml_bytes,
+    locked_yaml_file,
+    make_deterministic_decision_id,
+    merge_decisions_registries,
+    upsert_decision,
+)
 from vulnparse_pin.core.classes.dataclass import RunContext, Services
 from vulnparse_pin.core.classes.decision_reasons import DecisionReasonCodes
 from vulnparse_pin.core.classes.execution_manifest import LedgerService
@@ -41,8 +51,11 @@ from vulnparse_pin.core.passes.Remediation.remediation_pass import RemediationPa
 from vulnparse_pin.core.passes.Triage.triage_pass import TriageDecisionPass
 from vulnparse_pin.io.pfhandler import FilePathError, FilePermissionError, PermFileHandler
 from vulnparse_pin.mcp.ui_app import WORKBENCH_RESOURCE_URI
-from vulnparse_pin.storage.db import VppDatabase, _validate_duckdb_paths
+from vulnparse_pin.storage.db import VppDatabase, _check_no_symlinks_or_loops, _validate_duckdb_paths
 from vulnparse_pin.storage.repositories import (
+    _table_columns,
+    _table_exists,
+    delete_run,
     ensure_run,
     get_finding_detail,
     get_run_summary_counts,
@@ -128,19 +141,41 @@ def _build_silent_mcp_logger() -> logging.Logger:
     return logger
 
 
+def _validate_mcp_config_path(path: Path, *, label: str, forbid_symlinks: bool, must_not_be_dir: bool = False) -> Path:
+    expanded = path.expanduser()
+    if forbid_symlinks:
+        _check_no_symlinks_or_loops(expanded, label=label)
+    if must_not_be_dir and os.path.lexists(str(expanded)) and expanded.is_dir():
+        raise ValueError(f"{label} must be a file, not a directory: {expanded}")
+    return expanded.resolve()
+
+
 def _build_mcp_pfh(config: McpServerConfig) -> PermFileHandler:
     if config.pfh is not None:
         return config.pfh
 
-    db_parent = config.db_path.expanduser().resolve().parent
+    forbid_sym = bool(config.forbid_symlinks_read or config.forbid_symlinks_write)
+    db_resolved = _validate_mcp_config_path(
+        config.db_path, label="DuckDB Workspace", forbid_symlinks=forbid_sym, must_not_be_dir=True
+    )
+    db_parent = db_resolved.parent
     roots: List[Path] = []
     if config.workspace_root is not None:
-        roots.append(config.workspace_root.expanduser().resolve())
+        ws_resolved = _validate_mcp_config_path(
+            config.workspace_root, label="Workspace Root", forbid_symlinks=forbid_sym
+        )
+        roots.append(ws_resolved)
     roots.append(db_parent)
     if config.assets_path is not None:
-        roots.append(config.assets_path.expanduser().resolve().parent)
+        assets_resolved = _validate_mcp_config_path(
+            config.assets_path, label="Assets Config", forbid_symlinks=forbid_sym, must_not_be_dir=True
+        )
+        roots.append(assets_resolved.parent)
     if config.decisions_path is not None:
-        roots.append(config.decisions_path.expanduser().resolve().parent)
+        decisions_resolved = _validate_mcp_config_path(
+            config.decisions_path, label="Decisions Config", forbid_symlinks=forbid_sym, must_not_be_dir=True
+        )
+        roots.append(decisions_resolved.parent)
     if config.portable:
         roots.append(Path.cwd().resolve())
 
@@ -292,48 +327,85 @@ def _normalize_assumptions(raw_assumptions: Any) -> Dict[str, Any]:
     return collected
 
 
+def _safe_finite_nonneg(val: Any) -> float:
+    if val is None or isinstance(val, bool):
+        return 0.0
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(num):
+        return 0.0
+    return max(0.0, num)
+
+
+def _safe_int(val: Any, default: int = 0) -> int:
+    if val is None or isinstance(val, bool):
+        return default
+    if isinstance(val, int):
+        return max(0, val)
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(num):
+        return default
+    return max(0, int(num))
+
+
 def _normalize_simulation_payload(raw: Dict[str, Any], action_ids: Sequence[str]) -> Dict[str, Any]:
     """Ensure simulation result exposes both RemediationPass nested metrics and flat convenience keys."""
     before = raw.get("before") if isinstance(raw.get("before"), dict) else {}
     after = raw.get("after") if isinstance(raw.get("after"), dict) else {}
     delta = raw.get("delta") if isinstance(raw.get("delta"), dict) else {}
 
-    before_risk = float(
+    before_risk = _safe_finite_nonneg(
         raw["total_risk_before"]
         if "total_risk_before" in raw
         else before.get("total_operational_risk", 0.0)
     )
-    after_risk = float(
+    after_risk = _safe_finite_nonneg(
         raw["simulated_risk_after"]
         if "simulated_risk_after" in raw
         else after.get("total_operational_risk", 0.0)
     )
-    risk_reduced = float(
-        raw["risk_reduced"]
-        if "risk_reduced" in raw
-        else delta.get("total_operational_risk", max(0.0, before_risk - after_risk))
-    )
-    findings_resolved = int(
+    if "risk_reduced" in raw:
+        risk_reduced = _safe_finite_nonneg(raw.get("risk_reduced"))
+    elif "total_operational_risk" in delta:
+        risk_reduced = _safe_finite_nonneg(delta.get("total_operational_risk"))
+    else:
+        risk_reduced = max(0.0, before_risk - after_risk)
+
+    findings_resolved = _safe_int(
         raw["findings_resolved"]
         if "findings_resolved" in raw
         else delta.get("finding_count", 0)
     )
-    kev_resolved = int(
+    kev_resolved = _safe_int(
         raw["kev_resolved"]
         if "kev_resolved" in raw
         else delta.get("kev_count", 0)
     )
-    pre_kev_resolved = int(
+    pre_kev_resolved = _safe_int(
         raw["pre_kev_resolved"]
         if "pre_kev_resolved" in raw
         else delta.get("pre_kev_count", 0)
     )
-    p1_resolved = int(
+    p1_resolved = _safe_int(
         raw["p1_resolved"]
         if "p1_resolved" in raw
         else delta.get("p1_count", 0)
     )
-    pct = float(raw.get("risk_reduction_pct") or ((risk_reduced / before_risk * 100.0) if before_risk > 0.0 else 0.0))
+    fallback_pct = (risk_reduced / before_risk * 100.0) if before_risk > 0.0 else 0.0
+    raw_pct = raw.get("risk_reduction_pct")
+    if raw_pct is not None and not isinstance(raw_pct, bool):
+        try:
+            pct_val = float(raw_pct)
+            pct = max(0.0, pct_val) if math.isfinite(pct_val) else fallback_pct
+        except (TypeError, ValueError):
+            pct = fallback_pct
+    else:
+        pct = fallback_pct
 
     normalized = dict(raw)
     normalized.setdefault("before", before or {"total_operational_risk": round(before_risk, 4)})
@@ -349,7 +421,12 @@ def _normalize_simulation_payload(raw: Dict[str, Any], action_ids: Sequence[str]
             "total_operational_risk": round(risk_reduced, 4),
         },
     )
-    normalized["action_ids"] = list(raw.get("matched_action_ids") or raw.get("action_ids") or list(action_ids))
+    if "matched_action_ids" in raw and isinstance(raw["matched_action_ids"], list):
+        normalized["action_ids"] = list(raw["matched_action_ids"])
+    elif "action_ids" in raw and isinstance(raw["action_ids"], list):
+        normalized["action_ids"] = list(raw["action_ids"])
+    else:
+        normalized["action_ids"] = list(action_ids)
     normalized["total_risk_before"] = round(before_risk, 4)
     normalized["simulated_risk_after"] = round(after_risk, 4)
     normalized["risk_reduced"] = round(risk_reduced, 4)
@@ -368,15 +445,37 @@ def _simulate_remediation_fallback(
 ) -> Dict[str, Any]:
     """Read-only DuckDB counterfactual fallback when RemediationPass is not yet loaded."""
     conn = db.conn
-    clean_ids = [str(aid).strip() for aid in action_ids if str(aid).strip()]
+    rid = str(run_id)
+    run_exists = conn.execute("SELECT 1 FROM runs WHERE run_id = ? LIMIT 1", [rid]).fetchone()
+    if run_exists is None:
+        f_exists = conn.execute("SELECT 1 FROM findings WHERE run_id = ? LIMIT 1", [rid]).fetchone()
+        if f_exists is None:
+            raise ValueError(f"Run '{rid}' does not exist in workspace.")
+
+    clean_ids: List[str] = []
+    seen_ids: set[str] = set()
+    for aid in action_ids or ():
+        s = str(aid).strip()
+        if s and s not in seen_ids:
+            seen_ids.add(s)
+            clean_ids.append(s)
+
+    snap_cols = _table_columns(conn, "enrichment_snapshots")
+    has_pre_kev = "pre_kev_flag" in snap_cols
+    fc_pre_kev_sql = "BOOL_OR(COALESCE(es.pre_kev_flag, FALSE)) AS any_pre_kev" if has_pre_kev else "FALSE AS any_pre_kev"
+    e_pre_kev_sql = (
+        "(COALESCE(e.pre_kev_flag, FALSE) OR COALESCE(fc_agg.any_pre_kev, FALSE)) AS pre_kev_flag"
+        if has_pre_kev
+        else "FALSE AS pre_kev_flag"
+    )
 
     score_rows = conn.execute(
-        """
+        f"""
         WITH fc_agg AS (
             SELECT
                 fc.finding_id,
                 BOOL_OR(COALESCE(es.in_kev, FALSE)) AS any_in_kev,
-                BOOL_OR(COALESCE(es.pre_kev_flag, FALSE)) AS any_pre_kev
+                {fc_pre_kev_sql}
             FROM finding_cves fc
             JOIN enrichment_snapshots es
               ON es.run_id = fc.run_id AND UPPER(es.cve_id) = UPPER(fc.cve_id)
@@ -391,7 +490,7 @@ def _simulate_remediation_fallback(
                 OR COALESCE(fc_agg.any_in_kev, FALSE)
                 OR COALESCE(TRY_CAST(json_extract(s.score_trace_json, '$.in_kev') AS BOOLEAN), FALSE)
             ) AS in_kev,
-            (COALESCE(e.pre_kev_flag, FALSE) OR COALESCE(fc_agg.any_pre_kev, FALSE)) AS pre_kev_flag,
+            {e_pre_kev_sql},
             COALESCE(td.priority_tier, '') AS priority_tier
         FROM findings f
         LEFT JOIN scores s ON s.run_id = f.run_id AND s.finding_id = f.finding_id
@@ -408,23 +507,43 @@ def _simulate_remediation_fallback(
               'deferred_valid', 'accepted_valid', 'mitigated', 'deferred', 'accepted'
           )
         """,
-        [str(run_id), str(run_id)],
+        [rid, rid],
     ).fetchall()
 
     active_fids = {str(r[0]) for r in score_rows}
-    total_risk_before = sum(float(r[1] or 0.0) for r in score_rows)
+    total_risk_before = sum(_safe_finite_nonneg(r[1]) for r in score_rows)
+    has_actions_table = _table_exists(conn, "remediation_actions")
+    has_links_table = _table_exists(conn, "remediation_action_findings")
+    matched_ids: List[str] = []
+    unknown_ids: List[str] = list(clean_ids)
     resolved_fids: set[str] = set()
-    if clean_ids:
-        placeholders = ", ".join(["?"] * len(clean_ids))
-        link_rows = conn.execute(
-            f"""
-            SELECT DISTINCT finding_id
-            FROM remediation_action_findings
-            WHERE run_id = ? AND action_id IN ({placeholders})
-            """,
-            [str(run_id), *clean_ids],
-        ).fetchall()
-        resolved_fids = {str(r[0]) for r in link_rows if r and r[0]} & active_fids
+    chunk_size = 500
+    if clean_ids and has_actions_table:
+        known_set: set[str] = set()
+        for idx in range(0, len(clean_ids), chunk_size):
+            batch = clean_ids[idx : idx + chunk_size]
+            placeholders = ", ".join(["?"] * len(batch))
+            found_rows = conn.execute(
+                f"SELECT action_id FROM remediation_actions WHERE run_id = ? AND action_id IN ({placeholders})",
+                [rid, *batch],
+            ).fetchall()
+            known_set.update(str(r[0]) for r in found_rows if r and r[0])
+        matched_ids = [aid for aid in clean_ids if aid in known_set]
+        unknown_ids = [aid for aid in clean_ids if aid not in known_set]
+        if matched_ids and has_links_table:
+            for idx in range(0, len(matched_ids), chunk_size):
+                batch = matched_ids[idx : idx + chunk_size]
+                placeholders = ", ".join(["?"] * len(batch))
+                link_rows = conn.execute(
+                    f"""
+                    SELECT DISTINCT finding_id
+                    FROM remediation_action_findings
+                    WHERE run_id = ? AND action_id IN ({placeholders})
+                    """,
+                    [rid, *batch],
+                ).fetchall()
+                resolved_fids.update(str(r[0]) for r in link_rows if r and r[0])
+            resolved_fids &= active_fids
 
     risk_reduced = 0.0
     kev_resolved = 0
@@ -434,6 +553,7 @@ def _simulate_remediation_fallback(
     pre_kev_before = 0
     p1_before = 0
     for fid, op_score, in_kev, pre_kev_flag, tier in score_rows:
+        score_val = _safe_finite_nonneg(op_score)
         if in_kev:
             kev_before += 1
         if pre_kev_flag:
@@ -441,7 +561,7 @@ def _simulate_remediation_fallback(
         if str(tier).upper() in ("P1", "P1B"):
             p1_before += 1
         if str(fid) in resolved_fids:
-            risk_reduced += float(op_score or 0.0)
+            risk_reduced += score_val
             if in_kev:
                 kev_resolved += 1
             if pre_kev_flag:
@@ -474,26 +594,55 @@ def _simulate_remediation_fallback(
     }
     return _normalize_simulation_payload(
         {
-            "run_id": str(run_id),
+            "run_id": rid,
             "before": before_dict,
             "after": after_dict,
             "delta": delta_dict,
             "risk_reduction_pct": round(pct, 2),
-            "matched_action_ids": clean_ids,
-            "unknown_action_ids": [],
+            "matched_action_ids": matched_ids,
+            "unknown_action_ids": unknown_ids,
             "resolved_finding_ids": sorted(resolved_fids),
         },
-        clean_ids,
+        matched_ids,
     )
 
 
-def _invoke_simulate_remediation(db: VppDatabase, run_id: str, action_ids: Sequence[str]) -> Dict[str, Any]:
+def _invoke_simulate_remediation(
+    db: VppDatabase,
+    run_id: str,
+    action_ids: Optional[Sequence[str]] = None,
+    *,
+    top_n: Optional[int] = None,
+    action_types: Optional[Sequence[str]] = None,
+    target_filter: Optional[str] = None,
+    goal: Optional[str] = None,
+    target_risk_pct: Optional[float] = None,
+) -> Dict[str, Any]:
+    has_extra_selectors = any(
+        v is not None for v in (top_n, action_types, target_filter, goal, target_risk_pct)
+    )
     try:
         from vulnparse_pin.core.passes.Remediation.remediation_pass import simulate_remediation
     except ImportError:
-        return _simulate_remediation_fallback(db, run_id, action_ids)
-    raw = dict(simulate_remediation(db, run_id, list(action_ids)))
-    return _normalize_simulation_payload(raw, action_ids)
+        if has_extra_selectors:
+            raise RuntimeError("Remediation@1.0 selector simulation unavailable in fallback mode.")
+        return _simulate_remediation_fallback(db, run_id, list(action_ids or ()))
+    if not has_extra_selectors:
+        raw = dict(simulate_remediation(db, run_id, list(action_ids or ())))
+    else:
+        raw = dict(
+            simulate_remediation(
+                db,
+                run_id,
+                list(action_ids) if action_ids is not None else None,
+                top_n=top_n,
+                action_types=list(action_types) if action_types is not None else None,
+                target_filter=target_filter,
+                goal=goal,
+                target_risk_pct=target_risk_pct,
+            )
+        )
+    return _normalize_simulation_payload(raw, list(action_ids or ()))
 
 
 def _evaluate_fail_gate_compat(report: Any, fail_on: Optional[str]) -> int:
@@ -577,6 +726,8 @@ class McpToolDispatcher:
                     OSError,
                     duckdb.Error,
                     RuntimeError,
+                    VppError,
+                    YAMLError,
                 ) as exc:
                     return _tool_result(f"Error: {exc}", {"error": str(exc)}, is_error=True)
 
@@ -702,12 +853,17 @@ class McpToolDispatcher:
         in_kev = args.get("in_kev")
         pre_kev = args.get("pre_kev")
         unmatched_shadow = args.get("unmatched_shadow")
+        decision_status = args.get("decision_status")
         if in_kev is not None and not isinstance(in_kev, bool):
             raise ValueError("'in_kev' must be a boolean.")
         if pre_kev is not None and not isinstance(pre_kev, bool):
             raise ValueError("'pre_kev' must be a boolean.")
         if unmatched_shadow is not None and not isinstance(unmatched_shadow, bool):
             raise ValueError("'unmatched_shadow' must be a boolean.")
+        if decision_status is not None:
+            if not isinstance(decision_status, str) or not decision_status.strip():
+                raise ValueError("'decision_status' must be a non-empty string.")
+            decision_status = decision_status.strip().lower()
         search = args.get("search")
         limit = _parse_bounded_int(args.get("limit"), field_name="limit", default=50, low=1, high=500)
         offset = _parse_bounded_int(args.get("offset"), field_name="offset", default=0, low=0, high=1_000_000)
@@ -728,6 +884,7 @@ class McpToolDispatcher:
                 in_kev=in_kev,
                 pre_kev=pre_kev,
                 inventory_status=inv_status,
+                decision_status=decision_status,
                 search=str(search) if search is not None else None,
                 limit=limit,
                 offset=offset,
@@ -844,14 +1001,82 @@ class McpToolDispatcher:
 
     def _handle_simulate_remediation(self, args: Dict[str, Any]) -> Dict[str, Any]:
         action_ids = args.get("action_ids")
-        if not isinstance(action_ids, list) or not all(isinstance(x, str) and x.strip() for x in action_ids):
-            raise ValueError("'action_ids' must be a list of non-empty action ID strings.")
+        top_n = args.get("top_n")
+        action_types = args.get("action_types")
+        target_filter = args.get("target_filter")
+        goal = args.get("goal")
+        target_risk_pct = args.get("target_risk_pct")
+
+        if all(v is None for v in (action_ids, top_n, action_types, target_filter, goal)):
+            raise ValueError(
+                "At least one selector ('action_ids', 'top_n', 'action_types', 'target_filter', or 'goal') is required."
+            )
+
+        if action_ids is not None:
+            if not isinstance(action_ids, list) or not all(isinstance(x, str) and x.strip() for x in action_ids):
+                raise ValueError("'action_ids' must be a list of non-empty action ID strings.")
+            if len(action_ids) > 500:
+                raise ValueError("'action_ids' must contain at most 500 items.")
+
+        parsed_top_n: Optional[int] = None
+        if top_n is not None:
+            parsed_top_n = _parse_bounded_int(top_n, field_name="top_n", default=1, low=1, high=500)
+
+        parsed_types: Optional[List[str]] = None
+        allowed_action_types = frozenset(
+            {"upgrade_package", "rebuild_image", "remediate_service", "fix_code_location"}
+        )
+        if action_types is not None:
+            if not isinstance(action_types, list) or len(action_types) > 4:
+                raise ValueError("'action_types' must be a list of up to 4 valid action types.")
+            parsed_types = []
+            for item in action_types:
+                if not isinstance(item, str) or item.strip().lower() not in allowed_action_types:
+                    raise ValueError(
+                        f"Unsupported action_type '{item}'. Allowed: {', '.join(sorted(allowed_action_types))}."
+                    )
+                parsed_types.append(item.strip().lower())
+
+        parsed_filter: Optional[str] = None
+        if target_filter is not None:
+            if not isinstance(target_filter, str) or not target_filter.strip() or len(target_filter) > 256:
+                raise ValueError("'target_filter' must be a non-empty string up to 256 characters.")
+            parsed_filter = target_filter.strip()
+
+        parsed_goal: Optional[str] = None
+        allowed_goals = frozenset({"clear-kev", "clear-p1", "clear-3day", "clear-pre-kev", "risk-pct"})
+        if goal is not None:
+            if not isinstance(goal, str) or goal.strip().lower() not in allowed_goals:
+                raise ValueError(
+                    f"Unsupported goal '{goal}'. Allowed: {', '.join(sorted(allowed_goals))}."
+                )
+            parsed_goal = goal.strip().lower()
+
+        parsed_target_pct: Optional[float] = None
+        if target_risk_pct is not None:
+            if parsed_goal != "risk-pct":
+                raise ValueError("'target_risk_pct' requires goal='risk-pct'.")
+            parsed_target_pct = _parse_bounded_float(
+                target_risk_pct, field_name="target_risk_pct", low=0.1, high=100.0
+            )
+
+        explicit_action_ids: Optional[List[str]] = list(action_ids) if "action_ids" in args and action_ids is not None else None
         req_run = args.get("run_id")
         with self._open_db_ro() as db:
             run_id, _, _ = _resolve_run_id(db, req_run)
-            sim = _invoke_simulate_remediation(db, run_id, action_ids)
+            sim = _invoke_simulate_remediation(
+                db,
+                run_id,
+                explicit_action_ids,
+                top_n=parsed_top_n,
+                action_types=parsed_types,
+                target_filter=parsed_filter,
+                goal=parsed_goal,
+                target_risk_pct=parsed_target_pct,
+            )
+        sim_count = len(sim.get("action_ids") or [])
         return _tool_result(
-            f"Simulated {len(action_ids)} action(s) on '{run_id}': "
+            f"Simulated {sim_count} action(s) on '{run_id}': "
             f"risk {sim.get('total_risk_before', 0.0):.2f} -> {sim.get('simulated_risk_after', 0.0):.2f} "
             f"(-{sim.get('risk_reduced', 0.0):.2f}, {sim.get('findings_resolved', 0)} findings).",
             sim,
@@ -869,7 +1094,7 @@ class McpToolDispatcher:
             raise ValueError(f"Unsupported fail_on '{fail_on}'.")
 
         decisions_reg: Optional[DecisionsRegistry] = None
-        if self.config.decisions_path is not None and self.config.decisions_path.exists():
+        if self.config.decisions_path is not None and os.path.lexists(str(self.config.decisions_path)):
             dec_file = self.pfh.ensure_readable_file(self.config.decisions_path, label="Decisions Config")
             decisions_reg = DecisionsRegistry.from_file(dec_file, pfh=self.pfh)
 
@@ -881,14 +1106,32 @@ class McpToolDispatcher:
             _validate_duckdb_paths(raw_db)
             db_checked = self.pfh.ensure_readable_file(raw_db, label="DuckDB Workspace", log=False)
             with tempfile.TemporaryDirectory(prefix="vpp-mcp-diff-") as tmp_str:
-                tmp_db = Path(tmp_str) / db_checked.name
+                tmp_dir = Path(tmp_str)
+                tmp_db = tmp_dir / db_checked.name
+                tmp_fd = os.open(str(tmp_db), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
                 with self.pfh.open_for_read(db_checked, mode="rb", label="DuckDB Workspace", log=False) as src:
-                    with open(tmp_db, "wb") as dst:
+                    with os.fdopen(tmp_fd, "wb") as dst:
                         while True:
                             chunk = src.read(1024 * 1024)
                             if not chunk:
                                 break
                             dst.write(chunk)
+                wal_path = Path(f"{db_checked}.wal")
+                if os.path.lexists(str(wal_path)):
+                    _check_no_symlinks_or_loops(wal_path, label="DuckDB WAL sidecar")
+                    tmp_wal = tmp_dir / wal_path.name
+                    wal_fd = os.open(
+                        str(tmp_wal),
+                        os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                        0o600,
+                    )
+                    with self.pfh.open_for_read(wal_path, mode="rb", label="DuckDB WAL sidecar", log=False) as src_w:
+                        with os.fdopen(wal_fd, "wb") as dst_w:
+                            while True:
+                                chunk = src_w.read(1024 * 1024)
+                                if not chunk:
+                                    break
+                                dst_w.write(chunk)
                 with VppDatabase(tmp_db, read_only=False) as db:
                     base_id, target_src_id = resolve_re_enrich_run_ids(db, base_run_id, target_run_id)
                     re_id = f"{target_src_id}__mcp_re_enriched_{uuid4().hex[:8]}"
@@ -970,6 +1213,7 @@ class McpToolDispatcher:
             _load_duckdb_sources,
             _stream_file_sha256,
             _stream_files_to_db,
+            _verify_sqlite_caches_fail_closed,
         )
         from vulnparse_pin.core.passes import run_v2_duckdb_pipeline
 
@@ -979,6 +1223,9 @@ class McpToolDispatcher:
         profile = str(args.get("profile") or "default").strip().lower()
         if profile not in _ALLOWED_PROFILES:
             raise ValueError(f"Unsupported profile '{profile}'. Allowed: default, bod-26-04.")
+
+        pre_paths = AppPaths.resolve(portable=self.config.portable)
+        _verify_sqlite_caches_fail_closed(pre_paths)
 
         input_paths = [
             self.pfh.ensure_readable_file(item.strip(), label="Scan Input File")
@@ -1043,10 +1290,12 @@ class McpToolDispatcher:
 
         decisions_reg: Optional[DecisionsRegistry] = None
         decisions_sha: Optional[str] = None
-        if self.config.decisions_path is not None and self.config.decisions_path.exists():
+        if self.config.decisions_path is not None and os.path.lexists(str(self.config.decisions_path)):
             dec_file = self.pfh.ensure_readable_file(self.config.decisions_path, label="Decisions Config")
             decisions_reg = DecisionsRegistry.from_file(dec_file, pfh=self.pfh)
             decisions_sha = _stream_file_sha256(dec_file)
+        if asset_matcher is not None and asset_matcher.inline_decisions:
+            decisions_reg = merge_decisions_registries(decisions_reg, asset_matcher.inline_decisions_registry())
 
         run_id = f"run_{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}_{uuid4().hex[:8]}"
         diff_dict: Optional[Dict[str, Any]] = None
@@ -1065,45 +1314,52 @@ class McpToolDispatcher:
                 baseline_run_id=baseline_id,
                 overwrite=False,
             )
-            _stream_files_to_db(
-                runtime.ctx,
-                runtime.detector,
-                db,
-                run_id,
-                input_paths,
-                asset_matcher=asset_matcher,
-            )
-            sources = _load_duckdb_sources(runtime.ctx, db, run_id, runtime_args, runtime)
-            cves, purls = _collect_run_cves_and_purls(db, run_id)
-            populate_enrichment_snapshots(
-                db,
-                run_id,
-                runtime.ctx,
-                sources,
-                target_cves=cves,
-                target_purls=purls,
-            )
-            v2_ctx = _build_v2_ctx(
-                runtime.ctx,
-                db=db,
-                run_id=run_id,
-                asset_matcher=asset_matcher,
-                decisions_registry=decisions_reg,
-            )
-            run_v2_duckdb_pipeline(
-                v2_ctx,
-                bundle=active_bundle,
-                profile=profile,
-                nmap_path=str(nmap_checked) if nmap_checked else None,
-                decisions_registry=decisions_reg,
-            )
-            _flush_ledger_to_db(db, run_id, v2_ctx)
-            if baseline_id:
-                diff_report = DiffEngine(db, decisions_registry=decisions_reg).compare(
-                    baseline_id, run_id, persist=True
+            try:
+                _stream_files_to_db(
+                    runtime.ctx,
+                    runtime.detector,
+                    db,
+                    run_id,
+                    input_paths,
+                    asset_matcher=asset_matcher,
                 )
-                diff_dict = diff_report.to_dict()
-            summary = get_run_summary_counts(db, run_id)
+                sources = _load_duckdb_sources(runtime.ctx, db, run_id, runtime_args, runtime)
+                cves, purls = _collect_run_cves_and_purls(db, run_id)
+                populate_enrichment_snapshots(
+                    db,
+                    run_id,
+                    runtime.ctx,
+                    sources,
+                    target_cves=cves,
+                    target_purls=purls,
+                )
+                v2_ctx = _build_v2_ctx(
+                    runtime.ctx,
+                    db=db,
+                    run_id=run_id,
+                    asset_matcher=asset_matcher,
+                    decisions_registry=decisions_reg,
+                )
+                run_v2_duckdb_pipeline(
+                    v2_ctx,
+                    bundle=active_bundle,
+                    profile=profile,
+                    nmap_path=str(nmap_checked) if nmap_checked else None,
+                    decisions_registry=decisions_reg,
+                )
+                _flush_ledger_to_db(db, run_id, v2_ctx)
+                if baseline_id:
+                    diff_report = DiffEngine(db, decisions_registry=decisions_reg).compare(
+                        baseline_id, run_id, persist=True
+                    )
+                    diff_dict = diff_report.to_dict()
+                summary = get_run_summary_counts(db, run_id)
+            except Exception:
+                try:
+                    delete_run(db, run_id)
+                except Exception:
+                    pass
+                raise
 
         structured = {
             "run_id": run_id,
@@ -1153,13 +1409,8 @@ class McpToolDispatcher:
         bundle, paths = self._resolve_active_config_bundle_and_paths()
         requested_run = args.get("run_id")
 
-        raw_slug = re.sub(
-            r"[^a-z0-9]+",
-            "-",
-            f"{cve_or_rule_id}-{asset_pattern}".lower(),
-        ).strip("-")[:48]
         entry: Dict[str, Any] = {
-            "id": f"dec-{raw_slug or uuid4().hex[:8]}",
+            "id": make_deterministic_decision_id(cve_or_rule_id, asset_pattern),
             "asset_pattern": asset_pattern.strip(),
             "cve_or_rule_id": cve_or_rule_id.strip(),
             "status": status_norm,
@@ -1170,89 +1421,152 @@ class McpToolDispatcher:
             "assumptions": assumptions,
         }
 
-        existed_before = os.path.lexists(str(decisions_target))
-        orig_bytes: Optional[bytes] = None
-        if existed_before:
-            with self.pfh.open_for_read(decisions_target, mode="rb", label="Decisions Config", log=False) as fh:
-                orig_bytes = fh.read()
-
         target_run_id: Optional[str] = None
         ledger_appended = 0
-        with self._open_db_rw() as db:
-            runs = list_runs(db)
-            run_meta: Dict[str, Any] = {}
-            if runs:
-                target_run_id, run_meta, _ = _resolve_run_id(db, requested_run)
-            elif requested_run is not None and str(requested_run).strip():
-                raise ValueError(f"Run '{requested_run}' does not exist in workspace.")
+        with locked_yaml_file(decisions_target, label="Decisions Config", pfh=self.pfh) as locked_decisions:
+            existed_before = os.path.lexists(str(locked_decisions))
+            orig_bytes: Optional[bytes] = None
+            if existed_before:
+                with self.pfh.open_for_read(locked_decisions, mode="rb", label="Decisions Config", log=False) as fh:
+                    orig_bytes = fh.read()
 
-            saved = upsert_decision(decisions_target, entry, pfh=self.pfh)
-            try:
-                reg = DecisionsRegistry.from_file(decisions_target, pfh=self.pfh)
-                digest_h = sha256()
-                with self.pfh.open_for_read(decisions_target, mode="rb", label="Decisions Config", log=False) as fh:
-                    for chunk in iter(lambda: fh.read(1024 * 1024), b""):
-                        digest_h.update(chunk)
-                decisions_sha256 = f"sha256:{digest_h.hexdigest()}"
+            with self._open_db_rw() as db:
+                runs = list_runs(db)
+                run_meta: Dict[str, Any] = {}
+                if runs:
+                    target_run_id, run_meta, _ = _resolve_run_id(db, requested_run)
+                elif requested_run is not None and str(requested_run).strip():
+                    raise ValueError(f"Run '{requested_run}' does not exist in workspace.")
 
+                snap_run_row = None
+                snap_td_cols: List[str] = []
+                snap_td_rows: List[Any] = []
+                snap_ra_cols: List[str] = []
+                snap_ra_rows: List[Any] = []
+                snap_raf_cols: List[str] = []
+                snap_raf_rows: List[Any] = []
+                snap_le_cols: List[str] = []
+                snap_le_rows: List[Any] = []
                 if runs and target_run_id is not None:
-                    db.execute(
-                        "UPDATE runs SET decisions_sha256 = ?, manifest_digest = NULL WHERE run_id = ?",
-                        [decisions_sha256, target_run_id],
-                    )
-                    ledger = LedgerService()
-                    services = Services(
-                        db=db,
-                        run_id=target_run_id,
-                        decisions_registry=reg,
-                        ledger=ledger,
-                    )
-                    ctx = RunContext(
-                        paths=paths,
-                        pfh=self.pfh,
-                        logger=_build_silent_mcp_logger(),
-                        services=services,
-                        db=db,
-                        run_id=target_run_id,
-                        decisions_registry=reg,
-                    )
-                    f_count = db.execute("SELECT COUNT(*) FROM findings WHERE run_id = ?", [target_run_id]).fetchone()[0]
-                    if int(f_count or 0) > 0:
-                        TriageDecisionPass(
-                            bundle.triage_policy,
-                            profile=run_meta.get("profile") or "default",
+                    snap_run_row = db.execute(
+                        "SELECT decisions_sha256, manifest_digest FROM runs WHERE run_id = ?",
+                        [target_run_id],
+                    ).fetchone()
+                    for tbl, cols_out, rows_out in (
+                        ("triage_decisions", snap_td_cols, snap_td_rows),
+                        ("remediation_actions", snap_ra_cols, snap_ra_rows),
+                        ("remediation_action_findings", snap_raf_cols, snap_raf_rows),
+                        ("ledger_events", snap_le_cols, snap_le_rows),
+                    ):
+                        if _table_exists(db.conn, tbl):
+                            cur = db.execute(f"SELECT * FROM {tbl} WHERE run_id = ?", [target_run_id])
+                            cols_out.extend([d[0] for d in cur.description])
+                            rows_out.extend(cur.fetchall())
+
+                saved = upsert_decision(locked_decisions, entry, pfh=self.pfh, hold_lock=False)
+                try:
+                    reg = DecisionsRegistry.from_file(locked_decisions, pfh=self.pfh)
+                    digest_h = sha256()
+                    with self.pfh.open_for_read(locked_decisions, mode="rb", label="Decisions Config", log=False) as fh:
+                        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                            digest_h.update(chunk)
+                    decisions_sha256 = f"sha256:{digest_h.hexdigest()}"
+
+                    if runs and target_run_id is not None:
+                        db.execute(
+                            "UPDATE runs SET decisions_sha256 = ?, manifest_digest = NULL WHERE run_id = ?",
+                            [decisions_sha256, target_run_id],
+                        )
+                        ledger = LedgerService()
+                        services = Services(
+                            db=db,
+                            run_id=target_run_id,
                             decisions_registry=reg,
-                        ).run(ctx)
-                        RemediationPass().run(ctx)
-                    ledger.append_event(
-                        component="MCP",
-                        event_type="MCP_DEFERRAL_PROPOSED",
-                        subject_ref=f"decision:{saved['id']}",
-                        reason_code=DecisionReasonCodes.PASS_EXECUTION_COMPLETED,
-                        reason_text=(
-                            f"MCP proposed {saved['status']} decision '{saved['id']}' for "
-                            f"{saved['cve_or_rule_id']} on '{saved['asset_pattern']}' (owner={saved['owner']})."
-                        ),
-                        evidence={
-                            "decision_id": saved["id"],
-                            "status": saved["status"],
-                            "cve_or_rule_id": saved["cve_or_rule_id"],
-                            "asset_pattern": saved["asset_pattern"],
-                            "owner": saved["owner"],
-                            "expires_at": saved.get("expires_at"),
-                            "assumptions": saved.get("assumptions"),
-                            "decisions_sha256": decisions_sha256,
-                        },
-                    )
-                    ledger_appended = _append_rechained_ledger_events_to_db(db, target_run_id, ctx)
-            except Exception:
-                # Roll back decisions.yaml so YAML and DuckDB ledger never split-brain
-                if existed_before and orig_bytes is not None:
-                    with self.pfh.open_for_write(decisions_target, mode="wb", label="Decisions Config") as fh:
-                        fh.write(orig_bytes)
-                elif not existed_before and os.path.lexists(str(decisions_target)):
-                    decisions_target.unlink()
-                raise
+                            ledger=ledger,
+                        )
+                        ctx = RunContext(
+                            paths=paths,
+                            pfh=self.pfh,
+                            logger=_build_silent_mcp_logger(),
+                            services=services,
+                            db=db,
+                            run_id=target_run_id,
+                            decisions_registry=reg,
+                        )
+                        f_count = db.execute("SELECT COUNT(*) FROM findings WHERE run_id = ?", [target_run_id]).fetchone()[0]
+                        if int(f_count or 0) > 0:
+                            TriageDecisionPass(
+                                bundle.triage_policy,
+                                profile=run_meta.get("profile") or "default",
+                                decisions_registry=reg,
+                            ).run(ctx)
+                            RemediationPass().run(ctx)
+                        ledger.append_event(
+                            component="MCP",
+                            event_type="MCP_DEFERRAL_PROPOSED",
+                            subject_ref=f"decision:{saved['id']}",
+                            reason_code=DecisionReasonCodes.PASS_EXECUTION_COMPLETED,
+                            reason_text=(
+                                f"MCP proposed {saved['status']} decision '{saved['id']}' for "
+                                f"{saved['cve_or_rule_id']} on '{saved['asset_pattern']}' (owner={saved['owner']})."
+                            ),
+                            evidence={
+                                "decision_id": saved["id"],
+                                "status": saved["status"],
+                                "cve_or_rule_id": saved["cve_or_rule_id"],
+                                "asset_pattern": saved["asset_pattern"],
+                                "owner": saved["owner"],
+                                "expires_at": saved.get("expires_at"),
+                                "assumptions": saved.get("assumptions"),
+                                "decisions_sha256": decisions_sha256,
+                            },
+                        )
+                        ledger_appended = _append_rechained_ledger_events_to_db(db, target_run_id, ctx)
+                except Exception as orig_exc:
+                    # Roll back both DuckDB run state (transactionally) and decisions.yaml (atomically)
+                    rollback_errors: List[str] = []
+                    if runs and target_run_id is not None:
+                        try:
+                            with db.transaction():
+                                if snap_run_row is not None:
+                                    db.execute(
+                                        "UPDATE runs SET decisions_sha256 = ?, manifest_digest = ? WHERE run_id = ?",
+                                        [snap_run_row[0], snap_run_row[1], target_run_id],
+                                    )
+                                for tbl, cols_in, rows_in in (
+                                    ("triage_decisions", snap_td_cols, snap_td_rows),
+                                    ("remediation_actions", snap_ra_cols, snap_ra_rows),
+                                    ("remediation_action_findings", snap_raf_cols, snap_raf_rows),
+                                    ("ledger_events", snap_le_cols, snap_le_rows),
+                                ):
+                                    if cols_in and _table_exists(db.conn, tbl):
+                                        db.execute(f"DELETE FROM {tbl} WHERE run_id = ?", [target_run_id])
+                                        if rows_in:
+                                            qmarks = ", ".join(["?"] * len(cols_in))
+                                            col_list = ", ".join(cols_in)
+                                            db.conn.executemany(
+                                                f"INSERT INTO {tbl} ({col_list}) VALUES ({qmarks})",
+                                                rows_in,
+                                            )
+                        except Exception as db_rb_exc:
+                            rollback_errors.append(f"DuckDB rollback failed: {db_rb_exc}")
+                    try:
+                        if existed_before and orig_bytes is not None:
+                            atomic_write_yaml_bytes(
+                                locked_decisions,
+                                orig_bytes,
+                                label="Decisions Config",
+                                pfh=self.pfh,
+                            )
+                        elif not existed_before and os.path.lexists(str(locked_decisions)):
+                            locked_decisions.unlink()
+                    except Exception as yaml_rb_exc:
+                        rollback_errors.append(f"YAML rollback failed: {yaml_rb_exc}")
+                    if rollback_errors:
+                        raise RuntimeError(
+                            f"Deferral failed ({orig_exc}) and rollback encountered error(s): {'; '.join(rollback_errors)}"
+                        ) from orig_exc
+                    raise
 
         structured = {
             "decision": saved,
@@ -1289,6 +1603,7 @@ class McpToolDispatcher:
             create_parents=True,
             overwrite=True,
         )
+        self._assert_export_target_not_protected(target)
 
         with self._open_db_ro() as db:
             run_id, _, runs = _resolve_run_id(db, args.get("run_id"))
@@ -1343,6 +1658,34 @@ class McpToolDispatcher:
             structured,
         )
 
+    def _assert_export_target_not_protected(self, target: Path) -> None:
+        resolved = target.resolve()
+        db_res = self.config.db_path.expanduser().resolve()
+        protected_paths: set[Path] = {
+            db_res,
+            Path(f"{db_res}.wal"),
+            Path(f"{db_res}.tmp"),
+            db_res.parent / "decisions.yaml",
+            db_res.parent / "assets.yaml",
+            db_res.parent / "config.yaml",
+            db_res.parent / "scoring.json",
+            db_res.parent / "tn_triage.json",
+        }
+        if self.config.workspace_root is not None:
+            ws_res = self.config.workspace_root.expanduser().resolve()
+            for fname in ("decisions.yaml", "assets.yaml", "config.yaml", "scoring.json", "tn_triage.json"):
+                protected_paths.add(ws_res / fname)
+        if self.config.assets_path is not None:
+            protected_paths.add(self.config.assets_path.expanduser().resolve())
+        if self.config.decisions_path is not None:
+            protected_paths.add(self.config.decisions_path.expanduser().resolve())
+
+        if resolved in protected_paths:
+            raise FilePathError(f"Refusing to overwrite protected workspace file: {resolved.name}")
+        low_suffix = resolved.suffix.lower()
+        if low_suffix in {".db", ".duckdb", ".wal", ".sqlite", ".sqlite3", ".yaml", ".yml"}:
+            raise FilePathError(f"Refusing to export over protected extension '{low_suffix}': {resolved.name}")
+
     # ------------------------------------------------------------------
     # Tool registry
     # ------------------------------------------------------------------
@@ -1376,7 +1719,7 @@ class McpToolDispatcher:
             ),
             McpToolSpec(
                 name="vpp_query_findings",
-                description="Query paged findings from DuckDB with optional priority, track, KEV, Pre-KEV, shadow asset, and text search filters.",
+                description="Query paged findings from DuckDB with optional priority, track, KEV, Pre-KEV, shadow asset, decision_status, and text search filters.",
                 input_schema={
                     "type": "object",
                     "additionalProperties": False,
@@ -1387,6 +1730,21 @@ class McpToolDispatcher:
                         "in_kev": {"type": "boolean"},
                         "pre_kev": {"type": "boolean"},
                         "unmatched_shadow": {"type": "boolean"},
+                        "decision_status": {
+                            "type": "string",
+                            "enum": [
+                                "active",
+                                "waived",
+                                "invalidated",
+                                "non_active",
+                                "deferred_valid",
+                                "accepted_valid",
+                                "mitigated",
+                                "deferred_invalidated",
+                                "accepted_invalidated",
+                                "mitigated_invalidated",
+                            ],
+                        },
                         "search": {"type": "string"},
                         "limit": {"type": "integer", "minimum": 1, "maximum": 500, "default": 50},
                         "offset": {"type": "integer", "minimum": 0, "default": 0},
@@ -1425,14 +1783,33 @@ class McpToolDispatcher:
             ),
             McpToolSpec(
                 name="vpp_simulate_remediation",
-                description="Simulate counterfactual risk reduction for one or more Remediation@1.0 action_ids (read-only).",
+                description="Simulate counterfactual risk reduction for Remediation@1.0 actions by action_ids, top_n, action_types, target_filter, or goal (read-only).",
                 input_schema={
                     "type": "object",
                     "additionalProperties": False,
-                    "required": ["action_ids"],
                     "properties": {
-                        "action_ids": {"type": "array", "items": {"type": "string"}},
+                        "action_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 500},
                         "run_id": {"type": "string"},
+                        "top_n": {"type": "integer", "minimum": 1, "maximum": 500},
+                        "action_types": {
+                            "type": "array",
+                            "items": {
+                                "type": "string",
+                                "enum": [
+                                    "upgrade_package",
+                                    "rebuild_image",
+                                    "remediate_service",
+                                    "fix_code_location",
+                                ],
+                            },
+                            "maxItems": 4,
+                        },
+                        "target_filter": {"type": "string", "maxLength": 256},
+                        "goal": {
+                            "type": "string",
+                            "enum": ["clear-kev", "clear-p1", "clear-3day", "clear-pre-kev", "risk-pct"],
+                        },
+                        "target_risk_pct": {"type": "number", "minimum": 0.1, "maximum": 100.0},
                     },
                 },
                 handler=self._handle_simulate_remediation,

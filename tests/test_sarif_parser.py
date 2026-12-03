@@ -10,6 +10,7 @@ import pytest
 
 from vulnparse_pin.core.apppaths import AppPaths
 from vulnparse_pin.core.classes.dataclass import RunContext, Services
+from vulnparse_pin.core.id import canonicalize_target_key
 from vulnparse_pin.core.schema_detector import SchemaDetector
 from vulnparse_pin.io.pfhandler import PermFileHandler
 from vulnparse_pin.parsers import PARSER_SPECS
@@ -254,3 +255,162 @@ def test_sarif_static_sast_semgrep_codeql_and_out_of_order_keys(tmp_path: Path) 
     assert xss["detection_mode"] == "static_sast"
     assert xss["severity"] == "Low"
     assert xss["line_number"] == 9
+
+
+def test_sarif_bare_directory_provenance_trivy_grype_opengrep(tmp_path: Path) -> None:
+    """Verify directory/SBOM provenance resolution for Trivy FS, Grype, and Opengrep."""
+    ctx = _ctx(tmp_path)
+    sarif = {
+        "version": "2.1.0",
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "runs": [
+            {
+                "tool": {"driver": {"name": "Trivy", "rules": []}},
+                "results": [
+                    {
+                        "ruleId": "CVE-2021-44228",
+                        "level": "error",
+                        "message": {"text": "pom.xml: log4j-core@2.14.1"},
+                        "locations": [
+                            {
+                                "physicalLocation": {
+                                    "artifactLocation": {"uri": "pom.xml", "uriBaseId": "ROOTPATH"},
+                                    "region": {"startLine": 1},
+                                }
+                            }
+                        ],
+                    }
+                ],
+                "originalUriBaseIds": {
+                    "ROOTPATH": {"uri": "file:///targets-ro/edge-api/"},
+                },
+            },
+            {
+                "tool": {"driver": {"name": "grype", "rules": []}},
+                "results": [
+                    {
+                        "ruleId": "GHSA-jfh8-c2jp-5v3q-log4j-core",
+                        "level": "error",
+                        "message": {"text": "log4j-core 2.14.1 (CVE-2021-44228)"},
+                        "locations": [
+                            {
+                                "physicalLocation": {"artifactLocation": {"uri": "/pom.xml"}},
+                                "logicalLocations": [
+                                    {
+                                        "name": "/pom.xml",
+                                        "fullyQualifiedName": "/targets-ro/edge-api://pom.xml",
+                                    }
+                                ],
+                            }
+                        ],
+                    },
+                    {
+                        "ruleId": "CVE-2021-33503",
+                        "level": "warning",
+                        "message": {"text": "urllib3 1.26.4"},
+                        "locations": [
+                            {
+                                "physicalLocation": {"artifactLocation": {"uri": "/requirements.txt"}},
+                                "logicalLocations": [
+                                    {
+                                        "name": "/requirements.txt",
+                                        "fullyQualifiedName": "/targets-ro/edge-api://requirements.txt",
+                                    }
+                                ],
+                            }
+                        ],
+                    },
+                    {
+                        "ruleId": "CVE-2021-23337",
+                        "level": "warning",
+                        "message": {"text": "lodash 4.17.20"},
+                        "locations": [
+                            {
+                                "physicalLocation": {"artifactLocation": {"uri": "/pom.xml"}},
+                                "logicalLocations": [
+                                    {
+                                        "name": "/pom.xml",
+                                        "fullyQualifiedName": "edge-api.lab.vpp:2.1.0:/pom.xml",
+                                    }
+                                ],
+                            }
+                        ],
+                    },
+                ],
+            },
+            {
+                "tool": {"driver": {"name": "Opengrep", "rules": []}},
+                "results": [
+                    {
+                        "ruleId": "vpp-python-sqli",
+                        "level": "error",
+                        "message": {"text": "SQLi in handler"},
+                        "locations": [
+                            {
+                                "physicalLocation": {
+                                    "artifactLocation": {
+                                        "uri": "/targets-ro/edge-api/vuln_handlers.py",
+                                        "uriBaseId": "%SRCROOT%",
+                                    }
+                                }
+                            }
+                        ],
+                    },
+                    {
+                        "ruleId": "vpp-python-secret",
+                        "level": "warning",
+                        "message": {"text": "Secret in auth route"},
+                        "locations": [
+                            {
+                                "physicalLocation": {
+                                    "artifactLocation": {
+                                        "uri": "/targets-ro/edge-api/routes/auth.py",
+                                        "uriBaseId": "%SRCROOT%",
+                                    }
+                                }
+                            }
+                        ],
+                    },
+                ],
+            },
+            {
+                "tool": {"driver": {"name": "Opengrep", "rules": []}},
+                "results": [
+                    {
+                        "ruleId": "vpp-python-rel",
+                        "level": "warning",
+                        "message": {"text": "Relative file finding without provenance"},
+                        "locations": [
+                            {
+                                "physicalLocation": {
+                                    "artifactLocation": {"uri": "src/handler.py"},
+                                }
+                            }
+                        ],
+                    }
+                ],
+            },
+        ],
+    }
+
+    sarif_path = tmp_path / "dir_provenance.sarif"
+    sarif_path.write_text(json.dumps(sarif), encoding="utf-8")
+
+    records = [r for b in SarifParser(ctx, sarif_path).iter_batches(batch_size=10) for r in b]
+    assert len(records) == 7
+
+    # Run 0: Trivy fs trailing originalUriBaseIds.ROOTPATH
+    assert records[0]["image_or_repo"] == "/targets-ro/edge-api"
+    assert canonicalize_target_key(image_or_repo=records[0]["image_or_repo"]) == "image=/targets-ro/edge-api"
+
+    # Run 1: Grype strips trailing :<manifest> without malformed :/// paths
+    assert records[1]["image_or_repo"] == "/targets-ro/edge-api"
+    assert records[2]["image_or_repo"] == "/targets-ro/edge-api"
+    assert records[3]["image_or_repo"] == "edge-api.lab.vpp:2.1.0"
+
+    # Run 2: Opengrep infers common scan root across nested files
+    assert records[4]["image_or_repo"] == "/targets-ro/edge-api"
+    assert records[5]["image_or_repo"] == "/targets-ro/edge-api"
+
+    # Run 3: Relative SAST path without provenance stays None (non-regression)
+    assert records[6]["image_or_repo"] is None

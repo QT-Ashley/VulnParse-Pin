@@ -24,7 +24,7 @@ Using [`pipx`](https://pipx.pypa.io/) or [`uv`](https://docs.astral.sh/uv/) inst
   pipx install "vulnparse-pin[ui,mcp]"
   ```
 
-- **Core headless CLI only (minimal dependencies for CI/automation; includes stdlib MCP & core ML inference):**
+- **Core headless CLI & Browser Workbench (minimal dependencies; includes built-in `vpp gui` 7-tab browser workbench, stdlib `vpp mcp`, `vpp assets`, `vpp simulate`, and core ML inference):**
 
   ```bash
   pipx install vulnparse-pin
@@ -38,7 +38,7 @@ Using [`pipx`](https://pipx.pypa.io/) or [`uv`](https://docs.astral.sh/uv/) inst
   uv tool install "vulnparse-pin[ui,mcp]"
   ```
 
-- **Core headless CLI only:**
+- **Core CLI & Browser Workbench (`vpp gui`) only:**
 
   ```bash
   uv tool install vulnparse-pin
@@ -78,6 +78,7 @@ Using [`pipx`](https://pipx.pypa.io/) or [`uv`](https://docs.astral.sh/uv/) inst
 
 | Optional Extra | Packages | Purpose |
 | --- | --- | --- |
+| *(Core install)* | *(stdlib + core dependencies)* | Includes `vpp gui` (7-tab zero-CDN browser workbench), `vpp assets`, `vpp simulate`, stdlib `vpp mcp`, and core ML inference — **zero optional extras required** |
 | `[ui]` | `textual>=2.1.0` | Interactive terminal TUI (`vpp ui`) |
 | `[mcp]` | `mcp>=1.6.0` | Optional MCP SDK ecosystem interop (core `vpp mcp` also runs with pure stdlib) |
 | `[ml]` | `onnxruntime>=1.20.0` (MIT) | Optional ONNX Runtime acceleration (`provider: onnx`) |
@@ -100,10 +101,17 @@ vulnparse-pin --help
 vulnparse-pin --version
 ```
 
-Run the 100% offline bundled demo to verify DuckDB, reporting, and TUI wiring end-to-end:
+Run the 100% offline bundled demo to verify DuckDB, reporting, and interactive UI wiring end-to-end:
 
 ```bash
+# Headless CLI & report exports only (writes dossier, roadmap, simulator HTML, and RunManifest):
 vpp demo --no-ui
+
+# Or launch the built-in local browser GUI (works on core install):
+vpp demo --gui
+
+# Or launch the Textual terminal TUI (requires [ui] extra):
+vpp demo
 ```
 
 ## Environment Variables

@@ -6,7 +6,7 @@ import ipaddress
 import re
 from dataclasses import dataclass
 from typing import Optional
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 _WS = re.compile(r"\s+")
 _PUNT = re.compile(r"[^a-z0-9:/._-]+")
@@ -90,6 +90,9 @@ def make_finding_id(canon: str) -> str:
 
 _PLACEHOLDER_TARGETS = frozenset({"", "-", "n/a", "na", "none", "null", "unknown", "unknown_host"})
 _NON_IDNA_HOST_CHARS = frozenset("/@:* ")
+_URI_SCHEME_PREFIX_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
+_WIN_DRIVE_URI_PATH_RE = re.compile(r"^/+([A-Za-z]:)(/.*)?$")
+_TRIVIAL_REPO_PATHS = frozenset({"", "/", "."})
 
 
 def _normalize_domain_host(host: str) -> str:
@@ -217,6 +220,43 @@ def normalize_target_uri(target_uri: Optional[str]) -> Optional[str]:
     return f"{scheme}://{netloc}{path}"
 
 
+def _normalize_file_uri_path(raw: str) -> Optional[str]:
+    """Normalize a file:// URI into a canonical lowercase path (or //host/share) without userinfo/query secrets."""
+    try:
+        parts = urlsplit(raw)
+    except ValueError:
+        return None
+    host = (parts.hostname or "").strip().lower()
+    raw_path = unquote(parts.path or "").replace("\\", "/").strip()
+    if raw_path.endswith(".git"):
+        raw_path = raw_path[:-4]
+    if host in ("", "localhost"):
+        win_match = _WIN_DRIVE_URI_PATH_RE.match(raw_path)
+        if win_match:
+            drive = win_match.group(1).lower()
+            rest = re.sub(r"/+", "/", win_match.group(2) or "").rstrip("/")
+            if not rest:
+                return None
+            return f"{drive}{rest}".lower()
+        collapsed = re.sub(r"^/+", "/", raw_path)
+        collapsed = re.sub(r"/+", "/", collapsed).rstrip("/")
+        if collapsed.endswith("/.git"):
+            collapsed = collapsed[:-5]
+        elif collapsed.endswith(".git"):
+            collapsed = collapsed[:-4].rstrip("/")
+        if not collapsed or collapsed in _TRIVIAL_REPO_PATHS or collapsed == "/.":
+            return None
+        return collapsed.lower()
+
+    norm_host = _normalize_domain_host(host)
+    if not norm_host:
+        return None
+    collapsed_path = re.sub(r"/+", "/", raw_path).rstrip("/")
+    if not collapsed_path or collapsed_path in _TRIVIAL_REPO_PATHS or collapsed_path == "/.":
+        return None
+    return f"//{norm_host}{collapsed_path}".lower()
+
+
 def normalize_image_or_repo(image_or_repo: Optional[str]) -> Optional[str]:
     """Normalize container image references or repository identifiers without leaking credentials."""
     if not image_or_repo:
@@ -224,17 +264,19 @@ def normalize_image_or_repo(image_or_repo: Optional[str]) -> Optional[str]:
     raw = str(image_or_repo).strip()
     if not raw or raw.lower() in _PLACEHOLDER_TARGETS:
         return None
-    if "://" in raw:
+    if _URI_SCHEME_PREFIX_RE.match(raw):
+        if raw.lower().startswith("file://"):
+            return _normalize_file_uri_path(raw)
         norm = normalize_target_uri(raw)
         if norm:
             norm = norm.lower()
             if norm.endswith(".git"):
                 norm = norm[:-4]
         return norm
-    no_secret = raw.split("#", 1)[0].split("?", 1)[0].strip()
+    no_secret = raw.split("#", 1)[0].split("?", 1)[0].strip().replace("\\", "/")
     if "/" in no_secret:
         auth_seg, rest_seg = no_secret.split("/", 1)
-        if "@" in auth_seg:
+        if auth_seg and "@" in auth_seg:
             auth_seg = auth_seg.rsplit("@", 1)[1]
         no_secret = f"{auth_seg}/{rest_seg}" if rest_seg else auth_seg
     elif "@" in no_secret:
@@ -250,8 +292,10 @@ def normalize_image_or_repo(image_or_repo: Optional[str]) -> Optional[str]:
                 lowered = "docker.io/" + lowered[len(prefix):]
                 break
     if lowered.endswith(".git"):
-        lowered = lowered[:-4]
-    return lowered or None
+        lowered = lowered[:-4].rstrip("/")
+    if not lowered or lowered in _TRIVIAL_REPO_PATHS:
+        return None
+    return lowered
 
 
 def canonicalize_target_key(

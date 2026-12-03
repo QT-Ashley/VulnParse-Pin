@@ -6,7 +6,7 @@ VulnParse-Pin (`vpp`) v2.1.0 is licensed under **Apache-2.0** with zero copyleft
 
 | Option | Best For | Persistence | Non-Root / Hardening | Offline / Air-Gap | Template |
 | --- | --- | --- | --- | --- | --- |
-| **Isolated CLI (`pipx` / `uv tool`)** | Analyst workstations, MSSP laptops, `vpp ui` | Local `.vpp.db` + XDG or `./data` | `PermFileHandler` (`0o600`/`0o700`, symlink reject) | Supported via wheelhouse + `--offline` | [Installation](Installation.md) |
+| **Isolated CLI (`pipx` / `uv tool`) & `vpp gui`** | Analyst workstations, MSSP laptops, local browser GUI, `vpp ui` | Local `.vpp.db` + XDG or `./data` | `PermFileHandler` (`0o600`/`0o700`, symlink reject); `vpp gui` loopback + read-only by default | Supported via wheelhouse + `--offline` | [Installation](Installation.md) |
 | **Container / Compose (`ghcr.io` or Local Build)** | Reproducible runners, isolated multi-user hosts | Host bind `/work` + volume `/cache` | `uid=10001`, `--read-only`, `cap_drop: ALL` | Supported via wheelhouse `--build-arg PIP_NO_INDEX=1` | [Root `Dockerfile`](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/Dockerfile), [`examples/deploy/Dockerfile`](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/examples/deploy/Dockerfile), [`docker-compose.yml`](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/examples/deploy/docker-compose.yml) |
 | **CI/CD Runners** | PR priority gates, stale-assumption checks | CI cache for `.vpp.db` + artifact upload | Ephemeral runner + exit codes `0`/`1`/`2` | Supported with cached wheelhouse & feeds | [`github-actions`](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/examples/ci/github-actions-trivy-vpp.yml), [`gitlab-ci`](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/examples/ci/gitlab-ci-trivy-vpp.yml) |
 | **Kubernetes `CronJob`** | Daily KEV/EPSS drift checks across clusters | `PersistentVolumeClaim` + `Secret` | `runAsNonRoot`, `readOnlyRootFilesystem`, `RuntimeDefault` | Supported via pre-seeded PVC & private registry | [`k8s-cronjob-vpp-drift.yaml`](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/examples/deploy/k8s-cronjob-vpp-drift.yaml) |
@@ -37,6 +37,24 @@ Verify both entrypoints and runtime policy:
 ```bash
 vpp --version
 vpp scan --debug-path-policy
+```
+
+### Browser GUI Workbench Deployment (`vpp gui`)
+
+`vpp gui` runs directly on the core install with no optional extras and serves the zero-CDN 7-tab HTML/JS workbench over Python's stdlib `ThreadingHTTPServer`:
+
+- **Default local posture (read-only loopback):** Binds to `127.0.0.1:8787` (`--port 0` selects an ephemeral port), opens `.vpp.db` read-only, blocks write modals, and validates `Host`, `Origin`, `X-VPP-CSRF`, and `Content-Type: application/json` alongside strict `Content-Security-Policy` and `X-Frame-Options: DENY` headers.
+- **Headless / port-forwarded sessions:** Pass `--no-open` to skip opening a local browser tab.
+- **Non-loopback bind posture:** Binding to a non-loopback `--host` refuses startup unless `--auth-token-env <ENV_VAR>` points to an environment variable containing at least `16` characters (verified in constant time via `hmac.compare_digest` on `Authorization: Bearer ...`). Always terminate TLS in front of any non-loopback deployment.
+- **Write-enabled sessions (`--allow-write`):** Explicitly unlocks falsifiable deferrals (`GUI_DEFERRAL_RECORDED`) and Shadow-IT promotion (`GUI_ASSET_RULE_PROMOTED`) into `--decisions` / `--assets` and `.vpp.db`. Use `--workspace-root DIR` to anchor `PermFileHandler` path confinement.
+
+```bash
+# Headless read-only local session on ephemeral port
+vpp gui --db .vpp.db --assets assets.yaml --port 0 --no-open
+
+# Authenticated non-loopback session behind TLS / SSH tunnel
+export VPP_GUI_TOKEN="replace-with-at-least-16-char-random-secret"
+vpp gui --db .vpp.db --host 0.0.0.0 --port 8787 --auth-token-env VPP_GUI_TOKEN --no-open
 ```
 
 ---
@@ -158,9 +176,9 @@ Both workflows restore `.vpp.db` from runner cache, scan Trivy SARIF with `--ass
 
 | Exit Code | Meaning | Common Triggers |
 | --- | --- | --- |
-| `0` | Success / gate passed | Scan, export, verify, intel sync, or `vpp diff` passed with zero policy violations |
+| `0` | Success / gate passed | Scan, export, verify, intel sync, `vpp diff`, or `vpp assets audit` passed with zero policy violations |
 | `1` | Runtime, I/O, or integrity failure | Missing/corrupt input file, `RunManifest` verification failure, DuckDB symlink/path-policy error, unhandled exception |
-| `2` | Policy breach or invalid invocation | `vpp diff --fail-on <p1\|p2\|kev\|pre-kev\|stale-assumption>` triggered; `--no-csv-sanitize` without `--confirm-unsafe-csv`; invalid CLI flags (`argparse`); `--offline` with HTTP feed URL |
+| `2` | Policy breach or invalid invocation | `vpp diff --fail-on <p1\|p2\|kev\|pre-kev\|stale-assumption>` triggered; `vpp assets audit --fail-on <shadow\|stale-rules\|any>` triggered; `--no-csv-sanitize` without `--confirm-unsafe-csv`; invalid CLI flags (`argparse`); `--offline` with HTTP feed URL |
 
 ---
 

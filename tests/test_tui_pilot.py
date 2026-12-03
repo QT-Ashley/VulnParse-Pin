@@ -207,6 +207,18 @@ async def test_tui_deferral_modal_persists_yaml_and_updates_duckdb(
             assert matching
             assert matching[0]["decision_status"] == "deferred_valid"
 
+        # Toggle dedicated Deferrals & Waivers tab with 'w'
+        await pilot.press("w")
+        await pilot.pause()
+        assert app.query_one("#main-tabs", TabbedContent).active == "tab-deferrals"
+        def_panel = str(app.query_one("#deferrals-panel", Static).render())
+        assert "[DEFERRED]" in def_panel
+        assert "CVE-2021-44228" in def_panel
+        assert "tui-pilot@acme.test" in def_panel
+        await pilot.press("w")
+        await pilot.pause()
+        assert app.query_one("#main-tabs", TabbedContent).active == "tab-findings"
+
 
 @pytest.mark.asyncio
 async def test_tui_handles_missing_empty_and_zero_finding_db_safely(tmp_path: Path) -> None:

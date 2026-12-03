@@ -18,7 +18,21 @@ from vulnparse_pin.core.config_validator import validate_webhook_https_url
 
 PathLikeSimple = Union[str, Path]
 
-SUBCOMMANDS = frozenset({"scan", "demo", "diff", "ui", "export", "verify", "defer", "intel", "ml", "mcp"})
+SUBCOMMANDS = frozenset({
+    "scan",
+    "demo",
+    "diff",
+    "ui",
+    "gui",
+    "export",
+    "verify",
+    "defer",
+    "intel",
+    "ml",
+    "mcp",
+    "assets",
+    "simulate",
+})
 
 _DEMO_NMAP_SAMPLE_NAME = "base_test_nmap.xml"
 _DEMO_OPENVAS_SAMPLE_NAME = "openvas_updated_test.xml"
@@ -32,7 +46,7 @@ _VALUE_TAKING_FLAGS = frozenset({
     "--epss-feed", "--epss",
     "--nvd", "--nvd-source",
     "--osv",
-    "--ghsa-budget",
+    "--ghsa", "--ghsa-budget",
     "--nmap-ctx", "--nmap", "-nmap",
     "--output", "-o", "--output-json",
     "--verify-runmanifest",
@@ -60,6 +74,8 @@ _VALUE_TAKING_FLAGS = frozenset({
     "--feed", "--years",
     "--ml-mode", "--transport", "--host", "--port", "--auth-token-env",
     "--workspace-root", "--corpus", "--model-dir", "--provider", "--model", "--task",
+    "--source", "--merge", "--column-map", "--default-private-exposure",
+    "--action-id", "--top", "--action-type", "--target", "--goal", "--target-risk-pct",
 })
 
 
@@ -226,8 +242,6 @@ def _find_first_positional(tokens: list[str]) -> tuple[Optional[int], Optional[s
     while i < len(tokens):
         tok = tokens[i]
         if tok == "--":
-            if i + 1 < len(tokens):
-                return i + 1, tokens[i + 1]
             return None, None
         if tok.startswith("-"):
             if "=" in tok:
@@ -281,21 +295,42 @@ def _preprocess_legacy_argv(raw_argv: Sequence[str]) -> tuple[list[str], bool]:
     if not tokens:
         return tokens, False
 
-    # Legacy Alias Shim detection
-    has_verify_rm = any(t == "--verify-runmanifest" or t.startswith("--verify-runmanifest=") for t in tokens)
-    has_demo = "--demo" in tokens
-    has_file = any(t in ("-f", "--file") or t.startswith("--file=") for t in tokens)
-    has_debug_policy = "--debug-path-policy" in tokens
+    # Stop inspecting legacy shim flags at explicit `--` separator
+    pre_sep = tokens[: tokens.index("--")] if "--" in tokens else tokens
+    has_verify_rm = any(t == "--verify-runmanifest" or t.startswith("--verify-runmanifest=") for t in pre_sep)
+    has_demo = "--demo" in pre_sep
+    has_file = any(t in ("-f", "--file") or t.startswith("--file=") for t in pre_sep)
+    has_debug_policy = "--debug-path-policy" in pre_sep
 
-    if any(t in ("-h", "--help", "-v", "--version") for t in tokens) and not (
+    if any(t in ("-v", "--version") for t in pre_sep):
+        pos_idx, pos_tok = _find_first_positional(pre_sep)
+        if pos_tok not in SUBCOMMANDS:
+            return ["--version"], False
+
+    if any(t in ("-h", "--help") for t in pre_sep) and not (
         has_verify_rm or has_demo or has_file or has_debug_policy
     ):
-        pos_idx, pos_tok = _find_first_positional(tokens)
+        pos_idx, pos_tok = _find_first_positional(pre_sep)
         if pos_tok is None:
             return tokens, False
 
-    pos_idx, pos_tok = _find_first_positional(tokens)
+    pos_idx, pos_tok = _find_first_positional(pre_sep)
     if pos_tok in SUBCOMMANDS:
+        if pos_tok == "verify" and has_verify_rm:
+            rm_path, rest = _extract_flag_value(
+                [t for idx_t, t in enumerate(tokens) if idx_t != pos_idx],
+                ("--verify-runmanifest",),
+            )
+            if not rm_path or not str(rm_path).strip():
+                raise _LegacyArgError(
+                    "--verify-runmanifest requires a runmanifest.json path "
+                    "(deprecated; use 'vpp verify <runmanifest.json>')."
+                )
+            print(
+                "[DEPRECATED] '--verify-runmanifest' is deprecated; use 'vpp verify <runmanifest.json>'.",
+                file=sys.stderr,
+            )
+            return ["verify", rm_path, *rest], False
         if pos_idx is not None and pos_idx > 0:
             reordered = [pos_tok, *tokens[:pos_idx], *tokens[pos_idx + 1 :]]
             return reordered, False
@@ -632,6 +667,7 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     demo_p.add_argument("--profile", choices=["default", "bod-26-04"], default="default", help="Triage decision profile.")
     demo_p.add_argument("--ml-mode", choices=["off", "shadow", "active"], default=None, help="Override v2.1 ML mode (off, shadow, active).")
     demo_p.add_argument("--no-ui", action="store_true", default=False, help="Do not launch Textual TUI after demo walkthrough.")
+    demo_p.add_argument("--gui", action="store_true", default=False, help="Launch built-in local browser GUI (vpp gui) after demo walkthrough.")
     demo_p.add_argument("--output-dir", default="vpp_demo_output", metavar="DIR", help="Directory for exported demo artifacts.")
     demo_p.add_argument("--template-dir", type=valid_existing_path, default=None, metavar="DIR", help="Custom Jinja2 reporting templates directory.")
 
@@ -690,7 +726,17 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     export_p.add_argument(
         "--format",
         required=True,
-        choices=["dossier-md", "dossier-html", "roadmap-md", "roadmap-html", "remediation-json", "remediation-md", "csv", "json"],
+        choices=[
+            "dossier-md",
+            "dossier-html",
+            "roadmap-md",
+            "roadmap-html",
+            "remediation-json",
+            "remediation-md",
+            "simulator-html",
+            "csv",
+            "json",
+        ],
         help="Export artifact format.",
     )
     export_p.add_argument("--output", "-o", default=None, metavar="PATH", help="Output file path.")
@@ -733,6 +779,7 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     defer_p.add_argument("--decision-id", default=None, metavar="ID", help="Explicit decision identifier.")
     defer_p.add_argument("--decisions", default="decisions.yaml", metavar="PATH", help="Decisions registry YAML path.")
     defer_p.add_argument("--db", default=None, metavar="PATH", help="Optional .vpp.db to refresh triage decisions.")
+    defer_p.add_argument("--run-id", default=None, metavar="ID", help="Optional target run_id when refreshing --db (defaults to latest).")
 
     # 8. vpp intel
     intel_p = subparsers.add_parser(
@@ -797,17 +844,102 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     mcp_p.add_argument("--decisions", default=None, metavar="PATH", help="Optional decisions.yaml for MCP deferral/scan tools.")
     mcp_p.add_argument("--workspace-root", default=None, metavar="DIR", help="Explicit workspace root directory for PFH path confinement.")
 
+    # 11. vpp gui
+    gui_p = subparsers.add_parser(
+        "gui",
+        help="Launch the zero-dependency local browser GUI workbench over .vpp.db (read-only by default).",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+        allow_abbrev=False,
+    )
+    _add_common_runtime_options(gui_p)
+    gui_p.add_argument("--db", default=".vpp.db", metavar="PATH", help="DuckDB workspace database path.")
+    gui_p.add_argument("--run-id", default=None, metavar="ID", help="Target run_id (defaults to latest populated run).")
+    gui_p.add_argument("--host", default="127.0.0.1", metavar="HOST", help="HTTP bind host (non-loopback requires --auth-token-env).")
+    gui_p.add_argument("--port", type=int, default=8787, metavar="PORT", help="HTTP listen port (0 selects an ephemeral port).")
+    gui_p.add_argument("--no-open", action="store_true", default=False, help="Do not automatically open a web browser.")
+    gui_p.add_argument("--allow-write", action="store_true", default=False, help="Enable write-gated GUI modals (deferral recording and Shadow-IT promotion).")
+    gui_p.add_argument("--auth-token-env", default=None, metavar="ENV_VAR", help="Environment variable holding Bearer token (required for non-loopback bind).")
+    gui_p.add_argument("--assets", default=None, metavar="PATH", help="Optional assets.yaml for inventory audit and Shadow-IT promotion.")
+    gui_p.add_argument("--decisions", default=None, metavar="PATH", help="Optional decisions.yaml for write-gated GUI deferrals.")
+    gui_p.add_argument("--workspace-root", default=None, metavar="DIR", help="Explicit workspace root directory for PFH path confinement.")
+    gui_p.add_argument("--template-dir", type=valid_existing_path, default=None, metavar="DIR", help="Custom Jinja2 reporting templates directory.")
+
+    # 12. vpp assets
+    assets_p = subparsers.add_parser(
+        "assets",
+        help="Compile CMDB/cloud/Nmap exports to assets.yaml, audit drift against .vpp.db, or bootstrap Shadow-IT stubs.",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+        allow_abbrev=False,
+    )
+    _add_common_runtime_options(assets_p)
+    assets_p.add_argument("action", choices=["compile", "audit", "bootstrap"], help="Inventory action: compile, audit, or bootstrap.")
+    assets_p.add_argument("inputs", nargs=argparse.ZERO_OR_MORE, help="Offline inventory export file(s) for 'vpp assets compile'.")
+    assets_p.add_argument(
+        "--source",
+        choices=["auto", "netbox-json", "netbox-csv", "aws-ec2", "gcp-compute", "azure-vm", "csv", "nmap-xml"],
+        default="auto",
+        help="Input inventory format for 'compile' (default: auto-detect).",
+    )
+    assets_p.add_argument("--assets", default=None, metavar="PATH", help="Existing assets.yaml path for 'audit'.")
+    assets_p.add_argument("--merge", default=None, metavar="PATH", help="Merge compiled/bootstrapped rules into an existing assets.yaml preserving pinned overrides.")
+    assets_p.add_argument("--output", "-o", default=None, metavar="PATH", help="Output assets.yaml path (stdout if omitted).")
+    assets_p.add_argument("--db", default=".vpp.db", metavar="PATH", help="DuckDB workspace path for 'audit' and 'bootstrap'.")
+    assets_p.add_argument("--run-id", default=None, metavar="ID", help="Target run_id in .vpp.db (defaults to latest run).")
+    assets_p.add_argument("--column-map", action="append", default=[], metavar="FIELD=HEADER", help="Override CSV column header mapping (repeatable).")
+    assets_p.add_argument("--overwrite-pinned", action="store_true", default=False, help="Allow --merge to overwrite manually pinned criticality/internet_facing/owner fields.")
+    assets_p.add_argument("--include-inactive", action="store_true", default=False, help="Include stopped, offline, or decommissioned assets during 'compile'.")
+    assets_p.add_argument("--all-assets", action="store_true", default=False, help="Include matched assets in addition to shadow assets during 'bootstrap'.")
+    assets_p.add_argument("--default-private-exposure", type=parse_tri_bool, default=None, metavar="true|false", help="Optional fallback internet_facing value for private-only cloud/CMDB assets (default: null).")
+    assets_p.add_argument("--fail-on", choices=["none", "shadow", "stale-rules", "any"], default="none", help="Exit code 2 during 'audit' when shadow assets or stale rules are detected.")
+    assets_p.add_argument("--output-md", default=None, metavar="PATH", help="Write Markdown audit report during 'audit'.")
+    assets_p.add_argument("--json", dest="json_output", action="store_true", default=False, help="Emit structured JSON output.")
+
+    # 13. vpp simulate
+    sim_p = subparsers.add_parser(
+        "simulate",
+        help="Run read-only counterfactual Remediation@1.0 what-if simulations and QBR exports.",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+        allow_abbrev=False,
+    )
+    _add_common_runtime_options(sim_p)
+    sim_p.add_argument("--db", default=".vpp.db", metavar="PATH", help="DuckDB workspace path.")
+    sim_p.add_argument("--run-id", default=None, metavar="ID", help="Target run_id (defaults to latest populated run).")
+    sim_p.add_argument("--action-id", action="append", default=[], metavar="ACTION_ID", help="Specific Remediation@1.0 action_id to simulate (repeatable).")
+    sim_p.add_argument("--top", type=int, default=None, metavar="N", help="Simulate applying the top N ranked remediation actions.")
+    sim_p.add_argument(
+        "--action-type",
+        action="append",
+        choices=["upgrade_package", "rebuild_image", "remediate_service", "fix_code_location"],
+        default=[],
+        help="Filter candidate actions by remediation type (repeatable).",
+    )
+    sim_p.add_argument("--target", default=None, metavar="GLOB", help="Filter candidate actions by case-insensitive substring or glob on target_key/title.")
+    sim_p.add_argument(
+        "--goal",
+        choices=["clear-kev", "clear-p1", "clear-3day", "clear-pre-kev", "risk-pct"],
+        default=None,
+        help="Select minimal ranked actions needed to achieve a remediation goal.",
+    )
+    sim_p.add_argument("--target-risk-pct", type=float, default=None, metavar="PCT", help="Target risk reduction percent (0-100] when --goal risk-pct is set (default: 80.0).")
+    sim_p.add_argument("--output-md", default=None, metavar="PATH", help="Write QBR / pentest outbrief Markdown scenario report.")
+    sim_p.add_argument("--output-json", default=None, metavar="PATH", help="Write structured simulation JSON report.")
+    sim_p.add_argument("--output-html", default=None, metavar="PATH", help="Write standalone client-shareable interactive simulator HTML.")
+    sim_p.add_argument("--json", dest="json_output", action="store_true", default=False, help="Print simulation payload as JSON to stdout.")
+
     return parser, {
         "scan": scan_p,
         "demo": demo_p,
         "diff": diff_p,
         "ui": ui_p,
+        "gui": gui_p,
         "export": export_p,
         "verify": verify_p,
         "defer": defer_p,
         "intel": intel_p,
         "ml": ml_p,
         "mcp": mcp_p,
+        "assets": assets_p,
+        "simulate": sim_p,
     }
 
 
@@ -885,6 +1017,57 @@ def get_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         if not getattr(args, "debug_path_policy", False):
             if args.port < 1 or args.port > 65535:
                 subparsers_map["mcp"].error("--port must be between 1 and 65535.")
+    elif args.command == "gui":
+        if not getattr(args, "debug_path_policy", False):
+            if args.port < 0 or args.port > 65535:
+                subparsers_map["gui"].error("--port must be between 0 and 65535.")
+    elif args.command == "simulate":
+        if not getattr(args, "debug_path_policy", False):
+            if args.top is not None and (args.top < 1 or args.top > 500):
+                subparsers_map["simulate"].error("--top must be between 1 and 500.")
+            if args.target_risk_pct is not None and (
+                not math.isfinite(args.target_risk_pct) or not (0.0 < args.target_risk_pct <= 100.0)
+            ):
+                subparsers_map["simulate"].error("--target-risk-pct must be in (0.0, 100.0].")
+            if args.target_risk_pct is not None and args.goal != "risk-pct":
+                subparsers_map["simulate"].error("--target-risk-pct requires --goal risk-pct.")
+    elif args.command == "assets":
+        if not getattr(args, "debug_path_policy", False):
+            if args.action == "compile" and not args.inputs:
+                subparsers_map["assets"].error("'vpp assets compile' requires at least one input export file.")
+            if args.action in ("audit", "bootstrap") and args.inputs:
+                subparsers_map["assets"].error(
+                    f"'vpp assets {args.action}' does not accept positional input files (use --db and optional --assets)."
+                )
+            for raw_map in args.column_map or []:
+                if "=" not in str(raw_map) or not str(raw_map).split("=", 1)[0].strip() or not str(raw_map).split("=", 1)[1].strip():
+                    subparsers_map["assets"].error(
+                        f"Invalid --column-map '{raw_map}': expected FIELD=HEADER."
+                    )
+    elif args.command == "demo":
+        if getattr(args, "gui", False) and getattr(args, "no_ui", False):
+            subparsers_map["demo"].error("--gui cannot be combined with --no-ui.")
+        if is_legacy_demo:
+            demo_openvas_path, demo_nmap_path = _resolve_demo_inputs()
+            if demo_openvas_path is None or demo_nmap_path is None:
+                subparsers_map["demo"].error(
+                    "--demo: required demo samples not found. Expected OpenVAS fixture at "
+                    "packaged resource 'openvas_updated_test.xml' and packaged Nmap context "
+                    "sample 'base_test_nmap.xml'."
+                )
+            if not os.access(demo_openvas_path, os.R_OK):
+                subparsers_map["demo"].error(f"--demo: OpenVAS sample file is not readable: {demo_openvas_path}")
+            if not os.access(demo_nmap_path, os.R_OK):
+                subparsers_map["demo"].error(f"--demo: Nmap sample file is not readable: {demo_nmap_path}")
+
+            args.demo = True
+            args.file = demo_openvas_path
+            args.nmap_ctx = demo_nmap_path
+            args.ghsa = "online"
+            args.ghsa_budget = 25
+            args.output_all = "demo_output"
+            args.output_runmanifest = "demo_runmanifest.json"
+            args._legacy_demo = True
     elif args.command == "defer":
         if args.max_epss is not None and (not math.isfinite(args.max_epss) or not (0.0 <= args.max_epss <= 1.0)):
             subparsers_map["defer"].error("--max-epss must be between 0.0 and 1.0")
@@ -894,26 +1077,5 @@ def get_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
             subparsers_map["defer"].error("--max-epss-percentile must be between 0.0 and 1.0")
         if args.max_cvss is not None and (not math.isfinite(args.max_cvss) or not (0.0 <= args.max_cvss <= 10.0)):
             subparsers_map["defer"].error("--max-cvss must be between 0.0 and 10.0")
-    elif args.command == "demo" and is_legacy_demo:
-        demo_openvas_path, demo_nmap_path = _resolve_demo_inputs()
-        if demo_openvas_path is None or demo_nmap_path is None:
-            subparsers_map["demo"].error(
-                "--demo: required demo samples not found. Expected OpenVAS fixture at "
-                "packaged resource 'openvas_updated_test.xml' and packaged Nmap context "
-                "sample 'base_test_nmap.xml'."
-            )
-        if not os.access(demo_openvas_path, os.R_OK):
-            subparsers_map["demo"].error(f"--demo: OpenVAS sample file is not readable: {demo_openvas_path}")
-        if not os.access(demo_nmap_path, os.R_OK):
-            subparsers_map["demo"].error(f"--demo: Nmap sample file is not readable: {demo_nmap_path}")
-
-        args.demo = True
-        args.file = demo_openvas_path
-        args.nmap_ctx = demo_nmap_path
-        args.ghsa = "online"
-        args.ghsa_budget = 25
-        args.output_all = "demo_output"
-        args.output_runmanifest = "demo_runmanifest.json"
-        args._legacy_demo = True
 
     return args
