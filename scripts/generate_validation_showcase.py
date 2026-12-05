@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import fcntl
 import html
+from html.parser import HTMLParser
 import json
 import os
 import re
@@ -489,15 +490,61 @@ _HTML_EXTERNAL_RESOURCE_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     ("double_encoded_entity", re.compile(r"&amp;(?:lt|gt|#x[0-9a-f]+|#\d+);", re.IGNORECASE)),
 )
 _ANY_HTTP_URL_RE = re.compile(r"https?://", re.IGNORECASE)
-_JSON_SCRIPT_RE = re.compile(
-    r"<script\b([^>]*)>([\s\S]*?)</script>",
-    re.IGNORECASE,
-)
-_SIM_SNAPSHOT_SCRIPT_RE = re.compile(
-    r"<script\b[^>]*\bid=[\"']vpp-sim-snapshot[\"'][^>]*>([\s\S]*?)</script>",
-    re.IGNORECASE,
-)
 _FENCED_BLOCK_RE = re.compile(r"```[^\n]*\n([\s\S]*?)```")
+
+
+def _extract_script_blocks(html_text: str) -> List[Tuple[Dict[str, str], str, int, int]]:
+    """Extract all <script> elements via stdlib HTMLParser (fail-closed on malformed/unclosed tags)."""
+    line_starts: List[int] = [0]
+    for idx, ch in enumerate(html_text):
+        if ch == "\n":
+            line_starts.append(idx + 1)
+
+    def _to_offset(pos: Tuple[int, int]) -> int:
+        line_no, col_no = pos
+        return line_starts[line_no - 1] + col_no
+
+    class _ScriptBlockParser(HTMLParser):
+        def __init__(self) -> None:
+            super().__init__(convert_charrefs=False)
+            self.blocks: List[Tuple[Dict[str, str], str, int, int]] = []
+            self._cur_attrs: Dict[str, str] | None = None
+            self._body_start: int = 0
+            self._buf: List[str] = []
+
+        def handle_starttag(self, tag: str, attrs: List[Tuple[str, str | None]]) -> None:
+            if tag.lower() == "script":
+                if self._cur_attrs is not None:
+                    raise ValueError("Nested <script> tag rejected")
+                raw_start = self.get_starttag_text() or ""
+                self._cur_attrs = {k.lower(): (v if v is not None else "") for k, v in attrs}
+                self._body_start = _to_offset(self.getpos()) + len(raw_start)
+                self._buf = []
+
+        def handle_startendtag(self, tag: str, attrs: List[Tuple[str, str | None]]) -> None:
+            if tag.lower() == "script":
+                raise ValueError("Self-closing <script/> tag rejected")
+
+        def handle_data(self, data: str) -> None:
+            if self._cur_attrs is not None:
+                self._buf.append(data)
+
+        def handle_endtag(self, tag: str) -> None:
+            if tag.lower() == "script" and self._cur_attrs is not None:
+                body_end = _to_offset(self.getpos())
+                self.blocks.append((self._cur_attrs, "".join(self._buf), self._body_start, body_end))
+                self._cur_attrs = None
+                self._buf = []
+
+        def close(self) -> None:
+            super().close()
+            if self._cur_attrs is not None:
+                raise ValueError("Unclosed <script> tag rejected")
+
+    parser = _ScriptBlockParser()
+    parser.feed(html_text)
+    parser.close()
+    return parser.blocks
 _SIMULATOR_BUILTIN_TEXTAREA = (
     '<textarea id="vpp-def-rationale" class="vpp-textarea" '
     'placeholder="Document compensating controls and review plan..."></textarea>'
@@ -741,10 +788,24 @@ def assert_zero_sensitive_markers(
                 f"[{source_label}] Disallowed embedded HTML tag ({layer_name}): {bad_tag.group(0)!r}"
             )
 
-    # Check any <script type="application/json"> (including #vpp-sim-snapshot)
+    # Check any <script type="application/json"> (including #vpp-sim-snapshot) via HTMLParser
+    try:
+        script_blocks = _extract_script_blocks(content)
+    except ValueError as exc:
+        raise ValueError(f"[{source_label}] Malformed <script> tag structure: {exc}") from exc
+
+    raw_script_count = len(_HTML_SCRIPT_TAG_RE.findall(content))
+    if len(script_blocks) != raw_script_count:
+        raise ValueError(
+            f"[{source_label}] Malformed <script> tag count mismatch "
+            f"(parsed={len(script_blocks)}, raw={raw_script_count})"
+        )
+
     json_script_count = 0
-    for attrs, body in _JSON_SCRIPT_RE.findall(content):
-        if re.search(r"type\s*=\s*[\"']application/json[\"']", attrs, re.IGNORECASE):
+    sim_snapshot_bodies: List[str] = []
+    for attrs, body, _start, _end in script_blocks:
+        is_json_script = attrs.get("type", "").strip().lower() == "application/json"
+        if is_json_script:
             json_script_count += 1
             parsed_embed = json.loads(body, parse_constant=_reject_non_finite_json)
             for jpath, val in _iter_json_strings(parsed_embed):
@@ -758,8 +819,10 @@ def assert_zero_sensitive_markers(
                     raise ValueError(
                         f"[{source_label}] External URL disallowed inside simulator snapshot ({jpath}): {val!r}"
                     )
+            if attrs.get("id") == "vpp-sim-snapshot":
+                sim_snapshot_bodies.append(body)
 
-    script_count = len(_HTML_SCRIPT_TAG_RE.findall(content))
+    script_count = len(script_blocks)
     if kind == "html":
         if script_count > 0 and json_script_count != script_count:
             raise ValueError(
@@ -776,8 +839,7 @@ def assert_zero_sensitive_markers(
             f"[{source_label}] Strict zero-URL policy violated in simulator HTML: {snippet!r}"
         )
 
-    sim_match = _SIM_SNAPSHOT_SCRIPT_RE.search(content)
-    if sim_match is None:
+    if len(sim_snapshot_bodies) != 1:
         raise ValueError(
             f"[{source_label}] Missing <script id=\"vpp-sim-snapshot\" type=\"application/json\">"
         )
@@ -785,7 +847,7 @@ def assert_zero_sensitive_markers(
         raise ValueError(
             f"[{source_label}] Expected exactly 2 <script> tags in simulator HTML, found {script_count}"
         )
-    snapshot = json.loads(sim_match.group(1), parse_constant=_reject_non_finite_json)
+    snapshot = json.loads(sim_snapshot_bodies[0], parse_constant=_reject_non_finite_json)
     if not isinstance(snapshot, dict) or snapshot.get("schema_version") != "vpp.simulator.v1":
         raise ValueError(f"[{source_label}] Invalid simulator snapshot schema_version")
 
@@ -844,11 +906,16 @@ def _must_cli(argv: Sequence[str], label: str, allowed: Tuple[int, ...] = (0,)) 
 def _prepare_offline_simulator_html(raw_html: str) -> str:
     """Ensure the static simulator HTML has zero RFC 1918 placeholders and zero http(s):// strings."""
     cleaned = raw_html.replace(_SIMULATOR_PLACEHOLDER_IP, _SIMULATOR_PLACEHOLDER_IP_SAFE, 1)
-    match = _SIM_SNAPSHOT_SCRIPT_RE.search(cleaned)
-    if match is None:
+    snap_blocks = [
+        (body, start, end)
+        for attrs, body, start, end in _extract_script_blocks(cleaned)
+        if attrs.get("id") == "vpp-sim-snapshot"
+    ]
+    if len(snap_blocks) != 1:
         raise ValueError("Missing vpp-sim-snapshot script tag in exported simulator HTML")
 
-    snapshot = json.loads(match.group(1), parse_constant=_reject_non_finite_json)
+    snap_body, start, end = snap_blocks[0]
+    snapshot = json.loads(snap_body, parse_constant=_reject_non_finite_json)
 
     def _strip_schemes(obj: Any) -> Any:
         if isinstance(obj, str):
@@ -873,7 +940,6 @@ def _prepare_offline_simulator_html(raw_html: str) -> str:
         .replace("\u2028", "\\u2028")
         .replace("\u2029", "\\u2029")
     )
-    start, end = match.span(1)
     return cleaned[:start] + safe_json + cleaned[end:]
 
 

@@ -52,7 +52,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - name: Checkout validated release commit
-        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           ref: ${{ github.sha }}
@@ -160,7 +160,7 @@ jobs:
 
     steps:
       - name: Checkout validated commit
-        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
 
@@ -177,7 +177,6 @@ jobs:
       - name: Install project with test, UI, MCP, and SBOM dependencies in clean venv
         run: |
           python -m venv /tmp/release-test-venv
-          /tmp/release-test-venv/bin/python -m pip install --upgrade pip
           /tmp/release-test-venv/bin/pip install -e ".[dev,ui,mcp,sbom]"
 
       - name: Run full test suite
@@ -193,7 +192,7 @@ jobs:
 
     steps:
       - name: Checkout validated commit
-        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
 
@@ -205,7 +204,7 @@ jobs:
       - name: Build sdist and wheel in isolated build venv
         run: |
           python -m venv /tmp/build-venv
-          /tmp/build-venv/bin/pip install "build>=1.2.2"
+          /tmp/build-venv/bin/pip install --no-cache-dir --require-hashes --only-binary=:all: -r packaging/requirements-build.txt
           rm -rf dist build ./*.egg-info src/*.egg-info
           /tmp/build-venv/bin/python -m build --sdist --wheel
 
@@ -267,7 +266,7 @@ jobs:
 
     steps:
       - name: Checkout validated commit
-        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
 
@@ -385,7 +384,7 @@ jobs:
 
     steps:
       - name: Checkout validated commit
-        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
 
@@ -620,7 +619,7 @@ jobs:
           path: dist
 
       - name: Publish to PyPI via Trusted Publishing
-        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1.13
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           skip-existing: true
           verbose: true
@@ -643,7 +642,7 @@ jobs:
 
     steps:
       - name: Checkout validated commit
-        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
 
@@ -752,7 +751,7 @@ jobs:
 
     steps:
       - name: Checkout validated commit
-        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
 
@@ -868,7 +867,7 @@ jobs:
 
     steps:
       - name: Checkout validated commit
-        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
 

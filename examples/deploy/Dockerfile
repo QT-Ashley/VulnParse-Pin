@@ -26,8 +26,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1
 
-RUN python -m venv /opt/vpp-venv \
-    && /opt/vpp-venv/bin/pip install --no-cache-dir --upgrade pip
+RUN python -m venv /opt/vpp-venv
 
 # To build 100% offline from a pre-downloaded wheelhouse, copy ./wheelhouse into /wheels
 # and replace the install command below with:

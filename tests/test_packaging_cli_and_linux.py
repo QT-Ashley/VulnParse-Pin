@@ -656,7 +656,7 @@ class TestAdversarialGates:
         assert "\x00" not in fish_text
         assert "\x1b" not in fish_text
         # Inspect every -a '...' argument list to guarantee zero unescaped $(...) or `...` substitutions
-        fish_arg_clauses = re.findall(r"-a '((?:\\.|[^'])*)'", fish_text)
+        fish_arg_clauses = re.findall(r"-a '((?:\\.|[^'\\])*)'", fish_text)
         assert fish_arg_clauses
         for clause in fish_arg_clauses:
             assert f"$(touch {pwn_marker})" not in clause

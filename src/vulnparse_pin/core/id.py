@@ -154,12 +154,12 @@ def normalize_target_uri(target_uri: Optional[str]) -> Optional[str]:
     if not raw or raw.lower() in _PLACEHOLDER_TARGETS:
         return None
     if "://" not in raw:
-        no_secret = raw.split("#", 1)[0].split("?", 1)[0].strip()
-        if not no_secret or no_secret.lower() in _PLACEHOLDER_TARGETS:
+        redacted_target = raw.split("#", 1)[0].split("?", 1)[0].strip()
+        if not redacted_target or redacted_target.lower() in _PLACEHOLDER_TARGETS:
             return None
-        if no_secret.startswith("//"):
+        if redacted_target.startswith("//"):
             try:
-                parts = urlsplit(f"https:{no_secret}")
+                parts = urlsplit(f"https:{redacted_target}")
             except ValueError:
                 return None
             host_raw = (parts.hostname or "").strip()
@@ -176,14 +176,14 @@ def normalize_target_uri(target_uri: Optional[str]) -> Optional[str]:
                 netloc = parts.netloc.rsplit("@", 1)[-1].lower()
             path = (parts.path or "").rstrip("/")
             return f"//{netloc}{path}" if netloc else (path or "/")
-        if "/" in no_secret:
-            auth_seg, rest_seg = no_secret.split("/", 1)
+        if "/" in redacted_target:
+            auth_seg, rest_seg = redacted_target.split("/", 1)
             if "@" in auth_seg:
                 auth_seg = auth_seg.rsplit("@", 1)[1]
-            no_secret = f"{auth_seg}/{rest_seg}" if rest_seg else auth_seg
-        elif "@" in no_secret:
-            no_secret = no_secret.rsplit("@", 1)[1]
-        normalized = no_secret.replace("\\", "/")
+            redacted_target = f"{auth_seg}/{rest_seg}" if rest_seg else auth_seg
+        elif "@" in redacted_target:
+            redacted_target = redacted_target.rsplit("@", 1)[1]
+        normalized = redacted_target.replace("\\", "/")
         while normalized.startswith("./"):
             normalized = normalized[2:]
         return normalized.rstrip("/") or "/"
@@ -273,15 +273,15 @@ def normalize_image_or_repo(image_or_repo: Optional[str]) -> Optional[str]:
             if norm.endswith(".git"):
                 norm = norm[:-4]
         return norm
-    no_secret = raw.split("#", 1)[0].split("?", 1)[0].strip().replace("\\", "/")
-    if "/" in no_secret:
-        auth_seg, rest_seg = no_secret.split("/", 1)
+    redacted_target = raw.split("#", 1)[0].split("?", 1)[0].strip().replace("\\", "/")
+    if "/" in redacted_target:
+        auth_seg, rest_seg = redacted_target.split("/", 1)
         if auth_seg and "@" in auth_seg:
             auth_seg = auth_seg.rsplit("@", 1)[1]
-        no_secret = f"{auth_seg}/{rest_seg}" if rest_seg else auth_seg
-    elif "@" in no_secret:
-        no_secret = no_secret.rsplit("@", 1)[1]
-    lowered = no_secret.lower().rstrip("/")
+        redacted_target = f"{auth_seg}/{rest_seg}" if rest_seg else auth_seg
+    elif "@" in redacted_target:
+        redacted_target = redacted_target.rsplit("@", 1)[1]
+    lowered = redacted_target.lower().rstrip("/")
     for prefix in ("index.docker.io/library/", "registry-1.docker.io/library/", "docker.io/library/"):
         if lowered.startswith(prefix):
             lowered = lowered[len(prefix):]
