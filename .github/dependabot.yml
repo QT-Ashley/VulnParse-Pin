@@ -23,6 +23,17 @@ updates:
     commit-message:
       prefix: "deps"
 
+  - package-ecosystem: "pip"
+    directory: "/packaging"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "06:00"
+      timezone: "UTC"
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "ci(deps)"
+
   - package-ecosystem: "docker"
     directory: "/"
     schedule:

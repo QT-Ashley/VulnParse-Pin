@@ -37,7 +37,6 @@ GEN = _load_generator_module()
 
 _FENCED_BLOCK_RE = re.compile(r"```[^\n]*\n([\s\S]*?)```")
 _MD_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
-_SCRIPT_TAG_RE = re.compile(r"<script\b([^>]*)>([\s\S]*?)</script>", re.IGNORECASE)
 
 
 def _reject_non_finite(constant: str) -> Any:
@@ -211,7 +210,7 @@ def test_pillar2_committed_showcase_files_metrics_fences_links_and_js() -> None:
 
     # Verify embedded JavaScript in wave2_remediation_simulator.html
     sim_html = (SHOWCASE_DIR / "wave2_remediation_simulator.html").read_text(encoding="utf-8")
-    scripts = _SCRIPT_TAG_RE.findall(sim_html)
+    scripts = GEN._extract_script_blocks(sim_html)
     assert len(scripts) == 2, f"Expected 2 <script> blocks in simulator HTML, got {len(scripts)}"
     js_body = scripts[1][1]
     assert js_body.strip(), "Empty inline JavaScript in simulator HTML"
@@ -246,13 +245,12 @@ def test_pillar3_simulator_snapshot_and_fenced_cli_truthfulness() -> None:
             f"Found disallowed DOM sink {forbidden_sink!r} in simulator HTML"
         )
 
-    snap_match = re.search(
-        r"<script\b[^>]*\bid=[\"']vpp-sim-snapshot[\"'][^>]*>([\s\S]*?)</script>",
-        sim_html,
-        re.IGNORECASE,
-    )
-    assert snap_match is not None, "Missing vpp-sim-snapshot script tag"
-    snapshot = json.loads(snap_match.group(1), parse_constant=_reject_non_finite)
+    snap_blocks = [
+        body for attrs, body, _start, _end in GEN._extract_script_blocks(sim_html)
+        if attrs.get("id") == "vpp-sim-snapshot"
+    ]
+    assert len(snap_blocks) == 1, "Missing vpp-sim-snapshot script tag"
+    snapshot = json.loads(snap_blocks[0], parse_constant=_reject_non_finite)
     assert snapshot["schema_version"] == "vpp.simulator.v1"
     assert snapshot["run_id"] == "lab-wave-2"
     assert snapshot["summary"]["cve_findings"] == 161

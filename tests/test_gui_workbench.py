@@ -8,6 +8,7 @@ from __future__ import annotations
 from contextlib import ExitStack, contextmanager
 import concurrent.futures as cf
 from datetime import date, timedelta
+from html.parser import HTMLParser
 import http.client
 from importlib import resources
 import json
@@ -49,6 +50,39 @@ def _isolated_xdg(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg_data"))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg_config"))
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg_cache"))
+
+
+def _extract_sim_snapshot_body(html_text: str) -> str:
+    """Extract the embedded #vpp-sim-snapshot JSON payload using stdlib HTMLParser."""
+    class _SnapParser(HTMLParser):
+        def __init__(self) -> None:
+            super().__init__(convert_charrefs=False)
+            self._capture = False
+            self._buf: List[str] = []
+            self.matches: List[str] = []
+
+        def handle_starttag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
+            if tag.lower() == "script":
+                attr_map = {k.lower(): (v or "") for k, v in attrs}
+                if attr_map.get("id") == "vpp-sim-snapshot":
+                    self._capture = True
+                    self._buf = []
+
+        def handle_data(self, data: str) -> None:
+            if self._capture:
+                self._buf.append(data)
+
+        def handle_endtag(self, tag: str) -> None:
+            if tag.lower() == "script" and self._capture:
+                self.matches.append("".join(self._buf))
+                self._capture = False
+                self._buf = []
+
+    parser = _SnapParser()
+    parser.feed(html_text)
+    parser.close()
+    assert len(parser.matches) == 1, f"Expected 1 vpp-sim-snapshot script tag, found {len(parser.matches)}"
+    return parser.matches[0]
 
 
 def _seed_gui_workspace(tmp_path: Path) -> Tuple[Path, Path, Path, Path]:
@@ -1056,13 +1090,7 @@ def test_val01_simulator_html_strips_and_escapes_hostile_run_id(tmp_path: Path) 
     assert 'name="vpp-initial-run"' in rendered
     assert "&quot;&#x27;&lt;/script&gt;&lt;svg/onload=alert(1)&gt;" in rendered
 
-    snap_match = re.search(
-        r'<script\b[^>]*\bid=["\']vpp-sim-snapshot["\'][^>]*>([\s\S]*?)</script>',
-        rendered,
-        re.IGNORECASE,
-    )
-    assert snap_match is not None
-    snapshot = json.loads(snap_match.group(1))
+    snapshot = json.loads(_extract_sim_snapshot_body(rendered))
     assert "\x1b" not in snapshot["run_id"]
     assert "\n" not in snapshot["run_id"]
     assert snapshot["run_id"].startswith("run-x\"'</script><svg/onload=alert(1)>")
@@ -1187,12 +1215,6 @@ def test_gui_deferrals_overview_inline_tags_and_decision_status_filters(tmp_path
         )
         assert st_exp == 200 and body_exp["ok"] is True
         sim_html = body_exp["result"]["content"]
-        snap_m = re.search(
-            r'<script\b[^>]*\bid=["\']vpp-sim-snapshot["\'][^>]*>([\s\S]*?)</script>',
-            sim_html,
-            re.IGNORECASE,
-        )
-        assert snap_m is not None
-        snap = json.loads(snap_m.group(1))
+        snap = json.loads(_extract_sim_snapshot_body(sim_html))
         assert isinstance(snap.get("deferred_findings"), list)
         assert any(item["finding_id"] == target["finding_id"] and item["decision_status"] == "deferred_valid" for item in snap["deferred_findings"])

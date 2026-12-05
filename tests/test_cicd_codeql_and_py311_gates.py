@@ -449,6 +449,7 @@ def test_pillar3_gitignore_checkout_completeness_and_posix_asset_vs_runtime_mode
         "packaging/r2_sync.py",
         "packaging/generate_cli_assets.py",
         "packaging/python_standalone.json",
+        "packaging/requirements-build.txt",
         "src/vulnparse_pin/resources/models/aci_v3_core.json",
         "src/vulnparse_pin/resources/models/aci_v3_core.json.sig.json",
         "src/vulnparse_pin/resources/models/pre_kev_v1_core.json",
@@ -852,3 +853,87 @@ def test_pillar4_codeql_cache_poisoning_and_untrusted_checkout_invariants() -> N
         cond = str(jobs[job_name].get("if") or "")
         assert cond.startswith("startsWith(github.ref, 'refs/tags/v')")
         assert "workflow_dispatch" not in cond
+
+
+def test_pillar4_codeql_python_sast_and_scorecard_pinned_build_gates() -> None:
+    """Guard against CodeQL Python SAST regressions (#30-#34) and Scorecard Pinned-Dependencies regressions."""
+    # 1. Alerts #30/#31: core/id.py must not define `no_secret` (matches CodeQL SensitiveDataHeuristics maybeSecret)
+    id_src = (REPO_ROOT / "src" / "vulnparse_pin" / "core" / "id.py").read_text(encoding="utf-8")
+    id_tree = ast.parse(id_src)
+    bad_names = [
+        node.lineno
+        for node in ast.walk(id_tree)
+        if isinstance(node, ast.Name) and node.id == "no_secret"
+    ]
+    assert bad_names == [], f"Found CodeQL sensitive-heuristic trigger variable 'no_secret' at lines {bad_names}"
+
+    # 2. Alerts #32/#33: HTMLParser-based script extractor handles HTML5 end tags and fails closed on malformed tags
+    spec = importlib.util.spec_from_file_location(
+        "generate_validation_showcase_sast_gate",
+        REPO_ROOT / "scripts" / "generate_validation_showcase.py",
+    )
+    assert spec is not None and spec.loader is not None
+    gen_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(gen_mod)
+
+    tricky_html = (
+        '<html><body><script id="vpp-sim-snapshot" type="application/json">'
+        '{"ok": 1}</script\t\n bar></body></html>'
+    )
+    extracted = gen_mod._extract_script_blocks(tricky_html)
+    assert len(extracted) == 1
+    attrs, body, start, end = extracted[0]
+    assert attrs == {"id": "vpp-sim-snapshot", "type": "application/json"}
+    assert body == '{"ok": 1}'
+    assert tricky_html[start:end] == '{"ok": 1}'
+
+    with pytest.raises(ValueError, match="Self-closing"):
+        gen_mod._extract_script_blocks('<html><script src="evil.js"/></html>')
+    with pytest.raises(ValueError, match="Unclosed"):
+        gen_mod._extract_script_blocks("<html><script>alert(1)</html>")
+
+    # 3. Zero regex-based `</script>` filters anywhere across src/, scripts/, packaging/, or tests/
+    close_script_marker = "</" + "script>"
+    bad_html_regexes: list[str] = []
+    for py_path in _iter_repo_python_files():
+        tree = ast.parse(py_path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr in ("compile", "search", "match", "findall", "finditer", "sub", "split")
+                and node.args
+                and isinstance(node.args[0], ast.Constant)
+                and isinstance(node.args[0].value, str)
+                and close_script_marker in node.args[0].value.lower()
+            ):
+                bad_html_regexes.append(f"{py_path.relative_to(REPO_ROOT)}:{node.lineno}")
+    assert bad_html_regexes == [], f"Found disallowed HTML <script> closing-tag regexes: {bad_html_regexes}"
+
+    # 4. Scorecard Pinned-Dependencies: zero unpinned `pip install --upgrade pip` in workflows or Dockerfiles
+    pip_upgrade_targets = (
+        sorted(WORKFLOWS_DIR.glob("*.yml"))
+        + sorted(WORKFLOWS_DIR.glob("*.yaml"))
+        + [REPO_ROOT / "Dockerfile", REPO_ROOT / "examples" / "deploy" / "Dockerfile"]
+    )
+    for target_path in pip_upgrade_targets:
+        text = target_path.read_text(encoding="utf-8")
+        assert "--upgrade pip" not in text, f"Unpinned 'pip install --upgrade pip' found in {target_path.relative_to(REPO_ROOT)}"
+
+    # 5. packaging/requirements-build.txt pins every package by == and --hash=sha256:<64-hex> and release.yml enforces --require-hashes
+    req_build_path = REPO_ROOT / "packaging" / "requirements-build.txt"
+    req_lines = [
+        ln.strip()
+        for ln in req_build_path.read_text(encoding="utf-8").splitlines()
+        if ln.strip() and not ln.strip().startswith("#")
+    ]
+    joined_entries = "\n".join(req_lines).replace("\\\n", " ").splitlines()
+    assert len(joined_entries) >= 3
+    hash_re = re.compile(r"--hash=sha256:[0-9a-f]{64}\b")
+    for entry in joined_entries:
+        assert "==" in entry, f"Unpinned version in requirements-build.txt: {entry}"
+        assert hash_re.search(entry), f"Missing 64-hex sha256 hash in requirements-build.txt: {entry}"
+
+    release_wf = _load_workflow("release.yml")
+    build_run = "\n".join(s.get("run", "") for s in release_wf["jobs"]["build"]["steps"])
+    assert "--require-hashes" in build_run and "packaging/requirements-build.txt" in build_run
