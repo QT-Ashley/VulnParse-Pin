@@ -592,7 +592,7 @@ jobs:
           subject-path: dist/*
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@aec2ec56f94eb8180ceec724245f64ef008b89f5 # v2.4.0
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           tag_name: ${{ needs.validation-gate.outputs.release_tag }}
           target_commitish: ${{ github.sha }}
