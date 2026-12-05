@@ -48,7 +48,7 @@ _ARCH_ALIASES: Mapping[str, str] = {
 
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}\Z")
 _SHA256_LOWER_RE = re.compile(r"^[0-9a-f]{64}\Z")
-_VERSION_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)?\Z")
+_VERSION_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?\Z")
 _RELEASE_RE = re.compile(r"^[0-9A-Za-z][0-9A-Za-z.+_-]{0,31}\Z")
 _PREFIX_RE = re.compile(r"^/[A-Za-z0-9._/-]+\Z")
 _FORBIDDEN_COPYLEFT_RE = re.compile(
@@ -99,7 +99,7 @@ def validate_version(version: str) -> str:
         raise ValueError(f"Version must be a string, got {type(version).__name__}")
     if any(ch in version for ch in ("\n", "\r", "\x00")) or not _VERSION_RE.fullmatch(version):
         raise ValueError(
-            f"Invalid version {version!r}; expected X.Y.Z or X.Y.Z[.-]tag matching ^[0-9]+\\.[0-9]+\\.[0-9]+([.-][0-9A-Za-z]+)?$."
+            f"Invalid version {version!r}; expected X.Y.Z or X.Y.Z[.-]tag matching ^[0-9]+\\.[0-9]+\\.[0-9]+([.-][0-9A-Za-z]+(\\.[0-9A-Za-z]+)*)?$."
         )
     return version
 

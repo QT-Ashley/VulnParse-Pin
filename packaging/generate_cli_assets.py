@@ -595,12 +595,11 @@ def render_man_page(
         "\\fBvpp assets audit \\-\\-fail\\-on\\fR, no configured failure threshold was triggered).",
         ".TP",
         "\\fB1\\fR",
-        "Operational, runtime, or path\\-policy error (unreadable input, symlink or allowed\\-root policy "
-        "violation, missing DuckDB workspace/run, or unexpected runtime failure).",
+        "Operational, runtime, integrity, or path\\-policy error (unreadable input, symlink or allowed\\-root policy "
+        "violation, RunManifest integrity verification failure, missing DuckDB workspace/run, or unexpected runtime failure).",
         ".TP",
         "\\fB2\\fR",
-        "CLI usage or argument validation error, unconfirmed unsafe CSV override, RunManifest integrity "
-        "verification failure, or CI policy gate threshold triggered.",
+        "CLI usage or argument validation error, unconfirmed unsafe CSV override, or CI policy gate threshold triggered.",
         ".SH ENVIRONMENT",
         ".TP",
         "\\fBVULNPARSE_PIN_PORTABLE\\fR",

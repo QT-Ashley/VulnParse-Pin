@@ -71,7 +71,7 @@ pytest tests/test_iter2_cross_component.py -v
 When modifying finding-text inference rules, conflict tokens, `ACI@2.0` rules, or source-weight knobs, run both benchmark guard suites before opening a PR:
 
 ```bash
-pytest tests/test_topn_inference_reliability_benchmark.py tests/test_aci_phrase_benchmark.py -v
+pytest tests/test_topn_exposure_inference.py tests/test_aci_v2.py tests/test_ml_aci_v3.py -v
 ```
 
 These suites assert positive/negative phrase separation and capability confidence bounds for `aci_pass.py`, `topn_pass.py`, and packaged `tn_triage.json` defaults.

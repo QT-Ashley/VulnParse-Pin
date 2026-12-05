@@ -115,6 +115,7 @@ def _read_verified_regular_bytes(
     except OSError as exc:
         raise ModelIntegrityError(f"Unable to open {label} '{target}': {exc}") from exc
 
+    fd_owned = True
     try:
         fst = os.fstat(fd)
         if not stat.S_ISREG(fst.st_mode):
@@ -123,13 +124,16 @@ def _read_verified_regular_bytes(
             raise ModelIntegrityError(
                 f"{label} '{target}' exceeds maximum size cap ({fst.st_size} >= {max_bytes} bytes)."
             )
-        with os.fdopen(fd, "rb") as fh:
+        fh = os.fdopen(fd, "rb")
+        fd_owned = False
+        with fh:
             data = fh.read(max_bytes + 1)
     except Exception:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         raise
 
     if len(data) >= max_bytes:

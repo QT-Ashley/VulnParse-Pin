@@ -106,7 +106,7 @@ def _cache_ctx(root: Path, *, forbid_symlinks_read: bool = True) -> RunContext:
 
 def test_f01_parse_mode_and_mode_bounds(tmp_path: Path) -> None:
     assert parse_mode("0o600") == 0o600
-    assert parse_mode("0x180") == 0o600
+    assert parse_mode("600") == 0o600
     assert parse_mode("750") == 0o750
     assert parse_mode("0o000") == 0
 
@@ -120,6 +120,7 @@ def test_f01_parse_mode_and_mode_bounds(tmp_path: Path) -> None:
         "0o2777",
         "0o1777",
         "0o1000",
+        "0x180",
         "0x200",
         "",
     ]

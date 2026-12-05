@@ -39,46 +39,78 @@ _CSP_LOOPBACK = (
     "img-src data:; connect-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'"
 )
 
+WORKBENCH_BRAND_SVG = (
+    '<svg class="vpp-emblem" viewBox="0 0 128 128" width="34" height="34" fill="none" aria-hidden="true">'
+    "<defs>"
+    '<clipPath id="vpp-wb-cl"><path d="M64 23.5 L25 36.5 C27 72 40 94 64 108.5 Z"/></clipPath>'
+    '<clipPath id="vpp-wb-cr"><path d="M64 23.5 L103 36.5 C101 72 88 94 64 108.5 Z"/></clipPath>'
+    '<mask id="vpp-wb-mk"><rect width="128" height="128" fill="#FFFFFF"/>'
+    '<path d="M49 2.5 H79 L75.5 11.5 L74 24.5 L82.5 33 V37.5 H70.5 L69 81 L66.5 125 H61.5 L59 81 L57.5 37.5 H45.5 V33 L54 24.5 L52.5 11.5 Z" fill="#000000"/>'
+    '<circle cx="64" cy="74" r="13.5" fill="#000000"/></mask>'
+    "</defs>"
+    '<g mask="url(#vpp-wb-mk)">'
+    '<path class="vpp-emb-l-rim" d="M64 17 L18 32 C20 74 35 100 64 116 Z"/>'
+    '<path class="vpp-emb-l-in" d="M64 23.5 L25 36.5 C27 72 40 94 64 108.5 Z"/>'
+    '<g class="vpp-emb-l-tr" clip-path="url(#vpp-wb-cl)" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">'
+    '<path d="M40 28 V43 L47 50 V56"/><path d="M23 55 H35 L42 62 V74"/><path d="M27 69 L36 78 L46 88 V102"/>'
+    '<circle class="vpp-emb-l-nd" cx="47" cy="56" r="2.6" stroke="none"/><circle class="vpp-emb-l-nd" cx="42" cy="74" r="2.6" stroke="none"/>'
+    "</g>"
+    '<path class="vpp-emb-r-rim" d="M64 17 L110 32 C108 74 93 100 64 116 Z"/>'
+    '<path class="vpp-emb-r-in" d="M64 23.5 L103 36.5 C101 72 88 94 64 108.5 Z"/>'
+    '<g class="vpp-emb-r-tr" clip-path="url(#vpp-wb-cr)" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">'
+    '<path d="M88 28 V43 L81 50 V56"/><path d="M105 55 H93 L86 62 V74"/><path d="M101 69 L92 78 L82 88 V102"/>'
+    '<circle class="vpp-emb-r-nd" cx="81" cy="56" r="2.6" stroke="none"/><circle class="vpp-emb-r-nd" cx="86" cy="74" r="2.6" stroke="none"/>'
+    "</g>"
+    "</g>"
+    "<g>"
+    '<path class="vpp-emb-pin" d="M53 6 H75 L72 11 L70 26 L78 34 H67.5 L66.2 80 L64 123 L61.8 80 L60.5 34 H50 L58 26 L56 11 Z"/>'
+    '<circle class="vpp-emb-pin" cx="64" cy="74" r="9"/>'
+    '<path class="vpp-emb-sh" d="M64 6 H75 L72 11 L70 26 L78 34 H67.5 L66.2 80 L64 123 Z"/>'
+    '<path class="vpp-emb-sh" d="M64 65 A9 9 0 0 1 64 83 Z"/>'
+    "</g>"
+    "</svg>"
+)
+
 _WORKBENCH_CSS = """
 :root {
   color-scheme: light dark;
-  --vpp-bg: var(--color-background-primary, #151a23);
-  --vpp-bg-card: var(--color-background-secondary, #1d2430);
-  --vpp-bg-elevated: #242d3d;
-  --vpp-bg-muted: var(--color-background-tertiary, #2c374b);
-  --vpp-chip-bg: #273245;
-  --vpp-fg: var(--color-text-primary, #f3f6fa);
-  --vpp-fg-secondary: #d8e1ee;
-  --vpp-fg-muted: var(--color-text-secondary, #a9b7cc);
-  --vpp-border: var(--color-border-primary, #344258);
-  --vpp-accent: #58c4f6;
-  --vpp-accent-soft: rgba(88, 196, 246, 0.16);
-  --vpp-danger: var(--color-text-danger, #ff8585);
-  --vpp-danger-soft: rgba(255, 133, 133, 0.16);
-  --vpp-warn: var(--color-text-warning, #fbca52);
-  --vpp-warn-soft: rgba(251, 202, 82, 0.16);
-  --vpp-ok: var(--color-text-success, #5ce08e);
-  --vpp-ok-soft: rgba(92, 224, 142, 0.16);
-  --vpp-font: var(--font-sans, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
+  --vpp-bg: var(--color-background-primary, #0d0e12);
+  --vpp-bg-card: var(--color-background-secondary, #181a1f);
+  --vpp-bg-elevated: #20232b;
+  --vpp-bg-muted: var(--color-background-tertiary, #262a34);
+  --vpp-chip-bg: #20232b;
+  --vpp-fg: var(--color-text-primary, #f1f5f9);
+  --vpp-fg-secondary: #cbd5e1;
+  --vpp-fg-muted: var(--color-text-secondary, #949ba6);
+  --vpp-border: var(--color-border-primary, #2a2f3a);
+  --vpp-accent: #d91e2a;
+  --vpp-accent-soft: rgba(217, 30, 42, 0.16);
+  --vpp-danger: var(--color-text-danger, #f87171);
+  --vpp-danger-soft: rgba(248, 113, 113, 0.16);
+  --vpp-warn: var(--color-text-warning, #f59e0b);
+  --vpp-warn-soft: rgba(245, 158, 11, 0.16);
+  --vpp-ok: var(--color-text-success, #10b981);
+  --vpp-ok-soft: rgba(16, 185, 129, 0.16);
+  --vpp-font: var(--font-sans, "Inter", "Segoe UI", system-ui, -apple-system, BlinkMacSystemFont, sans-serif);
 }
 html[data-theme="light"] {
-  --vpp-bg: var(--color-background-primary, #f1f5f9);
+  --vpp-bg: var(--color-background-primary, #f8fafc);
   --vpp-bg-card: var(--color-background-secondary, #ffffff);
-  --vpp-bg-elevated: #f8fafc;
+  --vpp-bg-elevated: #f1f5f9;
   --vpp-bg-muted: var(--color-background-tertiary, #e2e8f0);
   --vpp-chip-bg: #eef2f7;
-  --vpp-fg: var(--color-text-primary, #0f172a);
-  --vpp-fg-secondary: #1e293b;
-  --vpp-fg-muted: var(--color-text-secondary, #475569);
-  --vpp-border: var(--color-border-primary, #cbd5e1);
-  --vpp-accent: #0284c7;
-  --vpp-accent-soft: rgba(2, 132, 199, 0.11);
-  --vpp-danger: var(--color-text-danger, #dc2626);
-  --vpp-danger-soft: rgba(220, 38, 38, 0.11);
-  --vpp-warn: var(--color-text-warning, #d97706);
-  --vpp-warn-soft: rgba(217, 119, 6, 0.11);
-  --vpp-ok: var(--color-text-success, #16a34a);
-  --vpp-ok-soft: rgba(22, 163, 74, 0.11);
+  --vpp-fg: var(--color-text-primary, #111318);
+  --vpp-fg-secondary: #1e2128;
+  --vpp-fg-muted: var(--color-text-secondary, #4b5563);
+  --vpp-border: var(--color-border-primary, #d8dee8);
+  --vpp-accent: #b91622;
+  --vpp-accent-soft: rgba(185, 22, 34, 0.10);
+  --vpp-danger: var(--color-text-danger, #b91622);
+  --vpp-danger-soft: rgba(185, 22, 34, 0.11);
+  --vpp-warn: var(--color-text-warning, #b45309);
+  --vpp-warn-soft: rgba(180, 83, 9, 0.11);
+  --vpp-ok: var(--color-text-success, #047857);
+  --vpp-ok-soft: rgba(4, 120, 87, 0.10);
 }
 * { box-sizing: border-box; }
 body {
@@ -106,8 +138,31 @@ body {
   padding: 12px 16px;
   background: var(--vpp-bg-card);
   border: 1px solid var(--vpp-border);
+  border-top: 3px solid var(--vpp-accent);
   border-radius: 10px;
 }
+.vpp-brand { display: flex; align-items: center; gap: 10px; }
+.vpp-emblem { flex-shrink: 0; display: block; }
+.vpp-emb-l-rim { fill: #cbd5e1; }
+.vpp-emb-l-in  { fill: #181a1f; }
+.vpp-emb-l-tr  { stroke: #949ba6; }
+.vpp-emb-l-nd  { fill: #949ba6; }
+.vpp-emb-r-rim { fill: #d91e2a; }
+.vpp-emb-r-in  { fill: #111215; }
+.vpp-emb-r-tr  { stroke: #d91e2a; }
+.vpp-emb-r-nd  { fill: #d91e2a; }
+.vpp-emb-pin   { fill: #d91e2a; }
+.vpp-emb-sh    { fill: #b21620; }
+html[data-theme="light"] .vpp-emb-l-rim { fill: #111318; }
+html[data-theme="light"] .vpp-emb-l-in  { fill: #1e2128; }
+html[data-theme="light"] .vpp-emb-l-tr  { stroke: #8b93a1; }
+html[data-theme="light"] .vpp-emb-l-nd  { fill: #8b93a1; }
+html[data-theme="light"] .vpp-emb-r-rim { fill: #b91622; }
+html[data-theme="light"] .vpp-emb-r-in  { fill: #ffffff; }
+html[data-theme="light"] .vpp-emb-r-tr  { stroke: #b91622; }
+html[data-theme="light"] .vpp-emb-r-nd  { fill: #b91622; }
+html[data-theme="light"] .vpp-emb-pin   { fill: #b91622; }
+html[data-theme="light"] .vpp-emb-sh    { fill: #8f101a; }
 .vpp-title { font-size: 16px; font-weight: 700; letter-spacing: -0.01em; color: var(--vpp-fg); }
 .vpp-sub { font-size: 12px; color: var(--vpp-fg-muted); }
 .vpp-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
@@ -298,10 +353,10 @@ body {
   font-size: 12px;
   word-break: break-word;
 }
-.vpp-kv-val-accent { background: var(--vpp-accent-soft); border-color: rgba(88, 196, 246, 0.38); color: var(--vpp-accent); }
-.vpp-kv-val-danger { background: var(--vpp-danger-soft); border-color: rgba(255, 133, 133, 0.42); color: var(--vpp-danger); }
-.vpp-kv-val-warn { background: var(--vpp-warn-soft); border-color: rgba(251, 202, 82, 0.42); color: var(--vpp-warn); }
-.vpp-kv-val-ok { background: var(--vpp-ok-soft); border-color: rgba(92, 224, 142, 0.42); color: var(--vpp-ok); }
+.vpp-kv-val-accent { background: var(--vpp-accent-soft); border-color: var(--vpp-accent); color: var(--vpp-accent); }
+.vpp-kv-val-danger { background: var(--vpp-danger-soft); border-color: var(--vpp-danger); color: var(--vpp-danger); }
+.vpp-kv-val-warn { background: var(--vpp-warn-soft); border-color: var(--vpp-warn); color: var(--vpp-warn); }
+.vpp-kv-val-ok { background: var(--vpp-ok-soft); border-color: var(--vpp-ok); color: var(--vpp-ok); }
 .vpp-cve-pill {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 12px;
@@ -310,7 +365,7 @@ body {
   border-radius: 5px;
   background: var(--vpp-accent-soft);
   color: var(--vpp-accent);
-  border: 1px solid rgba(88, 196, 246, 0.36);
+  border: 1px solid var(--vpp-accent);
 }
 .vpp-finding-title { font-weight: 600; font-size: 13px; color: var(--vpp-fg); }
 .vpp-inspector-title { font-weight: 700; font-size: 14px; color: var(--vpp-fg); line-height: 1.4; }
@@ -2769,9 +2824,12 @@ def render_workbench_html(
         "<body>\n"
         '<main class="vpp-shell">\n'
         '  <header class="vpp-header">\n'
-        "    <div>\n"
-        f'      <div class="vpp-title">VulnParse-Pin v{safe_ver} Triage &amp; Remediation Workbench</div>\n'
-        '      <div id="vpp-run-meta" class="vpp-sub">Loading run context...</div>\n'
+        '    <div class="vpp-brand">\n'
+        f"      {WORKBENCH_BRAND_SVG}\n"
+        "      <div>\n"
+        f'        <div class="vpp-title">VulnParse-Pin v{safe_ver} Triage &amp; Remediation Workbench</div>\n'
+        '        <div id="vpp-run-meta" class="vpp-sub">Loading run context...</div>\n'
+        "      </div>\n"
         "    </div>\n"
         '    <div class="vpp-toolbar">\n'
         '      <select id="vpp-run-select" class="vpp-select vpp-hidden" aria-label="Select run"></select>\n'

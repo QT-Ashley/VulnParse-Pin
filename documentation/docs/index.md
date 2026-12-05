@@ -15,6 +15,7 @@ Welcome to the VulnParse-Pin documentation index! This page serves as a comprehe
 - [Troubleshooting](Troubleshooting.md)
 - [Output Interpretation](Output%20Interpretation.md)
 - [RunManifest Overview](RunManifest.md)
+- [Input Scan Schemas](Input_Scan_Schemas.md)
 - [ScanResult Schema](ScanResult_Schema.md)
 
 ## Product and strategy

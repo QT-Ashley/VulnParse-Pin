@@ -17,6 +17,7 @@ from pathlib import Path
 import re
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -25,18 +26,21 @@ from typing import Any, Iterable, Sequence
 
 AR_MAGIC = b"!<arch>\n"
 RPM_MAGIC = b"\xed\xab\xee\xdb"
+RPM_LEAD_SIZE = 96
+RPM_SIG_HEADER_MAGIC = b"\x8e\xad\xe8\x01\x00\x00\x00\x00"
+RPM_MAIN_HEADER_MAGIC = b"\x8e\xad\xe8\x01"
 
 SUPPORTED_APT_ARCHES: tuple[str, ...] = ("amd64", "arm64")
 ALLOWED_CONTROL_ARCHES: frozenset[str] = frozenset({"amd64", "arm64", "all"})
 
-DEB_FILENAME_RE = re.compile(r"^[A-Za-z0-9._+-]+\.deb$")
-RPM_FILENAME_RE = re.compile(r"^[A-Za-z0-9._+-]+\.rpm$")
-DEB_PACKAGE_RE = re.compile(r"^[a-z0-9][a-z0-9+.-]*$")
-DEB_VERSION_RE = re.compile(r"^[0-9A-Za-z.+:~-]+$")
-CONTROL_FIELD_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]*$")
-RELEASE_HEADER_VAL_RE = re.compile(r"^[A-Za-z0-9._ -]+$")
-SUITE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
-GPG_FINGERPRINT_RE = re.compile(r"^[0-9A-F]{40}$")
+DEB_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*\.deb\Z")
+RPM_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*\.rpm\Z")
+DEB_PACKAGE_RE = re.compile(r"^[a-z0-9][a-z0-9+.-]*\Z")
+DEB_VERSION_RE = re.compile(r"^[0-9A-Za-z.+:~-]+\Z")
+CONTROL_FIELD_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]*\Z")
+RELEASE_HEADER_VAL_RE = re.compile(r"^[A-Za-z0-9._ -]+\Z")
+SUITE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*\Z")
+GPG_FINGERPRINT_RE = re.compile(r"^[0-9A-F]{40}\Z")
 
 MAX_CONTROL_ARCHIVE_BYTES = 4 * 1024 * 1024
 MAX_DECOMPRESSED_TAR_BYTES = 8 * 1024 * 1024
@@ -78,6 +82,18 @@ def _assert_non_symlink_dir(path: Path, label: str = "directory") -> None:
         raise ValueError(f"Symlink {label} is forbidden: {path}")
     if not stat.S_ISDIR(st.st_mode):
         raise ValueError(f"Expected directory for {label}: {path}")
+
+
+def _assert_not_symlink(path: Path, label: str = "path") -> None:
+    """Fail closed via os.lstat if path (including dangling symlinks) is a symlink."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise ValueError(f"Cannot inspect {label} {path}: {exc}") from exc
+    if stat.S_ISLNK(st.st_mode):
+        raise ValueError(f"Refusing symlink {label}: {path}")
 
 
 def validate_deb_filename(filename: str) -> str:
@@ -478,6 +494,55 @@ def _validate_rpm_magic(rpm_path: Path) -> None:
         raise ValueError(f"Invalid RPM magic header in {rpm_path}: got {magic!r}")
 
 
+def compute_rpm_immutable_digest(rpm_path: Path) -> str:
+    """Compute SHA-256 over an RPM's immutable Main Header + Payload (invariant across rpmsign --addsign)."""
+    st = _assert_regular_non_symlink(rpm_path, ".rpm package")
+    file_size = st.st_size
+    min_header_size = RPM_LEAD_SIZE + 16 + len(RPM_MAIN_HEADER_MAGIC)
+    if file_size < min_header_size:
+        raise ValueError(
+            f"Truncated .rpm package for immutable digest calculation ({file_size} < {min_header_size}): {rpm_path}"
+        )
+
+    with rpm_path.open("rb") as fh:
+        lead = fh.read(RPM_LEAD_SIZE)
+        if len(lead) != RPM_LEAD_SIZE or not lead.startswith(RPM_MAGIC):
+            raise ValueError(f"Invalid RPM 96-byte lead in {rpm_path}")
+
+        sig_intro = fh.read(16)
+        if len(sig_intro) != 16:
+            raise ValueError(f"Truncated RPM signature header intro in {rpm_path}")
+        if sig_intro[:8] != RPM_SIG_HEADER_MAGIC:
+            raise ValueError(
+                f"Invalid RPM signature header magic in {rpm_path}: got {sig_intro[:8]!r}"
+            )
+
+        nindex, hsize = struct.unpack(">II", sig_intro[8:16])
+        sig_body_len = 16 * nindex + hsize
+        sig_padded_len = (sig_body_len + 7) & ~7
+        main_offset = RPM_LEAD_SIZE + 16 + sig_padded_len
+        if main_offset + len(RPM_MAIN_HEADER_MAGIC) > file_size:
+            raise ValueError(
+                f"RPM signature header extends past EOF ({main_offset} >= {file_size}) in {rpm_path}"
+            )
+
+        fh.seek(main_offset)
+        main_magic = fh.read(len(RPM_MAIN_HEADER_MAGIC))
+        if main_magic != RPM_MAIN_HEADER_MAGIC:
+            raise ValueError(
+                f"Invalid RPM main header magic at offset {main_offset} in {rpm_path}: got {main_magic!r}"
+            )
+
+        sha256 = hashlib.sha256()
+        sha256.update(main_magic)
+        while True:
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                break
+            sha256.update(chunk)
+        return sha256.hexdigest()
+
+
 class EphemeralGPGSigner:
     """Isolated 0o700 ephemeral GNUPGHOME signer that never puts passphrases on argv."""
 
@@ -577,6 +642,8 @@ class EphemeralGPGSigner:
         return proc
 
     def export_public_key(self, dest_path: Path) -> None:
+        _assert_not_symlink(dest_path.parent, "GPG public key directory")
+        _assert_not_symlink(dest_path, "GPG public key output")
         proc = self._run_gpg(["--batch", "--armor", "--export"])
         if proc.returncode != 0 or b"-----BEGIN PGP PUBLIC KEY BLOCK-----" not in proc.stdout:
             raise RepoBuildError(
@@ -584,11 +651,17 @@ class EphemeralGPGSigner:
                 f"{proc.stderr.decode('utf-8', 'replace').strip()}"
             )
         dest_path.parent.mkdir(parents=True, exist_ok=True)
+        _assert_not_symlink(dest_path, "GPG public key output")
         dest_path.write_bytes(proc.stdout)
 
     def clearsign_and_verify(self, src_path: Path, dst_path: Path) -> None:
+        _assert_regular_non_symlink(src_path, "clearsign input")
+        _assert_not_symlink(dst_path.parent, "clearsign output directory")
+        _assert_not_symlink(dst_path, "clearsign output")
         if dst_path.exists():
             dst_path.unlink()
+        abs_src = str(src_path.resolve())
+        abs_dst = str(dst_path.resolve())
         proc = self._run_gpg(
             [
                 "--batch",
@@ -600,9 +673,10 @@ class EphemeralGPGSigner:
                 "--digest-algo",
                 "SHA256",
                 "--output",
-                str(dst_path),
+                abs_dst,
                 "--clearsign",
-                str(src_path),
+                "--",
+                abs_src,
             ],
             stdin_bytes=self._passphrase_bytes,
         )
@@ -611,7 +685,7 @@ class EphemeralGPGSigner:
                 f"gpg --clearsign failed for {src_path}: "
                 f"{proc.stderr.decode('utf-8', 'replace').strip()}"
             )
-        verify = self._run_gpg(["--batch", "--verify", str(dst_path)])
+        verify = self._run_gpg(["--batch", "--verify", "--", abs_dst])
         if verify.returncode != 0:
             raise RepoBuildError(
                 f"gpg --batch --verify failed for {dst_path}: "
@@ -619,8 +693,13 @@ class EphemeralGPGSigner:
             )
 
     def detach_sign_and_verify(self, src_path: Path, sig_path: Path) -> None:
+        _assert_regular_non_symlink(src_path, "detach-sign input")
+        _assert_not_symlink(sig_path.parent, "detach-sign output directory")
+        _assert_not_symlink(sig_path, "detach-sign output")
         if sig_path.exists():
             sig_path.unlink()
+        abs_src = str(src_path.resolve())
+        abs_sig = str(sig_path.resolve())
         proc = self._run_gpg(
             [
                 "--batch",
@@ -633,9 +712,10 @@ class EphemeralGPGSigner:
                 "SHA256",
                 "--armor",
                 "--output",
-                str(sig_path),
+                abs_sig,
                 "--detach-sign",
-                str(src_path),
+                "--",
+                abs_src,
             ],
             stdin_bytes=self._passphrase_bytes,
         )
@@ -644,16 +724,99 @@ class EphemeralGPGSigner:
                 f"gpg --detach-sign failed for {src_path}: "
                 f"{proc.stderr.decode('utf-8', 'replace').strip()}"
             )
-        verify = self._run_gpg(["--batch", "--verify", str(sig_path), str(src_path)])
+        verify = self._run_gpg(["--batch", "--verify", "--", abs_sig, abs_src])
         if verify.returncode != 0:
             raise RepoBuildError(
                 f"gpg --batch --verify failed for {sig_path}: "
                 f"{verify.stderr.decode('utf-8', 'replace').strip()}"
             )
 
+    def verify_rpm_signature(self, rpm_path: Path) -> bool:
+        """Verify an RPM's PGP/GPG signature against an isolated 0o700 ephemeral rpmdb."""
+        if self._gnupghome is None:
+            raise RepoBuildError("EphemeralGPGSigner is not active")
+        _assert_regular_non_symlink(rpm_path, ".rpm package")
+        rpmkeys_bin = shutil.which("rpmkeys")
+        rpm_bin = shutil.which("rpm")
+        if not rpmkeys_bin and not rpm_bin:
+            raise RepoBuildError(
+                "RPM signature verification requires rpmkeys or rpm executable (fail-closed)"
+            )
+
+        abs_rpm = str(rpm_path.resolve())
+        rpmdb_dir = Path(tempfile.mkdtemp(prefix="rpmdb-", dir=self._gnupghome))
+        os.chmod(rpmdb_dir, 0o700)
+        pub_fd, pub_name = tempfile.mkstemp(prefix="rpm-pub-", suffix=".asc", dir=self._gnupghome)
+        os.close(pub_fd)
+        pubkey_path = Path(pub_name)
+        os.chmod(pubkey_path, 0o600)
+        abs_rpmdb = str(rpmdb_dir.resolve())
+        abs_pubkey = str(pubkey_path.resolve())
+        try:
+            self.export_public_key(pubkey_path)
+            import_cmd = (
+                [rpmkeys_bin, "--dbpath", abs_rpmdb, "--import", "--", abs_pubkey]
+                if rpmkeys_bin
+                else [rpm_bin, "--dbpath", abs_rpmdb, "--import", "--", abs_pubkey]
+            )
+            imp = subprocess.run(import_cmd, capture_output=True, env=self._env, check=False)
+            if imp.returncode != 0:
+                raise RepoBuildError(
+                    f"Failed to import GPG public key into ephemeral rpmdb: "
+                    f"{imp.stderr.decode('utf-8', 'replace').strip()}"
+                )
+
+            verify_cmd = (
+                [rpmkeys_bin, "--dbpath", abs_rpmdb, "--checksig", "--", abs_rpm]
+                if rpmkeys_bin
+                else [rpm_bin, "--dbpath", abs_rpmdb, "-K", "--", abs_rpm]
+            )
+            chk = subprocess.run(verify_cmd, capture_output=True, env=self._env, check=False)
+            if chk.returncode != 0:
+                return False
+
+            chk_out = chk.stdout.decode("utf-8", "replace")
+            chk_err = chk.stderr.decode("utf-8", "replace")
+            abs_prefix = f"{abs_rpm}:"
+            raw_prefix = f"{rpm_path}:"
+            status_lines: list[str] = []
+            for raw_line in chk_out.splitlines():
+                stripped = raw_line.strip()
+                if not stripped:
+                    continue
+                if stripped.startswith(abs_prefix):
+                    status_lines.append(stripped[len(abs_prefix) :])
+                elif stripped.startswith(raw_prefix):
+                    status_lines.append(stripped[len(raw_prefix) :])
+                elif ":" in stripped and rpm_path.name in stripped.split(":", 1)[0]:
+                    status_lines.append(stripped.split(":", 1)[1])
+                else:
+                    status_lines.append(stripped)
+            status_text = "\n".join(status_lines)
+            combined_upper = f"{status_text}\n{chk_err}".upper()
+            if any(bad in combined_upper for bad in ("NOT OK", "MISSING KEYS", "NOKEY", "BAD")):
+                return False
+
+            status_lower = status_text.lower()
+            has_sig_ok = (
+                "signatures ok" in status_lower
+                or (
+                    bool(re.search(r"\b(pgp|gpg)\b", status_lower))
+                    and bool(re.search(r"\bok\b", status_lower))
+                )
+            )
+            return has_sig_ok
+        finally:
+            shutil.rmtree(rpmdb_dir, ignore_errors=True)
+            try:
+                pubkey_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
     def sign_rpm_package(self, rpm_path: Path) -> None:
         if self._gnupghome is None:
             raise RepoBuildError("EphemeralGPGSigner is not active")
+        _assert_regular_non_symlink(rpm_path, ".rpm package")
         rpmsign_bin = shutil.which("rpmsign")
         if not rpmsign_bin:
             raise RepoBuildError("--sign-rpms requested but rpmsign executable was not found")
@@ -664,10 +827,10 @@ class EphemeralGPGSigner:
                 "--sign-rpms requires rpmkeys or rpm executable for post-sign signature verification (fail-closed)"
             )
 
+        abs_rpm = str(rpm_path.resolve())
         pp_fd, pp_name = tempfile.mkstemp(prefix="pp-", dir=self._gnupghome)
         pp_path = Path(pp_name)
-        rpmdb_dir = Path(tempfile.mkdtemp(prefix="rpmdb-", dir=self._gnupghome))
-        pubkey_path = self._gnupghome / "rpm-verify-pubkey.asc"
+        abs_pp = str(pp_path.resolve())
         try:
             os.chmod(pp_path, 0o600)
             with os.fdopen(pp_fd, "wb") as fh:
@@ -675,10 +838,10 @@ class EphemeralGPGSigner:
             gpg_sign_cmd = (
                 "%{__gpg} --batch --no-verbose --no-armor "
                 "--pinentry-mode loopback "
-                f"--passphrase-file {pp_path} "
+                f"--passphrase-file {abs_pp} "
                 "--digest-algo SHA256 "
                 "-u %{_gpg_name} "
-                "-sbo %{__signature_filename} %{__plaintext_filename}"
+                "-sbo %{__signature_filename} -- %{__plaintext_filename}"
             )
             proc = subprocess.run(
                 [
@@ -690,7 +853,8 @@ class EphemeralGPGSigner:
                     "__gpg_check_password_cmd /bin/true",
                     "--define",
                     f"__gpg_sign_cmd {gpg_sign_cmd}",
-                    str(rpm_path),
+                    "--",
+                    abs_rpm,
                 ],
                 capture_output=True,
                 env=self._env,
@@ -702,49 +866,15 @@ class EphemeralGPGSigner:
                     f"{proc.stderr.decode('utf-8', 'replace').strip()}"
                 )
 
-            # Post-sign cryptographic verification against isolated ephemeral RPM keyring
-            self.export_public_key(pubkey_path)
-            import_cmd = (
-                [rpmkeys_bin, "--dbpath", str(rpmdb_dir), "--import", str(pubkey_path)]
-                if rpmkeys_bin
-                else [rpm_bin, "--dbpath", str(rpmdb_dir), "--import", str(pubkey_path)]
-            )
-            imp = subprocess.run(import_cmd, capture_output=True, env=self._env, check=False)
-            if imp.returncode != 0:
+            if not self.verify_rpm_signature(rpm_path):
                 raise RepoBuildError(
-                    f"Failed to import GPG public key into ephemeral rpmdb: "
-                    f"{imp.stderr.decode('utf-8', 'replace').strip()}"
-                )
-
-            verify_cmd = (
-                [rpmkeys_bin, "--dbpath", str(rpmdb_dir), "--checksig", str(rpm_path)]
-                if rpmkeys_bin
-                else [rpm_bin, "--dbpath", str(rpmdb_dir), "-K", str(rpm_path)]
-            )
-            chk = subprocess.run(verify_cmd, capture_output=True, env=self._env, check=False)
-            chk_out = chk.stdout.decode("utf-8", "replace")
-            chk_err = chk.stderr.decode("utf-8", "replace")
-            if (
-                chk.returncode != 0
-                or "NOT OK" in chk_out
-                or "NOKEY" in chk_out
-                or "BAD" in chk_out
-                or ("signatures OK" not in chk_out and "pgp" not in chk_out.lower())
-            ):
-                raise RepoBuildError(
-                    f"Post-sign RPM signature verification failed for {rpm_path} "
-                    f"(rc={chk.returncode}): {chk_out.strip()} {chk_err.strip()}"
+                    f"Post-sign RPM signature verification failed for {rpm_path}"
                 )
         finally:
             try:
                 if pp_path.exists():
                     pp_path.write_bytes(b"\x00" * len(self._passphrase_bytes))
                     pp_path.unlink()
-            except OSError:
-                pass
-            shutil.rmtree(rpmdb_dir, ignore_errors=True)
-            try:
-                pubkey_path.unlink(missing_ok=True)
             except OSError:
                 pass
 
@@ -797,7 +927,8 @@ def _rfc2822_utc_now() -> str:
 
 
 def _safe_mkdir(root: Path, rel_path: Path) -> Path:
-    """Create nested directories under root while rejecting any pre-existing symlink."""
+    """Create nested directories under root while rejecting any pre-existing live or dangling symlink."""
+    _assert_not_symlink(root, "repository output root")
     if root.exists():
         _assert_non_symlink_dir(root, "repository output root")
     else:
@@ -805,6 +936,7 @@ def _safe_mkdir(root: Path, rel_path: Path) -> Path:
     cursor = root
     for part in rel_path.parts:
         cursor = cursor / part
+        _assert_not_symlink(cursor, "repository output directory")
         if cursor.exists():
             _assert_non_symlink_dir(cursor, "repository output directory")
         else:
@@ -866,8 +998,7 @@ def build_apt_repo(
         rel_filename = f"pool/main/{pool_prefix}/{pkg_name}/{fname}"
         dest_dir = _safe_mkdir(out_dir, Path("apt") / "pool" / "main" / pool_prefix / pkg_name)
         dest_path = dest_dir / fname
-        if dest_path.exists() and dest_path.is_symlink():
-            raise ValueError(f"Refusing to overwrite symlink in APT pool: {dest_path}")
+        _assert_not_symlink(dest_path, "APT pool .deb target")
         shutil.copyfile(src, dest_path)
 
         by_filename[fname] = {
@@ -882,7 +1013,7 @@ def build_apt_repo(
         key=lambda r: (r["fields"]["Package"], r["fields"]["Version"], r["rel_filename"]),
     )
 
-    dists_stable = apt_root / "dists" / suite
+    dists_stable = _safe_mkdir(out_dir, Path("apt") / "dists" / suite)
     index_entries: list[tuple[str, dict[str, Any]]] = []
 
     for arch in SUPPORTED_APT_ARCHES:
@@ -897,11 +1028,12 @@ def build_apt_repo(
         packages_bytes = packages_text.encode("utf-8")
         packages_gz_bytes = _deterministic_gzip(packages_bytes)
 
-        bin_dir = dists_stable / "main" / f"binary-{arch}"
-        bin_dir.mkdir(parents=True, exist_ok=True)
+        bin_dir = _safe_mkdir(out_dir, Path("apt") / "dists" / suite / "main" / f"binary-{arch}")
 
         pkg_file = bin_dir / "Packages"
         pkg_gz_file = bin_dir / "Packages.gz"
+        _assert_not_symlink(pkg_file, "APT Packages index")
+        _assert_not_symlink(pkg_gz_file, "APT Packages.gz index")
         pkg_file.write_bytes(packages_bytes)
         pkg_gz_file.write_bytes(packages_gz_bytes)
 
@@ -927,10 +1059,13 @@ def build_apt_repo(
         *[f" {d['sha256']} {d['size']} {rel}" for rel, d in index_entries],
     ]
     release_path = dists_stable / "Release"
+    _assert_not_symlink(release_path, "APT Release file")
     release_path.write_text("\n".join(release_lines) + "\n", encoding="utf-8")
 
     inrelease_path = dists_stable / "InRelease"
     release_gpg_path = dists_stable / "Release.gpg"
+    _assert_not_symlink(inrelease_path, "APT InRelease file")
+    _assert_not_symlink(release_gpg_path, "APT Release.gpg file")
     signer.clearsign_and_verify(release_path, inrelease_path)
     signer.detach_sign_and_verify(release_path, release_gpg_path)
 
@@ -969,8 +1104,7 @@ def build_rpm_repo(
             continue
         packages_dir = _safe_mkdir(out_dir, Path("rpm") / "packages")
         dest_path = packages_dir / fname
-        if dest_path.exists() and dest_path.is_symlink():
-            raise ValueError(f"Refusing to overwrite symlink in RPM packages dir: {dest_path}")
+        _assert_not_symlink(dest_path, "RPM pool package target")
         shutil.copyfile(src, dest_path)
         by_filename[fname] = {"path": dest_path, "sha256": digests["sha256"], "is_new": False}
 
@@ -982,15 +1116,31 @@ def build_rpm_repo(
         existing = by_filename.get(fname)
         if existing is not None:
             if existing["sha256"] != digests["sha256"]:
+                if sign_rpms and not existing["is_new"]:
+                    try:
+                        existing_imm = compute_rpm_immutable_digest(existing["path"])
+                        src_imm = compute_rpm_immutable_digest(src)
+                    except ValueError as exc:
+                        raise ValueError(
+                            f"Conflicting SHA-256 for duplicate .rpm filename {fname} "
+                            f"(immutable RPM header/payload verification failed: {exc})"
+                        ) from exc
+                    if existing_imm == src_imm and signer.verify_rpm_signature(existing["path"]):
+                        continue
                 raise ValueError(
                     f"Conflicting SHA-256 for duplicate .rpm filename {fname}: "
                     f"{existing['sha256']} != {digests['sha256']}"
                 )
+            if sign_rpms and not existing["is_new"]:
+                if not signer.verify_rpm_signature(existing["path"]):
+                    raise ValueError(
+                        f"Existing pool .rpm {fname} matches raw SHA-256 of incoming package "
+                        f"but failed GPG signature verification under --sign-rpms (unsigned or untrusted pool artifact)"
+                    )
             continue
         packages_dir = _safe_mkdir(out_dir, Path("rpm") / "packages")
         dest_path = packages_dir / fname
-        if dest_path.exists() and dest_path.is_symlink():
-            raise ValueError(f"Refusing to overwrite symlink in RPM packages dir: {dest_path}")
+        _assert_not_symlink(dest_path, "RPM pool package target")
         shutil.copyfile(src, dest_path)
         by_filename[fname] = {"path": dest_path, "sha256": digests["sha256"], "is_new": True}
 
@@ -1010,6 +1160,13 @@ def build_rpm_repo(
             "createrepo_c executable not found on PATH while building RPM repository (fail-closed)"
         )
 
+    repodata_dir = rpm_root / "repodata"
+    repomd_path = repodata_dir / "repomd.xml"
+    repomd_asc_path = repodata_dir / "repomd.xml.asc"
+    _assert_not_symlink(repodata_dir, "RPM repodata directory")
+    _assert_not_symlink(repomd_path, "RPM repomd.xml")
+    _assert_not_symlink(repomd_asc_path, "RPM repomd.xml.asc")
+
     proc = subprocess.run(
         [createrepo_bin, "--update", str(rpm_root)],
         capture_output=True,
@@ -1021,11 +1178,10 @@ def build_rpm_repo(
             f"{proc.stderr.decode('utf-8', 'replace').strip()}"
         )
 
-    repomd_path = rpm_root / "repodata" / "repomd.xml"
     if not repomd_path.is_file():
         raise RepoBuildError(f"createrepo_c did not produce {repomd_path}")
-
-    repomd_asc_path = rpm_root / "repodata" / "repomd.xml.asc"
+    _assert_regular_non_symlink(repomd_path, "RPM repomd.xml")
+    _assert_not_symlink(repomd_asc_path, "RPM repomd.xml.asc")
     signer.detach_sign_and_verify(repomd_path, repomd_asc_path)
 
     return {
@@ -1051,22 +1207,25 @@ def build_repositories(
     codename: str = "stable",
 ) -> dict[str, Any]:
     """Orchestrate APT + RPM repository generation and ephemeral GPG signing."""
-    if out_dir.exists() and out_dir.is_symlink():
-        raise ValueError(f"Output directory must not be a symlink: {out_dir}")
+    _assert_not_symlink(out_dir, "output directory")
     out_dir.mkdir(parents=True, exist_ok=True)
 
     deb_files: list[Path] = []
     existing_rpm_files: list[Path] = []
     new_rpm_files: list[Path] = []
 
-    if existing_pool_dir is not None and existing_pool_dir.exists():
-        _assert_non_symlink_dir(existing_pool_dir, "existing pool directory")
-        apt_pool = existing_pool_dir / "apt" / "pool"
-        if apt_pool.exists():
-            deb_files.extend(_collect_packages_from_dir(apt_pool, ".deb", recursive=True))
-        rpm_pool = existing_pool_dir / "rpm" / "packages"
-        if rpm_pool.exists():
-            existing_rpm_files.extend(_collect_packages_from_dir(rpm_pool, ".rpm", recursive=False))
+    if existing_pool_dir is not None:
+        _assert_not_symlink(existing_pool_dir, "existing pool directory")
+        if existing_pool_dir.exists():
+            _assert_non_symlink_dir(existing_pool_dir, "existing pool directory")
+            apt_pool = existing_pool_dir / "apt" / "pool"
+            _assert_not_symlink(apt_pool, "existing APT pool directory")
+            if apt_pool.exists():
+                deb_files.extend(_collect_packages_from_dir(apt_pool, ".deb", recursive=True))
+            rpm_pool = existing_pool_dir / "rpm" / "packages"
+            _assert_not_symlink(rpm_pool, "existing RPM pool directory")
+            if rpm_pool.exists():
+                existing_rpm_files.extend(_collect_packages_from_dir(rpm_pool, ".rpm", recursive=False))
 
     for ddir in deb_dirs:
         deb_files.extend(_collect_packages_from_dir(ddir, ".deb", recursive=False))
@@ -1075,6 +1234,7 @@ def build_repositories(
 
     with EphemeralGPGSigner(gpg_private_key, gpg_passphrase) as signer:
         gpg_key_path = out_dir / "gpg.key"
+        _assert_not_symlink(gpg_key_path, "GPG public key output")
         signer.export_public_key(gpg_key_path)
 
         apt_summary = build_apt_repo(

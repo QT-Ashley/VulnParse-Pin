@@ -141,6 +141,49 @@ def _build_silent_mcp_logger() -> logging.Logger:
     return logger
 
 
+class _SilentFeedLogger:
+    """Silent LoggerWrapper-compatible logger for read-only MCP feed/enrichment operations."""
+
+    def __init__(self) -> None:
+        self._logger = _build_silent_mcp_logger()
+
+    def debug(self, msg: str, *args: Any, **kwargs: Any) -> None:
+        self._logger.debug(msg, *args)
+
+    def info(self, msg: str, *args: Any, **kwargs: Any) -> None:
+        self._logger.info(msg, *args)
+
+    def warning(self, msg: str, *args: Any, **kwargs: Any) -> None:
+        self._logger.warning(msg, *args)
+
+    def error(self, msg: str, *args: Any, **kwargs: Any) -> None:
+        self._logger.error(msg, *args)
+
+    def exception(self, msg: str, *args: Any, **kwargs: Any) -> None:
+        self._logger.debug(msg, *args)
+
+    def success(self, msg: str, *args: Any, **kwargs: Any) -> None:
+        self._logger.info(msg, *args)
+
+    def phase(self, phase: str) -> None:
+        self._logger.debug("PHASE %s", phase)
+
+    def print_info(self, msg: str, label: Optional[str] = None) -> None:
+        self._logger.info("%s", msg)
+
+    def print_success(self, msg: str, label: Optional[str] = None) -> None:
+        self._logger.info("%s", msg)
+
+    def print_warning(self, msg: str, label: Optional[str] = None) -> None:
+        self._logger.warning("%s", msg)
+
+    def print_error(self, msg: str, label: Optional[str] = None) -> None:
+        self._logger.error("%s", msg)
+
+    def print_debug(self, msg: str, label: Optional[str] = None) -> None:
+        self._logger.debug("%s", msg)
+
+
 def _validate_mcp_config_path(path: Path, *, label: str, forbid_symlinks: bool, must_not_be_dir: bool = False) -> Path:
     expanded = path.expanduser()
     if forbid_symlinks:
@@ -805,6 +848,56 @@ class McpToolDispatcher:
         checked = self.pfh.ensure_writable_file(db_path, label="DuckDB Workspace", create_parents=True, overwrite=True, log=False)
         return VppDatabase(checked, read_only=False)
 
+    def _load_effective_decisions_registry(
+        self,
+        *,
+        decisions_file: Optional[Path] = None,
+        asset_matcher: Optional[AssetContextMatcher] = None,
+    ) -> Optional[DecisionsRegistry]:
+        """Load decisions.yaml (when present) merged with inline assets.yaml waivers."""
+        file_reg: Optional[DecisionsRegistry] = None
+        raw_dec = decisions_file if decisions_file is not None else self.config.decisions_path
+        if raw_dec is not None and os.path.lexists(str(raw_dec)):
+            checked_dec = self.pfh.ensure_readable_file(raw_dec, label="Decisions Config")
+            file_reg = DecisionsRegistry.from_file(checked_dec, pfh=self.pfh)
+
+        inline_reg: Optional[DecisionsRegistry] = None
+        if asset_matcher is not None:
+            if asset_matcher.inline_decisions:
+                inline_reg = asset_matcher.inline_decisions_registry()
+        elif self.config.assets_path is not None and os.path.lexists(str(self.config.assets_path)):
+            assets_file = self.pfh.ensure_readable_file(self.config.assets_path, label="Assets Config")
+            matcher = AssetContextMatcher.from_file(assets_file, pfh=self.pfh)
+            if matcher.inline_decisions:
+                inline_reg = matcher.inline_decisions_registry()
+
+        return merge_decisions_registries(file_reg, inline_reg)
+
+    def _copy_file_to_temp_secure(self, src_path: Path, dst_path: Path, *, label: str) -> None:
+        with self.pfh.open_for_read(src_path, mode="rb", label=label, log=False) as src:
+            dst_fd = os.open(
+                str(dst_path),
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+            )
+            fd_owned = True
+            try:
+                dst_fh = os.fdopen(dst_fd, "wb")
+                fd_owned = False
+                with dst_fh:
+                    while True:
+                        chunk = src.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        dst_fh.write(chunk)
+            except Exception:
+                if fd_owned:
+                    try:
+                        os.close(dst_fd)
+                    except OSError:
+                        pass
+                raise
+
     # ------------------------------------------------------------------
     # Read-only tool handlers
     # ------------------------------------------------------------------
@@ -1093,14 +1186,37 @@ class McpToolDispatcher:
         if fail_on is not None and str(fail_on).strip().lower() not in _ALLOWED_FAIL_ON:
             raise ValueError(f"Unsupported fail_on '{fail_on}'.")
 
-        decisions_reg: Optional[DecisionsRegistry] = None
+        eff_reg = self._load_effective_decisions_registry()
+        decisions_sha: Optional[str] = None
         if self.config.decisions_path is not None and os.path.lexists(str(self.config.decisions_path)):
             dec_file = self.pfh.ensure_readable_file(self.config.decisions_path, label="Decisions Config")
-            decisions_reg = DecisionsRegistry.from_file(dec_file, pfh=self.pfh)
+            digest_h = sha256()
+            with self.pfh.open_for_read(dec_file, mode="rb", label="Decisions Config", log=False) as fh:
+                for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                    digest_h.update(chunk)
+            decisions_sha = f"sha256:{digest_h.hexdigest()}"
 
         if re_enrich:
+            from vulnparse_pin.app.enrichment import populate_enrichment_snapshots
+            from vulnparse_pin.app.runtime_helpers import build_feed_cache_policy
+            from vulnparse_pin.cli.commands import (
+                _collect_run_cves_and_purls,
+                _re_evaluate_stored_triage_assumptions,
+                _verify_sqlite_caches_fail_closed,
+            )
+            from vulnparse_pin.core.classes.dataclass import FeedSpec
             from vulnparse_pin.core.diff_engine import clone_run_for_re_enrichment, resolve_re_enrich_run_ids
             from vulnparse_pin.core.passes import run_v2_duckdb_pipeline
+            from vulnparse_pin.utils.enricher import (
+                _normalize_ransomware_flag,
+                _parse_epss_csv_stream,
+                _parse_kev_payload,
+            )
+            from vulnparse_pin.utils.exploit_enrichment_service import _parse_exploit_csv
+            from vulnparse_pin.utils.feed_cache import FeedCacheManager
+
+            bundle, paths = self._resolve_active_config_bundle_and_paths()
+            _verify_sqlite_caches_fail_closed(paths)
 
             raw_db = self.config.db_path.expanduser()
             _validate_duckdb_paths(raw_db)
@@ -1108,50 +1224,418 @@ class McpToolDispatcher:
             with tempfile.TemporaryDirectory(prefix="vpp-mcp-diff-") as tmp_str:
                 tmp_dir = Path(tmp_str)
                 tmp_db = tmp_dir / db_checked.name
-                tmp_fd = os.open(str(tmp_db), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
-                with self.pfh.open_for_read(db_checked, mode="rb", label="DuckDB Workspace", log=False) as src:
-                    with os.fdopen(tmp_fd, "wb") as dst:
-                        while True:
-                            chunk = src.read(1024 * 1024)
-                            if not chunk:
-                                break
-                            dst.write(chunk)
+                self._copy_file_to_temp_secure(db_checked, tmp_db, label="DuckDB Workspace")
                 wal_path = Path(f"{db_checked}.wal")
                 if os.path.lexists(str(wal_path)):
                     _check_no_symlinks_or_loops(wal_path, label="DuckDB WAL sidecar")
-                    tmp_wal = tmp_dir / wal_path.name
-                    wal_fd = os.open(
-                        str(tmp_wal),
-                        os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
-                        0o600,
-                    )
-                    with self.pfh.open_for_read(wal_path, mode="rb", label="DuckDB WAL sidecar", log=False) as src_w:
-                        with os.fdopen(wal_fd, "wb") as dst_w:
-                            while True:
-                                chunk = src_w.read(1024 * 1024)
-                                if not chunk:
-                                    break
-                                dst_w.write(chunk)
+                    self._copy_file_to_temp_secure(wal_path, tmp_dir / wal_path.name, label="DuckDB WAL sidecar")
+
                 with VppDatabase(tmp_db, read_only=False) as db:
                     base_id, target_src_id = resolve_re_enrich_run_ids(db, base_run_id, target_run_id)
+                    stored_row = db.execute(
+                        "SELECT profile, intel_metadata_json FROM runs WHERE run_id = ?",
+                        [target_src_id],
+                    ).fetchone()
+                    stored_profile = str(stored_row[0]) if (stored_row and stored_row[0]) else None
+                    try:
+                        stored_intel_meta = json.loads(stored_row[1]) if (stored_row and stored_row[1]) else {}
+                    except Exception:
+                        stored_intel_meta = {}
+                    if not isinstance(stored_intel_meta, dict):
+                        stored_intel_meta = {}
+                    effective_profile = stored_profile or "default"
+
+                    snap_cols = _table_columns(db.conn, "enrichment_snapshots")
+                    select_snap_cols = [
+                        "cve_id",
+                        "cvss_score",
+                        "cvss_vector",
+                        "cvss_version",
+                        "cvss_provenance",
+                        "epss_score",
+                        "epss_percentile",
+                        "in_kev",
+                        "kev_date_added",
+                        "kev_due_date",
+                        "kev_ransomware",
+                        "kev_required_action",
+                        "verified_exploit",
+                        "exploit_refs_json",
+                        "ghsa_ids_json",
+                        "osv_ids_json",
+                    ]
+                    for opt_col in (
+                        "epss_date",
+                        "epss_model_version",
+                        "pre_kev_flag",
+                        "pre_kev_score",
+                        "pre_kev_reasons_json",
+                        "epss_delta_7d",
+                        "epss_delta_30d",
+                        "epss_slope",
+                    ):
+                        if opt_col in snap_cols:
+                            select_snap_cols.append(opt_col)
+
+                    stored_snaps: List[Dict[str, Any]] = []
+                    if _table_exists(db.conn, "enrichment_snapshots"):
+                        cur_snaps = db.execute(
+                            f"SELECT {', '.join(select_snap_cols)} FROM enrichment_snapshots WHERE run_id = ?",
+                            [target_src_id],
+                        )
+                        snap_col_names = [d[0] for d in cur_snaps.description]
+                        stored_snaps = [dict(zip(snap_col_names, r)) for r in cur_snaps.fetchall()]
+
                     re_id = f"{target_src_id}__mcp_re_enriched_{uuid4().hex[:8]}"
-                    clone_run_for_re_enrichment(db, target_src_id, re_id, baseline_run_id=base_id)
-                    bundle, paths = self._resolve_active_config_bundle_and_paths()
-                    services = Services(db=db, run_id=re_id, decisions_registry=decisions_reg, ledger=LedgerService())
+                    clone_run_for_re_enrichment(
+                        db,
+                        target_src_id,
+                        re_id,
+                        baseline_run_id=base_id,
+                        decisions_sha256=decisions_sha,
+                        profile=effective_profile,
+                    )
+
+                    cves, purls = _collect_run_cves_and_purls(db, re_id)
+                    for (pcve,) in db.execute(
+                        "SELECT DISTINCT primary_cve FROM findings WHERE run_id = ? AND primary_cve IS NOT NULL",
+                        [re_id],
+                    ).fetchall():
+                        if isinstance(pcve, str) and pcve.strip():
+                            cves.add(pcve.strip().upper())
+                    for snap in stored_snaps:
+                        scve = snap.get("cve_id")
+                        if isinstance(scve, str) and scve.strip():
+                            cves.add(scve.strip().upper())
+
+                    feed_logger = _SilentFeedLogger()
+                    feed_specs = {
+                        "epss": FeedSpec(key="epss", filename="epss_cache.csv", label="EPSS"),
+                        "kev": FeedSpec(key="kev", filename="kev_cache.json", label="CISA KEV"),
+                        "exploit_db": FeedSpec(key="exploit_db", filename="files_exploit.csv", label="Exploit-DB"),
+                    }
+                    feed_policy = build_feed_cache_policy(bundle.global_config)
+                    feed_cache = FeedCacheManager(
+                        cache_dir=paths.cache_dir,
+                        pfh=self.pfh,
+                        logger=feed_logger,
+                        specs=feed_specs,
+                        policy=feed_policy,
+                        nvd_feeds_dir=paths.nvd_feeds_dir,
+                    )
+                    services = Services(
+                        db=db,
+                        run_id=re_id,
+                        decisions_registry=eff_reg,
+                        ledger=LedgerService(),
+                        feed_cache=feed_cache,
+                        global_config=bundle.global_config,
+                    )
                     v2_ctx = RunContext(
                         paths=paths,
                         pfh=self.pfh,
-                        logger=_build_silent_mcp_logger(),
+                        logger=feed_logger,
                         services=services,
                         db=db,
                         run_id=re_id,
-                        decisions_registry=decisions_reg,
+                        decisions_registry=eff_reg,
                     )
-                    run_v2_duckdb_pipeline(v2_ctx, bundle=bundle, decisions_registry=decisions_reg)
-                    report = DiffEngine(db, decisions_registry=decisions_reg).compare(base_id, re_id, persist=False)
+
+                    # Strictly offline read-only local threat-intel feed loading (zero network egress)
+                    kev_cache_path, _, _ = feed_cache.resolve("kev")
+                    kev_data: Any = {}
+                    kev_local_present = False
+                    if os.path.lexists(str(kev_cache_path)):
+                        feed_cache.verify_feed_checksum_ro("kev")
+                        with self.pfh.open_for_read(kev_cache_path, mode="rb", label="Local KEV Cache", log=False) as fh:
+                            raw_kev = fh.read()
+                        parsed_kev = json.loads(raw_kev.decode("utf-8"))
+                        if not isinstance(parsed_kev, dict):
+                            raise RuntimeError("Local KEV JSON must be an object at top-level.")
+                        kev_data, _ = _parse_kev_payload(parsed_kev, target_cves=cves or None)
+                        kev_data.source_sha256 = sha256(raw_kev).hexdigest()
+                        kev_local_present = True
+                    elif kev_cache_path.parent.exists() and any(
+                        kev_cache_path.parent.glob(f"{kev_cache_path.name}.tampered.*")
+                    ):
+                        raise VppError(
+                            f"Refusing to continue: quarantined tampered KEV cache detected in {kev_cache_path.parent}. Re-sync a verified feed.",
+                            exit_code=1,
+                        )
+
+                    epss_cache_path, _, _ = feed_cache.resolve("epss")
+                    epss_data: Any = {}
+                    epss_local_present = False
+                    if os.path.lexists(str(epss_cache_path)):
+                        feed_cache.verify_feed_checksum_ro("epss")
+                        epss_sha = feed_cache.compute_checksum("epss")
+                        with self.pfh.open_for_read(
+                            epss_cache_path, mode="r", encoding="utf-8", label="EPSS Cache (.csv)", log=False
+                        ) as fh:
+                            epss_data, _ = _parse_epss_csv_stream(fh, target_cves=cves or None)
+                        epss_data.source_sha256 = epss_sha
+                        epss_local_present = True
+                    elif epss_cache_path.parent.exists() and any(
+                        epss_cache_path.parent.glob(f"{epss_cache_path.name}.tampered.*")
+                    ):
+                        raise VppError(
+                            f"Refusing to continue: quarantined tampered EPSS cache detected in {epss_cache_path.parent}. Re-sync a verified feed.",
+                            exit_code=1,
+                        )
+
+                    edb_cache_path, _, _ = feed_cache.resolve("exploit_db")
+                    exploit_data: Dict[str, Any] = {}
+                    edb_local_present = False
+                    if os.path.lexists(str(edb_cache_path)):
+                        feed_cache.verify_feed_checksum_ro("exploit_db")
+                        exploit_data = _parse_exploit_csv(v2_ctx, edb_cache_path)
+                        edb_local_present = True
+                    elif edb_cache_path.parent.exists() and any(
+                        edb_cache_path.parent.glob(f"{edb_cache_path.name}.tampered.*")
+                    ):
+                        raise VppError(
+                            f"Refusing to continue: quarantined tampered Exploit-DB cache detected in {edb_cache_path.parent}. Re-sync a verified feed.",
+                            exit_code=1,
+                        )
+
+                    enrich_cfg = (
+                        bundle.global_config.get("enrichment", {})
+                        if isinstance(bundle.global_config, dict)
+                        else {}
+                    )
+                    confidence_policy = enrich_cfg.get("confidence") if isinstance(enrich_cfg, dict) else None
+                    sources: Dict[str, Any] = {
+                        "nvd_cache": None,
+                        "nvd_status": stored_intel_meta.get("nvd_status") or "Offline (Preserved)",
+                        "kev_data": kev_data,
+                        "epss_data": epss_data,
+                        "exploit_data": exploit_data,
+                        "ghsa_source": None,
+                        "osv_source": None,
+                        "confidence_policy": confidence_policy,
+                        "ml_policy": getattr(bundle, "ml_policy", None),
+                        "sources": {
+                            "nvd": stored_intel_meta.get("nvd_status") or "Offline (Preserved)",
+                            "kev": bool(kev_data),
+                            "kev_catalog_version": getattr(kev_data, "catalog_version", None),
+                            "kev_date_released": getattr(kev_data, "date_released", None),
+                            "kev_sha256": getattr(kev_data, "source_sha256", None),
+                            "epss": bool(epss_data),
+                            "epss_model_version": getattr(epss_data, "model_version", None),
+                            "epss_score_date": getattr(epss_data, "score_date", None),
+                            "epss_sha256": getattr(epss_data, "source_sha256", None),
+                            "exploitdb": bool(exploit_data),
+                            "ghsa": bool(stored_intel_meta.get("ghsa_enabled", False)),
+                            "osv": bool(stored_intel_meta.get("osv_enabled", False)),
+                        },
+                    }
+
+                    # Preserve stored target-run intel whenever local feed caches are absent
+                    if stored_snaps:
+                        if not kev_local_present:
+                            preserved_kev: Dict[str, Dict[str, Any]] = {}
+                            for snap in stored_snaps:
+                                if bool(snap.get("in_kev")):
+                                    cve_u = str(snap["cve_id"]).strip().upper()
+                                    preserved_kev[cve_u] = {
+                                        "cve_id": cve_u,
+                                        "date_added": snap.get("kev_date_added"),
+                                        "due_date": snap.get("kev_due_date"),
+                                        "known_ransomware": _normalize_ransomware_flag(snap.get("kev_ransomware")),
+                                        "required_action": snap.get("kev_required_action"),
+                                    }
+                            if preserved_kev:
+                                sources["kev_data"] = preserved_kev
+                                sources["sources"]["kev"] = True
+                                for mk in ("kev_catalog_version", "kev_date_released", "kev_sha256"):
+                                    if not sources["sources"].get(mk) and stored_intel_meta.get(mk):
+                                        sources["sources"][mk] = stored_intel_meta.get(mk)
+
+                        if not epss_local_present:
+                            preserved_epss: Dict[str, Dict[str, Any]] = {}
+                            for snap in stored_snaps:
+                                if snap.get("epss_score") is not None:
+                                    cve_u = str(snap["cve_id"]).strip().upper()
+                                    epss_rec: Dict[str, Any] = {
+                                        "epss_score": snap["epss_score"],
+                                        "epss_percentile": snap.get("epss_percentile"),
+                                    }
+                                    if snap.get("epss_date"):
+                                        epss_rec["epss_date"] = snap["epss_date"]
+                                    preserved_epss[cve_u] = epss_rec
+                            if preserved_epss:
+                                sources["epss_data"] = preserved_epss
+                                sources["sources"]["epss"] = True
+                                for mk in ("epss_model_version", "epss_score_date", "epss_sha256"):
+                                    if not sources["sources"].get(mk) and stored_intel_meta.get(mk):
+                                        sources["sources"][mk] = stored_intel_meta.get(mk)
+
+                        if not edb_local_present:
+                            preserved_edb: Dict[str, List[Dict[str, Any]]] = {}
+                            for snap in stored_snaps:
+                                if bool(snap.get("verified_exploit")):
+                                    cve_u = str(snap["cve_id"]).strip().upper()
+                                    try:
+                                        refs = json.loads(snap["exploit_refs_json"]) if snap.get("exploit_refs_json") else []
+                                    except Exception:
+                                        refs = []
+                                    if isinstance(refs, list) and refs:
+                                        preserved_edb[cve_u] = [r for r in refs if isinstance(r, dict)]
+                                    else:
+                                        preserved_edb[cve_u] = [{"source": "stored_snapshot"}]
+                            if preserved_edb:
+                                sources["exploit_data"] = preserved_edb
+                                sources["sources"]["exploitdb"] = True
+
+                    populate_enrichment_snapshots(
+                        db,
+                        re_id,
+                        v2_ctx,
+                        sources,
+                        target_cves=cves,
+                        target_purls=purls,
+                    )
+
+                    if stored_snaps:
+                        for snap in stored_snaps:
+                            cve_u = str(snap["cve_id"]).strip().upper()
+                            cur_snap = db.execute(
+                                """
+                                SELECT cvss_provenance, ghsa_ids_json, osv_ids_json, in_kev,
+                                       epss_delta_7d, epss_delta_30d, epss_slope,
+                                       pre_kev_score, pre_kev_flag, pre_kev_reasons_json
+                                FROM enrichment_snapshots
+                                WHERE run_id = ? AND UPPER(cve_id) = ?
+                                """,
+                                [re_id, cve_u],
+                            ).fetchone()
+                            if cur_snap is None:
+                                continue
+                            (
+                                cur_prov,
+                                cur_ghsa,
+                                cur_osv,
+                                cur_in_kev,
+                                cur_d7,
+                                cur_d30,
+                                cur_slope,
+                                cur_pk_score,
+                                cur_pk_flag,
+                                cur_pk_reasons,
+                            ) = cur_snap
+
+                            set_clauses: List[str] = []
+                            set_params: List[Any] = []
+
+                            stored_cvss = snap.get("cvss_score")
+                            stored_prov = snap.get("cvss_provenance")
+                            if (
+                                stored_prov in ("NVD", "CNA", "GHSA", "OSV")
+                                and stored_cvss is not None
+                                and str(cur_prov or "").strip().lower() in ("", "missing")
+                            ):
+                                set_clauses.extend(
+                                    [
+                                        "cvss_score = ?",
+                                        "cvss_vector = ?",
+                                        "cvss_version = ?",
+                                        "cvss_provenance = ?",
+                                    ]
+                                )
+                                set_params.extend(
+                                    [
+                                        stored_cvss,
+                                        snap.get("cvss_vector"),
+                                        snap.get("cvss_version"),
+                                        stored_prov,
+                                    ]
+                                )
+
+                            stored_ghsa = snap.get("ghsa_ids_json")
+                            if stored_ghsa and str(stored_ghsa).strip() not in ("", "[]") and str(cur_ghsa or "").strip() in ("", "[]"):
+                                set_clauses.append("ghsa_ids_json = ?")
+                                set_params.append(stored_ghsa)
+
+                            stored_osv = snap.get("osv_ids_json")
+                            if stored_osv and str(stored_osv).strip() not in ("", "[]") and str(cur_osv or "").strip() in ("", "[]"):
+                                set_clauses.append("osv_ids_json = ?")
+                                set_params.append(stored_osv)
+
+                            if (
+                                snap.get("epss_delta_7d") is not None
+                                and (
+                                    cur_d7 is None
+                                    or (not epss_local_present and float(cur_d7) == 0.0 and float(snap["epss_delta_7d"]) != 0.0)
+                                )
+                            ):
+                                set_clauses.append("epss_delta_7d = ?")
+                                set_params.append(snap["epss_delta_7d"])
+                            if (
+                                snap.get("epss_delta_30d") is not None
+                                and (
+                                    cur_d30 is None
+                                    or (not epss_local_present and float(cur_d30) == 0.0 and float(snap["epss_delta_30d"]) != 0.0)
+                                )
+                            ):
+                                set_clauses.append("epss_delta_30d = ?")
+                                set_params.append(snap["epss_delta_30d"])
+                            if (
+                                snap.get("epss_slope") is not None
+                                and (
+                                    cur_slope is None
+                                    or (not epss_local_present and float(cur_slope) == 0.0 and float(snap["epss_slope"]) != 0.0)
+                                )
+                            ):
+                                set_clauses.append("epss_slope = ?")
+                                set_params.append(snap["epss_slope"])
+
+                            stored_pk_score = snap.get("pre_kev_score")
+                            stored_pk_flag = bool(snap.get("pre_kev_flag"))
+                            stored_pk_reasons = snap.get("pre_kev_reasons_json")
+                            if not bool(cur_in_kev):
+                                restored_pk = False
+                                if not epss_local_present and stored_pk_flag and not bool(cur_pk_flag):
+                                    set_clauses.append("pre_kev_flag = ?")
+                                    set_params.append(True)
+                                    restored_pk = True
+                                    if stored_pk_score is not None:
+                                        set_clauses.append("pre_kev_score = ?")
+                                        set_params.append(stored_pk_score)
+                                        cur_pk_score = stored_pk_score
+                                    if stored_pk_reasons and str(stored_pk_reasons).strip() not in ("", "[]"):
+                                        set_clauses.append("pre_kev_reasons_json = ?")
+                                        set_params.append(stored_pk_reasons)
+                                        cur_pk_reasons = stored_pk_reasons
+                                if not restored_pk:
+                                    if cur_pk_score is None and stored_pk_score is not None:
+                                        set_clauses.append("pre_kev_score = ?")
+                                        set_params.append(stored_pk_score)
+                                        if stored_pk_flag and not bool(cur_pk_flag):
+                                            set_clauses.append("pre_kev_flag = ?")
+                                            set_params.append(True)
+                                    if stored_pk_reasons and str(stored_pk_reasons).strip() not in ("", "[]") and str(cur_pk_reasons or "").strip() in ("", "[]"):
+                                        set_clauses.append("pre_kev_reasons_json = ?")
+                                        set_params.append(stored_pk_reasons)
+
+                            if set_clauses:
+                                set_params.extend([re_id, cve_u])
+                                db.execute(
+                                    f"UPDATE enrichment_snapshots SET {', '.join(set_clauses)} WHERE run_id = ? AND UPPER(cve_id) = ?",
+                                    set_params,
+                                )
+
+                    run_v2_duckdb_pipeline(
+                        v2_ctx,
+                        bundle=bundle,
+                        profile=effective_profile,
+                        decisions_registry=eff_reg,
+                    )
+                    if eff_reg is None:
+                        _re_evaluate_stored_triage_assumptions(db, target_src_id, re_id)
+                    report = DiffEngine(db, decisions_registry=eff_reg).compare(base_id, re_id, persist=False)
         else:
             with self._open_db_ro() as db:
-                report = DiffEngine(db, decisions_registry=decisions_reg).compare(
+                report = DiffEngine(db, decisions_registry=eff_reg).compare(
                     base_run_id, target_run_id, persist=False
                 )
 
@@ -1288,14 +1772,11 @@ class McpToolDispatcher:
             asset_matcher = AssetContextMatcher.from_file(asset_file, pfh=self.pfh)
             assets_sha = _stream_file_sha256(asset_file)
 
-        decisions_reg: Optional[DecisionsRegistry] = None
         decisions_sha: Optional[str] = None
         if self.config.decisions_path is not None and os.path.lexists(str(self.config.decisions_path)):
             dec_file = self.pfh.ensure_readable_file(self.config.decisions_path, label="Decisions Config")
-            decisions_reg = DecisionsRegistry.from_file(dec_file, pfh=self.pfh)
             decisions_sha = _stream_file_sha256(dec_file)
-        if asset_matcher is not None and asset_matcher.inline_decisions:
-            decisions_reg = merge_decisions_registries(decisions_reg, asset_matcher.inline_decisions_registry())
+        decisions_reg = self._load_effective_decisions_registry(asset_matcher=asset_matcher)
 
         run_id = f"run_{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}_{uuid4().hex[:8]}"
         diff_dict: Optional[Dict[str, Any]] = None
@@ -1465,7 +1946,7 @@ class McpToolDispatcher:
 
                 saved = upsert_decision(locked_decisions, entry, pfh=self.pfh, hold_lock=False)
                 try:
-                    reg = DecisionsRegistry.from_file(locked_decisions, pfh=self.pfh)
+                    eff_reg = self._load_effective_decisions_registry(decisions_file=locked_decisions)
                     digest_h = sha256()
                     with self.pfh.open_for_read(locked_decisions, mode="rb", label="Decisions Config", log=False) as fh:
                         for chunk in iter(lambda: fh.read(1024 * 1024), b""):
@@ -1481,7 +1962,7 @@ class McpToolDispatcher:
                         services = Services(
                             db=db,
                             run_id=target_run_id,
-                            decisions_registry=reg,
+                            decisions_registry=eff_reg,
                             ledger=ledger,
                         )
                         ctx = RunContext(
@@ -1491,14 +1972,14 @@ class McpToolDispatcher:
                             services=services,
                             db=db,
                             run_id=target_run_id,
-                            decisions_registry=reg,
+                            decisions_registry=eff_reg,
                         )
                         f_count = db.execute("SELECT COUNT(*) FROM findings WHERE run_id = ?", [target_run_id]).fetchone()[0]
                         if int(f_count or 0) > 0:
                             TriageDecisionPass(
                                 bundle.triage_policy,
                                 profile=run_meta.get("profile") or "default",
-                                decisions_registry=reg,
+                                decisions_registry=eff_reg,
                             ).run(ctx)
                             RemediationPass().run(ctx)
                         ledger.append_event(

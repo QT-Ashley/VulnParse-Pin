@@ -18,7 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [2.1.0] - 2026-11-30 Agentic MCP Server, Explainable Offline ML, Remediation@1.0, Inventory Compilers & Local Browser GUI
+## [2.1.0] - 2026-12-04 Agentic MCP Server, Explainable Offline ML, Remediation@1.0, Inventory Compilers, Local Browser GUI & Distro Packaging
 
 ### Added
 
@@ -59,7 +59,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Restricted PEP 639 `METADATA` copyleft checks to headers only, added `[ui,mcp]` CycloneDX SBOM copyleft gates across `ci.yml` and `release.yml`, gated publishing (`publish-pypi`, `publish-ghcr`, `publish-pkg-repos`, `publish-homebrew-tap`) behind `finalize-release`, signed `SHA256SUMS` inside an ephemeral `0o700` `GNUPGHOME` with `gpg --verify` and `actions/attest-build-provenance`, and pinned `Dockerfile` `python:3.12-slim@sha256:...` base images with fail-closed `PIP_NO_INDEX=1` (requiring `PIP_FIND_LINKS`).
 - **Distro Packaging, GPG Signing, R2 Sync & CLI/GHSA Hardening (`packaging/`, `cli/args.py`, `cli/commands.py`, `utils/ghsa_enrichment.py`)**:
   - Enforced SHA-256 verified HTTPS-only downloads for `python-build-standalone` `3.12.16` and `nfpm` `2.49.0`, fail-closed `safe_extract_tar_gz` archive extraction (rejecting traversal, multi-hop/cyclic symlinks, escaping hardlinks, devices, FIFOs, and setuid/setgid bits), and RFC 822 `HeaderParser` zero-copyleft metadata audits.
-  - Hardened repository signing (`EphemeralGPGSigner` with `0o700` `GNUPGHOME`, `--passphrase-fd 0`, `gpgconf --kill gpg-agent`, and `gpg --verify`), two-phase atomic SigV4 Cloudflare R2 sync (`TLS >= 1.2` and XML DOCTYPE/ENTITY rejection), and isolated `python3.12 -I` Homebrew bottle launchers.
+  - Hardened repository signing (`EphemeralGPGSigner` with `0o700` `GNUPGHOME`, `--passphrase-fd 0`, `gpgconf --kill gpg-agent`, and `gpg --verify`), two-phase atomic SigV4 Cloudflare R2 sync (`TLS 1.3` and XML DOCTYPE/ENTITY rejection), and isolated `python3.12 -I` Homebrew bottle launchers.
   - Hardened CLI argument and GHSA path handling: deferred symlink validation to `PermFileHandler` via `os.lstat` (`args.py` and `vpp diff` in `commands.py`), restricted `--debug-path-policy` and legacy rewrites to pre-`--` tokens, rejected hex/sign/underscore inputs in `parse_mode` while preserving `0o000` in `commands.py` and displaying octal defaults in `--help`, lazy-imported webhook URL validation for stdlib-only parser introspection, and re-raised `FilePathError` fail-closed on symlinked `--ghsa` directories.
 
 ## [2.0.1] - 2026-11-30 Security, Operational, UX & Scale Hardening

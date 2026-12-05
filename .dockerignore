@@ -34,4 +34,7 @@ data/
 *.tar.gz
 .lab_targets/
 FINDINGS_BOARD.md
+!wheelhouse/
+!wheelhouse/*.whl
+!wheelhouse/*.tar.gz
 

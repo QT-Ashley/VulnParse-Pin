@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tarfile
@@ -31,6 +32,7 @@ if str(REPO_ROOT / "packaging") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "packaging"))
 
 import build_homebrew_bottle as hb
+import build_linux_pkg as blp
 import build_pkg_repos as bpr
 import r2_sync as r2
 
@@ -992,9 +994,9 @@ def test_r2_sync_sigv4_two_phase_order_cache_control_and_pagination(tmp_path: Pa
         )
         assert (
             state.objects["apt/dists/stable/InRelease"]["cache_control"]
-            == "public, max-age=60, must-revalidate"
+            == "public, max-age=0, must-revalidate"
         )
-        assert state.objects["gpg.key"]["cache_control"] == "public, max-age=60, must-revalidate"
+        assert state.objects["gpg.key"]["cache_control"] == "public, max-age=0, must-revalidate"
 
         # Verify paginated download_prefix restores objects safely confined inside dest_dir
         dl_dir = tmp_path / "downloaded"
@@ -1149,7 +1151,7 @@ def test_r2_sync_adversarial_validation_and_traversal_rejections(tmp_path: Path)
             secret_access_key="secret",
         )
 
-    # Production HTTPS config enforces TLS >= 1.2 and exact R2 hostname
+    # Production HTTPS config enforces TLS 1.3 and exact R2 hostname
     import ssl as _ssl
 
     prod_client = r2.R2Client(
@@ -1280,12 +1282,13 @@ def test_r2_phase_b_atomic_ordering_transient_retry_non_utf8_folder_markers_and_
         )
         res = client.publish_repo_dir(repo_dir)
         uploaded = res["phase_b_uploaded"]
-        assert uploaded.index("apt/dists/stable/main/binary-amd64/Packages") < uploaded.index("apt/dists/stable/Release")
-        assert uploaded.index("apt/dists/stable/Release") < uploaded.index("apt/dists/stable/Release.gpg")
-        assert uploaded.index("apt/dists/stable/Release.gpg") < uploaded.index("apt/dists/stable/InRelease")
+        assert uploaded.index("apt/dists/stable/main/binary-amd64/Packages") < uploaded.index("apt/dists/stable/Release.gpg")
+        assert uploaded.index("apt/dists/stable/Release.gpg") < uploaded.index("apt/dists/stable/Release")
+        assert uploaded.index("apt/dists/stable/Release") < uploaded.index("apt/dists/stable/InRelease")
         assert uploaded[-1] == "apt/dists/stable/InRelease"
-        assert uploaded.index("rpm/repodata/primary.xml.gz") < uploaded.index("rpm/repodata/repomd.xml")
-        assert uploaded.index("rpm/repodata/repomd.xml") < uploaded.index("rpm/repodata/repomd.xml.asc")
+        assert uploaded.index("rpm/repodata/primary.xml.gz") < uploaded.index("rpm/repodata/repomd.xml.asc")
+        assert uploaded.index("rpm/repodata/repomd.xml.asc") < uploaded.index("rpm/repodata/repomd.xml")
+        assert uploaded.index("rpm/repodata/repomd.xml") < uploaded.index("apt/dists/stable/InRelease")
 
         # 0-byte R2 dashboard folder placeholder skipped cleanly + multipart ETag downloaded safely
         mp_payload = b"multipart-deb-data"
@@ -1438,6 +1441,12 @@ def test_homebrew_bottle_tarball_layout_and_formula_render(tmp_path: Path) -> No
 def test_homebrew_bottle_lazy_cli_assets_and_symlinked_wrapper_execution(tmp_path: Path) -> None:
     """Test real lazy integration with generate_cli_assets.py and live execution of extracted bin/vpp via symlink."""
     libexec = tmp_path / "libexec"
+    dist_info = libexec / "site-packages" / "vulnparse_pin-2.1.0.dist-info"
+    dist_info.mkdir(parents=True)
+    (dist_info / "METADATA").write_text(
+        "Metadata-Version: 2.4\nName: VulnParse-Pin\nVersion: 2.1.0\nLicense-Expression: Apache-2.0\n",
+        encoding="utf-8",
+    )
     site_pkgs = libexec / "site-packages" / "vulnparse_pin"
     site_pkgs.mkdir(parents=True)
     (site_pkgs / "__init__.py").write_text('__version__ = "2.1.0"\n', encoding="utf-8")
@@ -1558,6 +1567,12 @@ def test_homebrew_adversarial_injection_copyleft_and_symlink_rejections(tmp_path
 
     # Non-license Provides-Extra / Requires-Dist containing 'format-nongpl' (e.g. jsonschema) must NOT false-positive
     nongpl_libexec = tmp_path / "nongpl-libexec"
+    vpp_meta = nongpl_libexec / "site-packages" / "vulnparse_pin-2.1.0.dist-info"
+    vpp_meta.mkdir(parents=True)
+    (vpp_meta / "METADATA").write_text(
+        "Metadata-Version: 2.4\nName: VulnParse-Pin\nVersion: 2.1.0\nLicense-Expression: Apache-2.0\n",
+        encoding="utf-8",
+    )
     nongpl_meta = nongpl_libexec / "site-packages" / "jsonschema-4.26.0.dist-info"
     nongpl_meta.mkdir(parents=True)
     (nongpl_meta / "METADATA").write_text(
@@ -1565,7 +1580,7 @@ def test_homebrew_adversarial_injection_copyleft_and_symlink_rejections(tmp_path
         'Provides-Extra: format-nongpl\nRequires-Dist: isoduration; extra == "format-nongpl"\n',
         encoding="utf-8",
     )
-    assert hb.audit_libexec_licenses(nongpl_libexec) == 1
+    assert hb.audit_libexec_licenses(nongpl_libexec) == 2
 
     # Symlink inside libexec fails closed
     sym_libexec = tmp_path / "sym-libexec"
@@ -1713,3 +1728,937 @@ def test_release_workflow_phase2_jobs_and_phase1_invariants() -> None:
     assert sequoia_entries[0]["runner"] == "macos-15"
     manifest_in = (REPO_ROOT / "MANIFEST.in").read_text(encoding="utf-8")
     assert "include packaging/generate_cli_assets.py" in manifest_in
+
+
+# ---------------------------------------------------------------------------
+# Pre-Release Audit Regression & Adversarial Gates (B-P1-1..B-P2-3)
+# ---------------------------------------------------------------------------
+
+
+def _make_synthetic_rpm(
+    dest: Path,
+    *,
+    sig_nindex: int = 1,
+    sig_data: bytes = b"unsig",
+    main_payload: bytes = b"immutable-rpm-main-payload-v2.1.0",
+) -> Path:
+    """Create a structurally valid RPM binary (96B Lead + 8B-aligned Sig Header + Main Header + Payload)."""
+    lead = b"\xed\xab\xee\xdb" + (b"\x00" * 92)
+    sig_intro = b"\x8e\xad\xe8\x01\x00\x00\x00\x00" + struct.pack(">II", sig_nindex, len(sig_data))
+    sig_body = (b"\x11" * (16 * sig_nindex)) + sig_data
+    pad_len = (8 - (len(sig_body) % 8)) % 8
+    main_header = (
+        b"\x8e\xad\xe8\x01\x00\x00\x00\x00"
+        + struct.pack(">II", 0, len(main_payload))
+        + main_payload
+    )
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes(lead + sig_intro + sig_body + (b"\x00" * pad_len) + main_header)
+    return dest
+
+
+def test_b_p1_1_rpm_retry_immutable_digest_reuse_and_adversarial_conflicts(tmp_path: Path) -> None:
+    """B-P1-1: Retry reuse allowed ONLY when sign_rpms=True, immutable Main+Payload matches, and rpmkeys verifies signature."""
+    passphrase = "rpm-retry\\pass %s 2026"
+    priv_key, _ = _generate_ephemeral_gpg_key(passphrase)
+
+    # 1. Pure-stdlib compute_rpm_immutable_digest ignores Signature Header changes (including 8-byte alignment padding)
+    unsigned_rpm = _make_synthetic_rpm(
+        tmp_path / "unsigned" / "vulnparse-pin-2.1.0-1.x86_64.rpm",
+        sig_nindex=1,
+        sig_data=b"short",
+        main_payload=b"payload-2.1.0-amd64",
+    )
+    signed_pool_rpm = _make_synthetic_rpm(
+        tmp_path / "pool" / "rpm" / "packages" / "vulnparse-pin-2.1.0-1.x86_64.rpm",
+        sig_nindex=4,
+        sig_data=b"pgp-signature-material-37-bytes-long!",
+        main_payload=b"payload-2.1.0-amd64",
+    )
+    tampered_rpm = _make_synthetic_rpm(
+        tmp_path / "tampered" / "vulnparse-pin-2.1.0-1.x86_64.rpm",
+        sig_nindex=1,
+        sig_data=b"short",
+        main_payload=b"payload-2.1.0-EVIL!",
+    )
+
+    assert hashlib.sha256(unsigned_rpm.read_bytes()).hexdigest() != hashlib.sha256(signed_pool_rpm.read_bytes()).hexdigest()
+    assert bpr.compute_rpm_immutable_digest(unsigned_rpm) == bpr.compute_rpm_immutable_digest(signed_pool_rpm)
+    assert bpr.compute_rpm_immutable_digest(unsigned_rpm) != bpr.compute_rpm_immutable_digest(tampered_rpm)
+
+    # Corrupt/truncated/symlink RPM headers fail closed
+    bad_sig_magic = tmp_path / "bad_sig.rpm"
+    bad_sig_magic.write_bytes(b"\xed\xab\xee\xdb" + b"\x00" * 92 + b"\x00" * 32)
+    with pytest.raises(ValueError, match="signature header magic"):
+        bpr.compute_rpm_immutable_digest(bad_sig_magic)
+
+    bad_main_magic = tmp_path / "bad_main.rpm"
+    bad_main_magic.write_bytes(
+        b"\xed\xab\xee\xdb" + b"\x00" * 92 + b"\x8e\xad\xe8\x01\x00\x00\x00\x00" + struct.pack(">II", 0, 0) + b"NOPE"
+    )
+    with pytest.raises(ValueError, match="main header magic"):
+        bpr.compute_rpm_immutable_digest(bad_main_magic)
+
+    overflow_sig = tmp_path / "overflow.rpm"
+    overflow_sig.write_bytes(
+        b"\xed\xab\xee\xdb" + b"\x00" * 92 + b"\x8e\xad\xe8\x01\x00\x00\x00\x00" + struct.pack(">II", 99999, 0) + b"\x8e\xad\xe8\x01"
+    )
+    with pytest.raises(ValueError, match="past EOF"):
+        bpr.compute_rpm_immutable_digest(overflow_sig)
+
+    sym_rpm = tmp_path / "sym.rpm"
+    sym_rpm.symlink_to(unsigned_rpm)
+    with pytest.raises(ValueError, match="Symlink"):
+        bpr.compute_rpm_immutable_digest(sym_rpm)
+
+    # 2. Stub rpmkeys, rpmsign, createrepo_c for controlled retry / unsigned / foreign-key scenarios
+    mode_file = tmp_path / "rpmkeys.mode"
+    rpmsign_calls = tmp_path / "rpmsign.calls"
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+
+    fake_rpmkeys = fake_bin / "rpmkeys"
+    fake_rpmkeys.write_text(
+        "#!/usr/bin/env python3\n"
+        "import pathlib, sys\n"
+        f"mode = pathlib.Path({str(mode_file)!r}).read_text(encoding='utf-8').strip()\n"
+        "args = sys.argv[1:]\n"
+        "if '--import' in args:\n"
+        "    sys.exit(0)\n"
+        "if '--checksig' in args:\n"
+        "    target = args[-1]\n"
+        "    if mode == 'ok_sig':\n"
+        "        print(f'{target}: digests signatures OK')\n"
+        "        sys.exit(0)\n"
+        "    if mode == 'ok_pgp':\n"
+        "        print(f'{target}: rsa sha1 (md5) pgp md5 OK')\n"
+        "        sys.exit(0)\n"
+        "    if mode == 'unsigned':\n"
+        "        print(f'{target}: digests OK')\n"
+        "        sys.exit(0)\n"
+        "    if mode == 'foreign_rc1':\n"
+        "        print(f'{target}: rsa sha1 (md5) pgp md5 NOT OK (MISSING KEYS: GPG#deadbeef)')\n"
+        "        sys.exit(1)\n"
+        "    if mode == 'foreign_rc0':\n"
+        "        print(f'{target}: rsa sha1 (md5) pgp md5 NOT OK (MISSING KEYS: GPG#deadbeef)')\n"
+        "        sys.exit(0)\n"
+        "    sys.exit(1)\n"
+        "sys.exit(2)\n",
+        encoding="utf-8",
+    )
+    os.chmod(fake_rpmkeys, 0o755)
+
+    fake_rpmsign = fake_bin / "rpmsign"
+    fake_rpmsign.write_text(
+        "#!/usr/bin/env python3\n"
+        "import pathlib, sys\n"
+        f"with pathlib.Path({str(rpmsign_calls)!r}).open('a', encoding='utf-8') as fh:\n"
+        "    fh.write(sys.argv[-1] + '\\n')\n",
+        encoding="utf-8",
+    )
+    os.chmod(fake_rpmsign, 0o755)
+
+    fake_createrepo = fake_bin / "createrepo_c"
+    fake_createrepo.write_text(
+        "#!/bin/sh\n"
+        "set -eu\n"
+        'REPO_DIR="$2"\n'
+        'mkdir -p "${REPO_DIR}/repodata"\n'
+        'printf \'<repomd><revision>1</revision></repomd>\\n\' > "${REPO_DIR}/repodata/repomd.xml"\n',
+        encoding="utf-8",
+    )
+    os.chmod(fake_createrepo, 0o755)
+
+    tool_map = {
+        "rpmkeys": str(fake_rpmkeys),
+        "rpmsign": str(fake_rpmsign),
+        "createrepo_c": str(fake_createrepo),
+    }
+    orig_which = bpr.shutil.which
+    bpr.shutil.which = lambda cmd, *a, **k: tool_map.get(cmd, orig_which(cmd, *a, **k))
+    try:
+        # Direct verify_rpm_signature checks (including unsigned path containing 'gpg' substring!)
+        gpg_named_unsigned = _make_synthetic_rpm(
+            tmp_path / "gpg-path-trap" / "vulnparse-pin-gpg-2.1.0.x86_64.rpm",
+        )
+        with bpr.EphemeralGPGSigner(priv_key, passphrase) as signer:
+            mode_file.write_text("ok_sig", encoding="utf-8")
+            assert signer.verify_rpm_signature(signed_pool_rpm) is True
+            mode_file.write_text("ok_pgp", encoding="utf-8")
+            assert signer.verify_rpm_signature(signed_pool_rpm) is True
+            mode_file.write_text("unsigned", encoding="utf-8")
+            assert signer.verify_rpm_signature(gpg_named_unsigned) is False
+            mode_file.write_text("foreign_rc1", encoding="utf-8")
+            assert signer.verify_rpm_signature(signed_pool_rpm) is False
+            mode_file.write_text("foreign_rc0", encoding="utf-8")
+            assert signer.verify_rpm_signature(signed_pool_rpm) is False
+
+        # Case A: Idempotent retry succeeds, keeps existing signed bytes verbatim, never calls rpmsign
+        mode_file.write_text("ok_sig", encoding="utf-8")
+        pool_sha_before = hashlib.sha256(signed_pool_rpm.read_bytes()).hexdigest()
+        out_retry = tmp_path / "out-retry-ok"
+        summary = bpr.build_repositories(
+            out_dir=out_retry,
+            gpg_private_key=priv_key,
+            gpg_passphrase=passphrase,
+            existing_pool_dir=tmp_path / "pool",
+            rpm_dirs=[tmp_path / "unsigned"],
+            sign_rpms=True,
+        )
+        assert summary["rpm"]["rpm_count"] == 1
+        assert summary["rpm"]["signed_new_rpm_count"] == 0
+        out_pkg = out_retry / "rpm" / "packages" / "vulnparse-pin-2.1.0-1.x86_64.rpm"
+        assert hashlib.sha256(out_pkg.read_bytes()).hexdigest() == pool_sha_before
+        assert not rpmsign_calls.exists()
+
+        # Case B: Tampered payload with same filename MUST fail closed
+        with pytest.raises(ValueError, match="Conflicting SHA-256"):
+            bpr.build_repositories(
+                out_dir=tmp_path / "out-tampered",
+                gpg_private_key=priv_key,
+                gpg_passphrase=passphrase,
+                existing_pool_dir=tmp_path / "pool",
+                rpm_dirs=[tmp_path / "tampered"],
+                sign_rpms=True,
+            )
+
+        # Case C: Unsigned pool RPM MUST fail closed even when Main+Payload matches
+        mode_file.write_text("unsigned", encoding="utf-8")
+        with pytest.raises(ValueError, match="Conflicting SHA-256"):
+            bpr.build_repositories(
+                out_dir=tmp_path / "out-unsigned",
+                gpg_private_key=priv_key,
+                gpg_passphrase=passphrase,
+                existing_pool_dir=tmp_path / "pool",
+                rpm_dirs=[tmp_path / "unsigned"],
+                sign_rpms=True,
+            )
+
+        # Case D: Foreign-key pool RPM MUST fail closed even when Main+Payload matches
+        mode_file.write_text("foreign_rc1", encoding="utf-8")
+        with pytest.raises(ValueError, match="Conflicting SHA-256"):
+            bpr.build_repositories(
+                out_dir=tmp_path / "out-foreign",
+                gpg_private_key=priv_key,
+                gpg_passphrase=passphrase,
+                existing_pool_dir=tmp_path / "pool",
+                rpm_dirs=[tmp_path / "unsigned"],
+                sign_rpms=True,
+            )
+
+        # Case E: sign_rpms=False MUST fail closed on raw SHA-256 mismatch
+        mode_file.write_text("ok_sig", encoding="utf-8")
+        with pytest.raises(ValueError, match="Conflicting SHA-256"):
+            bpr.build_repositories(
+                out_dir=tmp_path / "out-nosign",
+                gpg_private_key=priv_key,
+                gpg_passphrase=passphrase,
+                existing_pool_dir=tmp_path / "pool",
+                rpm_dirs=[tmp_path / "unsigned"],
+                sign_rpms=False,
+            )
+
+        # Case F: Two conflicting new RPMs in rpm_dirs (is_new=True) MUST fail closed
+        dup_new_a = tmp_path / "dup_new_a"
+        dup_new_b = tmp_path / "dup_new_b"
+        _make_synthetic_rpm(dup_new_a / "vulnparse-pin-2.1.0-1.x86_64.rpm", sig_nindex=1, sig_data=b"aaa")
+        _make_synthetic_rpm(dup_new_b / "vulnparse-pin-2.1.0-1.x86_64.rpm", sig_nindex=2, sig_data=b"bbbbbb")
+        with pytest.raises(ValueError, match="Conflicting SHA-256"):
+            bpr.build_repositories(
+                out_dir=tmp_path / "out-dup-new",
+                gpg_private_key=priv_key,
+                gpg_passphrase=passphrase,
+                rpm_dirs=[dup_new_a, dup_new_b],
+                sign_rpms=True,
+            )
+    finally:
+        bpr.shutil.which = orig_which
+
+
+def test_b_p1_3_and_b_p2_3_homebrew_audit_fail_closed_and_output_symlink_refusal(tmp_path: Path) -> None:
+    """B-P1-3 & B-P2-3: audit_libexec_licenses rejects empty/missing Apache-2.0/textual; CLI/writes reject symlinks."""
+    assets_dir = _create_dummy_cli_assets(tmp_path / "cli-assets")
+
+    # 1. Empty libexec fails closed
+    empty_libexec = tmp_path / "empty-libexec"
+    empty_libexec.mkdir()
+    with pytest.raises(ValueError, match="No .dist-info/METADATA"):
+        hb.audit_libexec_licenses(empty_libexec)
+
+    # 2. Missing vulnparse-pin distribution fails closed
+    no_vpp = tmp_path / "no-vpp"
+    t_di = no_vpp / "site-packages" / "textual-2.1.0.dist-info"
+    t_di.mkdir(parents=True)
+    (t_di / "METADATA").write_text("Metadata-Version: 2.3\nName: textual\nLicense: MIT\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="vulnparse-pin"):
+        hb.audit_libexec_licenses(no_vpp)
+
+    # 3. vulnparse-pin missing Apache-2.0 fails closed
+    wrong_lic = tmp_path / "wrong-lic"
+    v_di = wrong_lic / "site-packages" / "vulnparse_pin-2.1.0.dist-info"
+    v_di.mkdir(parents=True)
+    (v_di / "METADATA").write_text("Metadata-Version: 2.4\nName: VulnParse-Pin\nLicense-Expression: MIT\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Apache-2.0"):
+        hb.audit_libexec_licenses(wrong_lic)
+
+    # 4. Missing textual fails closed when require_textual=True and via CLI `build`
+    no_textual = tmp_path / "no-textual"
+    nt_vpp = no_textual / "site-packages" / "vulnparse_pin-2.1.0.dist-info"
+    nt_vpp.mkdir(parents=True)
+    (nt_vpp / "METADATA").write_text(
+        "Metadata-Version: 2.4\nName: VulnParse-Pin\nVersion: 2.1.0\nLicense-Expression: Apache-2.0\n",
+        encoding="utf-8",
+    )
+    assert hb.audit_libexec_licenses(no_textual, require_textual=False) == 1
+    with pytest.raises(ValueError, match="textual"):
+        hb.audit_libexec_licenses(no_textual, require_textual=True)
+    with pytest.raises(ValueError, match="textual"):
+        hb.main(
+            [
+                "build",
+                "--version",
+                "2.1.0",
+                "--bottle-tag",
+                "x86_64_linux",
+                "--libexec-dir",
+                str(no_textual),
+                "--cli-assets-dir",
+                str(assets_dir),
+                "--out-dir",
+                str(tmp_path / "cli-no-textual"),
+            ]
+        )
+
+    # 5. Adding textual allows CLI `build` to succeed
+    nt_txt = no_textual / "site-packages" / "textual-2.1.0.dist-info"
+    nt_txt.mkdir(parents=True)
+    (nt_txt / "METADATA").write_text("Metadata-Version: 2.3\nName: textual\nLicense: MIT\n", encoding="utf-8")
+    cli_out_dir = tmp_path / "cli-ok"
+    cli_meta = tmp_path / "cli-meta" / "bottle.json"
+    assert (
+        hb.main(
+            [
+                "build",
+                "--version",
+                "2.1.0",
+                "--bottle-tag",
+                "x86_64_linux",
+                "--libexec-dir",
+                str(no_textual),
+                "--cli-assets-dir",
+                str(assets_dir),
+                "--out-dir",
+                str(cli_out_dir),
+                "--metadata-out",
+                str(cli_meta),
+            ]
+        )
+        == 0
+    )
+    assert cli_meta.is_file()
+
+    # 6. Pre-write os.lstat symlink refusal on bottle_path, metadata_out, and render-formula args.out (incl. dangling)
+    sym_out_dir = tmp_path / "sym-bottle-out"
+    sym_out_dir.mkdir()
+    dangling_bottle = sym_out_dir / "vulnparse-pin--2.1.0.x86_64_linux.bottle.tar.gz"
+    dangling_bottle.symlink_to(tmp_path / "nonexistent-target.tar.gz")
+    with pytest.raises(ValueError, match="symlink"):
+        hb.build_bottle_tarball(
+            version="2.1.0",
+            bottle_tag="x86_64_linux",
+            libexec_dir=no_textual,
+            out_dir=sym_out_dir,
+            cli_assets_dir=assets_dir,
+        )
+
+    dangling_meta = tmp_path / "dangling-meta.json"
+    dangling_meta.symlink_to(tmp_path / "nonexistent-meta.json")
+    with pytest.raises(ValueError, match="symlink"):
+        hb.build_bottle_tarball(
+            version="2.1.0",
+            bottle_tag="x86_64_linux",
+            libexec_dir=no_textual,
+            out_dir=tmp_path / "clean-out-for-meta-sym",
+            cli_assets_dir=assets_dir,
+            metadata_out=dangling_meta,
+        )
+
+    dangling_formula = tmp_path / "dangling-formula.rb"
+    dangling_formula.symlink_to(tmp_path / "nonexistent-formula.rb")
+    with pytest.raises(ValueError, match="symlink"):
+        hb.main(
+            [
+                "render-formula",
+                "--version",
+                "2.1.0",
+                "--sdist-url",
+                "https://github.com/QT-Ashley/VulnParse-Pin/releases/download/v2.1.0/vulnparse_pin-2.1.0.tar.gz",
+                "--sdist-sha256",
+                "a" * 64,
+                "--bottle-sha256",
+                f"x86_64_linux={'b' * 64}",
+                "--out",
+                str(dangling_formula),
+            ]
+        )
+
+
+def test_b_p2_3_trailing_newline_regex_rejection_across_all_three_packaging_scripts() -> None:
+    """B-P2-3: Strict \\Z anchors reject trailing-newline bypasses across build_pkg_repos, build_homebrew_bottle, and r2_sync."""
+    # build_pkg_repos.py
+    with pytest.raises(ValueError):
+        bpr.validate_deb_filename("vulnparse-pin_2.1.0_amd64.deb\n")
+    with pytest.raises(ValueError):
+        bpr.validate_rpm_filename("vulnparse-pin-2.1.0-1.x86_64.rpm\n")
+    assert bpr.DEB_PACKAGE_RE.match("vulnparse-pin\n") is None
+    assert bpr.DEB_VERSION_RE.match("2.1.0\n") is None
+    assert bpr.CONTROL_FIELD_NAME_RE.match("Package\n") is None
+    assert bpr.GPG_FINGERPRINT_RE.match(("A" * 40) + "\n") is None
+    for kw in (
+        {"origin": "VulnParse-Pin\n", "label": "VulnParse-Pin", "suite": "stable", "codename": "stable"},
+        {"origin": "VulnParse-Pin", "label": "VulnParse-Pin\n", "suite": "stable", "codename": "stable"},
+        {"origin": "VulnParse-Pin", "label": "VulnParse-Pin", "suite": "stable\n", "codename": "stable"},
+        {"origin": "VulnParse-Pin", "label": "VulnParse-Pin", "suite": "stable", "codename": "stable\n"},
+    ):
+        with pytest.raises(ValueError):
+            bpr._validate_release_metadata(**kw)
+
+    # build_homebrew_bottle.py
+    with pytest.raises(ValueError):
+        hb.validate_version("2.1.0\n")
+    with pytest.raises(ValueError):
+        hb.validate_sha256(("a" * 64) + "\n")
+    with pytest.raises(ValueError):
+        hb.validate_sdist_url("https://github.com/QT-Ashley/VulnParse-Pin/v2.1.0.tar.gz\n")
+    assert hb.HTTPS_URL_RE.match("https://github.com/QT-Ashley/VulnParse-Pin/v2.1.0.tar.gz\n") is None
+
+    # r2_sync.py
+    with pytest.raises(ValueError):
+        r2.validate_account_id("0123456789abcdef0123456789abcdef\n")
+    with pytest.raises(ValueError):
+        r2.validate_bucket("vpp-packages\n")
+    with pytest.raises(ValueError):
+        r2.validate_object_key("apt/dists/stable/InRelease\n")
+
+
+def test_b_p1_2_b_p1_3_b_p2_1_workflows_dockerfiles_and_prerelease_ghcr_tags(tmp_path: Path) -> None:
+    """Verify release.yml BOTTLE_VENV + concurrency + prerelease GHCR tags, docs-pages.yml deploy guard, and Dockerfile hardening."""
+    release = _YAML.load((REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8"))
+    docs = _YAML.load((REPO_ROOT / ".github" / "workflows" / "docs-pages.yml").read_text(encoding="utf-8"))
+    jobs = release["jobs"]
+
+    # B-P1-3: build-homebrew-bottles isolates pip install inside ephemeral BOTTLE_VENV (defeats PEP 668 on macos-15)
+    hb_run = "\n".join(s.get("run", "") for s in jobs["build-homebrew-bottles"]["steps"])
+    assert 'BOTTLE_VENV="$(mktemp -d)"' in hb_run
+    assert '"${BOTTLE_VENV}"' in hb_run
+    assert '"${PY312}" -m venv "${BOTTLE_VENV}"' in hb_run
+    assert '"${BOTTLE_VENV}/bin/python" -m pip install --no-cache-dir --target' in hb_run
+
+    # B-P2-1: finalize-release and publish-ghcr enforce non-cancelling concurrency serialization
+    fin_conc = jobs["finalize-release"].get("concurrency")
+    assert fin_conc == {
+        "group": "release-finalize-${{ needs.validation-gate.outputs.release_tag }}",
+        "cancel-in-progress": False,
+    }
+    ghcr_conc = jobs["publish-ghcr"].get("concurrency")
+    assert ghcr_conc == {
+        "group": "release-publish-ghcr",
+        "cancel-in-progress": False,
+    }
+
+    # B-P2-1: publish-ghcr tag derivation never updates :latest or :major for pre-release tags containing '-'
+    meta_step = next(s for s in jobs["publish-ghcr"]["steps"] if s.get("id") == "meta")
+    gh_out_pre = tmp_path / "gh_out_pre"
+    gh_out_pre.write_text("", encoding="utf-8")
+    env_pre = dict(
+        os.environ,
+        GITHUB_REPOSITORY="QT-Ashley/VulnParse-Pin",
+        RELEASE_TAG="v2.1.0-rc1",
+        GITHUB_OUTPUT=str(gh_out_pre),
+    )
+    p_pre = subprocess.run(["bash", "-c", meta_step["run"]], env=env_pre, capture_output=True, text=True, check=False)
+    assert p_pre.returncode == 0, p_pre.stderr
+    out_pre = gh_out_pre.read_text(encoding="utf-8")
+    assert "ghcr.io/qt-ashley/vulnparse-pin:2.1.0-rc1" in out_pre
+    assert "ghcr.io/qt-ashley/vulnparse-pin:v2.1.0-rc1" in out_pre
+    assert ":latest" not in out_pre
+    assert "vulnparse-pin:2\n" not in out_pre
+    assert "vulnparse-pin:2.1\n" not in out_pre
+
+    gh_out_stable = tmp_path / "gh_out_stable"
+    gh_out_stable.write_text("", encoding="utf-8")
+    env_stable = dict(
+        os.environ,
+        GITHUB_REPOSITORY="QT-Ashley/VulnParse-Pin",
+        RELEASE_TAG="v2.1.0",
+        GITHUB_OUTPUT=str(gh_out_stable),
+    )
+    p_stable = subprocess.run(["bash", "-c", meta_step["run"]], env=env_stable, capture_output=True, text=True, check=False)
+    assert p_stable.returncode == 0, p_stable.stderr
+    out_stable = gh_out_stable.read_text(encoding="utf-8")
+    assert "ghcr.io/qt-ashley/vulnparse-pin:latest" in out_stable
+    assert "ghcr.io/qt-ashley/vulnparse-pin:2\n" in out_stable
+    assert "ghcr.io/qt-ashley/vulnparse-pin:2.1\n" in out_stable
+
+    # B-P2-1: docs-pages.yml cancels only PR builds and deploys strictly from refs/heads/main
+    assert docs["concurrency"]["cancel-in-progress"] == "${{ github.event_name == 'pull_request' }}"
+    assert docs["jobs"]["deploy"]["if"] == "github.event_name != 'pull_request' && github.ref == 'refs/heads/main'"
+
+    # B-P1-2: .dockerignore, root Dockerfile, and examples/deploy/Dockerfile hardening
+    dockerignore_lines = [ln.strip() for ln in (REPO_ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()]
+    assert "*.whl" in dockerignore_lines and "*.tar.gz" in dockerignore_lines
+    assert "!wheelhouse/" in dockerignore_lines
+    assert "!wheelhouse/*.whl" in dockerignore_lines
+    assert "!wheelhouse/*.tar.gz" in dockerignore_lines
+
+    root_df = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
+    assert "COPY LICENSE wheelhous[e] /wheels/" in root_df
+    assert "http://*|https://*|ftp://*" in root_df
+    assert '[ ! -d "$PIP_FIND_LINKS" ]' in root_df
+    assert 'PIP_NO_INDEX=1 PIP_FIND_LINKS="$PIP_FIND_LINKS" /opt/vpp-venv/bin/pip install' in root_df
+    assert "/opt/vpp-venv/bin/python - <<'PY'" in root_df
+    assert "email.parser.HeaderParser" in root_df
+    assert "Apache-2.0" in root_df
+
+    example_df_froms = [
+        ln.strip()
+        for ln in (REPO_ROOT / "examples" / "deploy" / "Dockerfile").read_text(encoding="utf-8").splitlines()
+        if ln.strip().upper().startswith("FROM ")
+    ]
+    assert len(example_df_froms) == 2
+    expected_pin = "python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016"
+    for fl in example_df_froms:
+        assert expected_pin in fl
+
+
+# ---------------------------------------------------------------------------
+# Residual Adversarial Hardening Regression Tests (F-01..F-06)
+# ---------------------------------------------------------------------------
+
+
+def test_f01_release_workflow_prerelease_tag_detection_and_stable_channel_gating(tmp_path: Path) -> None:
+    """F-01: validation-gate supports dotted RC tags, exports is_prerelease, marks GH prerelease, and gates stable channels."""
+    release = _YAML.load((REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8"))
+    jobs = release["jobs"]
+
+    vg = jobs["validation-gate"]
+    assert vg["outputs"]["is_prerelease"] == "${{ steps.resolve-tag.outputs.is_prerelease }}"
+
+    resolve_step = next(s for s in vg["steps"] if s.get("id") == "resolve-tag")
+    for tag, expect_ok, expect_pre in (
+        ("v2.1.0", True, "false"),
+        ("v2.1.0-rc.1", True, "true"),
+        ("v2.1.0-rc1", True, "true"),
+        ("v2.1.0.rc1", True, "true"),
+        ("2.1.0", False, ""),
+        ("v2.1.0-rc 1", False, ""),
+        ("v2.1.0-rc..1", False, ""),
+        ("v2.1.0..1", False, ""),
+        ("v2.1.0-rc.", False, ""),
+    ):
+        gh_out = tmp_path / f"gh_out_{tag.replace(' ', '_')}"
+        gh_out.write_text("", encoding="utf-8")
+        env = dict(
+            os.environ,
+            EVENT_NAME="workflow_dispatch",
+            INPUT_RELEASE_TAG=tag,
+            REF_NAME="",
+            GITHUB_OUTPUT=str(gh_out),
+        )
+        proc = subprocess.run(["bash", "-c", resolve_step["run"]], env=env, capture_output=True, text=True, check=False)
+        if expect_ok:
+            assert proc.returncode == 0, f"Tag {tag!r} unexpectedly rejected: {proc.stderr}"
+            out_txt = gh_out.read_text(encoding="utf-8")
+            assert f"release_tag={tag}" in out_txt
+            assert f"release_version={tag[1:]}" in out_txt
+            assert f"is_prerelease={expect_pre}" in out_txt
+        else:
+            assert proc.returncode != 0, f"Invalid tag {tag!r} unexpectedly accepted"
+
+    # finalize-release marks GitHub Release as prerelease and disables make_latest for RCs
+    gh_rel_step = next(
+        s for s in jobs["finalize-release"]["steps"]
+        if str(s.get("uses", "")).startswith("softprops/action-gh-release@")
+    )
+    assert gh_rel_step["with"]["prerelease"] == "${{ needs.validation-gate.outputs.is_prerelease }}"
+    assert gh_rel_step["with"]["make_latest"] == "${{ needs.validation-gate.outputs.is_prerelease == 'true' && 'false' || 'true' }}"
+
+    # publish-pkg-repos and publish-homebrew-tap both gate off pre-releases with proper parenthesized precedence
+    for stable_job in ("publish-pkg-repos", "publish-homebrew-tap"):
+        cond = jobs[stable_job]["if"]
+        assert "&& needs.validation-gate.outputs.is_prerelease != 'true'" in cond
+        assert cond.startswith("(startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch')")
+
+    # Homebrew and Linux package validators both accept dotted RC versions and reject consecutive/trailing dots
+    assert hb.validate_version("2.1.0-rc.1") == "2.1.0-rc.1"
+    assert blp.validate_version("2.1.0-rc.1") == "2.1.0-rc.1"
+    for bad_ver in ("2.1.0-rc..1", "2.1.0..1", "2.1.0-rc."):
+        with pytest.raises(ValueError):
+            hb.validate_version(bad_ver)
+        with pytest.raises(ValueError):
+            blp.validate_version(bad_ver)
+
+
+def test_f02_build_pkg_repos_dangling_symlink_refusal_on_all_output_targets(tmp_path: Path) -> None:
+    """F-02: os.lstat-based _assert_not_symlink rejects dangling symlinks across out_dir, pool, gpg.key, APT, and RPM outputs."""
+    passphrase = "f02-dangling-pass-2026"
+    priv_key, _ = _generate_ephemeral_gpg_key(passphrase)
+
+    dangling_direct = tmp_path / "dangling-direct"
+    dangling_direct.symlink_to(tmp_path / "missing-target")
+    with pytest.raises(ValueError, match="symlink"):
+        bpr._assert_not_symlink(dangling_direct, "test output")
+
+    deb_dir = tmp_path / "debs"
+    deb_file = _make_synthetic_deb(deb_dir / "vulnparse-pin_2.1.0_amd64.deb")
+    rpm_dir = tmp_path / "rpms"
+    rpm_file = _make_synthetic_rpm(rpm_dir / "vulnparse-pin-2.1.0-1.x86_64.rpm")
+
+    # 1. Dangling out_dir itself fails closed
+    dangling_out = tmp_path / "dangling-out"
+    dangling_out.symlink_to(tmp_path / "outside-out-target")
+    with pytest.raises(ValueError, match="symlink"):
+        bpr.build_repositories(
+            out_dir=dangling_out,
+            gpg_private_key=priv_key,
+            gpg_passphrase=passphrase,
+            deb_dirs=[deb_dir],
+        )
+    assert not (tmp_path / "outside-out-target").exists()
+
+    # 2. Dangling symlinks on gpg.key, APT pool .deb, Packages, Packages.gz, Release, InRelease, Release.gpg
+    apt_rel_targets = (
+        Path("gpg.key"),
+        Path("apt/pool/main/v/vulnparse-pin/vulnparse-pin_2.1.0_amd64.deb"),
+        Path("apt/dists/stable/main/binary-amd64/Packages"),
+        Path("apt/dists/stable/main/binary-amd64/Packages.gz"),
+        Path("apt/dists/stable/Release"),
+        Path("apt/dists/stable/InRelease"),
+        Path("apt/dists/stable/Release.gpg"),
+    )
+    for idx, rel in enumerate(apt_rel_targets):
+        case_out = tmp_path / f"apt-dangling-{idx}"
+        victim = tmp_path / f"apt-victim-{idx}"
+        target_link = case_out / rel
+        target_link.parent.mkdir(parents=True, exist_ok=True)
+        target_link.symlink_to(victim)
+        with pytest.raises(ValueError, match="symlink"):
+            bpr.build_repositories(
+                out_dir=case_out,
+                gpg_private_key=priv_key,
+                gpg_passphrase=passphrase,
+                deb_dirs=[deb_dir],
+            )
+        assert not victim.exists(), f"Dangling symlink target was created for {rel}"
+
+    # 3. Dangling symlinks on RPM pool .rpm and repomd.xml.asc
+    fake_createrepo = tmp_path / "fake-createrepo"
+    fake_createrepo.write_text(
+        "#!/bin/sh\n"
+        "set -eu\n"
+        'REPO_DIR="$2"\n'
+        'mkdir -p "${REPO_DIR}/repodata"\n'
+        'printf \'<repomd><revision>1</revision></repomd>\\n\' > "${REPO_DIR}/repodata/repomd.xml"\n',
+        encoding="utf-8",
+    )
+    os.chmod(fake_createrepo, 0o755)
+    orig_which = bpr.shutil.which
+    bpr.shutil.which = lambda cmd, *a, **k: str(fake_createrepo) if cmd == "createrepo_c" else orig_which(cmd, *a, **k)
+    try:
+        for idx, rel in enumerate(
+            (
+                Path(f"rpm/packages/{rpm_file.name}"),
+                Path("rpm/repodata/repomd.xml.asc"),
+            )
+        ):
+            case_out = tmp_path / f"rpm-dangling-{idx}"
+            victim = tmp_path / f"rpm-victim-{idx}"
+            target_link = case_out / rel
+            target_link.parent.mkdir(parents=True, exist_ok=True)
+            target_link.symlink_to(victim)
+            with pytest.raises(ValueError, match="symlink"):
+                bpr.build_repositories(
+                    out_dir=case_out,
+                    gpg_private_key=priv_key,
+                    gpg_passphrase=passphrase,
+                    rpm_dirs=[rpm_dir],
+                )
+            assert not victim.exists(), f"Dangling symlink target was created for {rel}"
+    finally:
+        bpr.shutil.which = orig_which
+
+    assert deb_file.is_file()
+
+
+def test_f03_r2_download_prefix_rejects_live_and_dangling_symlinks_before_resolve(tmp_path: Path) -> None:
+    """F-03: download_prefix walks all path components with os.lstat before .resolve(), blocking internal live & dangling symlinks."""
+    account_id = "0123456789abcdef0123456789abcdef"
+    bucket = "vpp-packages"
+    obj_key = "apt/pool/main/v/vulnparse-pin/vulnparse-pin_2.1.0_amd64.deb"
+    payload = b"remote-deb-bytes"
+    state = _MockR2State(bucket=bucket)
+    state.objects[obj_key] = {
+        "data": payload,
+        "etag": hashlib.md5(payload).hexdigest(),
+        "content_type": "application/vnd.debian.binary-package",
+        "cache_control": r2.IMMUTABLE_CACHE_CONTROL,
+    }
+
+    server, _, endpoint = _start_mock_r2_server(state)
+    try:
+        client = r2.R2Client(
+            r2.R2Config(
+                account_id=account_id,
+                bucket=bucket,
+                access_key_id="AKIA_TEST",
+                secret_access_key="SECRET_TEST",
+                endpoint_url=endpoint,
+                allow_insecure_loopback=True,
+            )
+        )
+
+        # 1. Dangling symlink dest_dir itself
+        dangling_dest = tmp_path / "dangling-dest"
+        dangling_dest.symlink_to(tmp_path / "never-created-dest")
+        with pytest.raises(ValueError, match="symlink"):
+            client.download_prefix("apt/pool/", dangling_dest)
+        assert not (tmp_path / "never-created-dest").exists()
+
+        # 2. Live symlink intermediate dir pointing INSIDE dest_dir
+        dest_live_dir = tmp_path / "dest-live-dir"
+        (dest_live_dir / "real-sub").mkdir(parents=True)
+        (dest_live_dir / "apt").mkdir()
+        (dest_live_dir / "apt" / "pool").symlink_to(dest_live_dir / "real-sub")
+        with pytest.raises(ValueError, match="Symlink encountered"):
+            client.download_prefix("apt/pool/", dest_live_dir)
+
+        # 3. Dangling symlink intermediate dir
+        dest_dang_dir = tmp_path / "dest-dang-dir"
+        (dest_dang_dir / "apt").mkdir(parents=True)
+        (dest_dang_dir / "apt" / "pool").symlink_to(dest_dang_dir / "missing-sub")
+        with pytest.raises(ValueError, match="Symlink encountered"):
+            client.download_prefix("apt/pool/", dest_dang_dir)
+
+        # 4. Live symlink leaf pointing to another regular file INSIDE dest_dir (would bypass post-resolve check!)
+        dest_live_leaf = tmp_path / "dest-live-leaf"
+        victim = dest_live_leaf / "victim.txt"
+        leaf_path = dest_live_leaf / obj_key
+        leaf_path.parent.mkdir(parents=True)
+        victim.write_bytes(b"DO_NOT_OVERWRITE")
+        leaf_path.symlink_to(victim)
+        with pytest.raises(ValueError, match="symlink target"):
+            client.download_prefix("apt/pool/", dest_live_leaf)
+        assert victim.read_bytes() == b"DO_NOT_OVERWRITE"
+
+        # 5. Dangling symlink leaf pointing INSIDE dest_dir
+        dest_dang_leaf = tmp_path / "dest-dang-leaf"
+        dang_victim = dest_dang_leaf / "missing-victim.txt"
+        dang_leaf = dest_dang_leaf / obj_key
+        dang_leaf.parent.mkdir(parents=True)
+        dang_leaf.symlink_to(dang_victim)
+        with pytest.raises(ValueError, match="symlink target"):
+            client.download_prefix("apt/pool/", dest_dang_leaf)
+        assert not dang_victim.exists()
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_f04_identical_raw_sha256_duplicate_rpm_still_verifies_signature_under_sign_rpms(tmp_path: Path) -> None:
+    """F-04: Even when incoming .rpm has IDENTICAL raw SHA-256 to an existing pool .rpm, --sign-rpms verifies signature fail-closed."""
+    passphrase = "f04-identical-sha-pass"
+    priv_key, _ = _generate_ephemeral_gpg_key(passphrase)
+
+    pool_dir = tmp_path / "existing-pool"
+    new_dir = tmp_path / "new-rpms"
+    pool_rpm = _make_synthetic_rpm(pool_dir / "rpm" / "packages" / "vulnparse-pin-2.1.0-1.x86_64.rpm")
+    new_dir.mkdir()
+    shutil.copyfile(pool_rpm, new_dir / pool_rpm.name)
+
+    mode_file = tmp_path / "rpmkeys.mode"
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+
+    fake_rpmkeys = fake_bin / "rpmkeys"
+    fake_rpmkeys.write_text(
+        "#!/usr/bin/env python3\n"
+        "import pathlib, sys\n"
+        f"mode = pathlib.Path({str(mode_file)!r}).read_text(encoding='utf-8').strip()\n"
+        "args = sys.argv[1:]\n"
+        "if '--import' in args:\n"
+        "    sys.exit(0)\n"
+        "if '--checksig' in args:\n"
+        "    target = args[-1]\n"
+        "    if mode == 'ok':\n"
+        "        print(f'{target}: digests signatures OK')\n"
+        "        sys.exit(0)\n"
+        "    if mode == 'unsigned':\n"
+        "        print(f'{target}: digests OK')\n"
+        "        sys.exit(0)\n"
+        "    print(f'{target}: digests SIGNATURES NOT OK (MISSING KEYS: GPG#deadbeef)')\n"
+        "    sys.exit(1)\n"
+        "sys.exit(2)\n",
+        encoding="utf-8",
+    )
+    os.chmod(fake_rpmkeys, 0o755)
+
+    fake_createrepo = fake_bin / "createrepo_c"
+    fake_createrepo.write_text(
+        "#!/bin/sh\n"
+        "set -eu\n"
+        'REPO_DIR="$2"\n'
+        'mkdir -p "${REPO_DIR}/repodata"\n'
+        'printf \'<repomd><revision>1</revision></repomd>\\n\' > "${REPO_DIR}/repodata/repomd.xml"\n',
+        encoding="utf-8",
+    )
+    os.chmod(fake_createrepo, 0o755)
+
+    tool_map = {"rpmkeys": str(fake_rpmkeys), "createrepo_c": str(fake_createrepo)}
+    orig_which = bpr.shutil.which
+    bpr.shutil.which = lambda cmd, *a, **k: tool_map.get(cmd, orig_which(cmd, *a, **k))
+    try:
+        # Unsigned identical pool RPM MUST fail closed under sign_rpms=True
+        mode_file.write_text("unsigned", encoding="utf-8")
+        with pytest.raises(ValueError, match="failed GPG signature verification"):
+            bpr.build_repositories(
+                out_dir=tmp_path / "out-unsigned",
+                gpg_private_key=priv_key,
+                gpg_passphrase=passphrase,
+                existing_pool_dir=pool_dir,
+                rpm_dirs=[new_dir],
+                sign_rpms=True,
+            )
+
+        # Foreign-signed identical pool RPM MUST fail closed under sign_rpms=True
+        mode_file.write_text("foreign", encoding="utf-8")
+        with pytest.raises(ValueError, match="failed GPG signature verification"):
+            bpr.build_repositories(
+                out_dir=tmp_path / "out-foreign",
+                gpg_private_key=priv_key,
+                gpg_passphrase=passphrase,
+                existing_pool_dir=pool_dir,
+                rpm_dirs=[new_dir],
+                sign_rpms=True,
+            )
+
+        # Validly signed identical pool RPM succeeds cleanly without re-signing
+        mode_file.write_text("ok", encoding="utf-8")
+        summary = bpr.build_repositories(
+            out_dir=tmp_path / "out-ok",
+            gpg_private_key=priv_key,
+            gpg_passphrase=passphrase,
+            existing_pool_dir=pool_dir,
+            rpm_dirs=[new_dir],
+            sign_rpms=True,
+        )
+        assert summary["rpm"]["rpm_count"] == 1
+        assert summary["rpm"]["signed_new_rpm_count"] == 0
+    finally:
+        bpr.shutil.which = orig_which
+
+
+def test_f05_leading_dash_filename_rejection_and_resolved_double_dash_cli_args(tmp_path: Path) -> None:
+    """F-05: Forbid leading '-' (require [A-Za-z0-9]) in .deb/.rpm names and pass '--' + resolved paths to gpg/rpmkeys/rpmsign."""
+    for bad_deb in ("-evil.deb", "--output.deb", "_lead.deb", "+lead.deb", ".hidden.deb"):
+        with pytest.raises(ValueError, match="Invalid .deb filename"):
+            bpr.validate_deb_filename(bad_deb)
+    for bad_rpm in ("-evil.rpm", "--addsign.rpm", "_lead.rpm", "+lead.rpm", ".hidden.rpm"):
+        with pytest.raises(ValueError, match="Invalid .rpm filename"):
+            bpr.validate_rpm_filename(bad_rpm)
+    assert bpr.validate_deb_filename("0vulnparse-pin_2.1.0_amd64.deb") == "0vulnparse-pin_2.1.0_amd64.deb"
+    assert bpr.validate_rpm_filename("0vulnparse-pin-2.1.0-1.x86_64.rpm") == "0vulnparse-pin-2.1.0-1.x86_64.rpm"
+
+    passphrase = "f05-argv-pass-2026"
+    priv_key, _ = _generate_ephemeral_gpg_key(passphrase)
+
+    argv_log = tmp_path / "argv.jsonl"
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+
+    fake_rpmsign = fake_bin / "rpmsign"
+    fake_rpmsign.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, pathlib, sys\n"
+        f"with pathlib.Path({str(argv_log)!r}).open('a', encoding='utf-8') as fh:\n"
+        "    fh.write(json.dumps({'tool': 'rpmsign', 'args': sys.argv[1:]}) + '\\n')\n",
+        encoding="utf-8",
+    )
+    os.chmod(fake_rpmsign, 0o755)
+
+    fake_rpmkeys = fake_bin / "rpmkeys"
+    fake_rpmkeys.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, pathlib, sys\n"
+        f"with pathlib.Path({str(argv_log)!r}).open('a', encoding='utf-8') as fh:\n"
+        "    fh.write(json.dumps({'tool': 'rpmkeys', 'args': sys.argv[1:]}) + '\\n')\n"
+        "if '--checksig' in sys.argv:\n"
+        "    print(f'{sys.argv[-1]}: digests signatures OK')\n",
+        encoding="utf-8",
+    )
+    os.chmod(fake_rpmkeys, 0o755)
+
+    rpm_file = _make_synthetic_rpm(tmp_path / "pkg.rpm")
+    rel_src = tmp_path / "Release"
+    rel_src.write_text("Origin: Test\n", encoding="utf-8")
+    inrel_dst = tmp_path / "InRelease"
+    sig_dst = tmp_path / "Release.gpg"
+
+    gpg_calls: list[list[str]] = []
+    tool_map = {"rpmsign": str(fake_rpmsign), "rpmkeys": str(fake_rpmkeys)}
+    orig_which = bpr.shutil.which
+    bpr.shutil.which = lambda cmd, *a, **k: tool_map.get(cmd, orig_which(cmd, *a, **k))
+    orig_cwd = os.getcwd()
+    try:
+        os.chdir(tmp_path)
+        with bpr.EphemeralGPGSigner(priv_key, passphrase) as signer:
+            orig_run_gpg = signer._run_gpg
+
+            def _spy_run_gpg(args, *, stdin_bytes=None):
+                gpg_calls.append(list(args))
+                return orig_run_gpg(args, stdin_bytes=stdin_bytes)
+
+            setattr(signer, "_run_gpg", _spy_run_gpg)
+            # Invoke using RELATIVE paths to prove resolved absolute paths + '--' are emitted
+            signer.clearsign_and_verify(Path("Release"), Path("InRelease"))
+            signer.detach_sign_and_verify(Path("Release"), Path("Release.gpg"))
+            signer.sign_rpm_package(Path("pkg.rpm"))
+    finally:
+        os.chdir(orig_cwd)
+        bpr.shutil.which = orig_which
+
+    # Verify all gpg sign/verify calls passed '--' followed by absolute resolved paths
+    sign_or_verify_gpg = [c for c in gpg_calls if any(f in c for f in ("--clearsign", "--detach-sign", "--verify"))]
+    assert len(sign_or_verify_gpg) == 4
+    for call in sign_or_verify_gpg:
+        assert "--" in call, f"Missing '--' option terminator in gpg call: {call}"
+        dd_idx = call.index("--")
+        pos_args = call[dd_idx + 1 :]
+        assert pos_args and all(Path(a).is_absolute() for a in pos_args), f"Non-absolute path in gpg call: {call}"
+
+    # Verify rpmsign and rpmkeys (--import, --checksig) passed '--' followed by absolute resolved paths
+    recorded = [json.loads(line) for line in argv_log.read_text("utf-8").splitlines() if line.strip()]
+    assert [r["tool"] for r in recorded] == ["rpmsign", "rpmkeys", "rpmkeys"]
+    for rec in recorded:
+        args = rec["args"]
+        assert "--" in args, f"Missing '--' option terminator in {rec['tool']} call: {args}"
+        dd_idx = args.index("--")
+        pos_args = args[dd_idx + 1 :]
+        assert len(pos_args) == 1 and Path(pos_args[0]).is_absolute(), f"Non-absolute path in {rec['tool']}: {args}"
+    assert inrel_dst.is_file() and sig_dst.is_file() and rpm_file.is_file()
+
+
+def test_f06_homebrew_audit_libexec_fails_closed_on_non_utf8_metadata(tmp_path: Path) -> None:
+    """F-06: Undecodable non-UTF-8 METADATA bytes in Homebrew libexec must fail closed with ValueError."""
+    libexec = tmp_path / "libexec-bad-utf8"
+    vpp_di = libexec / "site-packages" / "vulnparse_pin-2.1.0.dist-info"
+    vpp_di.mkdir(parents=True)
+    (vpp_di / "METADATA").write_text(
+        "Metadata-Version: 2.4\nName: VulnParse-Pin\nVersion: 2.1.0\nLicense-Expression: Apache-2.0\n",
+        encoding="utf-8",
+    )
+    corrupt_di = libexec / "site-packages" / "corrupt_dep-1.0.0.dist-info"
+    corrupt_di.mkdir(parents=True)
+    (corrupt_di / "METADATA").write_bytes(b"Metadata-Version: 2.1\nName: corrupt-dep\nLicense: \xff\xfeMIT\n")
+
+    with pytest.raises(ValueError, match="non-UTF-8"):
+        hb.audit_libexec_licenses(libexec)

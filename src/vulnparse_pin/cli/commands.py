@@ -2851,7 +2851,8 @@ def run_mcp_command(args: Any) -> int:
     allow_write = bool(getattr(args, "allow_write", False))
     transport = str(getattr(args, "transport", "stdio") or "stdio").strip().lower()
     host = str(getattr(args, "host", "127.0.0.1") or "127.0.0.1").strip()
-    port = int(getattr(args, "port", 8765) or 8765)
+    raw_port = getattr(args, "port", None)
+    port = int(raw_port) if raw_port is not None else 8765
     auth_token_env = getattr(args, "auth_token_env", None)
 
     if transport == "streamable-http":

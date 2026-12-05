@@ -26,9 +26,10 @@ from typing import Any, Mapping, Sequence
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_TEMPLATE_PATH = Path(__file__).resolve().parent / "Formula" / "vulnparse-pin.rb.tmpl"
 
-VERSION_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)?$")
-SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
-HTTPS_URL_RE = re.compile(r"^https://[A-Za-z0-9._~:/?@!$&()+,;=%-]+$")
+VERSION_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?\Z")
+SHA256_RE = re.compile(r"^[0-9a-f]{64}\Z")
+HTTPS_URL_RE = re.compile(r"^https://[A-Za-z0-9._~:/?@!$&()+,;=%-]+\Z")
+_DIST_NAME_NORM_RE = re.compile(r"[-_.]+")
 FORBIDDEN_LICENSE_RE = re.compile(
     r"(agpl|lgpl|gpl|affero|general\s+public\s+license)",
     re.IGNORECASE,
@@ -84,21 +85,70 @@ def validate_sdist_url(url: str) -> str:
     return url
 
 
-def audit_libexec_licenses(libexec_dir: Path) -> int:
-    """Audit all *.dist-info/METADATA headers inside libexec_dir for zero copyleft."""
+def _normalize_dist_name(name: str) -> str:
+    return _DIST_NAME_NORM_RE.sub("-", name.strip()).lower()
+
+
+def _assert_not_symlink_output(path: Path, label: str) -> None:
+    """Fail closed via os.lstat if output file path (including dangling symlinks) is a symlink or non-regular."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise ValueError(f"Cannot inspect {label} {path}: {exc}") from exc
+    if stat.S_ISLNK(st.st_mode):
+        raise ValueError(f"Refusing to write to symlink {label}: {path}")
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"Expected regular file path for {label}: {path}")
+
+
+def _assert_not_symlink_dir_if_exists(path: Path, label: str) -> None:
+    """Fail closed via os.lstat if an existing directory path (including dangling symlinks) is a symlink."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise ValueError(f"Cannot inspect {label} {path}: {exc}") from exc
+    if stat.S_ISLNK(st.st_mode):
+        raise ValueError(f"Refusing symlink {label}: {path}")
+    if not stat.S_ISDIR(st.st_mode):
+        raise ValueError(f"Expected directory for {label}: {path}")
+
+
+def audit_libexec_licenses(libexec_dir: Path, *, require_textual: bool = False) -> int:
+    """Audit all *.dist-info/METADATA headers inside libexec_dir for zero copyleft and Apache-2.0 vpp."""
+    st_lib = os.lstat(libexec_dir)
+    if stat.S_ISLNK(st_lib.st_mode) or not stat.S_ISDIR(st_lib.st_mode):
+        raise ValueError(f"libexec_dir must be a real non-symlink directory: {libexec_dir}")
+
     checked = 0
+    vpp_count = 0
+    vpp_apache2 = False
+    saw_textual = False
+
     for dirpath, dirnames, filenames in os.walk(libexec_dir, followlinks=False):
         current = Path(dirpath)
         for dname in dirnames:
             dpath = current / dname
             if dpath.is_symlink():
                 raise ValueError(f"Symlink directory forbidden inside libexec: {dpath}")
+        for fname in filenames:
+            fpath = current / fname
+            if fpath.is_symlink():
+                raise ValueError(f"Symlink file forbidden inside libexec: {fpath}")
         if current.name.endswith(".dist-info") and "METADATA" in filenames:
             meta_path = current / "METADATA"
             st = os.lstat(meta_path)
             if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
                 raise ValueError(f"Invalid METADATA entry inside libexec: {meta_path}")
-            raw = meta_path.read_text(encoding="utf-8", errors="replace")
+            try:
+                raw = meta_path.read_text(encoding="utf-8", errors="strict")
+            except UnicodeDecodeError as exc:
+                raise ValueError(
+                    f"Undecodable non-UTF-8 METADATA file inside libexec (fail-closed): {meta_path}: {exc}"
+                ) from exc
             msg = email.parser.HeaderParser(policy=email.policy.compat32).parsestr(raw)
             for hdr_name in ("License", "License-Expression", "Classifier", "License-File"):
                 for hdr_val in msg.get_all(hdr_name, []):
@@ -106,7 +156,41 @@ def audit_libexec_licenses(libexec_dir: Path) -> int:
                         raise ValueError(
                             f"Forbidden copyleft license detected in {hdr_name} header of bottle dependency metadata: {meta_path}"
                         )
+            dist_name = (msg.get("Name") or "").strip() or current.name
+            norm_name = _normalize_dist_name(dist_name)
+            if norm_name == "vulnparse-pin":
+                vpp_count += 1
+                declared = [
+                    v.strip()
+                    for v in (*msg.get_all("License-Expression", []), *msg.get_all("License", []))
+                    if v.strip()
+                ]
+                if any(lic == "Apache-2.0" for lic in declared):
+                    vpp_apache2 = True
+            if norm_name == "textual":
+                saw_textual = True
             checked += 1
+
+    if checked == 0:
+        raise ValueError(
+            f"No .dist-info/METADATA files found inside libexec directory {libexec_dir}; refusing blind pass."
+        )
+    if vpp_count == 0:
+        raise ValueError(
+            "Bottle libexec audit failed: 'vulnparse-pin' distribution metadata not found."
+        )
+    if vpp_count > 1:
+        raise ValueError(
+            f"Bottle libexec audit failed: expected exactly 1 'vulnparse-pin' dist-info, found {vpp_count}."
+        )
+    if not vpp_apache2:
+        raise ValueError(
+            "Bottle libexec audit failed: 'vulnparse-pin' METADATA headers missing Apache-2.0 license declaration."
+        )
+    if require_textual and not saw_textual:
+        raise ValueError(
+            "Bottle libexec audit failed: 'textual' ([ui] extra) is not installed in bottle libexec."
+        )
     return checked
 
 
@@ -344,6 +428,7 @@ def build_bottle_tarball(
     repo_root: Path = REPO_ROOT,
     formula_name: str = "vulnparse-pin",
     metadata_out: Path | None = None,
+    require_textual: bool = False,
 ) -> dict[str, Any]:
     """Package a deterministic Homebrew bottle .tar.gz and return path + sha256 metadata."""
     validate_version(version)
@@ -355,7 +440,7 @@ def build_bottle_tarball(
     if stat.S_ISLNK(st_lib.st_mode) or not stat.S_ISDIR(st_lib.st_mode):
         raise ValueError(f"libexec_dir must be a real non-symlink directory: {libexec_dir}")
 
-    audited_dists = audit_libexec_licenses(libexec_dir)
+    audited_dists = audit_libexec_licenses(libexec_dir, require_textual=require_textual)
 
     license_path = repo_root / "LICENSE"
     notice_path = repo_root / "NOTICE"
@@ -366,12 +451,15 @@ def build_bottle_tarball(
 
     cli_assets = _load_cli_assets_bytes(cli_assets_dir, version)
 
-    if out_dir.exists() and out_dir.is_symlink():
-        raise ValueError(f"out_dir must not be a symlink: {out_dir}")
+    _assert_not_symlink_dir_if_exists(out_dir, "out_dir")
     out_dir.mkdir(parents=True, exist_ok=True)
 
     bottle_filename = f"{formula_name}--{version}.{bottle_tag}.bottle.tar.gz"
     bottle_path = out_dir / bottle_filename
+    _assert_not_symlink_output(bottle_path, "bottle_path")
+    if metadata_out is not None:
+        _assert_not_symlink_dir_if_exists(metadata_out.parent, "metadata_out directory")
+        _assert_not_symlink_output(metadata_out, "metadata_out")
     root_prefix = f"{formula_name}/{version}"
 
     # Collect libexec files deterministically (excluding bytecode caches and symlinks)
@@ -451,6 +539,7 @@ def build_bottle_tarball(
         gz.write(tar_buf.getvalue())
 
     bottle_bytes = gz_buf.getvalue()
+    _assert_not_symlink_output(bottle_path, "bottle_path")
     bottle_path.write_bytes(bottle_bytes)
     digest = hashlib.sha256(bottle_bytes).hexdigest()
 
@@ -465,6 +554,8 @@ def build_bottle_tarball(
         "audited_distributions": audited_dists,
     }
     if metadata_out is not None:
+        _assert_not_symlink_dir_if_exists(metadata_out.parent, "metadata_out directory")
+        _assert_not_symlink_output(metadata_out, "metadata_out")
         metadata_out.parent.mkdir(parents=True, exist_ok=True)
         metadata_out.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return result
@@ -562,6 +653,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             cli_assets_dir=args.cli_assets_dir,
             repo_root=args.repo_root,
             metadata_out=args.metadata_out,
+            require_textual=True,
         )
         print(f"Built bottle {res['filename']} (sha256={res['sha256']})")
         return 0
@@ -596,6 +688,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             bottle_sha256s=bottles,
             template_path=args.template,
         )
+        _assert_not_symlink_dir_if_exists(args.out.parent, "formula output directory")
+        _assert_not_symlink_output(args.out, "formula output path")
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(rendered, encoding="utf-8")
         print(f"Rendered Homebrew formula to {args.out}")

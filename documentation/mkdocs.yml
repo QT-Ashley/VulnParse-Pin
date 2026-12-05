@@ -31,6 +31,7 @@ nav:
     - Troubleshooting: Troubleshooting.md
     - RunManifest Overview: RunManifest.md
     - RunManifest Technical Deep Dive: RunManifest_Technical.md
+    - Input Scan Schemas: Input_Scan_Schemas.md
     - ScanResult Schema: ScanResult_Schema.md
   - Architecture:
     - Overview: Architecture.md
@@ -65,4 +66,25 @@ nav:
   - Performance:
     - Benchmarks: Benchmarks.md
     - Performance Optimizations: Performance Optimizations.md
-theme: material
+theme:
+  name: material
+  logo: assets/vpp-logo-dark.svg
+  favicon: assets/favicon.svg
+  features:
+    - navigation.top
+    - content.code.copy
+  palette:
+    - scheme: slate
+      primary: custom
+      accent: custom
+      toggle:
+        icon: material/weather-sunny
+        name: Switch to light mode
+    - scheme: default
+      primary: custom
+      accent: custom
+      toggle:
+        icon: material/weather-night
+        name: Switch to dark mode
+extra_css:
+  - stylesheets/vpp-brand.css

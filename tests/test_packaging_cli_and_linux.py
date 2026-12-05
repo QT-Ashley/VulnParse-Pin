@@ -137,10 +137,15 @@ class TestErgonomics:
         assert "(default: 448)" not in man_text
         assert "100%%" not in man_text
 
-        # Exit codes 0, 1, 2 documented
+        # Exit codes 0, 1, 2 documented (C-Drift-2: RunManifest integrity verification failure is exit 1, not 2)
         assert "\\fB0\\fR" in man_text
         assert "\\fB1\\fR" in man_text
         assert "\\fB2\\fR" in man_text
+        exit_codes_section = man_text.split(".SH EXIT CODES", 1)[1].split(".SH ENVIRONMENT", 1)[0]
+        exit1_block = exit_codes_section.split("\\fB1\\fR", 1)[1].split("\\fB2\\fR", 1)[0]
+        exit2_block = exit_codes_section.split("\\fB2\\fR", 1)[1]
+        assert "RunManifest integrity verification failure" in exit1_block
+        assert "RunManifest integrity" not in exit2_block
 
         # Exact roff alias page
         assert written["vulnparse-pin.1"].read_text(encoding="utf-8") == ".so man1/vpp.1\n"

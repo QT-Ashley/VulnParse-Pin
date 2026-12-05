@@ -1964,7 +1964,9 @@ def query_findings_page(
         params.append(bool(in_kev))
     if pre_kev is not None:
         if has_pre_kev_col:
-            clauses.append("COALESCE(e.pre_kev_flag, FALSE) = ?")
+            clauses.append(
+                "(COALESCE(e.pre_kev_flag, FALSE) OR (fc_pre_kev.finding_id IS NOT NULL)) = ?"
+            )
         else:
             clauses.append("FALSE = ?")
         params.append(bool(pre_kev))
@@ -2039,6 +2041,16 @@ def query_findings_page(
             ") fc_kev ON fc_kev.finding_id = f.finding_id"
         )
         count_prefix_params.append(str(run_id))
+    if pre_kev is not None and has_pre_kev_col:
+        count_join_parts.append(
+            "LEFT JOIN ("
+            "SELECT DISTINCT fc.finding_id "
+            "FROM finding_cves fc "
+            "JOIN enrichment_snapshots es ON es.run_id = fc.run_id AND UPPER(es.cve_id) = UPPER(fc.cve_id) "
+            "WHERE fc.run_id = ? AND COALESCE(es.pre_kev_flag, FALSE)"
+            ") fc_pre_kev ON fc_pre_kev.finding_id = f.finding_id"
+        )
+        count_prefix_params.append(str(run_id))
     if need_td_count:
         count_join_parts.append("LEFT JOIN triage_decisions td ON td.run_id = f.run_id AND td.finding_id = f.finding_id")
     count_joins = " ".join(count_join_parts)
@@ -2069,7 +2081,23 @@ def query_findings_page(
             ") fc_kev ON fc_kev.finding_id = f.finding_id"
         )
         paged_prefix_params.append(str(run_id))
+    if pre_kev is not None and has_pre_kev_col:
+        paged_join_parts.append(
+            "LEFT JOIN ("
+            "SELECT DISTINCT fc.finding_id "
+            "FROM finding_cves fc "
+            "JOIN enrichment_snapshots es ON es.run_id = fc.run_id AND UPPER(es.cve_id) = UPPER(fc.cve_id) "
+            "WHERE fc.run_id = ? AND COALESCE(es.pre_kev_flag, FALSE)"
+            ") fc_pre_kev ON fc_pre_kev.finding_id = f.finding_id"
+        )
+        paged_prefix_params.append(str(run_id))
     paged_joins = " ".join(paged_join_parts)
+
+    fc_pre_kev_agg_sql = (
+        "BOOL_OR(COALESCE(es.pre_kev_flag, FALSE)) AS fc_pre_kev, "
+        if has_pre_kev_col
+        else "FALSE AS fc_pre_kev, "
+    )
 
     outer_joins = (
         "FROM paged p "
@@ -2081,6 +2109,7 @@ def query_findings_page(
         "LEFT JOIN ("
         "SELECT fc.finding_id, "
         "BOOL_OR(COALESCE(es.in_kev, FALSE)) AS fc_in_kev, "
+        f"{fc_pre_kev_agg_sql}"
         "BOOL_OR(COALESCE(es.verified_exploit, FALSE)) AS fc_verified_exploit, "
         "BOOL_OR(COALESCE(es.heuristic_exploit_mention, FALSE)) AS fc_heuristic_exploit, "
         "ARG_MIN(NULLIF(CAST(es.kev_date_added AS VARCHAR), ''), "
@@ -2100,7 +2129,8 @@ def query_findings_page(
 
     pre_kev_select_sql = (
         "e.epss_delta_7d, e.epss_delta_30d, e.epss_slope, e.pre_kev_score, "
-        "COALESCE(e.pre_kev_flag, FALSE) AS pre_kev_flag, e.pre_kev_reasons_json, "
+        "(COALESCE(e.pre_kev_flag, FALSE) OR COALESCE(fc_agg.fc_pre_kev, FALSE)) AS pre_kev_flag, "
+        "e.pre_kev_reasons_json, "
         if has_pre_kev_col
         else "NULL AS epss_delta_7d, NULL AS epss_delta_30d, NULL AS epss_slope, NULL AS pre_kev_score, FALSE AS pre_kev_flag, '[]' AS pre_kev_reasons_json, "
     )
@@ -2205,9 +2235,15 @@ def get_finding_detail(db: Any, run_id: str, finding_id: str) -> Optional[Dict[s
     has_pre_kev_col = "pre_kev_flag" in snap_cols
     has_ml_aci_cols = "ml_attributions_json" in aci_cols
 
+    detail_fc_pre_kev_sql = (
+        "BOOL_OR(COALESCE(es.pre_kev_flag, FALSE)) AS fc_pre_kev,"
+        if has_pre_kev_col
+        else "FALSE AS fc_pre_kev,"
+    )
     pre_kev_select_sql = (
         "e.epss_delta_7d, e.epss_delta_30d, e.epss_slope, e.pre_kev_score, "
-        "COALESCE(e.pre_kev_flag, FALSE) AS pre_kev_flag, e.pre_kev_reasons_json,"
+        "(COALESCE(e.pre_kev_flag, FALSE) OR COALESCE(fc_agg.fc_pre_kev, FALSE)) AS pre_kev_flag, "
+        "e.pre_kev_reasons_json,"
         if has_pre_kev_col
         else "NULL AS epss_delta_7d, NULL AS epss_delta_30d, NULL AS epss_slope, NULL AS pre_kev_score, FALSE AS pre_kev_flag, '[]' AS pre_kev_reasons_json,"
     )
@@ -2307,6 +2343,7 @@ def get_finding_detail(db: Any, run_id: str, finding_id: str) -> Optional[Dict[s
             SELECT
                 fc.finding_id,
                 BOOL_OR(COALESCE(es.in_kev, FALSE)) AS fc_in_kev,
+                {detail_fc_pre_kev_sql}
                 BOOL_OR(COALESCE(es.verified_exploit, FALSE)) AS fc_verified_exploit,
                 BOOL_OR(COALESCE(es.heuristic_exploit_mention, FALSE)) AS fc_heuristic_exploit,
                 ARG_MIN(
@@ -2617,9 +2654,15 @@ def get_run_summary_counts(db: Any, run_id: str) -> Dict[str, Any]:
             LEFT JOIN scores s ON s.run_id = f.run_id AND s.finding_id = f.finding_id
             LEFT JOIN enrichment_snapshots e ON e.run_id = f.run_id
               AND UPPER(e.cve_id) = COALESCE(UPPER(NULLIF(json_extract_string(s.score_trace_json, '$.primary_cve'), '')), UPPER(f.primary_cve))
-            WHERE f.run_id = ? AND COALESCE(e.pre_kev_flag, FALSE)
+            LEFT JOIN (
+                SELECT DISTINCT fc.finding_id
+                FROM finding_cves fc
+                JOIN enrichment_snapshots es ON es.run_id = fc.run_id AND UPPER(es.cve_id) = UPPER(fc.cve_id)
+                WHERE fc.run_id = ? AND COALESCE(es.pre_kev_flag, FALSE)
+            ) fc_pre_kev ON fc_pre_kev.finding_id = f.finding_id
+            WHERE f.run_id = ? AND (COALESCE(e.pre_kev_flag, FALSE) OR (fc_pre_kev.finding_id IS NOT NULL))
             """,
-            [rid],
+            [rid, rid],
         ).fetchone()
         pre_kev_findings = int(pk_row[0] or 0) if pk_row else 0
 

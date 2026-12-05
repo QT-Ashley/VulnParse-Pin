@@ -2146,12 +2146,18 @@ def build_simulator_snapshot(db: Any, run_id: str) -> Dict[str, Any]:
     run_ctx = _load_run_context(conn, rid)
     active_findings = _fetch_active_findings_from_db(conn, rid)
 
+    has_td_table = _table_exists(conn, "triage_decisions")
+    td_cols = _table_columns(conn, "triage_decisions") if has_td_table else set()
     td_by_fid: Dict[str, Tuple[str, Optional[str], str, Dict[str, Any]]] = {}
-    if _table_exists(conn, "triage_decisions"):
+    if has_td_table:
+        td_status_expr = "COALESCE(decision_status, 'active')" if "decision_status" in td_cols else "'active'"
+        td_did_expr = "decision_id" if "decision_id" in td_cols else "NULL"
+        td_rat_expr = "rationale_summary" if "rationale_summary" in td_cols else "''"
+        td_assumed_expr = "assumed_state_json" if "assumed_state_json" in td_cols else "NULL"
         td_rows = conn.execute(
-            """
-            SELECT finding_id, COALESCE(decision_status, 'active'), decision_id,
-                   rationale_summary, assumed_state_json
+            f"""
+            SELECT finding_id, {td_status_expr}, {td_did_expr},
+                   {td_rat_expr}, {td_assumed_expr}
             FROM triage_decisions
             WHERE run_id = ?
             """,
@@ -2304,21 +2310,31 @@ def build_simulator_snapshot(db: Any, run_id: str) -> Dict[str, Any]:
 
     deferred_findings: List[Dict[str, Any]] = []
     by_decision_status: Dict[str, int] = {}
-    if _table_exists(conn, "triage_decisions"):
+    if has_td_table:
+        td_tier_expr = "COALESCE(td.priority_tier, '')" if "priority_tier" in td_cols else "''"
+        td_sla_expr = "COALESCE(td.sla_bucket, 'Unclassified')" if "sla_bucket" in td_cols else "'Unclassified'"
+        td_status_join_expr = (
+            "LOWER(TRIM(COALESCE(td.decision_status, 'active')))"
+            if "decision_status" in td_cols
+            else "'active'"
+        )
+        td_did_join_expr = "td.decision_id" if "decision_id" in td_cols else "NULL"
+        td_rat_join_expr = "td.rationale_summary" if "rationale_summary" in td_cols else "''"
+        td_assumed_join_expr = "td.assumed_state_json" if "assumed_state_json" in td_cols else "NULL"
         def_rows = conn.execute(
-            """
+            f"""
             SELECT
                 f.finding_id,
                 COALESCE(UPPER(NULLIF(json_extract_string(s.score_trace_json, '$.primary_cve'), '')), f.primary_cve) AS primary_cve,
                 f.title,
                 COALESCE(a.hostname, a.ip_address, a.target_uri, a.image_or_repo, f.asset_id) AS asset_label,
-                COALESCE(td.priority_tier, '') AS priority_tier,
-                COALESCE(td.sla_bucket, 'Unclassified') AS sla_bucket,
+                {td_tier_expr} AS priority_tier,
+                {td_sla_expr} AS sla_bucket,
                 COALESCE(s.operational_score, 0.0) AS op_score,
-                LOWER(TRIM(COALESCE(td.decision_status, 'active'))) AS decision_status,
-                td.decision_id,
-                td.rationale_summary,
-                td.assumed_state_json
+                {td_status_join_expr} AS decision_status,
+                {td_did_join_expr} AS decision_id,
+                {td_rat_join_expr} AS rationale_summary,
+                {td_assumed_join_expr} AS assumed_state_json
             FROM findings f
             LEFT JOIN assets a ON a.run_id = f.run_id AND a.asset_id = f.asset_id
             LEFT JOIN scores s ON s.run_id = f.run_id AND s.finding_id = f.finding_id

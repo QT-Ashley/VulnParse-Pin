@@ -11,7 +11,6 @@ import re
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
-from uuid import uuid4
 
 import duckdb
 from rich.text import Text
@@ -37,7 +36,15 @@ from vulnparse_pin import __version__
 from vulnparse_pin.app.output import record_deferral_db_update
 from vulnparse_pin.app.runtime_helpers import authorize_output_dir, authorize_output_path
 from vulnparse_pin.core.apppaths import AppPaths
-from vulnparse_pin.core.assets_context import DecisionsRegistry, upsert_decision
+from vulnparse_pin.core.assets_context import (
+    AssetContextMatcher,
+    DecisionsRegistry,
+    atomic_write_yaml_bytes,
+    locked_yaml_file,
+    make_deterministic_decision_id,
+    merge_decisions_registries,
+    upsert_decision,
+)
 from vulnparse_pin.core.classes.dataclass import RunContext, Services
 from vulnparse_pin.core.classes.execution_manifest import LedgerService
 from vulnparse_pin.core.config_projector import ConfigProjector, RuntimeConfigBundle
@@ -51,6 +58,7 @@ from vulnparse_pin.utils.cvss_utils import resolve_effective_cvss_fields
 from vulnparse_pin.io.pfhandler import PermFileHandler
 from vulnparse_pin.storage.db import VppDatabase
 from vulnparse_pin.storage.repositories import (
+    _table_exists,
     get_finding_detail,
     get_run_summary_counts,
     get_shadow_assets,
@@ -744,6 +752,7 @@ class VppApp(App[None]):
         db_path: Union[str, Path],
         *,
         run_id: Optional[str] = None,
+        assets_path: Optional[Union[str, Path]] = None,
         decisions_path: Optional[Union[str, Path]] = None,
         output_dir: Union[str, Path] = ".",
         template_dir: Optional[Union[str, Path]] = None,
@@ -756,6 +765,7 @@ class VppApp(App[None]):
         self.db_path = Path(db_path)
         self.run_id = run_id
         self._explicit_run_id: bool = run_id is not None
+        self.assets_path = Path(assets_path) if assets_path else None
         self.decisions_path = Path(decisions_path) if decisions_path else None
         self.output_dir = Path(output_dir)
         self.template_dir = Path(template_dir) if template_dir else None
@@ -866,9 +876,19 @@ class VppApp(App[None]):
         self.query_one("#deferrals-panel", Static).update("No workspace loaded.")
 
     def _load_decisions_registry(self) -> Optional[DecisionsRegistry]:
-        if self.decisions_path is not None and self.decisions_path.exists():
-            return DecisionsRegistry.from_file(self.decisions_path, pfh=self._ensure_pfh())
-        return None
+        pfh = self._ensure_pfh()
+        file_reg: Optional[DecisionsRegistry] = None
+        if self.decisions_path is not None and os.path.lexists(str(self.decisions_path)):
+            checked_dec = pfh.ensure_readable_file(self.decisions_path, label="TUI Decisions Config")
+            file_reg = DecisionsRegistry.from_file(checked_dec, pfh=pfh)
+        inline_reg: Optional[DecisionsRegistry] = None
+        raw_assets = getattr(self, "assets_path", None)
+        if raw_assets is not None and os.path.lexists(str(raw_assets)):
+            checked_assets = pfh.ensure_readable_file(raw_assets, label="TUI Assets Config")
+            matcher = AssetContextMatcher.from_file(checked_assets, pfh=pfh)
+            if matcher.inline_decisions:
+                inline_reg = matcher.inline_decisions_registry()
+        return merge_decisions_registries(file_reg, inline_reg)
 
     def _reload_all(self) -> None:
         if not self.db_path.exists() or self.db_path.is_symlink() or self.db_path.is_dir():
@@ -1587,13 +1607,8 @@ class VppApp(App[None]):
             decisions_src = self.decisions_path or (self.db_path.parent / "decisions.yaml")
             decisions_target = authorize_output_path(pfh, decisions_src, label="TUI Decisions Config")
 
-            raw_slug = re.sub(
-                r"[^a-z0-9]+",
-                "-",
-                f"{result['cve_or_rule_id']}-{result['asset_pattern']}".lower(),
-            ).strip("-")[:48]
             entry: Dict[str, Any] = {
-                "id": f"dec-{raw_slug or uuid4().hex[:8]}",
+                "id": make_deterministic_decision_id(result["cve_or_rule_id"], result["asset_pattern"]),
                 "asset_pattern": result["asset_pattern"],
                 "cve_or_rule_id": result["cve_or_rule_id"],
                 "status": result["status"],
@@ -1603,43 +1618,136 @@ class VppApp(App[None]):
             }
             if result.get("expires_at"):
                 entry["expires_at"] = result["expires_at"]
+            if result.get("assumptions"):
+                entry["assumptions"] = result["assumptions"]
 
-            saved = upsert_decision(decisions_target, entry, pfh=pfh)
-            self.decisions_path = decisions_target
-            reg = DecisionsRegistry.from_file(decisions_target, pfh=pfh)
-
-            if self.run_id and self.db_path.exists():
+            has_db = bool(self.run_id and self.db_path.exists())
+            cfg_bundle: Optional[RuntimeConfigBundle] = None
+            paths: Optional[AppPaths] = None
+            profile = "default"
+            if has_db:
                 cfg_bundle, paths = self._resolve_active_config_bundle_and_paths(pfh)
                 profile = (
                     (self.active_run_meta or {}).get("profile")
                     or getattr(cfg_bundle.triage_policy, "default_profile", None)
                     or "default"
                 )
-                ui_logger = pfh.logger
-                with VppDatabase(self.db_path, read_only=False) as db:
-                    services = Services(
-                        db=db,
-                        run_id=self.run_id,
-                        decisions_registry=reg,
-                        ledger=LedgerService(),
-                    )
-                    ctx = RunContext(
-                        paths=paths,
-                        pfh=pfh,
-                        logger=ui_logger,
-                        services=services,
-                        db=db,
-                        run_id=self.run_id,
-                        decisions_registry=reg,
-                    )
-                    TriageDecisionPass(
-                        cfg_bundle.triage_policy,
-                        profile=profile,
-                        decisions_registry=reg,
-                    ).run(ctx)
-                    RemediationPass().run(ctx)
-                    record_deferral_db_update(db, self.run_id, decisions_target, ctx, saved)
 
+            with locked_yaml_file(decisions_target, label="TUI Decisions Config", pfh=pfh) as locked_dec:
+                existed_before = os.path.lexists(str(locked_dec))
+                orig_bytes: Optional[bytes] = None
+                if existed_before:
+                    with pfh.open_for_read(locked_dec, mode="rb", label="TUI Decisions Config", log=False) as fh:
+                        orig_bytes = fh.read()
+
+                inline_decisions: Optional[DecisionsRegistry] = None
+                raw_assets = getattr(self, "assets_path", None)
+                if raw_assets is not None and os.path.lexists(str(raw_assets)):
+                    checked_assets = pfh.ensure_readable_file(raw_assets, label="TUI Assets Config")
+                    matcher = AssetContextMatcher.from_file(checked_assets, pfh=pfh)
+                    if matcher.inline_decisions:
+                        inline_decisions = matcher.inline_decisions_registry()
+
+                if has_db:
+                    assert cfg_bundle is not None and paths is not None and self.run_id is not None
+                    with VppDatabase(self.db_path, read_only=False) as db:
+                        snap_run_row = db.execute(
+                            "SELECT decisions_sha256, manifest_digest FROM runs WHERE run_id = ?",
+                            [self.run_id],
+                        ).fetchone()
+                        snapshots: List[Tuple[str, List[str], List[Any]]] = []
+                        for tbl in (
+                            "triage_decisions",
+                            "remediation_actions",
+                            "remediation_action_findings",
+                            "ledger_events",
+                        ):
+                            if _table_exists(db.conn, tbl):
+                                cur = db.execute(f"SELECT * FROM {tbl} WHERE run_id = ?", [self.run_id])
+                                snapshots.append((tbl, [d[0] for d in cur.description], cur.fetchall()))
+
+                        try:
+                            saved = upsert_decision(locked_dec, entry, pfh=pfh, hold_lock=False)
+                            reg = DecisionsRegistry.from_file(locked_dec, pfh=pfh)
+                            eff_reg = merge_decisions_registries(reg, inline_decisions) or reg
+                            ui_logger = pfh.logger
+                            services = Services(
+                                db=db,
+                                run_id=self.run_id,
+                                decisions_registry=eff_reg,
+                                ledger=LedgerService(),
+                            )
+                            ctx = RunContext(
+                                paths=paths,
+                                pfh=pfh,
+                                logger=ui_logger,
+                                services=services,
+                                db=db,
+                                run_id=self.run_id,
+                                decisions_registry=eff_reg,
+                            )
+                            TriageDecisionPass(
+                                cfg_bundle.triage_policy,
+                                profile=profile,
+                                decisions_registry=eff_reg,
+                            ).run(ctx)
+                            RemediationPass().run(ctx)
+                            record_deferral_db_update(db, self.run_id, locked_dec, ctx, saved)
+                        except Exception as orig_exc:
+                            rb_errors: List[str] = []
+                            try:
+                                with db.transaction():
+                                    if snap_run_row is not None:
+                                        db.execute(
+                                            "UPDATE runs SET decisions_sha256 = ?, manifest_digest = ? WHERE run_id = ?",
+                                            [snap_run_row[0], snap_run_row[1], self.run_id],
+                                        )
+                                    for tbl, cols_in, rows_in in snapshots:
+                                        if cols_in and _table_exists(db.conn, tbl):
+                                            db.execute(f"DELETE FROM {tbl} WHERE run_id = ?", [self.run_id])
+                                            if rows_in:
+                                                qmarks = ", ".join(["?"] * len(cols_in))
+                                                col_list = ", ".join(cols_in)
+                                                db.conn.executemany(
+                                                    f"INSERT INTO {tbl} ({col_list}) VALUES ({qmarks})",
+                                                    rows_in,
+                                                )
+                            except Exception as db_rb_exc:
+                                rb_errors.append(f"DuckDB rollback failed: {db_rb_exc}")
+                            try:
+                                if existed_before and orig_bytes is not None:
+                                    atomic_write_yaml_bytes(
+                                        locked_dec,
+                                        orig_bytes,
+                                        label="TUI Decisions Config",
+                                        pfh=pfh,
+                                    )
+                                elif not existed_before and os.path.lexists(str(locked_dec)):
+                                    locked_dec.unlink()
+                            except Exception as yaml_rb_exc:
+                                rb_errors.append(f"decisions.yaml rollback failed: {yaml_rb_exc}")
+                            if rb_errors:
+                                raise RuntimeError(
+                                    f"Deferral failed ({orig_exc}) and rollback encountered error(s): {'; '.join(rb_errors)}"
+                                ) from orig_exc
+                            raise
+                else:
+                    try:
+                        saved = upsert_decision(locked_dec, entry, pfh=pfh, hold_lock=False)
+                        DecisionsRegistry.from_file(locked_dec, pfh=pfh)
+                    except Exception:
+                        if existed_before and orig_bytes is not None:
+                            atomic_write_yaml_bytes(
+                                locked_dec,
+                                orig_bytes,
+                                label="TUI Decisions Config",
+                                pfh=pfh,
+                            )
+                        elif not existed_before and os.path.lexists(str(locked_dec)):
+                            locked_dec.unlink()
+                        raise
+
+            self.decisions_path = decisions_target
             self._reload_all()
             self._set_status(
                 f"[OK] Saved {saved['status']} '{saved['id']}' -> {decisions_target}"

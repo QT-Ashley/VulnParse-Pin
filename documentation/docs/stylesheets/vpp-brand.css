@@ -1,0 +1,30 @@
+/* VulnParse-Pin Obsidian / Steel / Signal Crimson & Light Dossier / Garnet Crimson theme */
+:root,
+[data-md-color-scheme="default"] {
+  --md-primary-fg-color: #111318;
+  --md-primary-fg-color--light: #1e2128;
+  --md-primary-fg-color--dark: #0d0e12;
+  --md-accent-fg-color: #b91622;
+  --md-accent-fg-color--transparent: rgba(185, 22, 34, 0.1);
+  --md-typeset-a-color: #b91622;
+  --md-default-bg-color: #f8fafc;
+}
+
+[data-md-color-scheme="slate"] {
+  --md-primary-fg-color: #111215;
+  --md-primary-fg-color--light: #181a1f;
+  --md-primary-fg-color--dark: #0d0e12;
+  --md-accent-fg-color: #d91e2a;
+  --md-accent-fg-color--transparent: rgba(217, 30, 42, 0.16);
+  --md-typeset-a-color: #ec2b37;
+  --md-default-bg-color: #0d0e12;
+  --md-code-bg-color: #181a1f;
+}
+
+.md-header {
+  border-bottom: 2px solid #d91e2a;
+}
+
+[data-md-color-scheme="default"] .md-header {
+  border-bottom-color: #b91622;
+}

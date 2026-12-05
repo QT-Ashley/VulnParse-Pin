@@ -37,6 +37,7 @@ if _SRC_DIR.is_dir() and str(_SRC_DIR) not in sys.path:
 
 from vulnparse_pin.cli.args import SUBCOMMANDS, build_parser
 from vulnparse_pin.main import main as cli_main
+from vulnparse_pin.mcp.ui_app import WORKBENCH_BRAND_SVG
 from vulnparse_pin.storage.db import VppDatabase
 from vulnparse_pin.storage.repositories import get_run_summary_counts
 
@@ -501,6 +502,37 @@ _SIMULATOR_BUILTIN_TEXTAREA = (
     '<textarea id="vpp-def-rationale" class="vpp-textarea" '
     'placeholder="Document compensating controls and review plan..."></textarea>'
 )
+_REPORT_BRAND_SVG = (
+    '<svg viewBox="0 0 128 128" width="38" height="38" fill="none" role="img" aria-label="VulnParse-Pin emblem">'
+    "<defs>"
+    '<clipPath id="vpp-clip-l-report"><path d="M64 23.5 L25 36.5 C27 72 40 94 64 108.5 Z" /></clipPath>'
+    '<clipPath id="vpp-clip-r-report"><path d="M64 23.5 L103 36.5 C101 72 88 94 64 108.5 Z" /></clipPath>'
+    '<mask id="vpp-cutout-report"><rect width="128" height="128" fill="#FFFFFF" />'
+    '<path d="M49 2.5 H79 L75.5 11.5 L74 24.5 L82.5 33 V37.5 H70.5 L69 81 L66.5 125 H61.5 L59 81 L57.5 37.5 H45.5 V33 L54 24.5 L52.5 11.5 Z" fill="#000000" />'
+    '<circle cx="64" cy="74" r="13.5" fill="#000000" /></mask>'
+    "</defs>"
+    '<g mask="url(#vpp-cutout-report)">'
+    '<path d="M64 17 L18 32 C20 74 35 100 64 116 Z" fill="#111318" />'
+    '<path d="M64 23.5 L25 36.5 C27 72 40 94 64 108.5 Z" fill="#1E2128" />'
+    '<g clip-path="url(#vpp-clip-l-report)" stroke="#8B93A1" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">'
+    '<path d="M40 28 V43 L47 50 V56" /><path d="M23 55 H35 L42 62 V74" /><path d="M27 69 L36 78 L46 88 V102" />'
+    '<circle cx="47" cy="56" r="2.6" fill="#8B93A1" stroke="none" /><circle cx="42" cy="74" r="2.6" fill="#8B93A1" stroke="none" />'
+    "</g>"
+    '<path d="M64 17 L110 32 C108 74 93 100 64 116 Z" fill="#B91622" />'
+    '<path d="M64 23.5 L103 36.5 C101 72 88 94 64 108.5 Z" fill="#FFFFFF" />'
+    '<g clip-path="url(#vpp-clip-r-report)" stroke="#B91622" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">'
+    '<path d="M88 28 V43 L81 50 V56" /><path d="M105 55 H93 L86 62 V74" /><path d="M101 69 L92 78 L82 88 V102" />'
+    '<circle cx="81" cy="56" r="2.6" fill="#B91622" stroke="none" /><circle cx="86" cy="74" r="2.6" fill="#B91622" stroke="none" />'
+    "</g>"
+    "</g>"
+    "<g>"
+    '<path d="M53 6 H75 L72 11 L70 26 L78 34 H67.5 L66.2 80 L64 123 L61.8 80 L60.5 34 H50 L58 26 L56 11 Z" fill="#B91622" />'
+    '<circle cx="64" cy="74" r="9" fill="#B91622" />'
+    '<path d="M64 6 H75 L72 11 L70 26 L78 34 H67.5 L66.2 80 L64 123 Z" fill="#8F101A" />'
+    '<path d="M64 65 A9 9 0 0 1 64 83 Z" fill="#8F101A" />'
+    "</g>"
+    "</svg>"
+)
 _SIMULATOR_PLACEHOLDER_IP = 'placeholder="10.20.0.15/32"'
 _SIMULATOR_PLACEHOLDER_IP_SAFE = 'placeholder="198.51.100.15/32"'
 
@@ -696,11 +728,12 @@ def assert_zero_sensitive_markers(
                 f"[{source_label}] Disallowed HTML construct ({rule_name}): {match.group(0)!r}"
             )
 
-    tag_check_html = (
-        content.replace(_SIMULATOR_BUILTIN_TEXTAREA, "", 1)
-        if kind == "simulator_html"
-        else content
-    )
+    if kind == "simulator_html":
+        tag_check_html = content.replace(_SIMULATOR_BUILTIN_TEXTAREA, "", 1).replace(
+            WORKBENCH_BRAND_SVG, "", 1
+        )
+    else:
+        tag_check_html = content.replace(_REPORT_BRAND_SVG, "", 1)
     for layer_name, candidate in _iter_decoded_layers(tag_check_html, kind):
         bad_tag = _HTML_DANGEROUS_TAG_RE.search(candidate)
         if bad_tag:

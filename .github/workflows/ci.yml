@@ -35,9 +35,8 @@ jobs:
           /tmp/ci-venv/bin/pip install ".[dev,ui,mcp,sbom]"
 
       - name: Run full test suite
-        # Exclude 3 pre-existing missing untracked JSON fixtures in repo baseline
         run: |
-          /tmp/ci-venv/bin/pytest -q --ignore=tests/test_aci_phrase_benchmark.py -k "not TestOpenVASXMLExpanded"
+          /tmp/ci-venv/bin/pytest -q
 
       - name: Build wheel
         run: |

@@ -1,5 +1,7 @@
 # VulnParse-Pin Decision Defense Dossier
 
+*Offline, tamper-evident record of which vulnerabilities require scheduled patching, which were safely deferred or deprioritized, and the threat and asset evidence behind each decision.*
+
 - **Run ID:** {{ run.run_id | md_escape }}
 - **Profile:** {{ run.profile | md_escape }}
 - **Scope:** {% if single_finding_mode %}Single Finding (`{{ requested_finding_id | md_escape }}`){% else %}Full Run{% endif %}
@@ -29,6 +31,14 @@
 | Pre-KEV Early Warning Findings (Run) | {{ summary.pre_kev_findings }} |
 {% endif %}
 | Unmatched Shadow Assets | {{ shadow_assets | length }} |
+
+> **How to Read Key Fields:**
+> - **Priority / SLA & SSVC:** `Act` (`P1` / urgent 3-day or 14-day remediation), `Attend` (`P2` / scheduled 14-day or 60-day window), and `Track*` or `Track` (`P3`–`P4` / routine upgrade cycle).
+> - **Op Score (0–10):** Context-adjusted operational risk blending exploit likelihood, asset exposure and criticality, and scanner signal reliability—distinct from raw CVSS severity.
+> - **CVSS (Prov / Ver):** Base severity score paired with the highest-trust source available (`NVD > CNA > GHSA > OSV > Scanner-Supplied`).
+> - **EPSS (Prob / Pct):** FIRST EPSS v5 probability of real-world exploitation within 30 days plus percentile rank across all published CVEs.
+> - **Signal Rel:** Confidence weight of the detection method (`1.00` credentialed host or active DAST, `0.90` container SCA, `0.85` banner, `0.80` probe, `0.55` static SAST).
+> - **Pre-KEV & ACI@3.0:** Early-warning breakout momentum before CISA KEV listing (`Pre-KEV`), and explainable attack-capability signal attributions (`ACI`).
 
 ---
 
@@ -107,6 +117,8 @@ No invalidated deferrals or stale-assumption alerts detected.
 
 ### Validly Deferred / Risk-Accepted / Mitigated Findings
 
+Findings below are governed by active, unexpired rules in `decisions.yaml` or inline `assets.yaml` whose compensating assumptions remain verified against current threat intelligence and asset context.
+
 {% if deferred_findings %}
 | Finding ID | Asset | CVE / Title | Decision ID | Status | Owner | Expires | CVSS | EPSS | KEV | Rationale |
 |------------|-------|-------------|-------------|--------|-------|---------|------|------|-----|-----------|
@@ -143,6 +155,8 @@ No non-prioritized findings in this scope.
 
 ## Top Remediation Actions ("Minimum Patch Sets")
 
+Ranked package upgrades, container image rebuilds, service fixes, and code changes that retire multiple findings at once. **Cum. Share** tracks the cumulative percentage of total operational risk eliminated when applied from rank #1 downward.
+
 | Rank | Action ID | Type | Title | Target Key | Findings | Assets | KEV | P1 | Pre-KEV | Risk Reduced | Cum. Share |
 |------|-----------|------|-------|------------|----------|--------|-----|----|---------|--------------|------------|
 {% for ra in remediation_actions %}
@@ -155,6 +169,8 @@ No non-prioritized findings in this scope.
 
 ## Pre-KEV Breakouts
 
+Vulnerabilities not yet listed in CISA KEV that exhibit surging 7-day or 30-day EPSS velocity and exploit-breakout indicators, surfaced early for proactive patching.
+
 | Finding ID | Asset | CVE | Tier | Op Score | Pre-KEV Score | EPSS (7d / 30d / Slope) | Reasons |
 |------------|-------|-----|------|----------|---------------|-------------------------|---------|
 {% for pk in pre_kev_findings %}
@@ -166,6 +182,8 @@ No non-prioritized findings in this scope.
 ---
 
 ## ACI@3.0 ML Feature Attributions
+
+Explainable offline model breakdown showing the top phrases, CWEs, and telemetry features driving inferred attack capabilities for each finding.
 
 | Finding ID | Asset | Model | ML Conf | ML Capabilities | Feature Attributions |
 |------------|-------|-------|---------|-----------------|----------------------|
@@ -194,6 +212,8 @@ All scanned assets matched known inventory rules (`0` unmatched shadow assets).
 ---
 
 ## Scan-over-Scan Diff Context (`{{ diff.base_run_id | md_escape }}` -> `{{ diff.target_run_id | md_escape }}`)
+
+Posture changes between the baseline scan and this run across newly introduced high-risk findings, threat-intel escalations, verified fixes, waiver drift, and shadow assets.
 
 | Delta Category | Count |
 |----------------|-------|

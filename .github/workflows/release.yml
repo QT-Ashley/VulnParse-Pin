@@ -23,6 +23,7 @@ jobs:
     outputs:
       release_tag: ${{ steps.resolve-tag.outputs.release_tag }}
       release_version: ${{ steps.resolve-tag.outputs.release_version }}
+      is_prerelease: ${{ steps.resolve-tag.outputs.is_prerelease }}
       release_sha: ${{ steps.verify-tag.outputs.release_sha }}
     steps:
       - name: Validate release tag format before checkout
@@ -38,14 +39,20 @@ jobs:
           else
             RELEASE_TAG="$REF_NAME"
           fi
-          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)?$ ]]; then
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$ ]]; then
             echo "Tag must be semantic version style, got: $RELEASE_TAG" >&2
             exit 1
           fi
           RELEASE_VERSION="${RELEASE_TAG#v}"
+          if [[ "$RELEASE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            IS_PRERELEASE="false"
+          else
+            IS_PRERELEASE="true"
+          fi
           {
             echo "release_tag=${RELEASE_TAG}"
             echo "release_version=${RELEASE_VERSION}"
+            echo "is_prerelease=${IS_PRERELEASE}"
           } >> "$GITHUB_OUTPUT"
 
       - name: Checkout validated release tag
@@ -168,8 +175,7 @@ jobs:
           /tmp/release-test-venv/bin/pip install -e ".[dev,ui,mcp]"
 
       - name: Run full test suite
-        # Exclude 3 pre-existing missing untracked JSON fixtures in repo baseline
-        run: /tmp/release-test-venv/bin/pytest -q --ignore=tests/test_aci_phrase_benchmark.py -k "not TestOpenVASXMLExpanded"
+        run: /tmp/release-test-venv/bin/pytest -q
 
   build:
     name: Build Python distributions
@@ -410,13 +416,15 @@ jobs:
             exit 1
           fi
 
+          BOTTLE_VENV="$(mktemp -d)"
           STAGE_LIBEXEC="$(mktemp -d)"
           STAGE_ASSETS="$(mktemp -d)"
           SMOKE_DIR="$(mktemp -d)"
-          trap 'rm -rf "${STAGE_LIBEXEC}" "${STAGE_ASSETS}" "${SMOKE_DIR}"' EXIT
+          trap 'rm -rf "${BOTTLE_VENV}" "${STAGE_LIBEXEC}" "${STAGE_ASSETS}" "${SMOKE_DIR}"' EXIT
 
+          "${PY312}" -m venv "${BOTTLE_VENV}"
           mkdir -p "${STAGE_LIBEXEC}/site-packages" bottle-out bottle-meta
-          "${PY312}" -m pip install --no-cache-dir --target "${STAGE_LIBEXEC}/site-packages" "${wheels[0]}[ui]"
+          "${BOTTLE_VENV}/bin/python" -m pip install --no-cache-dir --target "${STAGE_LIBEXEC}/site-packages" "${wheels[0]}[ui]"
           "${PY312}" packaging/generate_cli_assets.py --out-dir "${STAGE_ASSETS}" --version "${RELEASE_VERSION}"
           "${PY312}" packaging/build_homebrew_bottle.py build \
             --version "${RELEASE_VERSION}" \
@@ -454,6 +462,9 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     needs: [validation-gate, build, build-linux-packages, build-homebrew-bottles]
+    concurrency:
+      group: release-finalize-${{ needs.validation-gate.outputs.release_tag }}
+      cancel-in-progress: false
     environment:
       name: Production
     permissions:
@@ -579,7 +590,8 @@ jobs:
         with:
           tag_name: ${{ needs.validation-gate.outputs.release_tag }}
           generate_release_notes: true
-          make_latest: "true"
+          prerelease: ${{ needs.validation-gate.outputs.is_prerelease }}
+          make_latest: ${{ needs.validation-gate.outputs.is_prerelease == 'true' && 'false' || 'true' }}
           files: |
             dist/*
 
@@ -611,6 +623,9 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     needs: [validation-gate, test-matrix, build, finalize-release]
     runs-on: ubuntu-latest
+    concurrency:
+      group: release-publish-ghcr
+      cancel-in-progress: false
     environment:
       name: Production
     permissions:
@@ -634,8 +649,10 @@ jobs:
           IMAGE_NAME="ghcr.io/${GITHUB_REPOSITORY,,}"
           RELEASE_VERSION="${RELEASE_TAG#v}"
           TAGS_FILE="$(mktemp)"
+          trap 'rm -f "$TAGS_FILE"' EXIT
           printf '%s:%s\n%s:v%s\n' "$IMAGE_NAME" "$RELEASE_VERSION" "$IMAGE_NAME" "$RELEASE_VERSION" > "$TAGS_FILE"
-          if [[ "$RELEASE_VERSION" =~ ^([0-9]+)\.([0-9]+)\.[0-9]+$ ]]; then
+          # Only publish floating :major.minor, :major, and :latest tags for stable (non-prerelease) versions
+          if [[ "$RELEASE_VERSION" != *-* && "$RELEASE_VERSION" =~ ^([0-9]+)\.([0-9]+)\.[0-9]+$ ]]; then
             MAJOR="${BASH_REMATCH[1]}"
             MINOR="${BASH_REMATCH[2]}"
             printf '%s:%s.%s\n%s:%s\n%s:latest\n' \
@@ -715,7 +732,7 @@ jobs:
 
   publish-pkg-repos:
     name: Build, GPG-sign, and publish APT/RPM repositories to Cloudflare R2
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    if: (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch') && needs.validation-gate.outputs.is_prerelease != 'true'
     needs: [validation-gate, build-linux-packages, finalize-release]
     runs-on: ubuntu-latest
     concurrency:
@@ -831,7 +848,7 @@ jobs:
 
   publish-homebrew-tap:
     name: Update QT-Ashley/homebrew-tap-vpp Formula
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    if: (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch') && needs.validation-gate.outputs.is_prerelease != 'true'
     needs: [validation-gate, build, build-homebrew-bottles, finalize-release]
     runs-on: ubuntu-latest
     concurrency:

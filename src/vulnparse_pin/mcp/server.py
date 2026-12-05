@@ -536,6 +536,8 @@ class VppMcpHttpServer(ThreadingHTTPServer):
         self.security_policy = policy
         self._conn_sem = threading.BoundedSemaphore(max(1, int(max_concurrency)))
         self.request_timeout = float(request_timeout)
+        if ":" in str(server_address[0]):
+            self.address_family = socket.AF_INET6
         super().__init__(server_address, _VppMcpHttpHandler)
         # Update policy listen_port with resolved port when bound to ephemeral port 0
         self.security_policy = HttpSecurityPolicy(

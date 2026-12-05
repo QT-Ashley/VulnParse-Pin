@@ -65,26 +65,20 @@ pip install -e ".[dev,ui]"
 - `tests/test_cvss_utils.py`: Clean-room Apache-2.0 CVSS v2.0 / v3.x / v4.0 calculator and `resolve_effective_cvss_fields`
 - `tests/test_runmanifest.py`: `RunManifest` v2 schema, `ml_governance`, SHA-256 hash-chained decision ledger, and `vpp verify` enforcement
 - `tests/test_security_hardening.py`, `tests/test_pfh.py`, `tests/test_csv_sanitization.py`: `PermFileHandler` path policy, CSV formula sanitization, and symlink/root confinement
-- `tests/test_aci_phrase_benchmark.py`, `tests/test_topn_inference_reliability_benchmark.py`: Phrase-quality and inference reliability guards
+- `tests/test_topn_exposure_inference.py`: Exposure and finding-text inference reliability guards (consolidates the former `test_topn_finding_text_inference.py` and `test_topn_inference_reliability_benchmark.py`)
 
 ## Recommended Test Commands
 
-### Full suite (fresh clone vs. local external fixtures)
+### Full suite
 
-In a fresh clone, two tests rely on optional external JSON fixtures that are gitignored (`*.json` in `.gitignore`) and not shipped in the repository:
-- `tests/benchmarks/aci_phrase_benchmark.json` (used by `tests/test_aci_phrase_benchmark.py`)
-- `tests/regression_testing/openvas_json/openvas_expanded_3a_150.json` and `openvas_expanded_4a_200.json` (used by `TestOpenVASXMLExpanded` in `tests/test_xml_parsers_realworld.py`)
-
-Run the shipped suite on a fresh clone with:
+Run the entire test suite directly on a fresh clone (all required fixtures are bundled in the repository):
 
 ```bash
-pytest tests/ -v --ignore=tests/test_aci_phrase_benchmark.py -k "not TestOpenVASXMLExpanded"
-```
-
-If you have populated those local benchmark/regression JSON files, run the entire directory:
-
-```bash
+# Verbose run
 pytest tests/ -v
+
+# Quiet summary run
+pytest -q
 ```
 
 ### Targeted v2.1 ML, Remediation, Workbench & Inventory verification
@@ -117,10 +111,9 @@ pytest tests/test_xxe_hardening.py tests/test_streaming_parsers.py tests/test_in
 pytest tests/test_iter1_intel_sec.py tests/test_iter1_math_diff.py tests/test_iter1_parsers_cli.py tests/test_iter2_cross_component.py -v
 ```
 
-## Baseline Fixture & Invariant Notes
+## Exposure Inference Invariant Notes
 
-- **`tests/test_aci_phrase_benchmark.py`**: Optional local benchmark that exercises legacy in-memory `AttackCapabilityInferencePass` (`ACI@1.0` over `ScoringPass`) against `tests/benchmarks/aci_phrase_benchmark.json` (gitignored external fixture; not included in fresh clones). Run it when that local fixture file is present to verify capability bounds when tuning `tn_triage.json` or ACI phrase rules.
-- **`TestOpenVASXMLExpanded` (`tests/test_xml_parsers_realworld.py`)**: Parametrized regression tests expecting `openvas_expanded_3a_150.json` and `openvas_expanded_4a_200.json` under `tests/regression_testing/openvas_json/` (gitignored external fixtures; not included in fresh clones). Ignore/deselect `TestOpenVASXMLExpanded` in fresh clones unless those expanded JSON fixtures are provided locally.
+- **`tests/test_topn_exposure_inference.py`**: Consolidated regression and reliability suite covering finding-text and exposure inference rules (replacing the former `test_topn_finding_text_inference.py` and `test_topn_inference_reliability_benchmark.py`). Run it whenever adjusting `tn_triage.json`, exposure rules, or TopN ranking logic.
 
 ## Scale & Performance Validation (`benchmarks/bench_scale.py`)
 
@@ -145,8 +138,8 @@ See [Benchmarks](Benchmarks.md) and [Performance Optimizations](Performance%20Op
 
 ## PR Verification Checklist
 
-1. Run focused tests for changed modules (and full shipped suite via `pytest tests/ -v --ignore=tests/test_aci_phrase_benchmark.py -k "not TestOpenVASXMLExpanded"` for non-trivial changes).
-2. Confirm `test_topn_inference_reliability_benchmark.py` passes (and `test_aci_phrase_benchmark.py` if local benchmark JSON fixtures are present) when touching scoring/ACI/triage rules.
+1. Run focused tests for changed modules (and the full suite via `pytest tests/ -v` or `pytest -q` for non-trivial changes).
+2. Confirm `tests/test_topn_exposure_inference.py` passes when touching scoring, ACI, exposure inference, or triage rules.
 3. Include exact commands and observed pass/fail counts in your PR description.
 
 ## Related Docs

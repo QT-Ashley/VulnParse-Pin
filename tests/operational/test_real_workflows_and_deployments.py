@@ -1345,8 +1345,8 @@ def test_root_dockerfile_dockerignore_and_release_ghcr_contract() -> None:
 
     root_df_text = root_dockerfile.read_text(encoding="utf-8")
     for expected in (
-        "FROM python:3.12-slim AS builder",
-        "FROM python:3.12-slim AS runtime",
+        "FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS builder",
+        "FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS runtime",
         'ARG EXTRAS="ui,mcp"',
         "COPY pyproject.toml README.md LICENSE NOTICE ./",
         "COPY src/ ./src/",

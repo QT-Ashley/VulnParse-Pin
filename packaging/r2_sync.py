@@ -22,13 +22,13 @@ from typing import Any, Mapping, Sequence
 import urllib.parse
 import xml.etree.ElementTree as ET
 
-ACCOUNT_ID_RE = re.compile(r"^[0-9a-f]{32}$")
-BUCKET_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$")
-OBJECT_KEY_RE = re.compile(r"^[A-Za-z0-9._+/~-]+$")
+ACCOUNT_ID_RE = re.compile(r"^[0-9a-f]{32}\Z")
+BUCKET_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]\Z")
+OBJECT_KEY_RE = re.compile(r"^[A-Za-z0-9._+/~-]+\Z")
 XML_FORBIDDEN_RE = re.compile(r"<!\s*(DOCTYPE|ENTITY)\b", re.IGNORECASE)
 
 IMMUTABLE_CACHE_CONTROL = "public, max-age=31536000, immutable"
-METADATA_CACHE_CONTROL = "public, max-age=60, must-revalidate"
+METADATA_CACHE_CONTROL = "public, max-age=0, must-revalidate"
 
 PHASE_A_SUFFIXES = (".deb", ".rpm")
 TRANSIENT_HTTP_STATUSES = frozenset({429, 502, 503, 504})
@@ -247,13 +247,13 @@ def _is_phase_a_blob(key: str) -> bool:
 
 
 def _phase_b_sort_key(key: str) -> tuple[int, str]:
-    """Upload secondary metadata before signed manifests, placing single-object atomic InRelease very last."""
+    """Upload secondary metadata, then detached signatures (.asc/.gpg), then Release/repomd.xml, and InRelease last."""
     name = key.rsplit("/", 1)[-1]
     if name == "InRelease":
         return (3, key)
-    if name in ("Release.gpg", "repomd.xml.asc"):
-        return (2, key)
     if name in ("Release", "repomd.xml"):
+        return (2, key)
+    if name.endswith((".asc", ".gpg")):
         return (1, key)
     return (0, key)
 
@@ -491,8 +491,15 @@ class R2Client:
 
     def download_prefix(self, prefix: str, dest_dir: Path) -> list[Path]:
         """Download all objects matching prefix safely confined inside dest_dir."""
-        if dest_dir.exists() and dest_dir.is_symlink():
-            raise ValueError(f"Destination directory must not be a symlink: {dest_dir}")
+        try:
+            st_dest = os.lstat(dest_dir)
+        except FileNotFoundError:
+            st_dest = None
+        if st_dest is not None:
+            if stat.S_ISLNK(st_dest.st_mode):
+                raise ValueError(f"Destination directory must not be a symlink: {dest_dir}")
+            if not stat.S_ISDIR(st_dest.st_mode):
+                raise ValueError(f"Destination path must be a directory: {dest_dir}")
         dest_dir.mkdir(parents=True, exist_ok=True)
         dest_root = dest_dir.resolve()
 
@@ -503,17 +510,28 @@ class R2Client:
             key = validate_object_key(obj["key"])
             rel_parts = key.split("/")
             cursor = dest_root
-            for part in rel_parts[:-1]:
+            for idx, part in enumerate(rel_parts):
                 cursor = cursor / part
-                if cursor.exists() and cursor.is_symlink():
-                    raise ValueError(f"Symlink encountered inside download target: {cursor}")
-                cursor.mkdir(exist_ok=True)
+                is_leaf = idx == len(rel_parts) - 1
+                try:
+                    st = os.lstat(cursor)
+                except FileNotFoundError:
+                    st = None
+                if st is not None:
+                    if stat.S_ISLNK(st.st_mode):
+                        if is_leaf:
+                            raise ValueError(f"Refusing to overwrite symlink target: {cursor}")
+                        raise ValueError(f"Symlink encountered inside download target: {cursor}")
+                    if is_leaf and not stat.S_ISREG(st.st_mode):
+                        raise ValueError(f"Refusing to overwrite non-regular file target: {cursor}")
+                    if not is_leaf and not stat.S_ISDIR(st.st_mode):
+                        raise ValueError(f"Expected directory component inside download target: {cursor}")
+                elif not is_leaf:
+                    cursor.mkdir()
 
             target = (dest_root / key).resolve()
             if not target.is_relative_to(dest_root):
                 raise ValueError(f"Download path escaped destination root: {key!r}")
-            if target.exists() and target.is_symlink():
-                raise ValueError(f"Refusing to overwrite symlink target: {target}")
 
             data = self.get_object(key)
             if obj["size"] >= 0 and len(data) != obj["size"]:

@@ -546,3 +546,54 @@ def test_pillar4_symlink_subdir_anchor_href_and_transactional_rollback(
         REPO_ROOT / "documentation" / "docs" / "Operational_Validation_Case_Study.md"
     ).read_text(encoding="utf-8")
     assert committed["runmanifest"]["manifest_digest"] in case_study_text
+
+
+def test_pillar4_trusted_brand_svg_count1_and_fail_closed_mutation_gates() -> None:
+    """Trusted brand inline SVG passes exactly once; duplicate, mutated, and encoded <svg> fail closed."""
+    from vulnparse_pin.mcp.ui_app import WORKBENCH_BRAND_SVG, render_workbench_html
+
+    # Zero URLs & zero legacy cyan borders in rendered workbench/simulator HTML
+    raw_sim_html = render_workbench_html(
+        mode="static-simulator",
+        embedded_snapshot_json='{"schema_version":"vpp.simulator.v1","run_id":"r1","summary":{},"actions":[],"findings":[],"assets":[]}',
+        initial_run_id="r1",
+    )
+    assert "http://" not in raw_sim_html.lower()
+    assert "https://" not in raw_sim_html.lower()
+    assert "rgba(88, 196, 246" not in raw_sim_html
+    assert WORKBENCH_BRAND_SVG in raw_sim_html
+    sim_html = GEN._prepare_offline_simulator_html(raw_sim_html)
+
+    # 1 verbatim trusted brand SVG passes in both static HTML and simulator_html
+    clean_report = f"<!DOCTYPE html><html><body><header>{GEN._REPORT_BRAND_SVG}<h1>Report</h1></header></body></html>"
+    GEN.assert_zero_sensitive_markers(clean_report, kind="html", source_label="clean_report.html")
+    GEN.assert_zero_sensitive_markers(sim_html, kind="simulator_html", source_label="clean_sim.html")
+
+    # (a) A second copy of the trusted brand SVG MUST fail closed (count=1 enforcement)
+    dup_report = f"<!DOCTYPE html><html><body>{GEN._REPORT_BRAND_SVG}{GEN._REPORT_BRAND_SVG}</body></html>"
+    with pytest.raises(ValueError, match="Disallowed embedded HTML tag"):
+        GEN.assert_zero_sensitive_markers(dup_report, kind="html", source_label="dup_report.html")
+
+    dup_sim = sim_html.replace("</body>", f"{WORKBENCH_BRAND_SVG}</body>", 1)
+    with pytest.raises(ValueError, match="Disallowed embedded HTML tag"):
+        GEN.assert_zero_sensitive_markers(dup_sim, kind="simulator_html", source_label="dup_sim.html")
+
+    # (b) Single-character / event-handler mutation of the brand SVG MUST fail closed (both html and simulator_html)
+    mutated_report = clean_report.replace('<svg viewBox=', '<svg onload="alert(1)" viewBox=', 1)
+    with pytest.raises(ValueError):
+        GEN.assert_zero_sensitive_markers(mutated_report, kind="html", source_label="mut_report.html")
+
+    mutated_attr_report = clean_report.replace('width="38"', 'width="39"', 1)
+    with pytest.raises(ValueError, match="Disallowed embedded HTML tag"):
+        GEN.assert_zero_sensitive_markers(mutated_attr_report, kind="html", source_label="mut_attr.html")
+
+    mutated_sim = sim_html.replace('width="34"', 'width="35"', 1)
+    with pytest.raises(ValueError, match="Disallowed embedded HTML tag"):
+        GEN.assert_zero_sensitive_markers(mutated_sim, kind="simulator_html", source_label="mut_sim.html")
+
+    # (c) Double-URL-encoded <svg/onload=alert(1)> alongside a valid brand SVG MUST fail closed
+    double_svg = urllib.parse.quote(urllib.parse.quote("<svg/onload=alert(1)>", safe=""), safe="")
+    encoded_report = clean_report.replace("</h1>", f"</h1><p>{double_svg}</p>", 1)
+    with pytest.raises(ValueError):
+        GEN.assert_zero_sensitive_markers(encoded_report, kind="html", source_label="enc_report.html")
+

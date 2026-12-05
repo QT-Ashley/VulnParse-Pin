@@ -854,7 +854,7 @@ def build_parser(prog: str = "vpp") -> tuple[argparse.ArgumentParser, dict[str, 
     mcp_p.add_argument("--db", default=".vpp.db", metavar="PATH", help="DuckDB workspace database path.")
     mcp_p.add_argument("--transport", choices=["stdio", "streamable-http"], default="stdio", help="MCP transport mode.")
     mcp_p.add_argument("--host", default="127.0.0.1", metavar="HOST", help="HTTP bind host (non-loopback requires --auth-token-env).")
-    mcp_p.add_argument("--port", type=int, default=8765, metavar="PORT", help="HTTP listen port for streamable-http.")
+    mcp_p.add_argument("--port", type=int, default=8765, metavar="PORT", help="HTTP listen port for streamable-http (0 selects an ephemeral port).")
     mcp_p.add_argument("--auth-token-env", default=None, metavar="ENV_VAR", help="Environment variable holding Bearer token for streamable-http.")
     mcp_p.add_argument("--allow-write", action="store_true", default=False, help="Enable opt-in write MCP tools (scan, deferral, export).")
     mcp_p.add_argument("--assets", type=valid_input_file, default=None, metavar="PATH", help="Optional assets.yaml for MCP scan tool.")
@@ -1033,8 +1033,8 @@ def get_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         _validate_intel_args(subparsers_map["intel"], args)
     elif args.command == "mcp":
         if not getattr(args, "debug_path_policy", False):
-            if args.port < 1 or args.port > 65535:
-                subparsers_map["mcp"].error("--port must be between 1 and 65535.")
+            if args.port < 0 or args.port > 65535:
+                subparsers_map["mcp"].error("--port must be between 0 and 65535.")
     elif args.command == "gui":
         if not getattr(args, "debug_path_policy", False):
             if args.port < 0 or args.port > 65535:

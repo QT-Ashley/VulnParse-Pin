@@ -2,6 +2,9 @@
 
 VulnParse-Pin v2.1.0 (`Apache-2.0`) persists every scan run in a 14-table **DuckDB workspace (`.vpp.db`)** and validates JSON exports, asset inventories, triage decisions, and manifests with **JSON Schema Draft 2020-12** contracts under `src/vulnparse_pin/core/schemas/`.
 
+> [!NOTE]
+> This page documents `vpp`'s **output** `ScanResult` JSON schema, DuckDB workspace tables, and context configuration schemas (`assets.yaml`, `decisions.yaml`). For supported **input** scanner formats, XML tags, and CSV columns accepted by `vpp scan`, see [Input Scan Schemas](Input_Scan_Schemas.md).
+
 ---
 
 ## 1. DuckDB Workspace Schema (`.vpp.db` — 14 Tables)
