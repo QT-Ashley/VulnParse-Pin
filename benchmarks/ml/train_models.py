@@ -7,8 +7,10 @@ from __future__ import annotations
 
 from datetime import date, datetime, timedelta, timezone
 import json
+import os
 from pathlib import Path
 import random
+import tempfile
 from typing import Any, Dict, List, Mapping, Sequence, Tuple
 
 from vulnparse_pin.ml import (
@@ -439,6 +441,24 @@ def _make_pre_kev_corpus(seed: int, count: int) -> List[Dict[str, Any]]:
     return records
 
 
+def _mkdir_with_mode(path: Path, mode: int = 0o755) -> None:
+    """Create missing directory components and set explicit POSIX mode on every newly created parent."""
+    missing: List[Path] = []
+    cur = path
+    while not cur.exists():
+        missing.append(cur)
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    for seg in reversed(missing):
+        seg.mkdir(exist_ok=True)
+        if os.name != "nt" and not seg.is_symlink():
+            os.chmod(seg, mode)
+    if os.name != "nt" and path.exists() and not path.is_symlink():
+        os.chmod(path, mode)
+
+
 def train_and_export_all(
     *,
     models_dir: Path = _MODELS_DIR,
@@ -446,8 +466,8 @@ def train_and_export_all(
     backend: str = "auto",
 ) -> Dict[str, Any]:
     """Train, calibrate, sign, and evaluate bundled ACI@3.0 and Pre-KEV v1 models."""
-    models_dir.mkdir(parents=True, exist_ok=True)
-    scorecard_path.parent.mkdir(parents=True, exist_ok=True)
+    _mkdir_with_mode(models_dir, 0o755)
+    _mkdir_with_mode(scorecard_path.parent, 0o755)
 
     aci_train = _make_aci_corpus(seed=20261, count=680)
     aci_eval = _make_aci_corpus(seed=20262, count=255)
@@ -458,40 +478,61 @@ def train_and_export_all(
     aci_path = models_dir / "aci_v3_core.json"
     pre_kev_path = models_dir / "pre_kev_v1_core.json"
 
-    aci_res = train_ml_model(
-        aci_train,
-        task="aci_capabilities",
-        model_id="aci_v3_core",
-        labels=ACI_ML_LABELS,
-        version="3.0.0",
-        l2_reg=0.004,
-        max_iter=350,
-        max_features_per_label=350,
-        backend=backend,
-        output_path=aci_path,
-    )
-    pre_kev_res = train_ml_model(
-        pre_kev_train,
-        task="pre_kev_breakout",
-        model_id="pre_kev_v1_core",
-        labels=PRE_KEV_LABELS,
-        version="1.0.0",
-        l2_reg=0.004,
-        max_iter=350,
-        max_features_per_label=350,
-        backend=backend,
-        output_path=pre_kev_path,
-    )
+    # Stage both model artifacts & signatures inside an ephemeral directory so mid-way
+    # training/size-cap/eval failures never leave partial or 0o600 files in models_dir.
+    with tempfile.TemporaryDirectory(prefix=".vpp-train-stage-", dir=models_dir) as stage_raw:
+        stage_dir = Path(stage_raw)
+        staged_aci = stage_dir / "aci_v3_core.json"
+        staged_pre_kev = stage_dir / "pre_kev_v1_core.json"
 
-    aci_size = aci_path.stat().st_size
-    pk_size = pre_kev_path.stat().st_size
-    if aci_size >= _MAX_CORE_MODEL_BYTES:
-        raise RuntimeError(f"aci_v3_core.json size {aci_size} >= {_MAX_CORE_MODEL_BYTES} bytes.")
-    if pk_size >= _MAX_CORE_MODEL_BYTES:
-        raise RuntimeError(f"pre_kev_v1_core.json size {pk_size} >= {_MAX_CORE_MODEL_BYTES} bytes.")
+        aci_res = train_ml_model(
+            aci_train,
+            task="aci_capabilities",
+            model_id="aci_v3_core",
+            labels=ACI_ML_LABELS,
+            version="3.0.0",
+            l2_reg=0.004,
+            max_iter=350,
+            max_features_per_label=350,
+            backend=backend,
+            output_path=staged_aci,
+        )
+        pre_kev_res = train_ml_model(
+            pre_kev_train,
+            task="pre_kev_breakout",
+            model_id="pre_kev_v1_core",
+            labels=PRE_KEV_LABELS,
+            version="1.0.0",
+            l2_reg=0.004,
+            max_iter=350,
+            max_features_per_label=350,
+            backend=backend,
+            output_path=staged_pre_kev,
+        )
 
-    aci_eval_metrics = evaluate_ml_corpus(aci_eval, model="aci", model_path=aci_path, provider="core")
-    pk_eval_metrics = evaluate_ml_corpus(pre_kev_eval, model="pre_kev", model_path=pre_kev_path, provider="core")
+        aci_size = staged_aci.stat().st_size
+        pk_size = staged_pre_kev.stat().st_size
+        if aci_size >= _MAX_CORE_MODEL_BYTES:
+            raise RuntimeError(f"aci_v3_core.json size {aci_size} >= {_MAX_CORE_MODEL_BYTES} bytes.")
+        if pk_size >= _MAX_CORE_MODEL_BYTES:
+            raise RuntimeError(f"pre_kev_v1_core.json size {pk_size} >= {_MAX_CORE_MODEL_BYTES} bytes.")
+
+        aci_eval_metrics = evaluate_ml_corpus(aci_eval, model="aci", model_path=staged_aci, provider="core")
+        pk_eval_metrics = evaluate_ml_corpus(pre_kev_eval, model="pre_kev", model_path=staged_pre_kev, provider="core")
+
+        # Bundled repository model assets must be world-readable (0o644, never world-writable)
+        # so non-root container builds (e.g. USER 10001:10001) can read packaged model files,
+        # while runtime write_signed_model_artifact() keeps 0o600 for user-trained custom models.
+        staged_pairs = (
+            (staged_aci, aci_path),
+            (Path(f"{staged_aci}.sig.json"), Path(f"{aci_path}.sig.json")),
+            (staged_pre_kev, pre_kev_path),
+            (Path(f"{staged_pre_kev}.sig.json"), Path(f"{pre_kev_path}.sig.json")),
+        )
+        for src_p, dst_p in staged_pairs:
+            if os.name != "nt" and not src_p.is_symlink():
+                os.chmod(src_p, 0o644)
+            os.replace(src_p, dst_p)
 
     scorecard: Dict[str, Any] = {
         "schema_version": 1,
@@ -532,12 +573,16 @@ def train_and_export_all(
         },
     }
 
+    if os.name != "nt":
+        if not scorecard_path.parent.is_symlink():
+            os.chmod(scorecard_path.parent, 0o755)
+
     with open_for_write_non_pfh(
         scorecard_path,
         label="ML Scorecard JSON",
         encoding="utf-8",
-        file_mode=0o600,
-        dir_mode=0o700,
+        file_mode=0o644,
+        dir_mode=0o755,
     ) as fh:
         json.dump(scorecard, fh, indent=2, sort_keys=True)
         fh.write("\n")

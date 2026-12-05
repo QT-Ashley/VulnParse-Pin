@@ -15,19 +15,21 @@
 <p align="center">Normalize • Enrich • Prioritize • Defend • Diff</p>
 
 <p align="center">
-<a href="https://qt-ashley.github.io/VulnParse-Pin/">Documentation</a> •
+<a href="https://vulnparse-pin.com">Website</a> •
+<a href="https://vulnparse-pin.com/docs">Documentation</a> •
 <a href="https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Overview.md">Overview</a> •
 <a href="https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Input_Scan_Schemas.md">Input Scan Schemas</a> •
 <a href="https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Features.md">Features</a> •
 <a href="https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Architecture.md">Architecture</a> •
 <a href="https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Getting%20Started%20In%205%20Minutes.md">Getting Started</a> •
 <a href="https://github.com/QT-Ashley/VulnParse-Pin/blob/main/CHANGELOG.md">Changelog</a> •
-<a href="https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Licensing.md">Licensing</a>
+<a href="https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Licensing.md">Licensing</a> •
+<a href="https://github.com/sponsors/QT-Ashley">Sponsor</a>
 </p>
 
-![Static Badge](https://img.shields.io/badge/VulnParsePin-vpp-D91E2A?style=plastic&logo=github) ![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg) ![Python Version](https://img.shields.io/badge/python-3.11%2B-blue.svg) ![Security](https://img.shields.io/badge/security-audited-green.svg) ![Release Version](https://img.shields.io/github/v/tag/QT-Ashley/VulnParse-Pin) ![Last Commit](https://img.shields.io/github/last-commit/QT-Ashley/VulnParse-Pin) ![Stars](https://img.shields.io/github/stars/QT-Ashley/VulnParse-Pin) ![Issues](https://img.shields.io/github/issues/QT-Ashley/VulnParse-Pin) [![PyPI Downloads](https://static.pepy.tech/personalized-badge/vulnparse-pin?period=total&units=INTERNATIONAL_SYSTEM&left_color=BRIGHTGREEN&right_color=BRIGHTGREEN&left_text=PyPi+downloads)](https://pepy.tech/projects/vulnparse-pin)
+![Static Badge](https://img.shields.io/badge/VulnParsePin-vpp-D91E2A?style=plastic&logo=github) ![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg) ![Python Version](https://img.shields.io/badge/python-3.11%2B-blue.svg) ![Security](https://img.shields.io/badge/security-audited-green.svg) ![Release Version](https://img.shields.io/github/v/tag/QT-Ashley/VulnParse-Pin) ![Last Commit](https://img.shields.io/github/last-commit/QT-Ashley/VulnParse-Pin) ![Stars](https://img.shields.io/github/stars/QT-Ashley/VulnParse-Pin) ![Issues](https://img.shields.io/github/issues/QT-Ashley/VulnParse-Pin) [![PyPI Downloads](https://static.pepy.tech/personalized-badge/vulnparse-pin?period=total&units=INTERNATIONAL_SYSTEM&left_color=BRIGHTGREEN&right_color=BRIGHTGREEN&left_text=PyPi+downloads)](https://pepy.tech/projects/vulnparse-pin) [![CodeQL](https://github.com/QT-Ashley/VulnParse-Pin/actions/workflows/codeql.yml/badge.svg)](https://github.com/QT-Ashley/VulnParse-Pin/actions/workflows/codeql.yml) [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/QT-Ashley/VulnParse-Pin/badge)](https://scorecard.dev/viewer/?uri=github.com/QT-Ashley/VulnParse-Pin) [![OpenSSF Best Practices](https://www.bestpractices.dev/projects/17524/badge)](https://www.bestpractices.dev/projects/17524)
 
-> ⭐ **If you find VulnParse-Pin (`vpp`) useful, consider starring it on [GitHub](https://github.com/QT-Ashley/VulnParse-Pin).** Starting with `v2.0.0`, VulnParse-Pin is licensed under **Apache-2.0** with zero copyleft Python runtime dependencies (`v1.0.0–v1.2.2` remain `AGPL-3.0-or-later`).
+> ⭐ **If you find VulnParse-Pin (`vpp`) useful, consider starring it on [GitHub](https://github.com/QT-Ashley/VulnParse-Pin) or [sponsoring development on GitHub Sponsors](https://github.com/sponsors/QT-Ashley).** Starting with `v2.0.0`, VulnParse-Pin is licensed under **Apache-2.0** with zero copyleft Python runtime dependencies (`v1.0.0–v1.2.2` remain `AGPL-3.0-or-later`).
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/QT-Ashley/VulnParse-Pin/main/documentation/img/vpp-decision-dossier.png" alt="VulnParse-Pin v2.1.0 Decision Defense Dossier (dossier.html)" width="920">
@@ -178,8 +180,8 @@ docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges:true
   --tmpfs /tmp:rw,noexec,nosuid -v "$PWD:/work" -v "vpp-cache:/cache" \
   ghcr.io/qt-ashley/vulnparse-pin:2.1.0 demo --no-ui --output-dir /work/vpp_demo_output
 
-# From source (development & benchmarks)
-git clone https://github.com/QT-Ashley/VulnParse-Pin.git && cd VulnParse-Pin && pip install -e ".[dev,ui,mcp,ml]"
+# From source (development, test suite & benchmarks)
+git clone https://github.com/QT-Ashley/VulnParse-Pin.git && cd VulnParse-Pin && pip install -e ".[dev,ui,mcp,ml]" && pytest -q
 ```
 
 See [Installation](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Installation.md) and [Deployment Options](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Deployment%20Options.md) for air-gapped wheelhouses, Docker Compose, Kubernetes `CronJob`, and `systemd` setups.
@@ -198,10 +200,16 @@ See [Installation](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/document
 
 | Category | Guides & References |
 | --- | --- |
-| **Start & Operate** | [Docs Index](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/index.md) • [Overview](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Overview.md) • [Getting Started (5 Min)](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Getting%20Started%20In%205%20Minutes.md) • [Operator Tutorial](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Operator%20Tutorial.md) • [Usage](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Usage.md) • [Workflow Examples](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Workflow%20Examples.md) • [Upgrade & Migration](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Upgrade%20and%20Migration.md) |
+| **Start & Operate** | [Official Docs Portal (vulnparse-pin.com/docs)](https://vulnparse-pin.com/docs) • [Docs Index](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/index.md) • [Overview](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Overview.md) • [Getting Started (5 Min)](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Getting%20Started%20In%205%20Minutes.md) • [Operator Tutorial](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Operator%20Tutorial.md) • [Usage](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Usage.md) • [Workflow Examples](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Workflow%20Examples.md) • [Upgrade & Migration](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Upgrade%20and%20Migration.md) |
 | **Schemas & Inputs** | [**Input Scan Schemas**](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Input_Scan_Schemas.md) • [Detection & Parsing](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Detection%20and%20Parsing.md) • [ScanResult & DuckDB Schemas](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/ScanResult_Schema.md) • [Output Interpretation](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Output%20Interpretation.md) • [RunManifest](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/RunManifest.md) |
 | **Validation & Deep Dives** | [6-Scanner Validation Case Study](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Operational_Validation_Case_Study.md) • [Architecture](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Architecture.md) • [Pipeline](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Pipeline%20System.md) • [Scoring Deep Dive](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Scoring%20and%20Prioritization%20Deep%20Dive.md) • [ACI](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/ACI%20Feature%20Explanation.md) • [ML Calibration](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/ML%20Calibration%20and%20Benchmarks.md) • [Security Features](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Security%20Features.md) • [ADR-0003 (MCP)](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/adr/ADR-0003-mcp-agentic-seam.md) • [ADR-0004 (ML)](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/adr/ADR-0004-explainable-offline-ml.md) |
-| **Project & Community** | [Roadmap](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/ROADMAP.md) • [Changelog](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/CHANGELOG.md) • [Contributing](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/CONTRIBUTING.md) • [Security Policy](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/SECURITY.md) • [Testing Guide](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Testing%20Guide.md) • [Licensing](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Licensing.md) |
+| **Project & Community** | [Roadmap](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/ROADMAP.md) • [Changelog](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/CHANGELOG.md) • [Contributing](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/CONTRIBUTING.md) • [Code of Conduct](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/CODE_OF_CONDUCT.md) • [Security Policy](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/SECURITY.md) • [Testing Guide](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Testing%20Guide.md) • [Licensing](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Licensing.md) |
+
+## Support, Sponsoring & Security
+
+- **Sponsor open-source development:** [GitHub Sponsors (`@QT-Ashley`)](https://github.com/sponsors/QT-Ashley) • [Star on GitHub](https://github.com/QT-Ashley/VulnParse-Pin)
+- **Enterprise, MSSP & custom support inquiries:** [info@vulnparse-pin.com](mailto:info@vulnparse-pin.com) (general & enterprise) • [support@vulnparse-pin.com](mailto:support@vulnparse-pin.com) (technical support)
+- **Vulnerability disclosures:** [GitHub Private Vulnerability Reporting](https://github.com/QT-Ashley/VulnParse-Pin/security/advisories/new) or [security@vulnparse-pin.com](mailto:security@vulnparse-pin.com) (see [`SECURITY.md`](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/SECURITY.md))
 
 ## License
 

@@ -53,10 +53,10 @@ dev = ["pytest>=9.0.3", "pytest-asyncio>=0.25.0", "build>=1.2.2"]
 sbom = ["cyclonedx-bom>=7.3.0"]
 
 [project.urls]
-Homepage = "https://github.com/QT-Ashley/VulnParse-Pin"
+Homepage = "https://vulnparse-pin.com"
 Repository = "https://github.com/QT-Ashley/VulnParse-Pin"
 Issues = "https://github.com/QT-Ashley/VulnParse-Pin/issues"
-Documentation = "https://qt-ashley.github.io/VulnParse-Pin/"
+Documentation = "https://vulnparse-pin.com/docs"
 
 [tool.setuptools]
 package-dir = {"" = "src"}

@@ -986,8 +986,9 @@ def _build_executive_validation_report(metrics: Dict[str, Any]) -> str:
                 why_note = "Fixes a static source-code flaw capped at P2 (60-day) by the SAST confidence guardrail."
         else:
             why_note = "Upgrades a single dependency to eliminate targeted CVEs."
+        safe_title = str(act["title"]).replace("|", "\\|")
         top_actions_rows.append(
-            f"| #{act['rank']} | `{act['action_type']}` | {act['title'].replace('|', '\\|')} | {act['finding_count']} | "
+            f"| #{act['rank']} | `{act['action_type']}` | {safe_title} | {act['finding_count']} | "
             f"{act['kev_count']} | {act['p1_count']} | {act['operational_risk_reduced']:.2f} | "
             f"{act['cumulative_risk_share'] * 100:.1f}% | {why_note} |"
         )

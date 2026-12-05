@@ -74,28 +74,56 @@ def test_f01_f02_f03_f04_f05_c01_workflows_and_dockerfile_hardening() -> None:
     assert 're.split(r"\\r?\\n\\r?\\n"' in build_text
     assert "forbidden_license_re" in build_text
 
-    # F-03 / C-01: [mcp] included in test matrices and SBOM checks in both release.yml and ci.yml
+    # F-03 / C-01 / F-05: [mcp,sbom] + groff-base/gnupg/zstd included in CI and release test matrices
     rel_test_text = "\n".join(s.get("run", "") for s in release["jobs"]["test-matrix"]["steps"])
     rel_sbom_text = "\n".join(s.get("run", "") for s in fin["steps"])
     ci_text = "\n".join(s.get("run", "") for s in ci["jobs"]["test-and-compliance"]["steps"])
-    assert "[dev,ui,mcp]" in rel_test_text
+    pkg_repo_text = "\n".join(s.get("run", "") for s in release["jobs"]["publish-pkg-repos"]["steps"])
+    assert "[dev,ui,mcp,sbom]" in rel_test_text
     assert "[ui,mcp]" in rel_sbom_text and "saw_mcp" in rel_sbom_text
     assert "[dev,ui,mcp,sbom]" in ci_text and "[ui,mcp]" in ci_text and "saw_mcp" in ci_text
+    for required_pkg in ("groff-base", "gnupg", "zstd"):
+        assert required_pkg in ci_text, f"ci.yml test-and-compliance missing apt package {required_pkg}"
+        assert required_pkg in rel_test_text, f"release.yml test-matrix missing apt package {required_pkg}"
+    assert "zstd" in pkg_repo_text, "release.yml publish-pkg-repos missing zstd package"
 
-    # F-05: validation-gate validates semver regex BEFORE checkout, exports release_sha, and no inline ${{ }} in run:
+    # F-05 / F-06 / NEW-03: Zero CodeQL suppressions, tag-only workflow_dispatch ({}),
+    # immutable github.sha checkouts across all 8 checkout steps, and strict refs/tags/v* on all 9 downstream jobs.
+    for wf_name in ("release.yml", "ci.yml", "docs-pages.yml"):
+        raw_wf = (REPO_ROOT / ".github" / "workflows" / wf_name).read_text(encoding="utf-8")
+        assert "codeql[" not in raw_wf.lower(), f"Forbidden CodeQL suppression comment in {wf_name}"
+
+    on_block = release.get("on") if "on" in release else release.get(True)
+    assert isinstance(on_block, dict)
+    assert on_block.get("workflow_dispatch") == {}, "workflow_dispatch must have zero inputs to prevent cache poisoning"
+
     vg = release["jobs"]["validation-gate"]
     assert "release_sha" in (vg.get("outputs") or {})
     first_step_run = vg["steps"][0].get("run", "")
     assert "^v[0-9]+" in first_step_run
+    assert "GITHUB_REF_TYPE_VAL" in first_step_run and "refs/tags/" in first_step_run
     assert "uses" not in vg["steps"][0]
-    for downstream in ("test-matrix", "build", "publish-ghcr"):
-        co_steps = [s for s in release["jobs"][downstream]["steps"] if str(s.get("uses", "")).startswith("actions/checkout@")]
-        assert co_steps and co_steps[0]["with"]["ref"] == "${{ needs.validation-gate.outputs.release_sha }}"
+
+    checkout_count = 0
     for job_name, job in release["jobs"].items():
+        if job_name != "validation-gate":
+            cond = str(job.get("if") or "")
+            assert cond.startswith("startsWith(github.ref, 'refs/tags/v')"), (
+                f"Downstream job {job_name} must gate strictly on refs/tags/v*, got: {cond!r}"
+            )
+            assert "workflow_dispatch" not in cond, (
+                f"Downstream job {job_name} must not bypass tag gate via workflow_dispatch: {cond!r}"
+            )
         for step in job.get("steps") or []:
+            if str(step.get("uses", "")).startswith("actions/checkout@"):
+                checkout_count += 1
+                assert (step.get("with") or {}).get("ref") == "${{ github.sha }}", (
+                    f"{job_name} checkout must pin immutable github.sha, got: {step.get('with')}"
+                )
             run_block = step.get("run") or ""
             assert "${{ inputs." not in run_block, f"Unsafe inline inputs expression in {job_name}"
             assert "${{ steps." not in run_block, f"Unsafe inline steps expression in {job_name}"
+    assert checkout_count == 8, f"Expected 8 github.sha actions/checkout steps in release.yml, found {checkout_count}"
 
     # F-04 / C-01: Dockerfile pins both FROM stages by multi-arch sha256 digest and fails closed on PIP_NO_INDEX
     dockerfile_lines = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8").splitlines()
@@ -243,7 +271,8 @@ def test_f09_gitignore_and_dockerignore_secret_and_packaging_hygiene(tmp_path: P
     """Tracked packaging files must NOT be ignored, while secrets/packages/bytecode inside packaging/ MUST be ignored."""
     repo_dir = tmp_path / "git_check"
     repo_dir.mkdir()
-    subprocess.run(["git", "init", "-q"], cwd=repo_dir, check=True)
+    git_env = dict(os.environ, GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
+    subprocess.run(["git", "init", "-q"], cwd=repo_dir, env=git_env, check=True)
     (repo_dir / ".gitignore").write_text((REPO_ROOT / ".gitignore").read_text(encoding="utf-8"), encoding="utf-8")
 
     must_ignore = [
@@ -257,12 +286,24 @@ def test_f09_gitignore_and_dockerignore_secret_and_packaging_hygiene(tmp_path: P
         "packaging/vpp.whl",
         "packaging/bottle.tar.gz",
         "packaging/__pycache__/gen.pyc",
+        "packaging/.env",
         "packaging/.env.prod",
+        "packaging/secret.env",
+        "packaging/.vpp.db",
+        "examples/validation-reports/.env",
+        "samples/operational_v21/.vpp.db",
+        "plugins/vpp-mcp/.env",
+        "plugins/vpp-mcp/.env.prod",
+        "plugins/vpp-mcp/.vpp.db",
+        "plugins/vpp-mcp/secret.key",
+        "benchmarks/ml/.env",
+        "benchmarks/ml/bench_v2_results.json",
     ]
     for path_str in must_ignore:
         proc = subprocess.run(
             ["git", "check-ignore", "-q", path_str],
             cwd=repo_dir,
+            env=git_env,
             check=False,
         )
         assert proc.returncode == 0, f"Sensitive/artifact path MUST be gitignored: {path_str}"
@@ -271,11 +312,16 @@ def test_f09_gitignore_and_dockerignore_secret_and_packaging_hygiene(tmp_path: P
         "packaging/generate_cli_assets.py",
         "packaging/python_standalone.json",
         "packaging/nfpm.yaml.tmpl",
+        "plugins/vpp-mcp/plugin.json",
+        "plugins/vpp-mcp/mcp_config.json",
+        "plugins/vpp-mcp/.mcp.json",
+        "benchmarks/ml/scorecard.json",
     ]
     for path_str in must_track:
         proc = subprocess.run(
             ["git", "check-ignore", "-q", path_str],
             cwd=repo_dir,
+            env=git_env,
             check=False,
         )
         assert proc.returncode == 1, f"Tracked packaging source MUST NOT be gitignored: {path_str}"

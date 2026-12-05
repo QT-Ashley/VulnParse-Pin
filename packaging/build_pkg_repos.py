@@ -187,6 +187,8 @@ def _decompress_control_tar(member_name: str, payload: bytes) -> bytes:
             raise ValueError(f"Failed to decompress control.tar.xz: {exc}") from exc
 
     if member_name == "control.tar.zst":
+        if not payload:
+            raise ValueError("Failed to decompress control.tar.zst: empty archive payload")
         try:
             from compression import zstd as stdlib_zstd  # Python 3.14+ stdlib
         except ImportError:
@@ -226,8 +228,12 @@ def _decompress_control_tar(member_name: str, payload: bytes) -> bytes:
                 )
                 stderr_bytes = proc.stderr.read(4096)
                 rc = proc.wait()
-            except ValueError:
-                proc.kill()
+            except BaseException:
+                if proc.poll() is None:
+                    try:
+                        proc.kill()
+                    except ProcessLookupError:
+                        pass
                 proc.wait()
                 raise
             finally:

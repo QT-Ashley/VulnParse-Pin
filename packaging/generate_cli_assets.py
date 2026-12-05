@@ -634,12 +634,25 @@ def render_man_page(
         ".TP",
         "Verify a hash\\-chained RunManifest ledger:",
         ".B vpp verify out/report_runmanifest.json",
+    ])
+    see_also_urls = (
+        [
+            "Website: https://vulnparse\\-pin.com",
+            ".br",
+            "Project documentation: https://vulnparse\\-pin.com/docs",
+            ".br",
+            "Source repository: https://github.com/QT\\-Ashley/VulnParse\\-Pin",
+        ]
+        if spec.prog in DEFAULT_PROGS
+        else [
+            "Source repository: https://github.com/QT\\-Ashley/VulnParse\\-Pin",
+        ]
+    )
+    lines.extend([
         ".SH SEE ALSO",
         *(f".BR {escape_roff(alias)} (1)" for alias in alias_list),
         ".PP",
-        "Project documentation: https://qt\\-ashley.github.io/VulnParse\\-Pin/",
-        ".br",
-        "Source repository: https://github.com/QT\\-Ashley/VulnParse\\-Pin",
+        *see_also_urls,
     ])
     return "\n".join(lines) + "\n"
 

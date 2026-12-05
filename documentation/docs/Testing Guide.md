@@ -20,7 +20,7 @@ pip install -e ".[dev,ui]"
 ```
 
 > [!NOTE]
-> `test_tui_pilot.py` and interactive `vpp ui` checks require the `[ui]` extra (`textual>=2.1.0`), whereas `vpp gui` and `test_gui_workbench.py` run with zero extra dependencies. Optional extras `[ml]` (`onnxruntime`) and `[ml-train]` (`scikit-learn`) unlock ONNX inference and model retraining checks, while full CI parity uses `.[dev,ui,sbom]`.
+> `test_tui_pilot.py` and interactive `vpp ui` checks require the `[ui]` extra (`textual>=2.1.0`), whereas `vpp gui` and `test_gui_workbench.py` run with zero extra dependencies. Optional extras `[ml]` (`onnxruntime`) and `[ml-train]` (`scikit-learn`) unlock ONNX inference and model retraining checks, while full CI parity uses `.[dev,ui,mcp,sbom]` alongside the system packages `groff-base`, `gnupg`, and `zstd`.
 
 ## Test Suite Layout (`v2.1.0`)
 
@@ -36,6 +36,7 @@ pip install -e ".[dev,ui]"
 - `tests/test_inventory_compiler.py`: `vpp assets` (`compile`, `audit`, `bootstrap`), multi-source CMDB/cloud/Nmap compilation, pinned-field preservation, and `--fail-on` exit codes
 - `tests/test_cli_v21_roundtable.py`: End-to-end `v2.1.0` cross-feature CLI integration (all 13 subcommands, `ml_governance` in `RunManifest`, `--fail-on pre-kev`, and `ensure_v21_schema()` migration)
 - `tests/test_validation_showcase.py`: Sanitized multi-scanner operational validation showcase checks
+- `tests/test_cicd_codeql_and_py311_gates.py`: CI/CD workflow CodeQL anti-cache-poisoning and tag-gating checks, `ci.yml`/`release.yml` dependency parity, `.gitignore` and `0o644` static asset hygiene, and repo-wide Python 3.11+ syntax compatibility
 
 ### Core v2.0 DuckDB, Pipeline, CLI & TUI Suites
 
@@ -84,7 +85,7 @@ pytest -q
 ### Targeted v2.1 ML, Remediation, Workbench & Inventory verification
 
 ```bash
-pytest tests/test_ml_aci_v3.py tests/test_epss_velocity_pre_kev.py tests/test_vpp_ml_cli.py tests/test_remediation_optimizer.py tests/test_simulate_cli_and_qbr.py tests/test_mcp_server.py tests/test_gui_workbench.py tests/test_inventory_compiler.py tests/test_cli_v21_roundtable.py tests/test_validation_showcase.py -v
+pytest tests/test_ml_aci_v3.py tests/test_epss_velocity_pre_kev.py tests/test_vpp_ml_cli.py tests/test_remediation_optimizer.py tests/test_simulate_cli_and_qbr.py tests/test_mcp_server.py tests/test_gui_workbench.py tests/test_inventory_compiler.py tests/test_cli_v21_roundtable.py tests/test_validation_showcase.py tests/test_cicd_codeql_and_py311_gates.py -v
 ```
 
 ### Targeted v2.0 pipeline & storage verification

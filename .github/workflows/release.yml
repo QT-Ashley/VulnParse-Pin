@@ -4,12 +4,7 @@ on:
   push:
     tags:
       - 'v*'
-  workflow_dispatch:
-    inputs:
-      release_tag:
-        description: Tag to release (for example v2.1.0)
-        required: true
-        type: string
+  workflow_dispatch: {}
 
 permissions: {}
 
@@ -30,15 +25,16 @@ jobs:
         id: resolve-tag
         env:
           EVENT_NAME: ${{ github.event_name }}
-          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          GITHUB_REF_VAL: ${{ github.ref }}
+          GITHUB_REF_TYPE_VAL: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
-            RELEASE_TAG="$INPUT_RELEASE_TAG"
-          else
-            RELEASE_TAG="$REF_NAME"
+          if [[ "$GITHUB_REF_TYPE_VAL" != "tag" || "$GITHUB_REF_VAL" != "refs/tags/${REF_NAME}" ]]; then
+            echo "ERROR: Release workflow must run from a semantic version tag (refs/tags/vX.Y.Z), got ref='${GITHUB_REF_VAL}' (ref_type='${GITHUB_REF_TYPE_VAL}'). In 'Run workflow', select 'Tags -> vX.Y.Z' under 'Use workflow from'." >&2
+            exit 1
           fi
+          RELEASE_TAG="$REF_NAME"
           if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$ ]]; then
             echo "Tag must be semantic version style, got: $RELEASE_TAG" >&2
             exit 1
@@ -55,11 +51,11 @@ jobs:
             echo "is_prerelease=${IS_PRERELEASE}"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Checkout validated release tag
+      - name: Checkout validated release commit
         uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
         with:
           fetch-depth: 0
-          ref: ${{ format('refs/tags/{0}', steps.resolve-tag.outputs.release_tag) }}
+          ref: ${{ github.sha }}
 
       - name: Ensure tag SHA matches HEAD and is on main
         id: verify-tag
@@ -70,15 +66,16 @@ jobs:
           GITHUB_REF_VAL: ${{ github.ref }}
         run: |
           set -euo pipefail
+          if [[ ! "$GITHUB_SHA_VAL" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Invalid 40-char github.sha value: $GITHUB_SHA_VAL" >&2
+            exit 1
+          fi
           git fetch origin main
 
-          if [[ "$EVENT_NAME" == "push" && "$GITHUB_REF_VAL" == refs/tags/* ]]; then
-            TAG_SHA="$GITHUB_SHA_VAL"
-          else
-            TAG_SHA="$(git ls-remote --tags origin "refs/tags/${RELEASE_TAG}" "refs/tags/${RELEASE_TAG}^{}" | awk -v t="refs/tags/${RELEASE_TAG}^{}" '$2 == t { print $1; exit }')"
-            if [[ -z "$TAG_SHA" ]]; then
-              TAG_SHA="$(git ls-remote --tags origin "refs/tags/${RELEASE_TAG}" | awk -v t="refs/tags/${RELEASE_TAG}" '$2 == t { print $1; exit }')"
-            fi
+          LS_REMOTE_OUT="$(git ls-remote --tags origin "refs/tags/${RELEASE_TAG}" "refs/tags/${RELEASE_TAG}^{}")"
+          TAG_SHA="$(printf '%s\n' "$LS_REMOTE_OUT" | awk -v t="refs/tags/${RELEASE_TAG}^{}" '$2 == t { print $1; exit }')"
+          if [[ -z "$TAG_SHA" ]]; then
+            TAG_SHA="$(printf '%s\n' "$LS_REMOTE_OUT" | awk -v t="refs/tags/${RELEASE_TAG}" '$2 == t { print $1; exit }')"
           fi
 
           if [[ ! "$TAG_SHA" =~ ^[0-9a-f]{40}$ ]]; then
@@ -86,8 +83,12 @@ jobs:
             exit 1
           fi
           HEAD_SHA="$(git rev-parse HEAD)"
+          if [[ "$HEAD_SHA" != "$GITHUB_SHA_VAL" ]]; then
+            echo "HEAD SHA ($HEAD_SHA) does not match workflow github.sha ($GITHUB_SHA_VAL)" >&2
+            exit 1
+          fi
           if [[ "$HEAD_SHA" != "$TAG_SHA" ]]; then
-            echo "HEAD SHA ($HEAD_SHA) does not match resolved tag SHA ($TAG_SHA)" >&2
+            echo "HEAD SHA ($HEAD_SHA) does not match resolved remote tag SHA ($TAG_SHA)" >&2
             exit 1
           fi
           if ! git merge-base --is-ancestor "$TAG_SHA" origin/main; then
@@ -147,7 +148,7 @@ jobs:
 
   test-matrix:
     name: Release Test Matrix (Python ${{ matrix.python-version }})
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    if: startsWith(github.ref, 'refs/tags/v')
     needs: validation-gate
     runs-on: ubuntu-latest
     permissions:
@@ -161,25 +162,30 @@ jobs:
       - name: Checkout validated commit
         uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
         with:
-          ref: ${{ needs.validation-gate.outputs.release_sha }}
+          ref: ${{ github.sha }}
 
       - name: Setup Python ${{ matrix.python-version }}
         uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
         with:
           python-version: ${{ matrix.python-version }}
 
-      - name: Install project with test, UI, and MCP dependencies in clean venv
+      - name: Install system test dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends groff-base gnupg zstd
+
+      - name: Install project with test, UI, MCP, and SBOM dependencies in clean venv
         run: |
           python -m venv /tmp/release-test-venv
           /tmp/release-test-venv/bin/python -m pip install --upgrade pip
-          /tmp/release-test-venv/bin/pip install -e ".[dev,ui,mcp]"
+          /tmp/release-test-venv/bin/pip install -e ".[dev,ui,mcp,sbom]"
 
       - name: Run full test suite
         run: /tmp/release-test-venv/bin/pytest -q
 
   build:
     name: Build Python distributions
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    if: startsWith(github.ref, 'refs/tags/v')
     needs: [validation-gate, test-matrix]
     runs-on: ubuntu-latest
     permissions:
@@ -189,7 +195,7 @@ jobs:
       - name: Checkout validated commit
         uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
         with:
-          ref: ${{ needs.validation-gate.outputs.release_sha }}
+          ref: ${{ github.sha }}
 
       - name: Setup Python
         uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
@@ -245,7 +251,7 @@ jobs:
 
   build-linux-packages:
     name: Build & smoke-test Linux packages (${{ matrix.arch }})
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    if: startsWith(github.ref, 'refs/tags/v')
     needs: [validation-gate, build]
     runs-on: ${{ matrix.runner }}
     permissions:
@@ -263,7 +269,7 @@ jobs:
       - name: Checkout validated commit
         uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
         with:
-          ref: ${{ needs.validation-gate.outputs.release_sha }}
+          ref: ${{ github.sha }}
 
       - name: Setup Python
         uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
@@ -358,7 +364,7 @@ jobs:
 
   build-homebrew-bottles:
     name: Build & smoke-test Homebrew bottle (${{ matrix.bottle_tag }})
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    if: startsWith(github.ref, 'refs/tags/v')
     needs: [validation-gate, build]
     runs-on: ${{ matrix.runner }}
     permissions:
@@ -381,7 +387,7 @@ jobs:
       - name: Checkout validated commit
         uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
         with:
-          ref: ${{ needs.validation-gate.outputs.release_sha }}
+          ref: ${{ github.sha }}
 
       - name: Setup Python 3.12 (Linux runners)
         if: matrix.os_kind == 'linux'
@@ -459,7 +465,7 @@ jobs:
 
   finalize-release:
     name: Generate SBOM, sign checksums, attest provenance, and publish GitHub release
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     needs: [validation-gate, build, build-linux-packages, build-homebrew-bottles]
     concurrency:
@@ -589,6 +595,7 @@ jobs:
         uses: softprops/action-gh-release@aec2ec56f94eb8180ceec724245f64ef008b89f5 # v2.4.0
         with:
           tag_name: ${{ needs.validation-gate.outputs.release_tag }}
+          target_commitish: ${{ github.sha }}
           generate_release_notes: true
           prerelease: ${{ needs.validation-gate.outputs.is_prerelease }}
           make_latest: ${{ needs.validation-gate.outputs.is_prerelease == 'true' && 'false' || 'true' }}
@@ -597,7 +604,7 @@ jobs:
 
   publish-pypi:
     name: Publish Python distributions to PyPI
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     needs: [validation-gate, build, finalize-release]
     environment:
@@ -620,7 +627,7 @@ jobs:
 
   publish-ghcr:
     name: Build and publish multi-arch OCI image to GHCR
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    if: startsWith(github.ref, 'refs/tags/v')
     needs: [validation-gate, test-matrix, build, finalize-release]
     runs-on: ubuntu-latest
     concurrency:
@@ -638,7 +645,7 @@ jobs:
       - name: Checkout validated commit
         uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
         with:
-          ref: ${{ needs.validation-gate.outputs.release_sha }}
+          ref: ${{ github.sha }}
 
       - name: Derive OCI image name and release tags
         id: meta
@@ -732,7 +739,7 @@ jobs:
 
   publish-pkg-repos:
     name: Build, GPG-sign, and publish APT/RPM repositories to Cloudflare R2
-    if: (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch') && needs.validation-gate.outputs.is_prerelease != 'true'
+    if: startsWith(github.ref, 'refs/tags/v') && needs.validation-gate.outputs.is_prerelease != 'true'
     needs: [validation-gate, build-linux-packages, finalize-release]
     runs-on: ubuntu-latest
     concurrency:
@@ -747,7 +754,7 @@ jobs:
       - name: Checkout validated commit
         uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
         with:
-          ref: ${{ needs.validation-gate.outputs.release_sha }}
+          ref: ${{ github.sha }}
 
       - name: Evaluate phased opt-in for Cloudflare R2 & GPG signing secrets
         id: r2-gate
@@ -800,7 +807,7 @@ jobs:
         if: steps.r2-gate.outputs.enabled == 'true'
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y gnupg createrepo-c rpm
+          sudo apt-get install -y --no-install-recommends gnupg createrepo-c rpm zstd
 
       - name: Download new Linux packages
         if: steps.r2-gate.outputs.enabled == 'true'
@@ -848,7 +855,7 @@ jobs:
 
   publish-homebrew-tap:
     name: Update QT-Ashley/homebrew-tap-vpp Formula
-    if: (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch') && needs.validation-gate.outputs.is_prerelease != 'true'
+    if: startsWith(github.ref, 'refs/tags/v') && needs.validation-gate.outputs.is_prerelease != 'true'
     needs: [validation-gate, build, build-homebrew-bottles, finalize-release]
     runs-on: ubuntu-latest
     concurrency:
@@ -863,7 +870,7 @@ jobs:
       - name: Checkout validated commit
         uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
         with:
-          ref: ${{ needs.validation-gate.outputs.release_sha }}
+          ref: ${{ github.sha }}
 
       - name: Evaluate phased opt-in for Homebrew tap token
         id: tap-gate

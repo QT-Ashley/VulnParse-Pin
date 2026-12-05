@@ -118,8 +118,9 @@ ARG VPP_VERSION="2.1.0"
 LABEL org.opencontainers.image.title="VulnParse-Pin" \
       org.opencontainers.image.description="Audit-defensible vulnerability triage, BOD 26-04 SSVC decisioning, and multi-scanner normalization engine (vpp)." \
       org.opencontainers.image.version="${VPP_VERSION}" \
+      org.opencontainers.image.url="https://vulnparse-pin.com" \
       org.opencontainers.image.source="https://github.com/QT-Ashley/VulnParse-Pin" \
-      org.opencontainers.image.documentation="https://qt-ashley.github.io/VulnParse-Pin/" \
+      org.opencontainers.image.documentation="https://vulnparse-pin.com/docs" \
       org.opencontainers.image.licenses="Apache-2.0" \
       org.opencontainers.image.vendor="Quashawn Ashley"
 

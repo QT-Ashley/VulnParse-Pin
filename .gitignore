@@ -49,8 +49,17 @@ FINDINGS_BOARD.md
 !packaging/
 !packaging/**
 
-# Sensitive keys, signatures, env files & built package artifacts (ordered after !packaging/**)
+# Tracked MCP plugin manifests & reproducible ML benchmark scorecard (exact-file negations)
+!plugins/vpp-mcp/plugin.json
+!plugins/vpp-mcp/mcp_config.json
+!plugins/vpp-mcp/.mcp.json
+!benchmarks/ml/scorecard.json
+
+# Sensitive keys, signatures, env files, runtime DBs & built package artifacts (ordered after all ! negations)
+.env
 .env.*
+*.env
+.vpp*.db*
 *.key
 *.pem
 *.asc

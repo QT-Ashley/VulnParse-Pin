@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "vpp-mcp": {
+      "command": "vpp",
+      "args": [
+        "mcp",
+        "--transport",
+        "stdio",
+        "--db",
+        ".vpp.db"
+      ]
+    }
+  }
+}

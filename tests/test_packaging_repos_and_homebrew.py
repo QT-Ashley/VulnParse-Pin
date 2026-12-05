@@ -8,6 +8,7 @@ from __future__ import annotations
 import gzip
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import importlib
 import io
 import json
 import lzma
@@ -832,9 +833,96 @@ def test_sign_rpms_preserves_historical_pool_immutability_and_verifies_new_rpm_s
         bpr.shutil.which = orig_which
 
 
-def test_deb_zstd_streaming_bomb_duplicate_data_and_extended_ar_rejections(tmp_path: Path) -> None:
-    """W2-C3: Bound control.tar.zst streaming output, reject duplicate data.tar*/debian-binary and GNU/BSD extended ar names."""
-    # 1. Streaming zstd decompression bomb fails closed without buffering unbounded stream
+def test_deb_zstd_streaming_bomb_duplicate_data_and_extended_ar_rejections(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """W2-C3 + F-04: Bound control.tar.zst streaming output on both stdlib zstd (Py3.14+) and CLI fallback."""
+    # 1a. Genuine Zstandard bomb (> MAX_DECOMPRESSED_TAR_BYTES) must fail closed on active backend (Py3.14+ or zstd CLI)
+    raw_bomb = b"\x00" * (bpr.MAX_DECOMPRESSED_TAR_BYTES + 2 * 1024 * 1024)
+    try:
+        _stdlib_zstd: Any = importlib.import_module("compression.zstd")
+    except ImportError:
+        _stdlib_zstd = None
+
+    real_zst_bomb: bytes | None = None
+    if _stdlib_zstd is not None:
+        real_zst_bomb = _stdlib_zstd.compress(raw_bomb)
+    else:
+        real_zstd_bin = shutil.which("zstd")
+        if real_zstd_bin:
+            comp = subprocess.run(
+                [real_zstd_bin, "-q", "-c"],
+                input=raw_bomb,
+                capture_output=True,
+                check=False,
+            )
+            assert comp.returncode == 0, comp.stderr.decode("utf-8", "replace")
+            real_zst_bomb = comp.stdout
+
+    if real_zst_bomb is not None:
+        with pytest.raises(ValueError, match="exceeds maximum allowed size"):
+            bpr._decompress_control_tar("control.tar.zst", real_zst_bomb)
+
+        bomb_deb = tmp_path / "zstbomb_2.1.0_amd64.deb"
+        bomb_deb.write_bytes(
+            b"!<arch>\n"
+            + _ar_member("debian-binary", b"2.0\n")
+            + _ar_member("control.tar.zst", real_zst_bomb)
+            + _ar_member("data.tar.gz", gzip.compress(b"", mtime=0))
+        )
+        with pytest.raises(ValueError, match="exceeds maximum allowed size"):
+            bpr.parse_deb_control_fields(bomb_deb)
+
+    # 1b. On Python 3.14+, invalid Zstd bytes fail closed in stdlib ZstdFile without falling back to CLI zstd
+    if _stdlib_zstd is not None:
+        cli_invoked: list[str] = []
+        orig_which_check = bpr.shutil.which
+
+        def _forbid_cli(cmd: str, *a: Any, **k: Any) -> str | None:
+            if cmd == "zstd":
+                cli_invoked.append(cmd)
+            return orig_which_check(cmd, *a, **k)
+
+        monkeypatch.setattr(bpr.shutil, "which", _forbid_cli)
+        with pytest.raises(ValueError, match="Failed to decompress control.tar.zst"):
+            bpr._decompress_control_tar("control.tar.zst", b"fake-zst-input")
+        assert cli_invoked == [], "Stdlib compression.zstd error must fail closed without CLI fallback"
+        monkeypatch.setattr(bpr.shutil, "which", orig_which_check)
+
+    # 1c. Boundary checks: empty payload, exact MAX_DECOMPRESSED_TAR_BYTES, MAX+1, and already-exited proc reap
+    with pytest.raises(ValueError, match="empty archive payload"):
+        bpr._decompress_control_tar("control.tar.zst", b"")
+
+    exact_limit_script = tmp_path / "exact-limit-zstd"
+    exact_limit_script.write_text(
+        "#!/usr/bin/env python3\n"
+        "import sys\n"
+        f"sys.stdout.buffer.write(b'B' * {bpr.MAX_DECOMPRESSED_TAR_BYTES})\n"
+        "sys.stdout.buffer.flush()\n",
+        encoding="utf-8",
+    )
+    os.chmod(exact_limit_script, 0o755)
+    over_by_one_script = tmp_path / "over-one-zstd"
+    over_by_one_script.write_text(
+        "#!/usr/bin/env python3\n"
+        "import sys\n"
+        f"sys.stdout.buffer.write(b'B' * {bpr.MAX_DECOMPRESSED_TAR_BYTES + 1})\n"
+        "sys.stdout.buffer.flush()\n",
+        encoding="utf-8",
+    )
+    os.chmod(over_by_one_script, 0o755)
+
+    monkeypatch.setitem(sys.modules, "compression.zstd", None)
+    orig_which = bpr.shutil.which
+    monkeypatch.setattr(bpr.shutil, "which", lambda cmd, *a, **k: str(exact_limit_script) if cmd == "zstd" else orig_which(cmd, *a, **k))
+    exact_out = bpr._decompress_control_tar("control.tar.zst", b"valid-nonempty-marker")
+    assert len(exact_out) == bpr.MAX_DECOMPRESSED_TAR_BYTES
+
+    monkeypatch.setattr(bpr.shutil, "which", lambda cmd, *a, **k: str(over_by_one_script) if cmd == "zstd" else orig_which(cmd, *a, **k))
+    with pytest.raises(ValueError, match="exceeds maximum allowed size"):
+        bpr._decompress_control_tar("control.tar.zst", b"valid-nonempty-marker")
+
+    # 1d. Streaming zstd CLI fallback bomb fails closed and reaps child process across ALL Python versions (3.11-3.14)
     fake_zstd = tmp_path / "fake-zstd"
     fake_zstd.write_text(
         "#!/usr/bin/env python3\n"
@@ -849,13 +937,19 @@ def test_deb_zstd_streaming_bomb_duplicate_data_and_extended_ar_rejections(tmp_p
         encoding="utf-8",
     )
     os.chmod(fake_zstd, 0o755)
-    orig_which = bpr.shutil.which
-    bpr.shutil.which = lambda cmd, *a, **k: str(fake_zstd) if cmd == "zstd" else orig_which(cmd, *a, **k)
-    try:
-        with pytest.raises(ValueError, match="exceeds maximum allowed size"):
-            bpr._decompress_control_tar("control.tar.zst", b"fake-zst-input")
-    finally:
-        bpr.shutil.which = orig_which
+    spawned_procs: list[subprocess.Popen[bytes]] = []
+    orig_popen = bpr.subprocess.Popen
+
+    def _tracking_popen(*args: Any, **kwargs: Any) -> subprocess.Popen[bytes]:
+        proc = orig_popen(*args, **kwargs)
+        spawned_procs.append(proc)
+        return proc
+
+    monkeypatch.setattr(bpr.shutil, "which", lambda cmd, *a, **k: str(fake_zstd) if cmd == "zstd" else orig_which(cmd, *a, **k))
+    monkeypatch.setattr(bpr.subprocess, "Popen", _tracking_popen)
+    with pytest.raises(ValueError, match="exceeds maximum allowed size"):
+        bpr._decompress_control_tar("control.tar.zst", b"fake-zst-input")
+    assert spawned_procs and spawned_procs[-1].poll() is not None, "zstd CLI child process must be killed and reaped"
 
     # 2. Duplicate data.tar.gz rejected fail-closed
     ctrl_buf = io.BytesIO()
@@ -1487,8 +1581,26 @@ def test_homebrew_bottle_lazy_cli_assets_and_symlinked_wrapper_execution(tmp_pat
     long_link = brew_bin / "vulnparse-pin"
     long_link.symlink_to("../Cellar/vulnparse-pin/2.1.0/bin/vulnparse-pin")
 
-    # Execute symlinked wrappers with hostile ambient PYTHONPATH to verify -I isolation!
-    hostile_env = dict(os.environ, PYTHONPATH="/nonexistent/evil")
+    # Populate Homebrew Cellar/opt python@3.12 layout and scrub ambient python3.12 + HOMEBREW_PREFIX
+    # so this test exercises real BREW_PREFIX/opt/python@3.12 resolution deterministically on Python 3.11-3.14.
+    opt_py_bin = fake_brew / "opt" / "python@3.12" / "bin"
+    opt_py_bin.mkdir(parents=True)
+    opt_py312 = opt_py_bin / "python3.12"
+    opt_py312.symlink_to(Path(sys.executable).resolve())
+
+    minimal_path_dir = tmp_path / "minimal-posix-bin"
+    minimal_path_dir.mkdir()
+    for tool_name in ("dirname", "readlink"):
+        tool_path = shutil.which(tool_name)
+        assert tool_path is not None, f"POSIX utility {tool_name} required"
+        (minimal_path_dir / tool_name).symlink_to(Path(tool_path).resolve())
+
+    # Execute symlinked wrappers with hostile ambient PYTHONPATH and scrubbed PATH/HOMEBREW_PREFIX
+    hostile_env = dict(os.environ)
+    hostile_env.pop("HOMEBREW_PREFIX", None)
+    hostile_env["PATH"] = str(minimal_path_dir)
+    hostile_env["PYTHONPATH"] = "/nonexistent/evil"
+
     proc_vpp = subprocess.run([str(vpp_link), "--version"], capture_output=True, text=True, env=hostile_env, check=False)
     assert proc_vpp.returncode == 0, proc_vpp.stderr
     assert "PROG=vpp ARGS=['--version']" in proc_vpp.stdout
@@ -1496,6 +1608,12 @@ def test_homebrew_bottle_lazy_cli_assets_and_symlinked_wrapper_execution(tmp_pat
     proc_long = subprocess.run([str(long_link), "--version"], capture_output=True, text=True, env=hostile_env, check=False)
     assert proc_long.returncode == 0, proc_long.stderr
     assert "PROG=vulnparse-pin ARGS=['--version']" in proc_long.stdout
+
+    # Removing opt/python@3.12 must fail closed (never silently fall back to ambient python3)
+    opt_py312.unlink()
+    proc_missing = subprocess.run([str(vpp_link), "--version"], capture_output=True, text=True, env=hostile_env, check=False)
+    assert proc_missing.returncode == 1
+    assert "Homebrew python@3.12 interpreter not found" in proc_missing.stderr
 
 
 def test_homebrew_adversarial_injection_copyleft_and_symlink_rejections(tmp_path: Path) -> None:
@@ -1682,13 +1800,14 @@ def test_release_workflow_phase2_jobs_and_phase1_invariants() -> None:
     ]
     assert len(fin_gpg_steps) == 1
 
-    # All downstream jobs checking out source must pin ref to validation-gate release_sha
+    # All jobs checking out source must pin ref to immutable github.sha (prevents CodeQL cache poisoning + tag-TOCTOU)
+    checkout_count = 0
     for job_name, job in jobs.items():
-        if job_name == "validation-gate":
-            continue
         for step in job.get("steps") or []:
             if str(step.get("uses", "")).startswith("actions/checkout@"):
-                assert step["with"]["ref"] == "${{ needs.validation-gate.outputs.release_sha }}"
+                checkout_count += 1
+                assert step["with"]["ref"] == "${{ github.sha }}"
+    assert checkout_count == 8
 
     # Zero inline ${{ inputs.* }} or ${{ steps.* }} inside any run: block
     for job_name, job in jobs.items():
@@ -2245,24 +2364,30 @@ def test_f01_release_workflow_prerelease_tag_detection_and_stable_channel_gating
     assert vg["outputs"]["is_prerelease"] == "${{ steps.resolve-tag.outputs.is_prerelease }}"
 
     resolve_step = next(s for s in vg["steps"] if s.get("id") == "resolve-tag")
-    for tag, expect_ok, expect_pre in (
-        ("v2.1.0", True, "false"),
-        ("v2.1.0-rc.1", True, "true"),
-        ("v2.1.0-rc1", True, "true"),
-        ("v2.1.0.rc1", True, "true"),
-        ("2.1.0", False, ""),
-        ("v2.1.0-rc 1", False, ""),
-        ("v2.1.0-rc..1", False, ""),
-        ("v2.1.0..1", False, ""),
-        ("v2.1.0-rc.", False, ""),
+    for tag, ref_val, ref_type, expect_ok, expect_pre in (
+        ("v2.1.0", "refs/tags/v2.1.0", "tag", True, "false"),
+        ("v2.1.0-rc.1", "refs/tags/v2.1.0-rc.1", "tag", True, "true"),
+        ("v2.1.0-rc1", "refs/tags/v2.1.0-rc1", "tag", True, "true"),
+        ("v2.1.0.rc1", "refs/tags/v2.1.0.rc1", "tag", True, "true"),
+        ("2.1.0", "refs/tags/2.1.0", "tag", False, ""),
+        ("v2.1.0-rc 1", "refs/tags/v2.1.0-rc 1", "tag", False, ""),
+        ("v2.1.0-rc..1", "refs/tags/v2.1.0-rc..1", "tag", False, ""),
+        ("v2.1.0..1", "refs/tags/v2.1.0..1", "tag", False, ""),
+        ("v2.1.0-rc.", "refs/tags/v2.1.0-rc.", "tag", False, ""),
+        # Branch dispatch & spoofed branch named v2.1.0 MUST fail closed before checkout (NEW-03)
+        ("main", "refs/heads/main", "branch", False, ""),
+        ("v2.1.0", "refs/heads/v2.1.0", "branch", False, ""),
+        ("v2.1.0", "refs/heads/v2.1.0", "tag", False, ""),
+        ("v2.1.0", "refs/tags/v2.1.0", "branch", False, ""),
     ):
-        gh_out = tmp_path / f"gh_out_{tag.replace(' ', '_')}"
+        gh_out = tmp_path / f"gh_out_{tag.replace(' ', '_')}_{ref_type}_{abs(hash(ref_val))}"
         gh_out.write_text("", encoding="utf-8")
         env = dict(
             os.environ,
             EVENT_NAME="workflow_dispatch",
-            INPUT_RELEASE_TAG=tag,
-            REF_NAME="",
+            GITHUB_REF_VAL=ref_val,
+            GITHUB_REF_TYPE_VAL=ref_type,
+            REF_NAME=tag,
             GITHUB_OUTPUT=str(gh_out),
         )
         proc = subprocess.run(["bash", "-c", resolve_step["run"]], env=env, capture_output=True, text=True, check=False)
@@ -2273,21 +2398,95 @@ def test_f01_release_workflow_prerelease_tag_detection_and_stable_channel_gating
             assert f"release_version={tag[1:]}" in out_txt
             assert f"is_prerelease={expect_pre}" in out_txt
         else:
-            assert proc.returncode != 0, f"Invalid tag {tag!r} unexpectedly accepted"
+            assert proc.returncode != 0, f"Invalid ref {ref_val!r} ({ref_type}) unexpectedly accepted"
 
-    # finalize-release marks GitHub Release as prerelease and disables make_latest for RCs
+    # NEW-03: verify-tag unconditionally resolves remote tag via git ls-remote (both push & workflow_dispatch)
+    # and rejects tag-move TOCTOU mismatches even on push events.
+    verify_step = next(s for s in vg["steps"] if s.get("id") == "verify-tag")
+    assert "git ls-remote --tags origin" in verify_step["run"]
+    assert 'if [[ "$EVENT_NAME" == "push"' not in verify_step["run"]
+
+    bare_remote = tmp_path / "origin.git"
+    work_repo = tmp_path / "work"
+    git_env = dict(os.environ, GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
+    subprocess.run(["git", "init", "--bare", "-q", "-b", "main", str(bare_remote)], env=git_env, check=True)
+    subprocess.run(["git", "clone", "-q", str(bare_remote), str(work_repo)], env=git_env, check=True)
+    subprocess.run(["git", "config", "user.name", "Test Bot"], cwd=work_repo, env=git_env, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.invalid"], cwd=work_repo, env=git_env, check=True)
+    subprocess.run(["git", "config", "commit.gpgsign", "false"], cwd=work_repo, env=git_env, check=True)
+    subprocess.run(["git", "config", "tag.gpgsign", "false"], cwd=work_repo, env=git_env, check=True)
+    (work_repo / "README.md").write_text("v1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "README.md"], cwd=work_repo, env=git_env, check=True)
+    subprocess.run(["git", "commit", "-q", "--no-gpg-sign", "-m", "init"], cwd=work_repo, env=git_env, check=True)
+    sha1 = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=work_repo, env=git_env, capture_output=True, text=True, check=True
+    ).stdout.strip()
+    subprocess.run(["git", "push", "-q", "origin", "main"], cwd=work_repo, env=git_env, check=True)
+    subprocess.run(["git", "tag", "--no-sign", "-a", "v2.1.0", "-m", "v2.1.0"], cwd=work_repo, env=git_env, check=True)
+    subprocess.run(["git", "push", "-q", "origin", "refs/tags/v2.1.0"], cwd=work_repo, env=git_env, check=True)
+
+    # Matching annotated tag passes on push event
+    gh_out_v = tmp_path / "gh_out_verify_ok"
+    gh_out_v.write_text("", encoding="utf-8")
+    proc_ok = subprocess.run(
+        ["bash", "-c", verify_step["run"]],
+        cwd=work_repo,
+        env=dict(
+            git_env,
+            RELEASE_TAG="v2.1.0",
+            EVENT_NAME="push",
+            GITHUB_SHA_VAL=sha1,
+            GITHUB_REF_VAL="refs/tags/v2.1.0",
+            GITHUB_OUTPUT=str(gh_out_v),
+        ),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_ok.returncode == 0, proc_ok.stderr
+    assert f"release_sha={sha1}" in gh_out_v.read_text(encoding="utf-8")
+
+    # Simulate tag-move TOCTOU: advance main & force-move remote tag while runner still holds sha1
+    (work_repo / "README.md").write_text("v2\n", encoding="utf-8")
+    subprocess.run(["git", "add", "README.md"], cwd=work_repo, env=git_env, check=True)
+    subprocess.run(["git", "commit", "-q", "--no-gpg-sign", "-m", "move"], cwd=work_repo, env=git_env, check=True)
+    subprocess.run(["git", "push", "-q", "origin", "main"], cwd=work_repo, env=git_env, check=True)
+    subprocess.run(["git", "tag", "--no-sign", "-f", "v2.1.0"], cwd=work_repo, env=git_env, check=True)
+    subprocess.run(["git", "push", "-q", "-f", "origin", "refs/tags/v2.1.0"], cwd=work_repo, env=git_env, check=True)
+    subprocess.run(["git", "checkout", "-q", sha1], cwd=work_repo, env=git_env, check=True)
+
+    gh_out_bad = tmp_path / "gh_out_verify_moved"
+    gh_out_bad.write_text("", encoding="utf-8")
+    proc_moved = subprocess.run(
+        ["bash", "-c", verify_step["run"]],
+        cwd=work_repo,
+        env=dict(
+            git_env,
+            RELEASE_TAG="v2.1.0",
+            EVENT_NAME="push",
+            GITHUB_SHA_VAL=sha1,
+            GITHUB_REF_VAL="refs/tags/v2.1.0",
+            GITHUB_OUTPUT=str(gh_out_bad),
+        ),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_moved.returncode != 0, "Post-push moved tag MUST fail closed in verify-tag"
+
+    # finalize-release pins target_commitish to github.sha, marks GitHub Release prerelease, and disables make_latest for RCs
     gh_rel_step = next(
         s for s in jobs["finalize-release"]["steps"]
         if str(s.get("uses", "")).startswith("softprops/action-gh-release@")
     )
+    assert gh_rel_step["with"]["target_commitish"] == "${{ github.sha }}"
     assert gh_rel_step["with"]["prerelease"] == "${{ needs.validation-gate.outputs.is_prerelease }}"
     assert gh_rel_step["with"]["make_latest"] == "${{ needs.validation-gate.outputs.is_prerelease == 'true' && 'false' || 'true' }}"
 
-    # publish-pkg-repos and publish-homebrew-tap both gate off pre-releases with proper parenthesized precedence
+    # publish-pkg-repos and publish-homebrew-tap both gate strictly on refs/tags/v* and off pre-releases
     for stable_job in ("publish-pkg-repos", "publish-homebrew-tap"):
         cond = jobs[stable_job]["if"]
-        assert "&& needs.validation-gate.outputs.is_prerelease != 'true'" in cond
-        assert cond.startswith("(startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch')")
+        assert cond == "startsWith(github.ref, 'refs/tags/v') && needs.validation-gate.outputs.is_prerelease != 'true'"
 
     # Homebrew and Linux package validators both accept dotted RC versions and reject consecutive/trailing dots
     assert hb.validate_version("2.1.0-rc.1") == "2.1.0-rc.1"
