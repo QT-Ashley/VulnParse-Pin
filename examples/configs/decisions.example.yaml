@@ -1,4 +1,4 @@
-# Example Triage Decisions & Assumption-Drift Waivers for VulnParse-Pin v2.0.0
+# Example Triage Decisions & Assumption-Drift Waivers for VulnParse-Pin v2.1.0
 # Validated against src/vulnparse_pin/core/schemas/decisions.schema.json
 # Usage: vpp scan ... --decisions examples/configs/decisions.example.yaml
 #        vpp diff --db .vpp.db --decisions examples/configs/decisions.example.yaml --fail-on stale-assumption

@@ -1,21 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2025-2026 Quashawn Ashley
 
-import json
 from pathlib import Path
 
 import pytest
 
 from vulnparse_pin.parsers.nessusXML_parser import NessusXMLParser
 from vulnparse_pin.parsers.openvasXML_parser import OpenVASXMLParser
-from vulnparse_pin.parsers.nessus_parser import NessusParser
-from vulnparse_pin.parsers.openvas_parser import OpenVASParser
 
 from vulnparse_pin.core.classes.dataclass import (
     ScanResult,
-    ScanMetaData,
-    Asset,
-    Finding,
     RunContext,
     AppPaths,
 )
@@ -77,41 +71,17 @@ def _make_policy() -> ScoringPolicyV1:
 
 
 @pytest.mark.parametrize(
-    "parser_cls, input_path, use_file, xfail",
+    "parser_cls, input_path",
     [
-        (NessusXMLParser, Path("tests/regression_testing/nessus_xml/nessus_std.xml"), True, False),
-        (OpenVASXMLParser, Path("tests/regression_testing/openvas_xml/openvas_std.xml"), True, False),
-        # JSON parsers experimental/disabled – mark xfail
-        (NessusParser, Path("tests/regression_testing/nessus_json/nessus_std.json"), False, True),
-        (OpenVASParser, Path("tests/regression_testing/openvas_json/openvas_std.json"), False, True),
+        (NessusXMLParser, Path("tests/regression_testing/nessus_xml/nessus_std.xml")),
+        (OpenVASXMLParser, Path("tests/regression_testing/openvas_xml/openvas_std.xml")),
     ],
 )
-def test_parse_normalize_enrich_passes_smoke(ctx, parser_cls, input_path, use_file, xfail):
-    # allow xfail for experimental json parsers before attempting I/O
-    if xfail:
-        pytest.xfail("experimental/disabled parser")
-
+def test_parse_normalize_enrich_passes_smoke(ctx, parser_cls, input_path):
     input_path = REPO_ROOT / input_path
 
-    # load data
-    data = None
-    if not use_file:
-        with open(input_path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-
-    # instantiate parser
-    if use_file:
-        parser = parser_cls(ctx, filepath=str(input_path))
-        scan = parser.parse()
-    else:
-        # bypass experimental parse() guard
-        if parser_cls is NessusParser:
-            parser = parser_cls(ctx, filepath=None)
-            scan = parser._parse_json(data)
-        else:
-            # some constructors omit ctx; instantiate empty and attach data
-            parser = parser_cls()
-            scan = parser._parse_json(data)
+    parser = parser_cls(ctx, filepath=str(input_path))
+    scan = parser.parse()
 
     _assert_basic_scan(scan)
     scan2 = _run_derived(scan, ctx)

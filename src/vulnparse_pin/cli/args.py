@@ -10,15 +10,29 @@ from datetime import date, datetime, timezone
 import math
 import os
 from pathlib import Path
+import stat
 import sys
 from typing import Optional, Sequence, Union
 
 from vulnparse_pin import __version__
-from vulnparse_pin.core.config_validator import validate_webhook_https_url
 
 PathLikeSimple = Union[str, Path]
 
-SUBCOMMANDS = frozenset({"scan", "demo", "diff", "ui", "export", "verify", "defer", "intel"})
+SUBCOMMANDS = frozenset({
+    "scan",
+    "demo",
+    "diff",
+    "ui",
+    "gui",
+    "export",
+    "verify",
+    "defer",
+    "intel",
+    "ml",
+    "mcp",
+    "assets",
+    "simulate",
+})
 
 _DEMO_NMAP_SAMPLE_NAME = "base_test_nmap.xml"
 _DEMO_OPENVAS_SAMPLE_NAME = "openvas_updated_test.xml"
@@ -32,7 +46,7 @@ _VALUE_TAKING_FLAGS = frozenset({
     "--epss-feed", "--epss",
     "--nvd", "--nvd-source",
     "--osv",
-    "--ghsa-budget",
+    "--ghsa", "--ghsa-budget",
     "--nmap-ctx", "--nmap", "-nmap",
     "--output", "-o", "--output-json",
     "--verify-runmanifest",
@@ -58,6 +72,10 @@ _VALUE_TAKING_FLAGS = frozenset({
     "--in-kev", "--max-epss", "--max-epss-percentile", "--internet-facing",
     "--max-cvss", "--decision-id",
     "--feed", "--years",
+    "--ml-mode", "--transport", "--host", "--port", "--auth-token-env",
+    "--workspace-root", "--corpus", "--model-dir", "--provider", "--model", "--task",
+    "--source", "--merge", "--column-map", "--default-private-exposure",
+    "--action-id", "--top", "--action-type", "--target", "--goal", "--target-risk-pct",
 })
 
 
@@ -130,25 +148,48 @@ def _resolve_demo_inputs() -> tuple[Optional[Path], Optional[Path]]:
     return openvas_path, nmap_path
 
 
+class _OctalAwareDefaultsHelpFormatter(argparse.ArgumentDefaultsHelpFormatter):
+    """Display integer file/dir permission mode defaults in octal (0o600/0o700) rather than decimal."""
+
+    def _get_help_string(self, action: argparse.Action) -> Optional[str]:
+        help_text = action.help
+        if help_text is None:
+            return None
+        if action.dest in ("file_mode", "dir_mode") and isinstance(action.default, int):
+            if "%(default)" not in help_text:
+                return f"{help_text} (default: 0o{action.default:03o})"
+        return super()._get_help_string(action)
+
+
 def parse_mode(value: str) -> int:
-    """Parse a chmod-style mode string into an int."""
-    s = value.strip()
+    """Parse and validate a standard POSIX permission mode string within 0o000..0o777 (octal only)."""
+    s = str(value).strip()
+    if not s or s[0] in ("+", "-") or "_" in s or s.startswith(("0x", "0X")):
+        raise argparse.ArgumentTypeError(
+            f"Invalid mode '{value}': expected an unsigned octal POSIX mode within 0o000-0o777."
+        )
     try:
-        if s.startswith(("0o", "0O")):
-            mode = int(s, 8)
-        elif s.startswith(("0x", "0X")):
-            mode = int(s, 16)
-        else:
-            mode = int(s, 8)
+        mode = int(s, 8)
     except ValueError as e:
         raise argparse.ArgumentTypeError(
-            f"Invalid mode '{value}' is out of valid range (0000-7777). Trace: {e}"
+            f"Invalid mode '{value}' is not a valid octal POSIX mode (0o000-0o777). Trace: {e}"
+        ) from e
+    if mode < 0 or mode > 0o777:
+        raise argparse.ArgumentTypeError(
+            f"Invalid mode '{value}' is out of valid range (0o000-0o777)."
         )
     return mode
 
 
 def valid_input_file(path: PathLikeSimple) -> Path:
-    if not os.path.isfile(path):
+    try:
+        st = os.lstat(path)
+    except OSError as exc:
+        raise argparse.ArgumentTypeError(f"File: '{path}' does not exist or is not a file.") from exc
+    if stat.S_ISLNK(st.st_mode):
+        # Defer symlink policy enforcement to PermFileHandler (--forbid-symlinks-read / --allow-symlinks-read).
+        return Path(path)
+    if not stat.S_ISREG(st.st_mode):
         raise argparse.ArgumentTypeError(f"File: '{path}' does not exist or is not a file.")
     if not os.access(path, os.R_OK):
         raise argparse.ArgumentTypeError(f"File: '{path}' is not readable.")
@@ -156,9 +197,14 @@ def valid_input_file(path: PathLikeSimple) -> Path:
 
 
 def valid_existing_path(path: PathLikeSimple) -> Path:
-    if not os.path.exists(path):
-        raise argparse.ArgumentTypeError(f"Path: '{path}' does not exist.")
-    if not (os.path.isfile(path) or os.path.isdir(path)):
+    try:
+        st = os.lstat(path)
+    except OSError as exc:
+        raise argparse.ArgumentTypeError(f"Path: '{path}' does not exist.") from exc
+    if stat.S_ISLNK(st.st_mode):
+        # Defer symlink policy enforcement to PermFileHandler (--forbid-symlinks-read / --allow-symlinks-read).
+        return Path(path)
+    if not (stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode)):
         raise argparse.ArgumentTypeError(f"Path: '{path}' must be a file or directory.")
     if not os.access(path, os.R_OK):
         raise argparse.ArgumentTypeError(f"Path: '{path}' is not readable.")
@@ -173,6 +219,8 @@ def valid_nmap_adapter_file(path: PathLikeSimple) -> Path:
 
 
 def valid_https_url(value: str) -> str:
+    from vulnparse_pin.core.config_validator import validate_webhook_https_url
+
     try:
         return validate_webhook_https_url(value)
     except ValueError as exc:
@@ -216,8 +264,6 @@ def _find_first_positional(tokens: list[str]) -> tuple[Optional[int], Optional[s
     while i < len(tokens):
         tok = tokens[i]
         if tok == "--":
-            if i + 1 < len(tokens):
-                return i + 1, tokens[i + 1]
             return None, None
         if tok.startswith("-"):
             if "=" in tok:
@@ -271,23 +317,46 @@ def _preprocess_legacy_argv(raw_argv: Sequence[str]) -> tuple[list[str], bool]:
     if not tokens:
         return tokens, False
 
-    # Legacy Alias Shim detection
-    has_verify_rm = any(t == "--verify-runmanifest" or t.startswith("--verify-runmanifest=") for t in tokens)
-    has_demo = "--demo" in tokens
-    has_file = any(t in ("-f", "--file") or t.startswith("--file=") for t in tokens)
-    has_debug_policy = "--debug-path-policy" in tokens
+    # Stop inspecting legacy shim flags at explicit `--` separator
+    sep_idx = tokens.index("--") if "--" in tokens else None
+    pre_sep = tokens[:sep_idx] if sep_idx is not None else tokens
+    post_sep = tokens[sep_idx:] if sep_idx is not None else []
+    has_verify_rm = any(t == "--verify-runmanifest" or t.startswith("--verify-runmanifest=") for t in pre_sep)
+    has_demo = "--demo" in pre_sep
+    has_file = any(t in ("-f", "--file") or t.startswith("--file=") for t in pre_sep)
+    has_debug_policy = "--debug-path-policy" in pre_sep
 
-    if any(t in ("-h", "--help", "-v", "--version") for t in tokens) and not (
+    if any(t in ("-v", "--version") for t in pre_sep):
+        pos_idx, pos_tok = _find_first_positional(pre_sep)
+        if pos_tok not in SUBCOMMANDS:
+            return ["--version"], False
+
+    if any(t in ("-h", "--help") for t in pre_sep) and not (
         has_verify_rm or has_demo or has_file or has_debug_policy
     ):
-        pos_idx, pos_tok = _find_first_positional(tokens)
+        pos_idx, pos_tok = _find_first_positional(pre_sep)
         if pos_tok is None:
             return tokens, False
 
-    pos_idx, pos_tok = _find_first_positional(tokens)
+    pos_idx, pos_tok = _find_first_positional(pre_sep)
     if pos_tok in SUBCOMMANDS:
+        if pos_tok == "verify" and has_verify_rm:
+            rm_path, rest = _extract_flag_value(
+                [t for idx_t, t in enumerate(pre_sep) if idx_t != pos_idx],
+                ("--verify-runmanifest",),
+            )
+            if not rm_path or not str(rm_path).strip():
+                raise _LegacyArgError(
+                    "--verify-runmanifest requires a runmanifest.json path "
+                    "(deprecated; use 'vpp verify <runmanifest.json>')."
+                )
+            print(
+                "[DEPRECATED] '--verify-runmanifest' is deprecated; use 'vpp verify <runmanifest.json>'.",
+                file=sys.stderr,
+            )
+            return ["verify", rm_path, *rest, *post_sep], False
         if pos_idx is not None and pos_idx > 0:
-            reordered = [pos_tok, *tokens[:pos_idx], *tokens[pos_idx + 1 :]]
+            reordered = [pos_tok, *pre_sep[:pos_idx], *pre_sep[pos_idx + 1 :], *post_sep]
             return reordered, False
         return tokens, False
 
@@ -303,7 +372,7 @@ def _preprocess_legacy_argv(raw_argv: Sequence[str]) -> tuple[list[str], bool]:
         )
 
     if has_verify_rm:
-        rm_path, rest = _extract_flag_value(tokens, ("--verify-runmanifest",))
+        rm_path, rest = _extract_flag_value(pre_sep, ("--verify-runmanifest",))
         if not rm_path or not str(rm_path).strip():
             raise _LegacyArgError(
                 "--verify-runmanifest requires a runmanifest.json path "
@@ -313,15 +382,15 @@ def _preprocess_legacy_argv(raw_argv: Sequence[str]) -> tuple[list[str], bool]:
             "[DEPRECATED] '--verify-runmanifest' is deprecated; use 'vpp verify <runmanifest.json>'.",
             file=sys.stderr,
         )
-        return ["verify", rm_path, *rest], False
+        return ["verify", rm_path, *rest, *post_sep], False
 
     if has_demo:
         print(
             "[DEPRECATED] '--demo' is deprecated; use 'vpp demo --no-ui'.",
             file=sys.stderr,
         )
-        filtered = [tok for tok in tokens if tok != "--demo"]
-        return ["demo", "--no-ui", *filtered], True
+        filtered = [tok for tok in pre_sep if tok != "--demo"]
+        return ["demo", "--no-ui", *filtered, *post_sep], True
 
     if has_file or has_debug_policy:
         flag_desc = "-f/--file" if has_file else "--debug-path-policy"
@@ -439,6 +508,7 @@ def _configure_scan_parser(scan_parser: argparse.ArgumentParser) -> None:
     scan_group.add_argument("--assets", type=valid_input_file, default=None, metavar="PATH", help="Asset context inventory YAML (assets.yaml).")
     scan_group.add_argument("--decisions", type=valid_input_file, default=None, metavar="PATH", help="Triage decisions/deferrals YAML (decisions.yaml).")
     scan_group.add_argument("--profile", choices=["default", "bod-26-04"], default="default", help="Triage decision profile.")
+    scan_group.add_argument("--ml-mode", choices=["off", "shadow", "active"], default=None, help="Override v2.1 ML mode (off, shadow, active).")
     scan_group.add_argument("--run-id", default=None, metavar="ID", help="Explicit run identifier.")
     scan_group.add_argument("--baseline-run-id", default=None, metavar="ID", help="Baseline run_id for scan-over-scan diff.")
     scan_group.add_argument("--strict-schema", action="store_true", default=False, help="Enforce strict schema validation across inputs and configs.")
@@ -522,13 +592,6 @@ def _validate_scan_args(parser: argparse.ArgumentParser, args: argparse.Namespac
     if args.webhook_oal_filter and not (args.webhook_endpoint or args.file):
         parser.error("--webhook-oal-filter requires a normal scan execution context.")
 
-    if args.output:
-        cand = Path(os.path.abspath(args.output)).parent
-        while not cand.exists() and cand.parent != cand:
-            cand = cand.parent
-        if cand.exists() and not os.access(cand, os.W_OK):
-            parser.error(f"Output directory '{cand}' is not writable.")
-
     if args.overlay_mode != "flatten" and (not args.presentation):
         parser.error("--overlay-mode requires --presentation (e.g. --presentation --overlay-mode namespace).")
 
@@ -583,11 +646,11 @@ def _validate_scan_args(parser: argparse.ArgumentParser, args: argparse.Namespac
         args.nmap_ctx = valid_nmap_adapter_file(args.nmap_ctx)
 
 
-def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.ArgumentParser]]:
+def build_parser(prog: str = "vpp") -> tuple[argparse.ArgumentParser, dict[str, argparse.ArgumentParser]]:
     parser = argparse.ArgumentParser(
-        prog="vpp",
+        prog=prog,
         description="VulnParse-Pin (vpp): Parse, enrich, prioritize, diff, and defend vulnerability triage decisions offline.",
-        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+        formatter_class=_OctalAwareDefaultsHelpFormatter,
         allow_abbrev=False,
     )
     parser.add_argument(
@@ -604,7 +667,7 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     scan_p = subparsers.add_parser(
         "scan",
         help="Ingest, enrich, score, triage, and export vulnerability scan results.",
-        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+        formatter_class=_OctalAwareDefaultsHelpFormatter,
         allow_abbrev=False,
     )
     _configure_scan_parser(scan_p)
@@ -613,13 +676,15 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     demo_p = subparsers.add_parser(
         "demo",
         help="Run 100%% offline end-to-end demo using bundled multi-scanner fixtures.",
-        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+        formatter_class=_OctalAwareDefaultsHelpFormatter,
         allow_abbrev=False,
     )
     _add_common_runtime_options(demo_p)
     demo_p.add_argument("--db", default=".vpp-demo.db", metavar="PATH", help="Demo DuckDB workspace path.")
     demo_p.add_argument("--profile", choices=["default", "bod-26-04"], default="default", help="Triage decision profile.")
+    demo_p.add_argument("--ml-mode", choices=["off", "shadow", "active"], default=None, help="Override v2.1 ML mode (off, shadow, active).")
     demo_p.add_argument("--no-ui", action="store_true", default=False, help="Do not launch Textual TUI after demo walkthrough.")
+    demo_p.add_argument("--gui", action="store_true", default=False, help="Launch built-in local browser GUI (vpp gui) after demo walkthrough.")
     demo_p.add_argument("--output-dir", default="vpp_demo_output", metavar="DIR", help="Directory for exported demo artifacts.")
     demo_p.add_argument("--template-dir", type=valid_existing_path, default=None, metavar="DIR", help="Custom Jinja2 reporting templates directory.")
 
@@ -627,7 +692,7 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     diff_p = subparsers.add_parser(
         "diff",
         help="Compare two scan runs (or scan files) and evaluate stale-assumption / CI fail gates.",
-        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+        formatter_class=_OctalAwareDefaultsHelpFormatter,
         allow_abbrev=False,
     )
     _add_common_runtime_options(diff_p)
@@ -644,7 +709,7 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
         default=False,
         help="Re-evaluate target run CVEs against current local KEV/EPSS/NVD caches before diffing.",
     )
-    diff_p.add_argument("--fail-on", choices=["p1", "p2", "kev", "stale-assumption", "none"], default="none", help="Exit with code 2 when specified delta condition triggers.")
+    diff_p.add_argument("--fail-on", choices=["p1", "p2", "kev", "pre-kev", "stale-assumption", "none"], default="none", help="Exit with code 2 when specified delta condition triggers.")
     diff_p.add_argument("--output-md", default=None, metavar="PATH", help="Write Markdown diff report.")
     diff_p.add_argument("--output-pr-comment", default=None, metavar="PATH", help="Write concise PR comment Markdown.")
     diff_p.add_argument("--output-json", default=None, metavar="PATH", help="Write structured JSON diff report.")
@@ -654,7 +719,7 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     ui_p = subparsers.add_parser(
         "ui",
         help="Launch interactive Textual TUI workbench over .vpp.db.",
-        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+        formatter_class=_OctalAwareDefaultsHelpFormatter,
         allow_abbrev=False,
     )
     _add_common_runtime_options(ui_p)
@@ -668,7 +733,7 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     export_p = subparsers.add_parser(
         "export",
         help="Export Decision Defense Dossiers, Executive Roadmaps, CSV, or JSON from .vpp.db.",
-        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+        formatter_class=_OctalAwareDefaultsHelpFormatter,
         allow_abbrev=False,
     )
     _add_common_runtime_options(export_p)
@@ -678,7 +743,17 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     export_p.add_argument(
         "--format",
         required=True,
-        choices=["dossier-md", "dossier-html", "roadmap-md", "roadmap-html", "csv", "json"],
+        choices=[
+            "dossier-md",
+            "dossier-html",
+            "roadmap-md",
+            "roadmap-html",
+            "remediation-json",
+            "remediation-md",
+            "simulator-html",
+            "csv",
+            "json",
+        ],
         help="Export artifact format.",
     )
     export_p.add_argument("--output", "-o", default=None, metavar="PATH", help="Output file path.")
@@ -693,7 +768,7 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     verify_p = subparsers.add_parser(
         "verify",
         help="Verify RunManifest schema, digest, and hash-chained decision ledger.",
-        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+        formatter_class=_OctalAwareDefaultsHelpFormatter,
         allow_abbrev=False,
     )
     _add_common_runtime_options(verify_p)
@@ -703,7 +778,7 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     defer_p = subparsers.add_parser(
         "defer",
         help="Upsert a deferral, acceptance, or mitigation entry in decisions.yaml.",
-        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+        formatter_class=_OctalAwareDefaultsHelpFormatter,
         allow_abbrev=False,
     )
     _add_common_runtime_options(defer_p)
@@ -721,12 +796,13 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     defer_p.add_argument("--decision-id", default=None, metavar="ID", help="Explicit decision identifier.")
     defer_p.add_argument("--decisions", default="decisions.yaml", metavar="PATH", help="Decisions registry YAML path.")
     defer_p.add_argument("--db", default=None, metavar="PATH", help="Optional .vpp.db to refresh triage decisions.")
+    defer_p.add_argument("--run-id", default=None, metavar="ID", help="Optional target run_id when refreshing --db (defaults to latest).")
 
     # 8. vpp intel
     intel_p = subparsers.add_parser(
         "intel",
         help="Inspect local threat-intel cache freshness/HMAC health or sync feeds.",
-        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+        formatter_class=_OctalAwareDefaultsHelpFormatter,
         allow_abbrev=False,
     )
     _add_common_runtime_options(intel_p)
@@ -748,15 +824,139 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     )
     intel_p.add_argument("--json", dest="json_output", action="store_true", default=False, help="Print status as JSON.")
 
+    # 9. vpp ml
+    ml_p = subparsers.add_parser(
+        "ml",
+        help="Inspect, evaluate, calibrate, or train offline ACI@3.0 and Pre-KEV ML models.",
+        formatter_class=_OctalAwareDefaultsHelpFormatter,
+        allow_abbrev=False,
+    )
+    _add_common_runtime_options(ml_p)
+    ml_p.add_argument("action", nargs="?", choices=["status", "eval", "calibrate", "train"], default="status", help="ML action: status, eval, calibrate, or train.")
+    ml_p.add_argument("--db", default=".vpp.db", metavar="PATH", help="DuckDB workspace path.")
+    ml_p.add_argument("--run-id", default=None, metavar="ID", help="Target run_id.")
+    ml_p.add_argument("--corpus", default=None, metavar="PATH", help="Evaluation or training corpus JSON/JSONL path.")
+    ml_p.add_argument("--model", default="aci", metavar="MODEL", help="Target model identifier or path (e.g., aci, pre_kev, or artifact path).")
+    ml_p.add_argument("--task", choices=["aci_capabilities", "pre_kev_breakout"], default="pre_kev_breakout", help="Training task name.")
+    ml_p.add_argument("--model-dir", default=None, metavar="DIR", help="Directory for model artifacts/calibration outputs.")
+    ml_p.add_argument("--output", "-o", default=None, metavar="PATH", help="Optional output artifact path.")
+    ml_p.add_argument("--provider", choices=["auto", "core", "onnx"], default="auto", help="ML inference backend provider.")
+    ml_p.add_argument("--json", dest="json_output", action="store_true", default=False, help="Emit output as JSON.")
+
+    # 10. vpp mcp
+    mcp_p = subparsers.add_parser(
+        "mcp",
+        help="Run the VulnParse-Pin MCP server (read-only by default) over stdio or streamable-http.",
+        formatter_class=_OctalAwareDefaultsHelpFormatter,
+        allow_abbrev=False,
+    )
+    _add_common_runtime_options(mcp_p)
+    mcp_p.add_argument("--db", default=".vpp.db", metavar="PATH", help="DuckDB workspace database path.")
+    mcp_p.add_argument("--transport", choices=["stdio", "streamable-http"], default="stdio", help="MCP transport mode.")
+    mcp_p.add_argument("--host", default="127.0.0.1", metavar="HOST", help="HTTP bind host (non-loopback requires --auth-token-env).")
+    mcp_p.add_argument("--port", type=int, default=8765, metavar="PORT", help="HTTP listen port for streamable-http (0 selects an ephemeral port).")
+    mcp_p.add_argument("--auth-token-env", default=None, metavar="ENV_VAR", help="Environment variable holding Bearer token for streamable-http.")
+    mcp_p.add_argument("--allow-write", action="store_true", default=False, help="Enable opt-in write MCP tools (scan, deferral, export).")
+    mcp_p.add_argument("--assets", type=valid_input_file, default=None, metavar="PATH", help="Optional assets.yaml for MCP scan tool.")
+    mcp_p.add_argument("--decisions", default=None, metavar="PATH", help="Optional decisions.yaml for MCP deferral/scan tools.")
+    mcp_p.add_argument("--workspace-root", default=None, metavar="DIR", help="Explicit workspace root directory for PFH path confinement.")
+
+    # 11. vpp gui
+    gui_p = subparsers.add_parser(
+        "gui",
+        help="Launch the zero-dependency local browser GUI workbench over .vpp.db (read-only by default).",
+        formatter_class=_OctalAwareDefaultsHelpFormatter,
+        allow_abbrev=False,
+    )
+    _add_common_runtime_options(gui_p)
+    gui_p.add_argument("--db", default=".vpp.db", metavar="PATH", help="DuckDB workspace database path.")
+    gui_p.add_argument("--run-id", default=None, metavar="ID", help="Target run_id (defaults to latest populated run).")
+    gui_p.add_argument("--host", default="127.0.0.1", metavar="HOST", help="HTTP bind host (non-loopback requires --auth-token-env).")
+    gui_p.add_argument("--port", type=int, default=8787, metavar="PORT", help="HTTP listen port (0 selects an ephemeral port).")
+    gui_p.add_argument("--no-open", action="store_true", default=False, help="Do not automatically open a web browser.")
+    gui_p.add_argument("--allow-write", action="store_true", default=False, help="Enable write-gated GUI modals (deferral recording and Shadow-IT promotion).")
+    gui_p.add_argument("--auth-token-env", default=None, metavar="ENV_VAR", help="Environment variable holding Bearer token (required for non-loopback bind).")
+    gui_p.add_argument("--assets", default=None, metavar="PATH", help="Optional assets.yaml for inventory audit and Shadow-IT promotion.")
+    gui_p.add_argument("--decisions", default=None, metavar="PATH", help="Optional decisions.yaml for write-gated GUI deferrals.")
+    gui_p.add_argument("--workspace-root", default=None, metavar="DIR", help="Explicit workspace root directory for PFH path confinement.")
+    gui_p.add_argument("--template-dir", type=valid_existing_path, default=None, metavar="DIR", help="Custom Jinja2 reporting templates directory.")
+
+    # 12. vpp assets
+    assets_p = subparsers.add_parser(
+        "assets",
+        help="Compile CMDB/cloud/Nmap exports to assets.yaml, audit drift against .vpp.db, or bootstrap Shadow-IT stubs.",
+        formatter_class=_OctalAwareDefaultsHelpFormatter,
+        allow_abbrev=False,
+    )
+    _add_common_runtime_options(assets_p)
+    assets_p.add_argument("action", choices=["compile", "audit", "bootstrap"], help="Inventory action: compile, audit, or bootstrap.")
+    assets_p.add_argument("inputs", nargs=argparse.ZERO_OR_MORE, help="Offline inventory export file(s) for 'vpp assets compile'.")
+    assets_p.add_argument(
+        "--source",
+        choices=["auto", "netbox-json", "netbox-csv", "aws-ec2", "gcp-compute", "azure-vm", "csv", "nmap-xml"],
+        default="auto",
+        help="Input inventory format for 'compile' (default: auto-detect).",
+    )
+    assets_p.add_argument("--assets", default=None, metavar="PATH", help="Existing assets.yaml path for 'audit'.")
+    assets_p.add_argument("--merge", default=None, metavar="PATH", help="Merge compiled/bootstrapped rules into an existing assets.yaml preserving pinned overrides.")
+    assets_p.add_argument("--output", "-o", default=None, metavar="PATH", help="Output assets.yaml path (stdout if omitted).")
+    assets_p.add_argument("--db", default=".vpp.db", metavar="PATH", help="DuckDB workspace path for 'audit' and 'bootstrap'.")
+    assets_p.add_argument("--run-id", default=None, metavar="ID", help="Target run_id in .vpp.db (defaults to latest run).")
+    assets_p.add_argument("--column-map", action="append", default=[], metavar="FIELD=HEADER", help="Override CSV column header mapping (repeatable).")
+    assets_p.add_argument("--overwrite-pinned", action="store_true", default=False, help="Allow --merge to overwrite manually pinned criticality/internet_facing/owner fields.")
+    assets_p.add_argument("--include-inactive", action="store_true", default=False, help="Include stopped, offline, or decommissioned assets during 'compile'.")
+    assets_p.add_argument("--all-assets", action="store_true", default=False, help="Include matched assets in addition to shadow assets during 'bootstrap'.")
+    assets_p.add_argument("--default-private-exposure", type=parse_tri_bool, default=None, metavar="true|false", help="Optional fallback internet_facing value for private-only cloud/CMDB assets (default: null).")
+    assets_p.add_argument("--fail-on", choices=["none", "shadow", "stale-rules", "any"], default="none", help="Exit code 2 during 'audit' when shadow assets or stale rules are detected.")
+    assets_p.add_argument("--output-md", default=None, metavar="PATH", help="Write Markdown audit report during 'audit'.")
+    assets_p.add_argument("--json", dest="json_output", action="store_true", default=False, help="Emit structured JSON output.")
+
+    # 13. vpp simulate
+    sim_p = subparsers.add_parser(
+        "simulate",
+        help="Run read-only counterfactual Remediation@1.0 what-if simulations and QBR exports.",
+        formatter_class=_OctalAwareDefaultsHelpFormatter,
+        allow_abbrev=False,
+    )
+    _add_common_runtime_options(sim_p)
+    sim_p.add_argument("--db", default=".vpp.db", metavar="PATH", help="DuckDB workspace path.")
+    sim_p.add_argument("--run-id", default=None, metavar="ID", help="Target run_id (defaults to latest populated run).")
+    sim_p.add_argument("--action-id", action="append", default=[], metavar="ACTION_ID", help="Specific Remediation@1.0 action_id to simulate (repeatable).")
+    sim_p.add_argument("--top", type=int, default=None, metavar="N", help="Simulate applying the top N ranked remediation actions.")
+    sim_p.add_argument(
+        "--action-type",
+        action="append",
+        choices=["upgrade_package", "rebuild_image", "remediate_service", "fix_code_location"],
+        default=[],
+        help="Filter candidate actions by remediation type (repeatable).",
+    )
+    sim_p.add_argument("--target", default=None, metavar="GLOB", help="Filter candidate actions by case-insensitive substring or glob on target_key/title.")
+    sim_p.add_argument(
+        "--goal",
+        choices=["clear-kev", "clear-p1", "clear-3day", "clear-pre-kev", "risk-pct"],
+        default=None,
+        help="Select minimal ranked actions needed to achieve a remediation goal.",
+    )
+    sim_p.add_argument("--target-risk-pct", type=float, default=None, metavar="PCT", help="Target risk reduction percent (0-100] when --goal risk-pct is set (default: 80.0).")
+    sim_p.add_argument("--output-md", default=None, metavar="PATH", help="Write QBR / pentest outbrief Markdown scenario report.")
+    sim_p.add_argument("--output-json", default=None, metavar="PATH", help="Write structured simulation JSON report.")
+    sim_p.add_argument("--output-html", default=None, metavar="PATH", help="Write standalone client-shareable interactive simulator HTML.")
+    sim_p.add_argument("--json", dest="json_output", action="store_true", default=False, help="Print simulation payload as JSON to stdout.")
+
     return parser, {
         "scan": scan_p,
         "demo": demo_p,
         "diff": diff_p,
         "ui": ui_p,
+        "gui": gui_p,
         "export": export_p,
         "verify": verify_p,
         "defer": defer_p,
         "intel": intel_p,
+        "ml": ml_p,
+        "mcp": mcp_p,
+        "assets": assets_p,
+        "simulate": sim_p,
     }
 
 
@@ -806,7 +1006,8 @@ def get_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     except _LegacyArgError as exc:
         parser.error(str(exc))
 
-    if "--debug-path-policy" in rewritten and not any(t in ("-h", "--help") for t in rewritten):
+    rewritten_pre_sep = rewritten[: rewritten.index("--")] if "--" in rewritten else rewritten
+    if "--debug-path-policy" in rewritten_pre_sep and not any(t in ("-h", "--help") for t in rewritten_pre_sep):
         for subparser in subparsers_map.values():
             for action in subparser._actions:
                 if getattr(action, "required", False):
@@ -830,6 +1031,61 @@ def get_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         _validate_export_args(subparsers_map["export"], args)
     elif args.command == "intel":
         _validate_intel_args(subparsers_map["intel"], args)
+    elif args.command == "mcp":
+        if not getattr(args, "debug_path_policy", False):
+            if args.port < 0 or args.port > 65535:
+                subparsers_map["mcp"].error("--port must be between 0 and 65535.")
+    elif args.command == "gui":
+        if not getattr(args, "debug_path_policy", False):
+            if args.port < 0 or args.port > 65535:
+                subparsers_map["gui"].error("--port must be between 0 and 65535.")
+    elif args.command == "simulate":
+        if not getattr(args, "debug_path_policy", False):
+            if args.top is not None and (args.top < 1 or args.top > 500):
+                subparsers_map["simulate"].error("--top must be between 1 and 500.")
+            if args.target_risk_pct is not None and (
+                not math.isfinite(args.target_risk_pct) or not (0.0 < args.target_risk_pct <= 100.0)
+            ):
+                subparsers_map["simulate"].error("--target-risk-pct must be in (0.0, 100.0].")
+            if args.target_risk_pct is not None and args.goal != "risk-pct":
+                subparsers_map["simulate"].error("--target-risk-pct requires --goal risk-pct.")
+    elif args.command == "assets":
+        if not getattr(args, "debug_path_policy", False):
+            if args.action == "compile" and not args.inputs:
+                subparsers_map["assets"].error("'vpp assets compile' requires at least one input export file.")
+            if args.action in ("audit", "bootstrap") and args.inputs:
+                subparsers_map["assets"].error(
+                    f"'vpp assets {args.action}' does not accept positional input files (use --db and optional --assets)."
+                )
+            for raw_map in args.column_map or []:
+                if "=" not in str(raw_map) or not str(raw_map).split("=", 1)[0].strip() or not str(raw_map).split("=", 1)[1].strip():
+                    subparsers_map["assets"].error(
+                        f"Invalid --column-map '{raw_map}': expected FIELD=HEADER."
+                    )
+    elif args.command == "demo":
+        if getattr(args, "gui", False) and getattr(args, "no_ui", False):
+            subparsers_map["demo"].error("--gui cannot be combined with --no-ui.")
+        if is_legacy_demo:
+            demo_openvas_path, demo_nmap_path = _resolve_demo_inputs()
+            if demo_openvas_path is None or demo_nmap_path is None:
+                subparsers_map["demo"].error(
+                    "--demo: required demo samples not found. Expected OpenVAS fixture at "
+                    "packaged resource 'openvas_updated_test.xml' and packaged Nmap context "
+                    "sample 'base_test_nmap.xml'."
+                )
+            if not os.access(demo_openvas_path, os.R_OK):
+                subparsers_map["demo"].error(f"--demo: OpenVAS sample file is not readable: {demo_openvas_path}")
+            if not os.access(demo_nmap_path, os.R_OK):
+                subparsers_map["demo"].error(f"--demo: Nmap sample file is not readable: {demo_nmap_path}")
+
+            args.demo = True
+            args.file = demo_openvas_path
+            args.nmap_ctx = demo_nmap_path
+            args.ghsa = "online"
+            args.ghsa_budget = 25
+            args.output_all = "demo_output"
+            args.output_runmanifest = "demo_runmanifest.json"
+            args._legacy_demo = True
     elif args.command == "defer":
         if args.max_epss is not None and (not math.isfinite(args.max_epss) or not (0.0 <= args.max_epss <= 1.0)):
             subparsers_map["defer"].error("--max-epss must be between 0.0 and 1.0")
@@ -839,26 +1095,5 @@ def get_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
             subparsers_map["defer"].error("--max-epss-percentile must be between 0.0 and 1.0")
         if args.max_cvss is not None and (not math.isfinite(args.max_cvss) or not (0.0 <= args.max_cvss <= 10.0)):
             subparsers_map["defer"].error("--max-cvss must be between 0.0 and 10.0")
-    elif args.command == "demo" and is_legacy_demo:
-        demo_openvas_path, demo_nmap_path = _resolve_demo_inputs()
-        if demo_openvas_path is None or demo_nmap_path is None:
-            subparsers_map["demo"].error(
-                "--demo: required demo samples not found. Expected OpenVAS fixture at "
-                "packaged resource 'openvas_updated_test.xml' and packaged Nmap context "
-                "sample 'base_test_nmap.xml'."
-            )
-        if not os.access(demo_openvas_path, os.R_OK):
-            subparsers_map["demo"].error(f"--demo: OpenVAS sample file is not readable: {demo_openvas_path}")
-        if not os.access(demo_nmap_path, os.R_OK):
-            subparsers_map["demo"].error(f"--demo: Nmap sample file is not readable: {demo_nmap_path}")
-
-        args.demo = True
-        args.file = demo_openvas_path
-        args.nmap_ctx = demo_nmap_path
-        args.ghsa = "online"
-        args.ghsa_budget = 25
-        args.output_all = "demo_output"
-        args.output_runmanifest = "demo_runmanifest.json"
-        args._legacy_demo = True
 
     return args

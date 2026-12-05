@@ -18,7 +18,7 @@ from vulnparse_pin.storage.repositories import insert_diff_events
 from vulnparse_pin.utils.cvss_utils import resolve_effective_cvss_fields
 
 
-VALID_FAIL_ON_VALUES = frozenset({"none", "p1", "p2", "kev", "stale-assumption"})
+VALID_FAIL_ON_VALUES = frozenset({"none", "p1", "p2", "kev", "stale-assumption", "pre-kev"})
 EPSS_SCORE_THRESHOLDS: Tuple[float, ...] = (0.04, 0.10)
 EPSS_PERCENTILE_THRESHOLDS: Tuple[float, ...] = (0.90, 0.95)
 CVSS_DELTA_THRESHOLD: float = 1.0
@@ -57,7 +57,7 @@ _CORE_INTEL_METADATA_KEYS: Tuple[str, ...] = (
     "osv_enabled",
 )
 
-_FINDING_RUN_CTE_SQL = """
+_FINDING_RUN_CTE_PRE_KEV_TEMPLATE = """
     SELECT
         f.asset_id,
         f.finding_id,
@@ -83,6 +83,7 @@ _FINDING_RUN_CTE_SQL = """
         e.cvss_provenance,
         e.epss_score,
         e.epss_percentile,
+        {pre_kev_cols_sql}
         (
             COALESCE(e.in_kev, FALSE)
             OR COALESCE(fc_agg.fc_in_kev, FALSE)
@@ -121,7 +122,7 @@ _FINDING_RUN_CTE_SQL = """
         SELECT
             fc.finding_id,
             BOOL_OR(COALESCE(es.in_kev, FALSE)) AS fc_in_kev,
-            BOOL_OR(COALESCE(es.verified_exploit, FALSE)) AS fc_verified_exploit
+            BOOL_OR(COALESCE(es.verified_exploit, FALSE)) AS fc_verified_exploit{fc_pre_kev_agg_sql}
         FROM finding_cves fc
         JOIN enrichment_snapshots es
             ON es.run_id = fc.run_id AND UPPER(es.cve_id) = UPPER(fc.cve_id)
@@ -870,6 +871,34 @@ class InvalidatedAssumptionFinding:
 
 
 @dataclass(frozen=True)
+class PreKEVBreakoutFinding:
+    """Finding whose CVE was newly flagged or surged in Pre-KEV breakout scoring."""
+
+    asset_id: str
+    finding_id: str
+    primary_cve: Optional[str]
+    title: str
+    hostname: Optional[str]
+    ip_address: Optional[str]
+    base_pre_kev_flag: bool
+    target_pre_kev_flag: bool
+    base_pre_kev_score: Optional[float]
+    target_pre_kev_score: Optional[float]
+    epss_score: Optional[float]
+    epss_delta_7d: Optional[float]
+    epss_delta_30d: Optional[float]
+    epss_slope: Optional[float]
+    pre_kev_reasons: List[str]
+    breakout_kind: str
+    is_active: bool
+    decision_status: Optional[str] = None
+    decision_id: Optional[str] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
 class ShadowAssetDeltaItem:
     """Asset-level shadow inventory transition between base and target runs."""
 
@@ -950,6 +979,7 @@ class DiffSummary:
     invalidated_assumptions: int
     shadow_assets_new: int
     shadow_assets_resolved: int
+    new_pre_kev_count: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -973,6 +1003,8 @@ class DiffReport:
     metadata_delta: RunMetadataDelta
     summary: DiffSummary
     persisted_events_count: int = 0
+    pre_kev_breakouts: List[PreKEVBreakoutFinding] = field(default_factory=list)
+    new_pre_kev_count: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -988,6 +1020,8 @@ class DiffReport:
             "threat_intel_escalated": [x.to_dict() for x in self.threat_intel_escalated],
             "verified_remediated": [x.to_dict() for x in self.verified_remediated],
             "invalidated_assumptions": [x.to_dict() for x in self.invalidated_assumptions],
+            "pre_kev_breakouts": [x.to_dict() for x in self.pre_kev_breakouts],
+            "new_pre_kev_count": self.new_pre_kev_count,
             "shadow_assets_delta": self.shadow_assets_delta.to_dict(),
             "persisted_events_count": self.persisted_events_count,
         }
@@ -1421,7 +1455,20 @@ def evaluate_fail_gate(report: DiffReport, fail_on: Optional[str]) -> int:
             return 2
         return 0
 
+    if mode == "pre-kev":
+        breakouts = getattr(report, "pre_kev_breakouts", ()) or ()
+        if any(getattr(item, "is_active", True) for item in breakouts):
+            return 2
+        if not breakouts and int(getattr(report, "new_pre_kev_count", 0) or 0) > 0:
+            return 2
+        return 0
+
     raise ValueError(f"Unhandled fail_on mode: {fail_on}")
+
+
+def should_fail(report: DiffReport, fail_on: Optional[str]) -> bool:
+    """Return True when the configured CI fail-on gate triggers."""
+    return evaluate_fail_gate(report, fail_on) != 0
 
 
 class DiffEngine:
@@ -1487,9 +1534,40 @@ class DiffEngine:
         return aliases_by_asset, sigs_by_finding
 
     def _query_joined_findings(self, base_run_id: str, target_run_id: str) -> List[Dict[str, Any]]:
+        snap_cols = {
+            str(row[1])
+            for row in self.conn.execute("PRAGMA table_info('enrichment_snapshots')").fetchall()
+            if row and len(row) > 1
+        }
+        has_pre_kev = "pre_kev_flag" in snap_cols
+        if has_pre_kev:
+            pre_kev_cols_sql = """
+        e.epss_delta_7d,
+        e.epss_delta_30d,
+        e.epss_slope,
+        COALESCE(e.pre_kev_score, fc_agg.fc_pre_kev_score) AS pre_kev_score,
+        (COALESCE(e.pre_kev_flag, FALSE) OR COALESCE(fc_agg.fc_pre_kev, FALSE)) AS pre_kev_flag,
+        e.pre_kev_reasons_json,"""
+            fc_pre_kev_agg_sql = """,
+            BOOL_OR(COALESCE(es.pre_kev_flag, FALSE)) AS fc_pre_kev,
+            MAX(es.pre_kev_score) AS fc_pre_kev_score"""
+        else:
+            pre_kev_cols_sql = """
+        CAST(NULL AS DOUBLE) AS epss_delta_7d,
+        CAST(NULL AS DOUBLE) AS epss_delta_30d,
+        CAST(NULL AS DOUBLE) AS epss_slope,
+        CAST(NULL AS DOUBLE) AS pre_kev_score,
+        FALSE AS pre_kev_flag,
+        '[]' AS pre_kev_reasons_json,"""
+            fc_pre_kev_agg_sql = ""
+
+        cte_sql = _FINDING_RUN_CTE_PRE_KEV_TEMPLATE.format(
+            pre_kev_cols_sql=pre_kev_cols_sql,
+            fc_pre_kev_agg_sql=fc_pre_kev_agg_sql,
+        )
         query = (
-            f"WITH base_rows AS ({_FINDING_RUN_CTE_SQL}),\n"
-            f"target_rows AS ({_FINDING_RUN_CTE_SQL})\n"
+            f"WITH base_rows AS ({cte_sql}),\n"
+            f"target_rows AS ({cte_sql})\n"
             """
             SELECT
                 COALESCE(t.asset_id, b.asset_id) AS asset_id,
@@ -1515,6 +1593,12 @@ class DiffEngine:
                 b.cvss_provenance AS b_cvss_provenance,
                 b.epss_score AS b_epss_score,
                 b.epss_percentile AS b_epss_percentile,
+                b.epss_delta_7d AS b_epss_delta_7d,
+                b.epss_delta_30d AS b_epss_delta_30d,
+                b.epss_slope AS b_epss_slope,
+                b.pre_kev_score AS b_pre_kev_score,
+                b.pre_kev_flag AS b_pre_kev_flag,
+                b.pre_kev_reasons_json AS b_pre_kev_reasons_json,
                 b.in_kev AS b_in_kev,
                 b.verified_exploit AS b_verified_exploit,
                 b.raw_risk_score AS b_raw_risk_score,
@@ -1546,6 +1630,12 @@ class DiffEngine:
                 t.cvss_provenance AS t_cvss_provenance,
                 t.epss_score AS t_epss_score,
                 t.epss_percentile AS t_epss_percentile,
+                t.epss_delta_7d AS t_epss_delta_7d,
+                t.epss_delta_30d AS t_epss_delta_30d,
+                t.epss_slope AS t_epss_slope,
+                t.pre_kev_score AS t_pre_kev_score,
+                t.pre_kev_flag AS t_pre_kev_flag,
+                t.pre_kev_reasons_json AS t_pre_kev_reasons_json,
                 t.in_kev AS t_in_kev,
                 t.verified_exploit AS t_verified_exploit,
                 t.raw_risk_score AS t_raw_risk_score,
@@ -1613,6 +1703,7 @@ class DiffEngine:
         threat_intel_escalated: List[ThreatIntelEscalatedFinding] = []
         verified_remediated: List[VerifiedRemediatedFinding] = []
         invalidated_assumptions: List[InvalidatedAssumptionFinding] = []
+        pre_kev_breakouts: List[PreKEVBreakoutFinding] = []
 
         base_total_findings = 0
         target_total_findings = 0
@@ -1683,6 +1774,17 @@ class DiffEngine:
             if t_epss_pct is None:
                 t_epss_pct = _safe_float(t_score_trace.get("epss_percentile"))
             t_in_kev = bool(r["t_in_kev"]) or bool(t_score_trace.get("in_kev"))
+            t_pre_kev_flag = bool(r.get("t_pre_kev_flag")) and (not t_in_kev)
+            t_pre_kev_score = _safe_float(r.get("t_pre_kev_score"))
+            t_pre_kev_reasons_raw = _json_loads_safe(r.get("t_pre_kev_reasons_json"), [])
+            t_pre_kev_reasons = (
+                [str(x) for x in t_pre_kev_reasons_raw]
+                if isinstance(t_pre_kev_reasons_raw, list)
+                else []
+            )
+            t_epss_d7 = _safe_float(r.get("t_epss_delta_7d"))
+            t_epss_d30 = _safe_float(r.get("t_epss_delta_30d"))
+            t_epss_slope = _safe_float(r.get("t_epss_slope"))
             t_facing: Optional[bool] = (
                 bool(r["t_internet_facing"]) if r["t_internet_facing"] is not None else None
             )
@@ -1716,6 +1818,30 @@ class DiffEngine:
                 newly_introduced_all += 1
                 if is_active and t_in_kev:
                     newly_introduced_active_kev_count += 1
+                if t_pre_kev_flag:
+                    pre_kev_breakouts.append(
+                        PreKEVBreakoutFinding(
+                            asset_id=asset_id,
+                            finding_id=finding_id,
+                            primary_cve=r["t_primary_cve"],
+                            title=str(r["t_title"] or ""),
+                            hostname=r["t_hostname"],
+                            ip_address=r["t_ip_address"],
+                            base_pre_kev_flag=False,
+                            target_pre_kev_flag=True,
+                            base_pre_kev_score=None,
+                            target_pre_kev_score=t_pre_kev_score,
+                            epss_score=t_epss,
+                            epss_delta_7d=t_epss_d7,
+                            epss_delta_30d=t_epss_d30,
+                            epss_slope=t_epss_slope,
+                            pre_kev_reasons=t_pre_kev_reasons,
+                            breakout_kind="new_finding_pre_kev",
+                            is_active=is_active,
+                            decision_status=effective_decision_status,
+                            decision_id=effective_decision_id,
+                        )
+                    )
 
                 if _is_p1_or_p2(
                     r["t_priority_tier"],
@@ -1815,6 +1941,42 @@ class DiffEngine:
             if b_epss_pct is None:
                 b_epss_pct = _safe_float(b_score_trace.get("epss_percentile"))
             b_in_kev = bool(r["b_in_kev"]) or bool(b_score_trace.get("in_kev"))
+            b_pre_kev_flag = bool(r.get("b_pre_kev_flag")) and (not b_in_kev)
+            b_pre_kev_score = _safe_float(r.get("b_pre_kev_score"))
+            if t_pre_kev_flag:
+                bk_kind: Optional[str] = None
+                if not b_pre_kev_flag:
+                    bk_kind = "newly_flagged"
+                elif (
+                    t_pre_kev_score is not None
+                    and b_pre_kev_score is not None
+                    and round(t_pre_kev_score - b_pre_kev_score, 6) >= 0.10
+                ):
+                    bk_kind = "surging"
+                if bk_kind is not None:
+                    pre_kev_breakouts.append(
+                        PreKEVBreakoutFinding(
+                            asset_id=asset_id,
+                            finding_id=finding_id,
+                            primary_cve=r["t_primary_cve"] or r["b_primary_cve"],
+                            title=str(r["t_title"] or r["b_title"] or ""),
+                            hostname=r["t_hostname"] or r["b_hostname"],
+                            ip_address=r["t_ip_address"] or r["b_ip_address"],
+                            base_pre_kev_flag=b_pre_kev_flag,
+                            target_pre_kev_flag=True,
+                            base_pre_kev_score=b_pre_kev_score,
+                            target_pre_kev_score=t_pre_kev_score,
+                            epss_score=t_epss,
+                            epss_delta_7d=t_epss_d7,
+                            epss_delta_30d=t_epss_d30,
+                            epss_slope=t_epss_slope,
+                            pre_kev_reasons=t_pre_kev_reasons,
+                            breakout_kind=bk_kind,
+                            is_active=is_active,
+                            decision_status=effective_decision_status,
+                            decision_id=effective_decision_id,
+                        )
+                    )
             b_facing: Optional[bool] = (
                 bool(r["b_internet_facing"]) if r["b_internet_facing"] is not None else None
             )
@@ -1955,6 +2117,7 @@ class DiffEngine:
         shadow_delta = self._compute_shadow_assets_delta(resolved_base, resolved_target)
 
         diff_id = compute_diff_id(resolved_base, resolved_target)
+        new_pre_kev_count = len(pre_kev_breakouts)
         summary = DiffSummary(
             base_run_id=resolved_base,
             target_run_id=resolved_target,
@@ -1972,6 +2135,7 @@ class DiffEngine:
             invalidated_assumptions=len(invalidated_assumptions),
             shadow_assets_new=len(shadow_delta.newly_observed),
             shadow_assets_resolved=len(shadow_delta.resolved),
+            new_pre_kev_count=new_pre_kev_count,
         )
 
         persisted_count = 0
@@ -1985,6 +2149,7 @@ class DiffEngine:
                 verified_remediated=verified_remediated,
                 invalidated_assumptions=invalidated_assumptions,
                 shadow_assets_delta=shadow_delta,
+                pre_kev_breakouts=pre_kev_breakouts,
             )
 
         return DiffReport(
@@ -2002,6 +2167,8 @@ class DiffEngine:
             metadata_delta=metadata_delta,
             summary=summary,
             persisted_events_count=persisted_count,
+            pre_kev_breakouts=pre_kev_breakouts,
+            new_pre_kev_count=new_pre_kev_count,
         )
 
     def _compute_shadow_assets_delta(self, base_run_id: str, target_run_id: str) -> ShadowAssetsDelta:
@@ -2111,6 +2278,7 @@ class DiffEngine:
         verified_remediated: Sequence[VerifiedRemediatedFinding],
         invalidated_assumptions: Sequence[InvalidatedAssumptionFinding],
         shadow_assets_delta: ShadowAssetsDelta,
+        pre_kev_breakouts: Sequence[PreKEVBreakoutFinding] = (),
     ) -> int:
         events: List[Dict[str, Any]] = []
         finding_groups: Tuple[Tuple[str, Sequence[Any]], ...] = (
@@ -2118,6 +2286,7 @@ class DiffEngine:
             ("threat_intel_escalated", threat_intel_escalated),
             ("verified_remediated", verified_remediated),
             ("invalidated_assumptions", invalidated_assumptions),
+            ("pre_kev_breakouts", pre_kev_breakouts),
         )
         for category, items in finding_groups:
             for item in items:

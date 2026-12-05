@@ -29,11 +29,14 @@ Derived fields are promoted directly onto each finding and asset object for lega
 ## CLI Usage
 
 ```bash
-# Default DuckDB JSON export via vpp scan (uses namespace overlay)
+# Default DuckDB JSON export via vpp scan (without --presentation, falls back to namespace)
 vpp scan scan.nessus --db workspace.vpp.db -o out/scan.json
 
-# Flattened presentation JSON during vpp scan
+# Flattened presentation JSON during vpp scan (--overlay-mode defaults to flatten when --presentation is set)
 vpp scan scan.nessus --db workspace.vpp.db -o out/scan_flat.json --presentation --overlay-mode flatten
+
+# Namespaced presentation JSON during vpp scan (requires --presentation)
+vpp scan scan.nessus --db workspace.vpp.db -o out/scan_ns.json --presentation --overlay-mode namespace
 
 # Export JSON from an existing .vpp.db workspace
 vpp export --db workspace.vpp.db --format json --overlay-mode namespace -o out/export.json
@@ -41,7 +44,7 @@ vpp export --db workspace.vpp.db --format json --overlay-mode flatten -o out/exp
 ```
 
 > [!NOTE]
-> On `vpp scan`, `--overlay-mode` requires `--presentation` when set to `flatten`. On `vpp export --format json`, `--overlay-mode` defaults to `namespace`.
+> On `vpp scan`, `--overlay-mode` defaults to `flatten` and requires `--presentation` when set to `namespace` (`--presentation --overlay-mode namespace`); if `--presentation` is omitted, JSON export falls back to `namespace`. On `vpp export --format json`, `--overlay-mode` defaults to `namespace`.
 
 ## Related Docs
 

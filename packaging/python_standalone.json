@@ -1,0 +1,34 @@
+{
+  "python_version": "3.12.16",
+  "release_tag": "20261201",
+  "source_repo": "astral-sh/python-build-standalone",
+  "targets": {
+    "amd64": {
+      "triple": "x86_64-unknown-linux-gnu",
+      "filename": "cpython-3.12.16+20261201-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz",
+      "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261201/cpython-3.12.16%2B20261201-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz",
+      "sha256": "9c494efad4224aa6f6ed2e0083ff26abd2a743c6698451fd99758974b453a617"
+    },
+    "arm64": {
+      "triple": "aarch64-unknown-linux-gnu",
+      "filename": "cpython-3.12.16+20261201-aarch64-unknown-linux-gnu-install_only_stripped.tar.gz",
+      "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261201/cpython-3.12.16%2B20261201-aarch64-unknown-linux-gnu-install_only_stripped.tar.gz",
+      "sha256": "75e8448caee1ad84d8ed3b923e7f48046da746b5f944acc9ff0834b5d27d4f67"
+    }
+  },
+  "nfpm": {
+    "version": "2.49.0",
+    "targets": {
+      "amd64": {
+        "filename": "nfpm_2.49.0_Linux_x86_64.tar.gz",
+        "url": "https://github.com/goreleaser/nfpm/releases/download/v2.49.0/nfpm_2.49.0_Linux_x86_64.tar.gz",
+        "sha256": "2afaa5ffb5e3493402e31e7c67a5a1fb42133e3f66fc315ca0051934125561c7"
+      },
+      "arm64": {
+        "filename": "nfpm_2.49.0_Linux_arm64.tar.gz",
+        "url": "https://github.com/goreleaser/nfpm/releases/download/v2.49.0/nfpm_2.49.0_Linux_arm64.tar.gz",
+        "sha256": "d4eee71839e92c68cbd3b101640bad32d2856fc551acae0635be9118e48c9d9c"
+      }
+    }
+  }
+}

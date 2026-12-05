@@ -76,6 +76,13 @@ def _chmod_0600_if_exists(path: Path) -> None:
         os.chmod(path, 0o600)
 
 
+def _validate_posix_mode(mode: int, *, label: str) -> int:
+    """Validate an explicit POSIX file/directory permission mode within 0o000..0o777."""
+    if isinstance(mode, bool) or not isinstance(mode, int) or mode < 0 or mode > 0o777:
+        raise ValueError(f"Invalid POSIX {label} {mode!r}; expected 0o000..0o777.")
+    return mode
+
+
 def ensure_safe_dir_non_pfh(
     dir_path: Union[Path, str],
     *,
@@ -83,13 +90,13 @@ def ensure_safe_dir_non_pfh(
     dir_mode: int = 0o700,
 ) -> Path:
     """Validate all ancestors for symlinks/loops and create a directory with restricted POSIX perms."""
+    dmode = _validate_posix_mode(dir_mode, label="dir_mode")
     target = Path(dir_path).expanduser()
     _check_no_symlinks_or_loops(target, label=label)
     if target.exists() and not target.is_dir():
         raise ValueError(f"Expected directory for {label}, found non-directory: {target}")
     if not target.exists():
         if os.name == "posix":
-            dmode = int(dir_mode)
             with _UMASK_LOCK:
                 old_umask = os.umask(0o777 & ~dmode)
                 try:
@@ -119,9 +126,11 @@ def open_for_write_non_pfh(
     create missing parents under restricted dir umask, create a staging temp file
     with owner-only POSIX perms under `_UMASK_LOCK`, and atomically replace target.
     """
+    dmode = _validate_posix_mode(dir_mode, label="dir_mode")
+    fmode = _validate_posix_mode(file_mode, label="file_mode")
     target = Path(target_path).expanduser()
     _check_no_symlinks_or_loops(target, label=label)
-    ensure_safe_dir_non_pfh(target.parent, label=f"{label} parent directory", dir_mode=dir_mode)
+    ensure_safe_dir_non_pfh(target.parent, label=f"{label} parent directory", dir_mode=dmode)
     _check_no_symlinks_or_loops(target, label=label)
 
     if target.exists():
@@ -136,7 +145,6 @@ def open_for_write_non_pfh(
 
     tmp_path: Optional[Path] = None
     fh: Any = None
-    fmode = int(file_mode)
     try:
         if os.name == "posix":
             with _UMASK_LOCK:
@@ -209,7 +217,9 @@ class VppDatabase:
         self.read_only = bool(read_only)
         self._closed = False
 
-        if isinstance(db_path, str) and db_path == ":memory:":
+        if str(db_path).strip() == ":memory:":
+            if self.read_only:
+                raise ValueError("Cannot open an uninitialized ':memory:' DuckDB workspace with read_only=True.")
             self.db_path: Union[Path, str] = ":memory:"
             self._conn = duckdb.connect(":memory:")
             self.initialize_schema()
@@ -264,8 +274,11 @@ class VppDatabase:
         return self._closed
 
     def initialize_schema(self) -> None:
+        from vulnparse_pin.storage.repositories import ensure_v21_schema
+
         ddl = _load_schema_sql()
         self.conn.execute(ddl)
+        ensure_v21_schema(self)
 
     def execute(self, query: str, parameters: Optional[Sequence[Any]] = None) -> duckdb.DuckDBPyConnection:
         if parameters is None:
@@ -345,6 +358,7 @@ class VppDatabase:
         sla_bucket: Optional[str] = None,
         scoring_track: Optional[str] = None,
         in_kev: Optional[bool] = None,
+        pre_kev: Optional[bool] = None,
         inventory_status: Optional[str] = None,
         search: Optional[str] = None,
         limit: int = 100,
@@ -359,8 +373,27 @@ class VppDatabase:
             sla_bucket=sla_bucket,
             scoring_track=scoring_track,
             in_kev=in_kev,
+            pre_kev=pre_kev,
             inventory_status=inventory_status,
             search=search,
+            limit=limit,
+            offset=offset,
+        )
+
+    def query_remediation_actions(
+        self,
+        run_id: str,
+        *,
+        action_type: Optional[str] = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> List[Dict[str, Any]]:
+        from vulnparse_pin.storage.repositories import query_remediation_actions
+
+        return query_remediation_actions(
+            self,
+            run_id,
+            action_type=action_type,
             limit=limit,
             offset=offset,
         )

@@ -4,10 +4,11 @@
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass
 from importlib import resources
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from ruamel.yaml import YAML
 from ruamel.yaml.error import YAMLError
 
@@ -72,6 +73,21 @@ class ConfigSource:
         )
 
     @staticmethod
+    def _reject_nonfinite(value: Any, *, path: str) -> None:
+        if isinstance(value, float) and not math.isfinite(value):
+            raise RuntimeError(f"Configuration value at {path} must be a finite number (got {value}).")
+        if isinstance(value, dict):
+            for k, v in value.items():
+                ConfigSource._reject_nonfinite(v, path=f"{path}.{k}")
+        elif isinstance(value, (list, tuple)):
+            for idx, item in enumerate(value):
+                ConfigSource._reject_nonfinite(item, path=f"{path}[{idx}]")
+
+    @staticmethod
+    def _reject_json_constant(token: str) -> Any:
+        raise ValueError(f"Non-standard non-finite JSON constant '{token}' is not allowed in config files.")
+
+    @staticmethod
     def read_payloads(ctx: "RunContext", files: ConfigFileSet) -> RawConfigPayloads:
         """
         Read and parse config payloads from files.
@@ -87,24 +103,27 @@ class ConfigSource:
 
         if not isinstance(cfg_yaml, dict):
             raise RuntimeError("Global config must be an object/mapping at top-level.")
+        ConfigSource._reject_nonfinite(cfg_yaml, path="config.yaml")
 
         try:
             with ctx.pfh.open_for_read(files.scoring_json, mode="r", label="Scoring Config (JSON)") as r:
-                cfg_json = json.load(r)
+                cfg_json = json.load(r, parse_constant=ConfigSource._reject_json_constant)
         except (json.JSONDecodeError, TypeError, ValueError) as e:
             raise RuntimeError("Could not load json config file.") from e
 
         if not isinstance(cfg_json, dict):
             raise RuntimeError("Scoring config must be an object at top-level.")
+        ConfigSource._reject_nonfinite(cfg_json, path="scoring.json")
 
         try:
             with ctx.pfh.open_for_read(files.topn_json, mode="r", label="TopN Config (JSON)") as r:
-                cfg_topn = json.load(r)
+                cfg_topn = json.load(r, parse_constant=ConfigSource._reject_json_constant)
         except (json.JSONDecodeError, TypeError, ValueError) as e:
             raise RuntimeError("Could not load json config file.") from e
 
         if not isinstance(cfg_topn, dict):
             raise RuntimeError("TopN config must be an object at top-level.")
+        ConfigSource._reject_nonfinite(cfg_topn, path="tn_triage.json")
 
         return RawConfigPayloads(
             global_config=cfg_yaml,

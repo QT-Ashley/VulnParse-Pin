@@ -25,7 +25,8 @@
         "id": {
           "type": "string",
           "minLength": 1,
-          "maxLength": 128
+          "maxLength": 128,
+          "pattern": "\\S"
         },
         "asset_id": {
           "type": ["string", "null"]
@@ -36,7 +37,8 @@
         "cve_or_rule_id": {
           "type": "string",
           "minLength": 1,
-          "maxLength": 256
+          "maxLength": 256,
+          "pattern": "\\S"
         },
         "status": {
           "type": "string",
@@ -44,7 +46,8 @@
         },
         "rationale": {
           "type": "string",
-          "minLength": 1
+          "minLength": 1,
+          "pattern": "\\S"
         },
         "owner": {
           "type": ["string", "null"]

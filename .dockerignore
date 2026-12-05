@@ -26,4 +26,15 @@ data/
 *.pem
 *.key
 *.asc
+*.gpg
+*.p12
+*.deb
+*.rpm
+*.whl
 *.tar.gz
+.lab_targets/
+FINDINGS_BOARD.md
+!wheelhouse/
+!wheelhouse/*.whl
+!wheelhouse/*.tar.gz
+

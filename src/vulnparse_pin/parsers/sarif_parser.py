@@ -7,8 +7,10 @@ import codecs
 import io
 import json
 from pathlib import Path
+import posixpath
 import re
 from typing import Any, BinaryIO, Dict, Iterator, List, Optional, TYPE_CHECKING
+from urllib.parse import unquote, urlsplit
 
 import ijson
 from ijson.common import IncompleteJSONError
@@ -48,6 +50,120 @@ _SKIP_OUTSIDE_RE = re.compile(r'["{}\[\]]')
 _SKIP_STRING_RE = re.compile(r'["\\]')
 _INCOMPLETE_NUM_TAILS = (".", "e", "E", "e+", "e-", "E+", "E-")
 _MAX_PENDING_RESULTS = 4096
+_URI_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
+_WIN_DRIVE_URI_RE = re.compile(r"^/+([A-Za-z]:)(/.*)?$")
+_PREFERRED_URI_BASE_KEYS = (
+    "rootpath",
+    "%srcroot%",
+    "srcroot",
+    "projectroot",
+    "repo_root",
+    "reporoot",
+    "workspace",
+)
+_TRIVIAL_FS_ROOTS = frozenset({"", "/", ".", "/tmp", "/var", "/etc", "/usr", "/opt"})
+
+
+def _clean_uri_base_value(raw_uri: Any) -> Optional[str]:
+    """Extract a clean repo/directory identifier from SARIF originalUriBaseIds.<key>.uri."""
+    if not isinstance(raw_uri, str):
+        return None
+    u = raw_uri.strip()
+    if not u:
+        return None
+    low = u.lower()
+    if low.startswith(("http://", "https://", "ssh://", "git://", "docker://", "oci://")):
+        return u
+    if low.startswith("file://"):
+        try:
+            parts = urlsplit(u)
+        except ValueError:
+            return None
+        host = (parts.hostname or "").strip().lower()
+        raw_path = unquote(parts.path or "").replace("\\", "/").strip()
+        if host in ("", "localhost"):
+            win_match = _WIN_DRIVE_URI_RE.match(raw_path)
+            if win_match:
+                drive = win_match.group(1)
+                rest = re.sub(r"/+", "/", win_match.group(2) or "").rstrip("/")
+                if not rest:
+                    return None
+                return f"{drive}{rest}"
+            collapsed = re.sub(r"^/+", "/", raw_path)
+            collapsed = re.sub(r"/+", "/", collapsed).rstrip("/")
+            if collapsed in _TRIVIAL_FS_ROOTS or collapsed == "/.":
+                return None
+            return collapsed
+        collapsed_path = re.sub(r"/+", "/", raw_path).rstrip("/")
+        if not collapsed_path or collapsed_path in _TRIVIAL_FS_ROOTS or collapsed_path == "/.":
+            return None
+        return f"//{host}{collapsed_path}"
+    if not _URI_SCHEME_RE.match(u):
+        norm = u.replace("\\", "/").rstrip("/")
+        if "/" in norm and norm not in _TRIVIAL_FS_ROOTS and norm != "/.":
+            return norm
+    return None
+
+
+def _extract_logical_scan_target(
+    logical_loc: Dict[str, Any],
+    location_uri: Optional[str],
+) -> Optional[str]:
+    """Resolve the scan target root from SARIF logicalLocations without splitting per manifest file."""
+    fqn = str(logical_loc.get("fullyQualifiedName") or "").strip()
+    lname = str(logical_loc.get("name") or "").strip()
+    suffixes = [s for s in (lname, (location_uri or "").strip()) if s]
+    for sfx in suffixes:
+        if sfx.startswith("/") and fqn.endswith(":/" + sfx):
+            prefix = fqn[: -(len(sfx) + 2)].strip()
+            if prefix:
+                return prefix
+        if fqn != sfx and fqn.endswith(":" + sfx):
+            prefix = fqn[: -(len(sfx) + 1)].strip()
+            if prefix:
+                return prefix
+    if "://" in fqn and not _URI_SCHEME_RE.match(fqn):
+        prefix = fqn.split("://", 1)[0].strip()
+        if prefix:
+            return prefix
+    cand = fqn or lname
+    if not cand:
+        return None
+    if location_uri and cand.lstrip("/") == location_uri.strip().lstrip("/") and not _looks_like_container_ref(cand):
+        return None
+    return cand
+
+
+def _infer_sast_source_root(results: List[Dict[str, Any]]) -> Optional[str]:
+    """Infer a common absolute scan directory from SAST result artifactLocation URIs when provenance is absent."""
+    parents: List[str] = []
+    for res in results:
+        if not isinstance(res, dict):
+            continue
+        locs = res.get("locations")
+        if not isinstance(locs, list) or not locs or not isinstance(locs[0], dict):
+            continue
+        phys = locs[0].get("physicalLocation")
+        if not isinstance(phys, dict):
+            continue
+        art = phys.get("artifactLocation")
+        if not isinstance(art, dict):
+            continue
+        uri = str(art.get("uri") or "").strip()
+        if not uri or not uri.startswith("/") or uri.startswith("//") or "://" in uri:
+            continue
+        parent = posixpath.dirname(uri.rstrip("/"))
+        if parent and parent not in _TRIVIAL_FS_ROOTS:
+            parents.append(parent)
+    if not parents:
+        return None
+    try:
+        common = posixpath.commonpath(parents).rstrip("/")
+    except ValueError:
+        return None
+    if common in _TRIVIAL_FS_ROOTS:
+        return None
+    return common
 
 
 class _FastSarifStreamReader:
@@ -447,7 +563,9 @@ class SarifParser(BaseParser):
                                     run_props: Dict[str, Any] = {}
                                     run_vcp: List[Dict[str, Any]] = []
                                     run_artifacts: List[Dict[str, Any]] = []
+                                    run_uri_bases: Dict[str, Any] = {}
                                     pending_results: List[Dict[str, Any]] = []
+                                    deferred_inferred_root: Optional[str] = None
                                     deferred_large_run = False
                                     streamed_inline = False
                                     result_idx = 0
@@ -490,6 +608,11 @@ class SarifParser(BaseParser):
                                                 if isinstance(built, list):
                                                     run_artifacts = [x if isinstance(x, dict) else {} for x in built]
                                                     run_ctx_cached = None
+                                            elif rkey == "originalUriBaseIds":
+                                                built = reader._decode_value()
+                                                if isinstance(built, dict):
+                                                    run_uri_bases = built
+                                                    run_ctx_cached = None
                                             elif rkey == "results":
                                                 if reader._peek() != "[":
                                                     val = reader._decode_value()
@@ -506,7 +629,7 @@ class SarifParser(BaseParser):
                                                                 if streamed_inline:
                                                                     if run_ctx_cached is None:
                                                                         run_ctx_cached = self._prepare_run_ctx(
-                                                                            run_tool or {}, run_props, run_vcp, run_artifacts
+                                                                            run_tool or {}, run_props, run_vcp, run_artifacts, run_uri_bases
                                                                         )
                                                                     result_idx += 1
                                                                     batch.append(self._build_record(built_res, run_ctx_cached, result_idx))
@@ -518,6 +641,8 @@ class SarifParser(BaseParser):
                                                                 elif is_seekable:
                                                                     # Reclaim pending RAM and finish reading trailing run metadata,
                                                                     # then rewind to stream this run's results in O(1) memory.
+                                                                    if deferred_inferred_root is None:
+                                                                        deferred_inferred_root = _infer_sast_source_root(pending_results)
                                                                     pending_results.clear()
                                                                     deferred_large_run = True
                                                                     res_nxt = reader._peek()
@@ -534,8 +659,16 @@ class SarifParser(BaseParser):
                                                                 elif run_tool is not None:
                                                                     streamed_inline = True
                                                                     run_ctx_cached = self._prepare_run_ctx(
-                                                                        run_tool, run_props, run_vcp, run_artifacts
+                                                                        run_tool, run_props, run_vcp, run_artifacts, run_uri_bases
                                                                     )
+                                                                    if (
+                                                                        run_ctx_cached["run_image_or_repo"] is None
+                                                                        and run_ctx_cached["run_target_uri"] is None
+                                                                        and pending_results
+                                                                    ):
+                                                                        run_ctx_cached["run_image_or_repo"] = _infer_sast_source_root(
+                                                                            pending_results
+                                                                        )
                                                                     for prev_res in pending_results:
                                                                         result_idx += 1
                                                                         batch.append(self._build_record(prev_res, run_ctx_cached, result_idx))
@@ -574,8 +707,16 @@ class SarifParser(BaseParser):
 
                                     if run_ctx_cached is None:
                                         run_ctx_cached = self._prepare_run_ctx(
-                                            run_tool or {}, run_props, run_vcp, run_artifacts
+                                            run_tool or {}, run_props, run_vcp, run_artifacts, run_uri_bases
                                         )
+                                    if (
+                                        run_ctx_cached["run_image_or_repo"] is None
+                                        and run_ctx_cached["run_target_uri"] is None
+                                    ):
+                                        if pending_results:
+                                            run_ctx_cached["run_image_or_repo"] = _infer_sast_source_root(pending_results)
+                                        elif deferred_inferred_root:
+                                            run_ctx_cached["run_image_or_repo"] = deferred_inferred_root
 
                                     if deferred_large_run:
                                         reader = self._seek_to_run_and_prepare(fh, run_idx)
@@ -692,6 +833,7 @@ class SarifParser(BaseParser):
         run_props: Dict[str, Any],
         run_vcp: List[Dict[str, Any]],
         run_artifacts: List[Dict[str, Any]],
+        run_uri_bases: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         driver = run_tool.get("driver") if isinstance(run_tool.get("driver"), dict) else {}
         tool_name = str(driver.get("name") or "sarif").strip()
@@ -719,7 +861,12 @@ class SarifParser(BaseParser):
                 if isinstance(rule, dict) and rule.get("id"):
                     rules_by_id.setdefault(str(rule["id"]), rule)
 
-        run_image_or_repo = cls._extract_image_or_repo(run_props, run_vcp, run_artifacts)
+        run_image_or_repo = cls._extract_image_or_repo(
+            run_props,
+            run_vcp,
+            run_artifacts,
+            run_uri_bases,
+        )
         run_target_uri = cls._extract_target_uri(run_props, run_vcp)
 
         return {
@@ -759,6 +906,7 @@ class SarifParser(BaseParser):
         props: Dict[str, Any],
         vcp: List[Dict[str, Any]],
         artifacts: List[Dict[str, Any]],
+        uri_bases: Optional[Dict[str, Any]] = None,
     ) -> Optional[str]:
         for key in (
             "imageName",
@@ -786,6 +934,23 @@ class SarifParser(BaseParser):
             loc_uri = (art.get("location") or {}).get("uri") if isinstance(art.get("location"), dict) else None
             if _looks_like_container_ref(loc_uri):
                 return str(loc_uri).strip()
+        if isinstance(uri_bases, dict) and uri_bases:
+            lowered_bases = {
+                str(k).strip().lower(): v
+                for k, v in uri_bases.items()
+                if isinstance(v, dict)
+            }
+            for pref_key in _PREFERRED_URI_BASE_KEYS:
+                entry = lowered_bases.get(pref_key)
+                if entry is not None:
+                    cleaned = _clean_uri_base_value(entry.get("uri"))
+                    if cleaned:
+                        return cleaned
+            if len(lowered_bases) == 1:
+                only_entry = next(iter(lowered_bases.values()))
+                cleaned = _clean_uri_base_value(only_entry.get("uri"))
+                if cleaned:
+                    return cleaned
         return None
 
     @staticmethod
@@ -884,14 +1049,15 @@ class SarifParser(BaseParser):
             if isinstance(first_loc.get("logicalLocations"), list)
             else []
         )
+        first_logical = logical_locs[0] if logical_locs and isinstance(logical_locs[0], dict) else {}
         logical_name = None
-        if logical_locs and isinstance(logical_locs[0], dict):
+        if first_logical:
             logical_name = (
-                logical_locs[0].get("fullyQualifiedName")
-                or logical_locs[0].get("name")
+                first_logical.get("fullyQualifiedName")
+                or first_logical.get("name")
             )
 
-        # Container image or repo attribution
+        # Container image, repository, or directory scan target attribution
         image_or_repo = None
         for key in ("imageName", "containerImage", "image", "artifactName", "repository", "repo"):
             val = res_props.get(key)
@@ -903,13 +1069,25 @@ class SarifParser(BaseParser):
         if not image_or_repo and run_ctx["detection_mode"] == "sca_container":
             if _looks_like_container_ref(location_uri):
                 image_or_repo = location_uri
-            elif isinstance(logical_name, str) and logical_name.strip():
-                image_or_repo = logical_name.strip()
+            elif first_logical:
+                image_or_repo = _extract_logical_scan_target(first_logical, location_uri)
 
         target_uri = (
             str(res_props.get("targetUri") or res_props.get("url") or "").strip()
             or run_ctx["run_target_uri"]
         )
+        if (
+            not image_or_repo
+            and not target_uri
+            and run_ctx["detection_mode"] == "static_sast"
+            and location_uri
+            and location_uri.startswith("/")
+            and not location_uri.startswith("//")
+            and "://" not in location_uri
+        ):
+            parent = posixpath.dirname(location_uri.rstrip("/"))
+            if parent and parent not in _TRIVIAL_FS_ROOTS:
+                image_or_repo = parent
 
         # PURL extraction
         package_purl = None

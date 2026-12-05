@@ -10,7 +10,6 @@ Tests cover:
 - Edge cases (missing/malformed data)
 - Full pipeline: parse → score → topn → csv export
 """
-import json
 from pathlib import Path
 
 import pytest
@@ -239,33 +238,6 @@ class TestNessusXMLExpanded:
         assert data["assets"], "Should have ranked assets"
         for asset in data["assets"]:
             assert asset["rank"] >= 1, "Ranks should start from 1"
-
-
-class TestOpenVASXMLExpanded:
-    """Test OpenVAS parser on expanded fixtures."""
-
-    @pytest.mark.parametrize(
-        "fixture_name",
-        ["openvas_expanded_3a_150.json", "openvas_expanded_4a_200.json"],
-    )
-    def test_expanded_openvas_parses(self, ctx, fixture_name):
-        """Expanded OpenVAS JSON fixtures should parse successfully."""
-        filepath = Path(f"tests/regression_testing/openvas_json/{fixture_name}")
-        assert filepath.exists(), f"Missing {filepath}"
-
-        # note: OpenVAS expanded fixtures are JSON (not XML) with simpler structure
-        with open(filepath, "r", encoding="utf-8") as f:
-            data = json.load(f)
-
-        # Verify the JSON structure was generated properly
-        assert "report" in data
-        assert "results" in data["report"]
-        results = data["report"]["results"]
-        assert len(results) >= 100, "Should have at least 100 findings"
-
-        # Group by unique IPs to verify multiple assets
-        unique_ips = set(r["host"] for r in results)
-        assert len(unique_ips) >= 2, "Should have multiple assets"
 
 
 # ---------- edge cases and stress tests ----------

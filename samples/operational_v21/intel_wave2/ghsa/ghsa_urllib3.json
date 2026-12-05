@@ -1,0 +1,30 @@
+{
+  "schema_version": "1.6.0",
+  "id": "GHSA-v845-jxx5-vc9f",
+  "modified": "2026-11-01T00:00:00Z",
+  "published": "2023-10-04T00:00:00Z",
+  "aliases": [
+    "CVE-2023-43804"
+  ],
+  "summary": "urllib3 Cookie request header isn't stripped during cross-origin redirects",
+  "severity": [
+    {
+      "type": "CVSS_V3",
+      "score": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:N"
+    }
+  ],
+  "affected": [
+    {
+      "package": {
+        "ecosystem": "PyPI",
+        "name": "urllib3"
+      }
+    }
+  ],
+  "references": [
+    {
+      "type": "ADVISORY",
+      "url": "https://github.com/advisories/GHSA-v845-jxx5-vc9f"
+    }
+  ]
+}

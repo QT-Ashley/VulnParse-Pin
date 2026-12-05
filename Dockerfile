@@ -2,19 +2,19 @@
 # Portable Source-Built Container Image for VulnParse-Pin (Apache-2.0)
 #
 # Build directly from this repository checkout:
-#   docker build -t vulnparse-pin:2.0.0 .
-#   docker build --build-arg EXTRAS="" -t vulnparse-pin:2.0.0-headless .
+#   docker build -t vulnparse-pin:2.1.0 .
+#   docker build --build-arg EXTRAS="" -t vulnparse-pin:2.1.0-headless .
 #
 # Run offline demo with read-only rootfs, dropped capabilities, and mounted workspace/cache:
 #   docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges:true \
 #     --tmpfs /tmp:rw,noexec,nosuid \
 #     -v "$PWD:/work" -v "vpp-cache:/cache" \
-#     vulnparse-pin:2.0.0 demo --no-ui --output-dir /work/vpp_demo_output --db /work/.vpp-demo.db
+#     vulnparse-pin:2.1.0 demo --no-ui --output-dir /work/vpp_demo_output --db /work/.vpp-demo.db
 
 # --- Stage 1: Build virtual environment and install VulnParse-Pin from source ---
-FROM python:3.12-slim AS builder
+FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS builder
 
-ARG EXTRAS="ui"
+ARG EXTRAS="ui,mcp"
 ARG PIP_NO_INDEX="0"
 ARG PIP_FIND_LINKS=""
 
@@ -26,29 +26,101 @@ WORKDIR /build
 
 COPY pyproject.toml README.md LICENSE NOTICE ./
 COPY src/ ./src/
+COPY LICENSE wheelhous[e] /wheels/
 
 RUN python -m venv /opt/vpp-venv \
-    && if [ "$PIP_NO_INDEX" != "1" ]; then \
-         /opt/vpp-venv/bin/pip install --no-cache-dir --upgrade pip; \
-       fi \
     && target="/build" \
     && if [ -n "$EXTRAS" ]; then target="/build[${EXTRAS}]"; fi \
-    && if [ "$PIP_NO_INDEX" = "1" ] && [ -n "$PIP_FIND_LINKS" ]; then \
-         /opt/vpp-venv/bin/pip install --no-cache-dir --no-index --find-links="$PIP_FIND_LINKS" "$target"; \
-       else \
-         /opt/vpp-venv/bin/pip install --no-cache-dir "$target"; \
-       fi
+    && no_index="$(printf '%s' "$PIP_NO_INDEX" | tr '[:upper:]' '[:lower:]')" \
+    && case "$no_index" in \
+         1|true|yes|on) \
+           if [ -z "$PIP_FIND_LINKS" ]; then \
+             echo "ERROR: PIP_NO_INDEX=$PIP_NO_INDEX requires PIP_FIND_LINKS to be set (fail-closed offline build)." >&2; \
+             exit 1; \
+           fi; \
+           find_links_lower="$(printf '%s' "$PIP_FIND_LINKS" | tr '[:upper:]' '[:lower:]')"; \
+           case "$find_links_lower" in \
+             http://*|https://*|ftp://*) \
+               echo "ERROR: PIP_NO_INDEX=$PIP_NO_INDEX forbids remote URL in PIP_FIND_LINKS='$PIP_FIND_LINKS' (fail-closed offline build)." >&2; \
+               exit 1; \
+               ;; \
+           esac; \
+           if [ ! -d "$PIP_FIND_LINKS" ]; then \
+             echo "ERROR: PIP_NO_INDEX=$PIP_NO_INDEX requires PIP_FIND_LINKS='$PIP_FIND_LINKS' to be an existing local directory (fail-closed offline build)." >&2; \
+             exit 1; \
+           fi; \
+           PIP_NO_INDEX=1 PIP_FIND_LINKS="$PIP_FIND_LINKS" /opt/vpp-venv/bin/pip install --no-cache-dir --no-index --find-links="$PIP_FIND_LINKS" "$target"; \
+           ;; \
+         0|false|no|off|"") \
+           if [ -n "$PIP_FIND_LINKS" ]; then \
+             /opt/vpp-venv/bin/pip install --no-cache-dir --find-links="$PIP_FIND_LINKS" "$target"; \
+           else \
+             /opt/vpp-venv/bin/pip install --no-cache-dir "$target"; \
+           fi; \
+           ;; \
+         *) \
+           echo "ERROR: Unsupported PIP_NO_INDEX value '$PIP_NO_INDEX'." >&2; \
+           exit 1; \
+           ;; \
+       esac
+
+RUN /opt/vpp-venv/bin/python - <<'PY'
+import email.parser
+import email.policy
+import pathlib
+import re
+
+forbidden_re = re.compile(r"(agpl|lgpl|gpl|affero|general\s+public\s+license)", re.IGNORECASE)
+norm_re = re.compile(r"[-_.]+")
+metadata_files = sorted(pathlib.Path("/opt/vpp-venv/lib").glob("python*/site-packages/*.dist-info/METADATA"))
+if not metadata_files:
+    raise SystemExit("ERROR: No .dist-info/METADATA files found in /opt/vpp-venv (fail-closed).")
+
+vpp_count = 0
+vpp_apache2 = False
+for meta_path in metadata_files:
+    if meta_path.is_symlink() or meta_path.parent.is_symlink():
+        raise SystemExit(f"ERROR: Symlinked METADATA forbidden in /opt/vpp-venv: {meta_path}")
+    raw = meta_path.read_text(encoding="utf-8", errors="strict")
+    msg = email.parser.HeaderParser(policy=email.policy.compat32).parsestr(raw)
+    dist_name = (msg.get("Name") or "").strip() or meta_path.parent.name
+    norm_name = norm_re.sub("-", dist_name).lower()
+    for hdr_name in ("License", "License-Expression", "Classifier", "License-File"):
+        for hdr_val in msg.get_all(hdr_name, []):
+            if forbidden_re.search(hdr_val):
+                raise SystemExit(
+                    f"ERROR: Forbidden copyleft license in {hdr_name} header of {dist_name!r} ({meta_path})"
+                )
+    if norm_name == "vulnparse-pin":
+        vpp_count += 1
+        declared = [
+            v.strip()
+            for v in (*msg.get_all("License-Expression", []), *msg.get_all("License", []))
+            if v.strip()
+        ]
+        if any(lic == "Apache-2.0" for lic in declared):
+            vpp_apache2 = True
+
+if vpp_count != 1:
+    raise SystemExit(
+        f"ERROR: Expected exactly 1 'vulnparse-pin' distribution in /opt/vpp-venv, found {vpp_count}"
+    )
+if not vpp_apache2:
+    raise SystemExit("ERROR: 'vulnparse-pin' METADATA headers missing Apache-2.0 license declaration")
+print(f"Stage-1 OCI zero-copyleft audit passed ({len(metadata_files)} distributions checked)")
+PY
 
 # --- Stage 2: Minimal non-root runtime compatible with --read-only rootfs ---
-FROM python:3.12-slim AS runtime
+FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS runtime
 
-ARG VPP_VERSION="2.0.1"
+ARG VPP_VERSION="2.1.0"
 
 LABEL org.opencontainers.image.title="VulnParse-Pin" \
       org.opencontainers.image.description="Audit-defensible vulnerability triage, BOD 26-04 SSVC decisioning, and multi-scanner normalization engine (vpp)." \
       org.opencontainers.image.version="${VPP_VERSION}" \
+      org.opencontainers.image.url="https://vulnparse-pin.com" \
       org.opencontainers.image.source="https://github.com/QT-Ashley/VulnParse-Pin" \
-      org.opencontainers.image.documentation="https://qt-ashley.github.io/VulnParse-Pin/" \
+      org.opencontainers.image.documentation="https://vulnparse-pin.com/docs" \
       org.opencontainers.image.licenses="Apache-2.0" \
       org.opencontainers.image.vendor="Quashawn Ashley"
 

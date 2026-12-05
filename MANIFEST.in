@@ -1,0 +1,2 @@
+include LICENSE NOTICE README.md
+include packaging/generate_cli_assets.py

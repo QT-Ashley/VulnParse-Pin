@@ -1,6 +1,6 @@
 # Identity Contract
 
-VulnParse-Pin v2.0.0 uses deterministic, versioned canonical identifiers (`aid_v2_` and `fid_v2_`) so assets and findings correlate reliably across multi-scanner runs, Nmap reconciliation, and scan-over-scan diffs (`vpp diff`).
+VulnParse-Pin v2.1.0 uses deterministic, versioned canonical identifiers (`aid_v2_` and `fid_v2_`) so assets and findings correlate reliably across multi-scanner runs, Nmap reconciliation, and scan-over-scan diffs (`vpp diff`).
 
 Implementation resides in `src/vulnparse_pin/core/id.py`, `src/vulnparse_pin/core/assets_context.py`, and `src/vulnparse_pin/storage/repositories.py`.
 
@@ -65,7 +65,7 @@ When multiple scanners (for example, Nessus XML, Trivy SARIF, and Nuclei JSONL) 
 
 ## Legacy v1 Compatibility IDs
 
-`src/vulnparse_pin/core/id.py` retains `make_asset_id()` (`aid_v1_<16-hex>`) and `make_finding_id()` (`fid_v1_<16-hex>`) for legacy `ScanResult` unit tests and v1.x parser compatibility. New v2.0 `.vpp.db` pipelines always emit `aid_v2_` and `fid_v2_` identifiers.
+`src/vulnparse_pin/core/id.py` retains `make_asset_id()` (`aid_v1_<16-hex>`) and `make_finding_id()` (`fid_v1_<16-hex>`) for legacy `ScanResult` unit tests and v1.x parser compatibility. Modern v2.1.0 `.vpp.db` pipelines always emit `aid_v2_` and `fid_v2_` identifiers.
 
 ## Contract guarantees
 

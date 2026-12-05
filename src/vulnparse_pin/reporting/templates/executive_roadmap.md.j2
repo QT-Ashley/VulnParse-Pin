@@ -21,6 +21,9 @@
 | Total Findings (CVE / Exposure) | {{ kpis.total_findings }} ({{ kpis.cve_findings }} / {{ kpis.exposure_findings }}) |
 | Priority Tiers (P1 / P2 / P3 / P4) | {{ kpis.p1_count }} / {{ kpis.p2_count }} / {{ kpis.p3_count }} / {{ kpis.p4_count }} |
 | CISA KEV / Verified Exploits | {{ kpis.kev_findings }} / {{ kpis.verified_exploit_findings }} |
+{% if kpis.pre_kev_findings | default(0) > 0 %}
+| Pre-KEV Early Warning Findings | {{ kpis.pre_kev_findings }} |
+{% endif %}
 | Invalidated Deferrals / Acceptances | {{ kpis.invalidated_count }} |
 | Average / Max Operational Score | {{ kpis.avg_operational_score | fmt_score }} / {{ kpis.max_operational_score | fmt_score }} |
 
@@ -78,6 +81,42 @@ No owner-assigned remediation batches found.
 {% endif %}
 ---
 
+{% if remediation_actions %}
+## Top Remediation Actions ("Minimum Patch Sets")
+
+| Rank | Action ID | Type | Title | Target Key | Findings | Assets | KEV | P1 | Pre-KEV | Risk Reduced | Cum. Share |
+|------|-----------|------|-------|------------|----------|--------|-----|----|---------|--------------|------------|
+{% for ra in remediation_actions %}
+| {{ ra.rank }} | {{ ra.action_id | md_escape }} | {{ ra.action_type | md_escape }} | {{ ra.title | md_escape }} | {{ ra.target_key | md_escape }} | {{ ra.finding_count }} | {{ ra.asset_count }} | {{ ra.kev_count }} | {{ ra.p1_count }} | {{ ra.pre_kev_count }} | {{ ra.operational_risk_reduced | fmt_score }} | {{ ra.cumulative_risk_share | fmt_pct }} |
+{% endfor %}
+
+---
+
+{% endif %}
+{% if pre_kev_findings %}
+## Pre-KEV Breakouts
+
+| Finding ID | Asset | CVE | Tier | Op Score | Pre-KEV Score | EPSS (7d / 30d / Slope) | Reasons |
+|------------|-------|-----|------|----------|---------------|-------------------------|---------|
+{% for pk in pre_kev_findings %}
+| {{ pk.finding_id | md_escape }} | {{ pk.asset_display | md_escape }} | {{ (pk.primary_cve or 'N/A') | md_escape }} | {{ (pk.priority_tier or 'N/A') | md_escape }} | {{ pk.operational_score | fmt_score }} | {{ pk.pre_kev_score | fmt_score }} | {{ pk.epss_delta_7d | fmt_score(3) }} / {{ pk.epss_delta_30d | fmt_score(3) }} / {{ pk.epss_slope | fmt_score(3) }} | {{ (pk.pre_kev_reasons | join('; ') or 'Pre-KEV velocity threshold') | md_escape }} |
+{% endfor %}
+
+---
+
+{% endif %}
+{% if ml_attributed_findings %}
+## ACI@3.0 ML Feature Attributions
+
+| Finding ID | Asset | Model | ML Conf | ML Capabilities | Feature Attributions |
+|------------|-------|-------|---------|-----------------|----------------------|
+{% for mf in ml_attributed_findings %}
+| {{ mf.finding_id | md_escape }} | {{ mf.asset_display | md_escape }} | {{ (mf.ml_model_id or 'aci-ml') | md_escape }} | {{ mf.ml_confidence | fmt_score }} | {{ (mf.ml_capability_displays | join(', ') or 'N/A') | md_escape }} | {{ (mf.ml_attribution_displays | join('; ') or 'N/A') | md_escape }} |
+{% endfor %}
+
+---
+
+{% endif %}
 ## Top Quick-Win Fixes
 
 | # | CVE / Finding Root Cause | Findings | Assets Affected | KEV | Priority / SLA | Max Op Score | Recommended Fix |

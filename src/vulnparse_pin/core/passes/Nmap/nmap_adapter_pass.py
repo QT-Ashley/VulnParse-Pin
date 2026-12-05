@@ -417,6 +417,7 @@ class NmapAdapterPass(Pass):
 
         existing_assets: Dict[str, Dict[str, Any]] = {}
         key_to_aid: Dict[str, str] = {}
+        ip_to_shadow_aids: Dict[str, Set[str]] = {}
         existing_aliases: Set[Tuple[str, str, str]] = set()
 
         for row in conn.execute(
@@ -461,6 +462,8 @@ class NmapAdapterPass(Pass):
                 nip = normalize_ip_value(row[3])
                 if nip:
                     key_to_aid.setdefault(nip, aid)
+                    if row[12] == "unmatched_shadow":
+                        ip_to_shadow_aids.setdefault(nip, set()).add(aid)
                 key_to_aid.setdefault(str(row[3]).strip().lower(), aid)
 
         for aid, atype, aval in conn.execute(
@@ -473,6 +476,8 @@ class NmapAdapterPass(Pass):
                 nip = normalize_ip_value(aval)
                 if nip:
                     key_to_aid.setdefault(nip, aid)
+                    if aid in existing_assets and existing_assets[aid]["inventory_status"] == "unmatched_shadow":
+                        ip_to_shadow_aids.setdefault(nip, set()).add(aid)
                 nh = normalize_hostname_value(aval)
                 if nh:
                     key_to_aid.setdefault(nh, aid)
@@ -518,7 +523,10 @@ class NmapAdapterPass(Pass):
                     if inferred is not None:
                         arec["internet_facing"] = inferred
                         updated_aids.add(matched_aid)
-                if not arec["hostname"] and primary_host:
+                cur_host_empty_or_ip = (not arec["hostname"]) or (
+                    normalize_ip_value(arec["hostname"]) is not None
+                )
+                if cur_host_empty_or_ip and primary_host and normalize_ip_value(primary_host) is None:
                     arec["hostname"] = primary_host
                     updated_aids.add(matched_aid)
                 if not arec["ip_address"] and primary_ip:
@@ -591,6 +599,28 @@ class NmapAdapterPass(Pass):
             if nse_cves:
                 nmap_cves_by_aid.setdefault(aid, set()).update(nse_cves)
 
+            for ip_val in ips:
+                for extra_aid in sorted(ip_to_shadow_aids.get(ip_val, ())):
+                    if extra_aid == aid or extra_aid not in existing_assets:
+                        continue
+                    xrec = existing_assets[extra_aid]
+                    xprev_ports = set(xrec["open_ports"])
+                    xrec["open_ports"].update(open_ports)
+                    if xrec["open_ports"] != xprev_ports:
+                        updated_aids.add(extra_aid)
+                    if not xrec["os"] and os_name:
+                        xrec["os"] = os_name
+                        updated_aids.add(extra_aid)
+                    if xrec["inventory_status"] == "unmatched_shadow" and xrec["internet_facing"] is None:
+                        xinferred = _infer_unmatched_internet_facing(ips, xrec["open_ports"])
+                        if xinferred is not None:
+                            xrec["internet_facing"] = xinferred
+                            updated_aids.add(extra_aid)
+                    if open_ports:
+                        nmap_ports_by_aid.setdefault(extra_aid, set()).update(open_ports)
+                    if nse_cves:
+                        nmap_cves_by_aid.setdefault(extra_aid, set()).update(nse_cves)
+
         if updated_aids or new_assets or new_aliases:
             conn.execute("BEGIN TRANSACTION")
             try:
@@ -620,7 +650,12 @@ class NmapAdapterPass(Pass):
                     conn.execute(
                         """
                         UPDATE assets AS a
-                        SET hostname = COALESCE(a.hostname, s.hostname),
+                        SET hostname = COALESCE(
+                                NULLIF(s.hostname, COALESCE(a.ip_address, s.ip_address)),
+                                NULLIF(a.hostname, a.ip_address),
+                                a.hostname,
+                                s.hostname
+                            ),
                             ip_address = COALESCE(a.ip_address, s.ip_address),
                             os = COALESCE(a.os, s.os),
                             internet_facing = COALESCE(a.internet_facing, s.internet_facing),

@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+  <style>
+    .l-rim { fill: #CBD5E1; }
+    .l-in  { fill: #181A1F; }
+    .r-rim { fill: #D91E2A; }
+    .r-in  { fill: #111215; }
+    .pin   { fill: #D91E2A; }
+    .shade { fill: #B21620; }
+    @media (prefers-color-scheme: light) {
+      .l-rim { fill: #111318; }
+      .l-in  { fill: #262930; }
+      .r-rim { fill: #B91622; }
+      .r-in  { fill: #FFFFFF; }
+      .pin   { fill: #B91622; }
+      .shade { fill: #8F101A; }
+    }
+  </style>
+  <defs>
+    <mask id="vpp-cutout-fav">
+      <rect width="128" height="128" fill="#FFFFFF" />
+      <path d="M47 1 H81 L76.5 11 L75 24 L84 33 V39 H71.5 L70 81 L67 126 H61 L58 81 L56.5 39 H44 V33 L53 24 L51.5 11 Z" fill="#000000" />
+      <circle cx="64" cy="74" r="15.5" fill="#000000" />
+    </mask>
+  </defs>
+  <g mask="url(#vpp-cutout-fav)">
+    <path class="l-rim" d="M64 16 L15 32 C17 75 33 102 64 118 Z" />
+    <path class="l-in" d="M64 25 L25 38 C27 72 40 93 64 107 Z" />
+    <path class="r-rim" d="M64 16 L113 32 C111 75 95 102 64 118 Z" />
+    <path class="r-in" d="M64 25 L103 38 C101 72 88 93 64 107 Z" />
+  </g>
+  <path class="pin" d="M51 5 H77 L73 11 L71 26 L80 34.5 H68 L66.5 80 L64 124 L61.5 80 L60 34.5 H48 L57 26 L55 11 Z" />
+  <circle class="pin" cx="64" cy="74" r="10.5" />
+  <path class="shade" d="M64 5 H77 L73 11 L71 26 L80 34.5 H68 L66.5 80 L64 124 Z" />
+  <path class="shade" d="M64 63.5 A10.5 10.5 0 0 1 64 84.5 Z" />
+</svg>

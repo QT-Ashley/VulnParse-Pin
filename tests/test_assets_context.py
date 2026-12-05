@@ -21,6 +21,7 @@ from vulnparse_pin.core.id import (
     make_finding_base_canon,
     make_finding_id,
     make_finding_id_v2,
+    normalize_image_or_repo,
 )
 
 
@@ -440,4 +441,21 @@ def test_run_context_per_run_enrichment_stats_and_v2_schemas(tmp_path: Path) -> 
         "verification": {"canonicalization": "json-c14n-v1", "volatile_fields_excluded": [], "manifest_digest": "sha256:0"},
     }
     validate_runmanifest_schema(manifest_v2)
+
+
+def test_normalize_image_or_repo_file_uri_and_adversarial_inputs() -> None:
+    """Verify file:// URI normalization, non-scheme colon paths, and userinfo stripping."""
+    assert normalize_image_or_repo("file:///targets-ro/edge-api/") == "/targets-ro/edge-api"
+    assert normalize_image_or_repo("file://localhost/targets-ro/edge-api/") == "/targets-ro/edge-api"
+    assert normalize_image_or_repo("file:///") is None
+    assert normalize_image_or_repo("file:///.") is None
+    assert normalize_image_or_repo("file:///C:/repo/app/") == "c:/repo/app"
+    assert normalize_image_or_repo("file://user:secret@fileserver/share/repo.git") == "//fileserver/share/repo"
+    # Non-scheme paths containing '://' must never produce malformed '://///...' URIs
+    norm_col = normalize_image_or_repo("/targets-ro/edge-api://pom.xml")
+    assert norm_col == "/targets-ro/edge-api://pom.xml"
+    assert not norm_col.startswith(":/")
+    # Container digests with '@' remain intact while userinfo before first '/' is stripped
+    assert normalize_image_or_repo("ghcr.io/org/app@sha256:deadbeef") == "ghcr.io/org/app@sha256:deadbeef"
+    assert normalize_image_or_repo("user:pass@ghcr.io/org/app:1.0") == "ghcr.io/org/app:1.0"
 

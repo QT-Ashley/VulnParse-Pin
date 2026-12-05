@@ -85,6 +85,13 @@ In `v2.0.0` (`Apache-2.0`), Stages 2 and 3 were completed and integrated with Du
 - Stage 2 (`EnrichmentApplicator` in `app/enrichment.py`) and Stage 3 (`EnrichmentHandoffBuilder` in `app/enrichment_handoff.py` + `PostEnrichmentIndex` in `app/index_builder.py`) are shipped.
 - `populate_enrichment_snapshots()` (`app/enrichment.py`) hydrates matched CVEs and `package_purl`s into DuckDB's `enrichment_snapshots` table (recording unified CVSS provenance `NVD > CNA > GHSA > OSV > Scanner-Supplied > Missing`, EPSS v5 `#model_version` + percentile, KEV metadata, and negation-aware exploit flags) and updates `runs.intel_metadata_json`.
 
+## v2.1.0 Status
+
+In `v2.1.0` (`Apache-2.0`), the enrichment seam adds longitudinal EPSS velocity tracking and Pre-KEV early-warning snapshot hydration:
+
+- `EPSSFeedCache` (`src/vulnparse_pin/utils/enricher.py:409-483`) maintains an `epss_history (cve_id, score_date, epss_score, epss_percentile)` SQLite table inside the HMAC-signed EPSS cache (`VP_SQLITE_HMAC_KEY`), pruning history to a rolling `90`-day (`max_days=90`) window across feed syncs.
+- `populate_enrichment_snapshots()` (`src/vulnparse_pin/app/enrichment.py`) combines `EPSSFeedCache` history (and prior DuckDB snapshots when available) to compute `compute_epss_velocity()` (`epss_delta_7d`, `epss_delta_30d`, `epss_slope`) and runs the signed `PreKEVModel` (`pre_kev_score`, `pre_kev_flag`, `pre_kev_reasons_json`) whenever `ml.mode != "off"`, persisting all six v2.1.0 columns into DuckDB `enrichment_snapshots` (`src/vulnparse_pin/storage/schema.sql:123-128`).
+
 ## References
 
 - Related docs:
@@ -97,3 +104,5 @@ In `v2.0.0` (`Apache-2.0`), Stages 2 and 3 were completed and integrated with Du
   - `src/vulnparse_pin/app/enrichment.py` (`EnrichmentApplicator`, `populate_enrichment_snapshots`)
   - `src/vulnparse_pin/app/enrichment_handoff.py` (`EnrichmentHandoffBuilder`)
   - `src/vulnparse_pin/app/index_builder.py` (`PostEnrichmentIndex`)
+  - `src/vulnparse_pin/utils/enricher.py` (`EPSSFeedCache`)
+  - `src/vulnparse_pin/ml/pre_kev.py` (`PreKEVModel`, `compute_epss_velocity`)

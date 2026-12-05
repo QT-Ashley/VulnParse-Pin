@@ -23,6 +23,7 @@ from urllib3.connection import HTTPSConnection
 
 from vulnparse_pin.core.classes.decision_reasons import DecisionReasonCodes
 from vulnparse_pin.core.config_validator import (
+    is_disallowed_webhook_ip as _is_disallowed_webhook_ip,
     validate_webhook_https_url,
     validate_webhook_resolved_dns,
 )
@@ -31,9 +32,7 @@ from vulnparse_pin.utils.runmanifest import _canonical_json
 
 
 _ORIGINAL_REQUESTS_POST = requests.post
-_CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
-_NAT64_NETWORK = ipaddress.ip_network("64:ff9b::/96")
-_NAT64_LOCAL_NETWORK = ipaddress.ip_network("64:ff9b:1::/48")
+_ORIGINAL_VALIDATE_WEBHOOK_DNS = validate_webhook_resolved_dns
 _BLOCKED_EXACT_HOSTS = frozenset(
     {
         "localhost",
@@ -65,32 +64,6 @@ def _redact_url_for_log(url: str) -> str:
         return "<invalid-webhook-url>"
     host_port = parts.netloc.rsplit("@", 1)[-1]
     return urlunsplit((parts.scheme.lower(), host_port, parts.path or "", "", ""))
-
-
-def _is_disallowed_webhook_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    if (
-        ip_obj.is_loopback
-        or ip_obj.is_private
-        or ip_obj.is_link_local
-        or ip_obj.is_unspecified
-        or ip_obj.is_reserved
-        or ip_obj.is_multicast
-        or not ip_obj.is_global
-    ):
-        return True
-    if isinstance(ip_obj, ipaddress.IPv4Address):
-        return ip_obj in _CGNAT_NETWORK
-    if ip_obj.ipv4_mapped is not None and _is_disallowed_webhook_ip(ip_obj.ipv4_mapped):
-        return True
-    if ip_obj.sixtofour is not None and _is_disallowed_webhook_ip(ip_obj.sixtofour):
-        return True
-    if ip_obj.teredo is not None:
-        for t_ip in ip_obj.teredo:
-            if _is_disallowed_webhook_ip(t_ip):
-                return True
-    if ip_obj in _NAT64_NETWORK or ip_obj in _NAT64_LOCAL_NETWORK:
-        return True
-    return False
 
 
 def _parse_ip_literal(host: str) -> Optional[ipaddress.IPv4Address | ipaddress.IPv6Address]:
@@ -165,11 +138,43 @@ def _resolve_and_validate_webhook_ip(host: str, port: int, *, fail_on_dns_error:
 
 
 class _PinnedIPHTTPSAdapter(HTTPAdapter):
-    """HTTPS adapter that pins TCP connections to a pre-validated IP to prevent DNS rebinding."""
+    """HTTPS adapter that pins TCP connections to a pre-validated IP and verifies peer IP."""
 
     def __init__(self, pinned_ip: str, **kwargs: Any) -> None:
         self._pinned_ip = pinned_ip
         super().__init__(**kwargs)
+
+    def _pin_pool_connection(self, pool: Any) -> Any:
+        pinned_ip = self._pinned_ip
+
+        class _PinnedHTTPSConnection(HTTPSConnection):
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                super().__init__(*args, **kwargs)
+                self._dns_host = pinned_ip
+
+            def _new_conn(self) -> socket.socket:
+                self._dns_host = pinned_ip
+                sock = super()._new_conn()
+                try:
+                    peer = sock.getpeername()
+                    peer_ip_raw = str(peer[0]).split("%", 1)[0] if peer else ""
+                    peer_ip = ipaddress.ip_address(peer_ip_raw)
+                    expected_ip = ipaddress.ip_address(str(pinned_ip).split("%", 1)[0])
+                    if peer_ip != expected_ip or (not _allow_private_webhooks() and _is_disallowed_webhook_ip(peer_ip)):
+                        raise ValueError(
+                            f"Webhook socket connected to unexpected IP '{peer_ip}' (expected '{expected_ip}')."
+                        )
+                except Exception:
+                    sock.close()
+                    raise
+                return sock
+
+        pool.ConnectionCls = _PinnedHTTPSConnection
+        return pool
+
+    def get_connection(self, url: Any, proxies: Any = None) -> Any:
+        pool = super().get_connection(url, proxies=None)
+        return self._pin_pool_connection(pool)
 
     def get_connection_with_tls_context(
         self,
@@ -179,15 +184,7 @@ class _PinnedIPHTTPSAdapter(HTTPAdapter):
         cert: Any = None,
     ) -> Any:
         pool = super().get_connection_with_tls_context(request, verify, proxies=None, cert=cert)
-        pinned_ip = self._pinned_ip
-
-        class _PinnedHTTPSConnection(HTTPSConnection):
-            def __init__(self, *args: Any, **kwargs: Any) -> None:
-                super().__init__(*args, **kwargs)
-                self._dns_host = pinned_ip
-
-        pool.ConnectionCls = _PinnedHTTPSConnection
-        return pool
+        return self._pin_pool_connection(pool)
 
 
 def _post_pinned_https(
@@ -198,6 +195,10 @@ def _post_pinned_https(
     headers: dict[str, str],
     timeout: tuple[int, int],
 ) -> requests.Response:
+    if pinned_ip and not _allow_private_webhooks():
+        ip_obj = _parse_ip_literal(pinned_ip)
+        if ip_obj is None or _is_disallowed_webhook_ip(ip_obj):
+            raise ValueError(f"Refusing pinned webhook IP '{pinned_ip}': not a routable public address.")
     with requests.Session() as session:
         session.trust_env = False
         if pinned_ip:
@@ -732,12 +733,19 @@ def emit_configured_webhooks(
             is_mocked_post = requests.post is not _ORIGINAL_REQUESTS_POST
             for attempt in range(max_retries + 1):
                 try:
-                    validate_webhook_resolved_dns(raw_url)
-                    pinned_ip = _resolve_and_validate_webhook_ip(
-                        host,
-                        port,
-                        fail_on_dns_error=not is_mocked_post,
-                    )
+                    if validate_webhook_resolved_dns is _ORIGINAL_VALIDATE_WEBHOOK_DNS:
+                        resolved_ips = validate_webhook_resolved_dns(
+                            raw_url,
+                            fail_on_dns_error=not is_mocked_post,
+                        )
+                        pinned_ip = resolved_ips[0] if resolved_ips else None
+                    else:
+                        validate_webhook_resolved_dns(raw_url)
+                        pinned_ip = _resolve_and_validate_webhook_ip(
+                            host,
+                            port,
+                            fail_on_dns_error=not is_mocked_post,
+                        )
                     timeout_tuple = (
                         int(getattr(webhook_cfg, "connect_timeout_seconds", 3)),
                         int(getattr(webhook_cfg, "read_timeout_seconds", 5)),

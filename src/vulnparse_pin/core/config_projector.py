@@ -103,6 +103,18 @@ class ACIPolicyV2:
 
 
 @dataclass(frozen=True)
+class MLPolicyV2:
+    """Typed v2.1 explainable offline ML governance policy."""
+    mode: str = "shadow"
+    max_aci_uplift: float = 1.25
+    pre_kev_threshold: float = 0.65
+    top_k_attributions: int = 5
+    aci_model_path: Optional[str] = None
+    pre_kev_model_path: Optional[str] = None
+    provider: str = "auto"
+
+
+@dataclass(frozen=True)
 class ScoringPolicyV2:
     """Typed v2 dual-track scoring policy (Track A cve_threat + Track B exposure_weakness)."""
     version: str = "v2"
@@ -195,6 +207,7 @@ class VppConfigV2:
     aci: ACIPolicyV2
     nmap_port_tiebreak_enabled: bool = True
     nmap_scoring_port_bonus: float = 0.0
+    ml: MLPolicyV2 = field(default_factory=MLPolicyV2)
 
 
 @dataclass(frozen=True)
@@ -211,6 +224,7 @@ class RuntimeConfigBundle:
     triage_policy: Optional[TriagePolicyV2] = None
     aci_policy: Optional[ACIPolicyV2] = None
     signal_reliability: Optional[SignalReliabilityPolicy] = None
+    ml_policy: Optional[MLPolicyV2] = None
 
     @property
     def v2(self) -> Optional[VppConfigV2]:
@@ -364,6 +378,27 @@ def _build_aci_policy_v2(topn_cfg: Mapping[str, Any]) -> ACIPolicyV2:
     )
 
 
+def _build_ml_policy_v2(global_cfg: Mapping[str, Any]) -> MLPolicyV2:
+    ml = global_cfg.get("ml") if isinstance(global_cfg.get("ml"), Mapping) else {}
+    mode = str(ml.get("mode") or "shadow").strip().lower()
+    if mode not in {"off", "shadow", "active"}:
+        mode = "shadow"
+    provider = str(ml.get("provider") or "auto").strip().lower()
+    if provider not in {"auto", "core", "onnx"}:
+        provider = "auto"
+    aci_p = ml.get("aci_model_path")
+    pk_p = ml.get("pre_kev_model_path")
+    return MLPolicyV2(
+        mode=mode,
+        max_aci_uplift=max(0.0, min(2.5, float(ml.get("max_aci_uplift", 1.25)))),
+        pre_kev_threshold=max(0.05, min(0.99, float(ml.get("pre_kev_threshold", 0.65)))),
+        top_k_attributions=max(1, min(20, int(ml.get("top_k_attributions", 5)))),
+        aci_model_path=str(aci_p) if isinstance(aci_p, str) and aci_p.strip() else None,
+        pre_kev_model_path=str(pk_p) if isinstance(pk_p, str) and pk_p.strip() else None,
+        provider=provider,
+    )
+
+
 class ConfigProjector:
     """
     Config projector: converts validated payloads into typed runtime bundles.
@@ -385,6 +420,7 @@ class ConfigProjector:
         scoring_pol = build_scoring_policy_v2(s_dict, g_dict)
         triage_pol = _build_triage_policy_v2(g_dict, t_dict)
         aci_pol = _build_aci_policy_v2(t_dict)
+        ml_pol = _build_ml_policy_v2(g_dict)
 
         feeds = ((g_dict.get("feed_cache") or {}).get("feeds") or {}) if isinstance(g_dict.get("feed_cache"), Mapping) else {}
         nvd_cfg = feeds.get("nvd") if isinstance(feeds.get("nvd"), Mapping) else {}
@@ -411,6 +447,7 @@ class ConfigProjector:
             aci=aci_pol,
             nmap_port_tiebreak_enabled=bool(nmap_cfg.get("port_tiebreak_enabled", True)),
             nmap_scoring_port_bonus=float(nmap_cfg.get("scoring_port_bonus", 0.0) or 0.0),
+            ml=ml_pol,
         )
 
         return RuntimeConfigBundle(
@@ -422,6 +459,7 @@ class ConfigProjector:
             triage_policy=triage_pol,
             aci_policy=aci_pol,
             signal_reliability=sig_rel,
+            ml_policy=ml_pol,
         )
 
     @staticmethod

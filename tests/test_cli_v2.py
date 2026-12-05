@@ -370,6 +370,34 @@ def test_diff_export_and_defer_commands(tmp_path: Path, monkeypatch: pytest.Monk
         assert rc_def == 0
         assert "Compensating WAF isolation verified in CI test" in decisions_copy.read_text(encoding="utf-8")
 
+        # REM-01: vpp defer --db must synchronize stored remediation_actions with simulate_remediation
+        from vulnparse_pin.core.passes.Remediation.remediation_pass import simulate_remediation
+
+        rem_json_out = tmp_path / "post_defer_remediation.json"
+        assert (
+            main(
+                [
+                    "export",
+                    "--db",
+                    str(db_path),
+                    "--run-id",
+                    "run-curr",
+                    "--format",
+                    "remediation-json",
+                    "--output",
+                    str(rem_json_out),
+                ]
+            )
+            == 0
+        )
+        rem_doc = json.loads(rem_json_out.read_text(encoding="utf-8"))
+        action_ids = [a["action_id"] for a in rem_doc["actions"]]
+        with VppDatabase(db_path, read_only=True) as db:
+            sim_res = simulate_remediation(db, "run-curr", action_ids)
+        assert rem_doc["summary"]["total_findings_covered"] == sim_res["before"]["finding_count"]
+        assert rem_doc["summary"]["total_operational_risk_reduced"] == sim_res["before"]["total_operational_risk"]
+        assert sim_res["after"]["finding_count"] == 0
+
 
 def test_ui_missing_textual_exits_cleanly_with_install_hint(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]

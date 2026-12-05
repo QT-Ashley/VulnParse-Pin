@@ -96,6 +96,14 @@ In `v2.0.0` (`Apache-2.0`), this seam architecture was completed and extended fo
 - `ConfigProjector` projects validated payloads into `RuntimeConfigBundle` (`VppConfigV2`, `ScoringPolicyV2`, `TriagePolicyV2`, `ACIPolicyV2`, and `SignalReliabilityPolicy`).
 - Workspace-scoped `assets.yaml` (`assets.schema.json` -> `AssetContextMatcher`) and `decisions.yaml` (`decisions.schema.json` -> `DecisionsRegistry`) follow the same safe-YAML + Draft 2020-12 schema validation pattern in `src/vulnparse_pin/core/assets_context.py`.
 
+## v2.1.0 Status
+
+In `v2.1.0` (`Apache-2.0`), the config seam adds typed ML governance and automated `assets.yaml` inventory compilation:
+
+- `ConfigValidator._validate_ml_config()` (`src/vulnparse_pin/core/config_validator.py:443-474`) validates the `ml` block in `config.yaml` (`mode`, `provider`, `max_aci_uplift`, `pre_kev_threshold`, `top_k_attributions`, and NUL-free model paths) alongside `config.schema.json`.
+- `ConfigProjector` projects `MLPolicyV2` onto both `VppConfigV2.ml` and `RuntimeConfigBundle.ml_policy` (`src/vulnparse_pin/core/config_projector.py:214-232`, defaulting to `mode="shadow"`, `provider="auto"`).
+- `src/vulnparse_pin/core/inventory_compiler.py` (`vpp assets compile|audit|bootstrap`) integrates with the Contract D `assets.yaml` seam, enforcing `assets.schema.json` validation (`defaults.criticality` nullable, non-whitespace `\S` patterns) and comment/pin-preserving atomic merges via `locked_yaml_file()` and `PermFileHandler`.
+
 ## References
 
 - Related docs:
@@ -105,6 +113,7 @@ In `v2.0.0` (`Apache-2.0`), this seam architecture was completed and extended fo
 - Related PRs/code:
   - `src/vulnparse_pin/core/config_source.py` (`ConfigSource`)
   - `src/vulnparse_pin/core/config_validator.py` (`ConfigValidator`)
-  - `src/vulnparse_pin/core/config_projector.py` (`ConfigProjector`)
+  - `src/vulnparse_pin/core/config_projector.py` (`ConfigProjector`, `MLPolicyV2`)
   - `src/vulnparse_pin/core/assets_context.py` (`AssetContextMatcher`, `DecisionsRegistry`)
+  - `src/vulnparse_pin/core/inventory_compiler.py` (`compile_inventory_sources`, `audit_assets_against_db`, `bootstrap_shadow_stubs`)
   - `src/vulnparse_pin/core/apppaths.py` (`load_config`)

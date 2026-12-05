@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, redirect_stdout
 from dataclasses import asdict, is_dataclass, replace
 from datetime import datetime, timedelta, timezone
 import gzip
@@ -49,7 +49,15 @@ from vulnparse_pin.cli.args import parse_nvd_years_spec
 from vulnparse_pin.cli.errors import VppError
 from vulnparse_pin.io.pfhandler import FilePathError, FilePermissionError, PermFileHandler
 from vulnparse_pin.core.apppaths import AppPaths, ensure_user_configs
-from vulnparse_pin.core.assets_context import AssetContextMatcher, DecisionsRegistry, upsert_decision
+from vulnparse_pin.core.assets_context import (
+    AssetContextMatcher,
+    DecisionsRegistry,
+    atomic_write_yaml_bytes,
+    locked_yaml_file,
+    make_deterministic_decision_id,
+    merge_decisions_registries,
+    upsert_decision,
+)
 from vulnparse_pin.core.classes.dataclass import FeedSpec, RunContext, Services
 from vulnparse_pin.core.classes.execution_manifest import LedgerService
 from vulnparse_pin.core.config_projector import ConfigProjector
@@ -63,6 +71,7 @@ from vulnparse_pin.core.diff_engine import (
     resolve_re_enrich_run_ids,
 )
 from vulnparse_pin.core.passes import run_v2_duckdb_pipeline
+from vulnparse_pin.core.passes.Remediation.remediation_pass import RemediationPass
 from vulnparse_pin.core.passes.Triage.triage_pass import TriageDecisionPass
 from vulnparse_pin.core.schema_detector import SchemaDetector
 from vulnparse_pin.parsers import PARSER_SPECS
@@ -212,19 +221,26 @@ def _load_local_nvd_into_cache(
 ) -> int:
     """Load local NVD 2.0 JSON, .json.gz, or directory into NVDFeedCache + SQLite."""
     files: List[Path] = []
+    _check_no_symlinks_or_loops(nvd_source, label="Local NVD source")
+    if not os.path.lexists(str(nvd_source)):
+        raise VppError(f"NVD source path not found: {nvd_source}", exit_code=1)
     if nvd_source.is_dir():
-        files = sorted(
-            p for p in nvd_source.iterdir()
-            if p.is_file() and (p.name.endswith(".json") or p.name.endswith(".json.gz"))
-        )
+        for p in sorted(nvd_source.iterdir()):
+            if not (p.name.endswith(".json") or p.name.endswith(".json.gz")):
+                continue
+            _check_no_symlinks_or_loops(p, label="Local NVD feed")
+            checked = ctx.pfh.ensure_readable_file(p, label="Local NVD feed", log=False)
+            files.append(checked)
     elif nvd_source.is_file():
-        files = [nvd_source]
+        checked = ctx.pfh.ensure_readable_file(nvd_source, label="Local NVD feed", log=False)
+        files = [checked]
     else:
         raise VppError(f"NVD source path not found: {nvd_source}", exit_code=1)
 
     loaded_count = 0
     for fpath in files:
         if fpath.name.endswith(".json.gz"):
+            _check_no_symlinks_or_loops(fpath, label="Local NVD gzip feed")
             nvd_cache.target_cves = set(target_cves) if target_cves else None
             nvd_cache._parse_feed(str(fpath))
             loaded_count += len(nvd_cache.lookup)
@@ -679,6 +695,73 @@ def _verify_sqlite_caches_fail_closed(
                 )
 
 
+def _apply_ml_mode_override(bundle: Any, args: Any) -> tuple[Any, Optional[str]]:
+    """Apply CLI --ml-mode override onto RuntimeConfigBundle when provided."""
+    raw_mode = getattr(args, "ml_mode", None)
+    if not raw_mode:
+        ml_pol = getattr(bundle, "ml_policy", None)
+        return bundle, (getattr(ml_pol, "mode", None) if ml_pol is not None else None)
+
+    ml_mode = str(raw_mode).strip().lower()
+    if ml_mode not in ("off", "shadow", "active"):
+        raise VppError(f"Unsupported --ml-mode '{raw_mode}'.", exit_code=2)
+
+    g_cfg = dict(getattr(bundle, "global_config", {}) or {})
+    ml_block = dict(g_cfg.get("ml") or {}) if isinstance(g_cfg.get("ml"), dict) else {}
+    ml_block["mode"] = ml_mode
+    g_cfg["ml"] = ml_block
+
+    ml_pol = getattr(bundle, "ml_policy", None)
+    if ml_pol is not None and is_dataclass(ml_pol):
+        ml_pol = replace(ml_pol, mode=ml_mode)
+    v2_cfg = getattr(bundle, "v2_config", None)
+    if v2_cfg is not None and is_dataclass(v2_cfg) and ml_pol is not None:
+        v2_cfg = replace(v2_cfg, ml=ml_pol)
+
+    if is_dataclass(bundle):
+        bundle = replace(bundle, global_config=g_cfg, ml_policy=ml_pol, v2_config=v2_cfg)
+    return bundle, ml_mode
+
+
+def _apply_ml_mode_to_ctx(base_ctx: RunContext, bundle: Any) -> RunContext:
+    """Propagate overridden bundle global_config onto RunContext services."""
+    cfg_yaml = getattr(bundle, "global_config", None)
+    if not isinstance(cfg_yaml, dict):
+        return base_ctx
+    services = getattr(base_ctx, "services", None)
+    if services is not None and is_dataclass(services):
+        updated_services = replace(services, global_config=cfg_yaml)
+        return replace(base_ctx, services=updated_services)
+    return base_ctx
+
+
+def _call_v2_duckdb_pipeline(
+    v2_ctx: RunContext,
+    *,
+    bundle: Any,
+    profile: Optional[str],
+    nmap_path: Optional[str] = None,
+    decisions_registry: Optional[Any] = None,
+    now_utc: Optional[Any] = None,
+    ml_mode: Optional[str] = None,
+) -> Any:
+    kwargs: Dict[str, Any] = {
+        "bundle": bundle,
+        "profile": profile,
+        "decisions_registry": decisions_registry,
+    }
+    if nmap_path is not None:
+        kwargs["nmap_path"] = nmap_path
+    if now_utc is not None:
+        kwargs["now_utc"] = now_utc
+    try:
+        if ml_mode is not None and "ml_mode" in inspect.signature(run_v2_duckdb_pipeline).parameters:
+            kwargs["ml_mode"] = ml_mode
+    except (TypeError, ValueError):
+        pass
+    return run_v2_duckdb_pipeline(v2_ctx, **kwargs)
+
+
 def run_scan_command(args: Any) -> int:
     # Enforce unsafe CSV guard immediately before bootstrapping directories/logs
     if getattr(args, "no_csv_sanitize", False) and not getattr(args, "confirm_unsafe_csv", False):
@@ -735,8 +818,8 @@ def run_scan_command(args: Any) -> int:
         except Exception as exc:
             raise VppError(f"Invalid decisions.yaml '{dec_file}': {exc}", exit_code=1) from exc
         decisions_sha = _stream_file_sha256(dec_file)
-    elif asset_matcher is not None and asset_matcher.inline_decisions:
-        decisions_reg = asset_matcher.inline_decisions_registry()
+    if asset_matcher is not None and asset_matcher.inline_decisions:
+        decisions_reg = merge_decisions_registries(decisions_reg, asset_matcher.inline_decisions_registry())
 
     run_id = getattr(args, "run_id", None) or (
         f"run_{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}_{uuid4().hex[:8]}"
@@ -790,6 +873,8 @@ def run_scan_command(args: Any) -> int:
                 show_ingestion_summary=bool(getattr(args, "show_ingestion_summary", False)),
             )
 
+            eff_bundle, eff_ml_mode = _apply_ml_mode_override(runtime.config_bundle, args)
+            ctx = _apply_ml_mode_to_ctx(ctx, eff_bundle)
             sources = _load_duckdb_sources(ctx, db, run_id, args, runtime)
             target_cves, target_purls = _collect_run_cves_and_purls(db, run_id)
             populate_enrichment_snapshots(
@@ -808,12 +893,13 @@ def run_scan_command(args: Any) -> int:
                 asset_matcher=asset_matcher,
                 decisions_registry=decisions_reg,
             )
-            run_v2_duckdb_pipeline(
+            _call_v2_duckdb_pipeline(
                 v2_ctx,
-                bundle=runtime.config_bundle,
+                bundle=eff_bundle,
                 profile=args.profile,
                 nmap_path=str(args.nmap_ctx) if getattr(args, "nmap_ctx", None) else None,
                 decisions_registry=decisions_reg,
+                ml_mode=eff_ml_mode,
             )
             _flush_ledger_to_db(db, run_id, v2_ctx)
 
@@ -910,7 +996,8 @@ def run_demo_command(args: Any) -> int:
         payloads = ConfigSource.read_payloads(init_ctx, files)
         validation = ConfigValidator.validate(init_ctx, payloads)
         bundle = ConfigProjector.project(validation)
-        cfg_yaml = bundle.global_config
+        eff_bundle, eff_ml_mode = _apply_ml_mode_override(bundle, args)
+        cfg_yaml = eff_bundle.global_config
         feed_policy = build_feed_cache_policy(cfg_yaml)
         feed_specs = {
             "epss": FeedSpec(key="epss", filename="epss_cache.csv", label="EPSS"),
@@ -1000,12 +1087,13 @@ def run_demo_command(args: Any) -> int:
             v2_base_ctx = _build_v2_ctx(
                 ctx_base, db=db, run_id=base_run_id, asset_matcher=asset_matcher, decisions_registry=decisions_reg
             )
-            run_v2_duckdb_pipeline(
+            _call_v2_duckdb_pipeline(
                 v2_base_ctx,
-                bundle=bundle,
+                bundle=eff_bundle,
                 profile=args.profile,
                 decisions_registry=decisions_reg,
                 now_utc=base_dt,
+                ml_mode=eff_ml_mode,
             )
             _flush_ledger_to_db(db, base_run_id, v2_base_ctx)
 
@@ -1085,13 +1173,14 @@ def run_demo_command(args: Any) -> int:
             v2_curr_ctx = _build_v2_ctx(
                 ctx_curr, db=db, run_id=curr_run_id, asset_matcher=asset_matcher, decisions_registry=decisions_reg
             )
-            run_v2_duckdb_pipeline(
+            _call_v2_duckdb_pipeline(
                 v2_curr_ctx,
-                bundle=bundle,
+                bundle=eff_bundle,
                 profile=args.profile,
                 nmap_path=str(demo_root / "demo_nmap.xml"),
                 decisions_registry=decisions_reg,
                 now_utc=now_dt,
+                ml_mode=eff_ml_mode,
             )
             _flush_ledger_to_db(db, curr_run_id, v2_curr_ctx)
 
@@ -1115,10 +1204,14 @@ def run_demo_command(args: Any) -> int:
                     diff_report=diff_report,
                     template_dir=template_dir,
                 )
+                simulator_html = _renderer.render_simulator_html(db, curr_run_id)
             except (TemplateError, FileNotFoundError, OSError, ValueError) as exc:
                 raise VppError(f"Failed to render demo report templates: {exc}", exit_code=1) from exc
             roadmap_path = write_text_via_pfh(
                 pfh, out_dir / "executive_roadmap.html", roadmap_html, label="Executive Roadmap HTML"
+            )
+            simulator_path = write_text_via_pfh(
+                pfh, out_dir / "remediation_simulator.html", simulator_html, label="Interactive Remediation Simulator HTML"
             )
 
             rm_path = authorize_output_path(pfh, out_dir / "runmanifest.json", label="Demo RunManifest")
@@ -1163,23 +1256,74 @@ def run_demo_command(args: Any) -> int:
                     "dossier_md": Path(dossier_paths["markdown"]),
                     "dossier_html": Path(dossier_paths["html"]),
                     "roadmap_html": roadmap_path,
+                    "simulator_html": simulator_path,
                     "runmanifest": rm_path,
                 },
                 db_path=db_path,
             )
 
+    if bool(getattr(args, "gui", False)):
+        gui_args = SimpleNamespace(
+            db=str(db_path),
+            run_id="demo-current",
+            host="127.0.0.1",
+            port=8787,
+            no_open=not sys.stdout.isatty(),
+            allow_write=False,
+            auth_token_env=None,
+            assets=None,
+            decisions=None,
+            workspace_root=str(db_path.resolve().parent),
+            template_dir=getattr(args, "template_dir", None),
+            portable=getattr(args, "portable", None),
+            forbid_symlinks_read=getattr(args, "forbid_symlinks_read", True),
+            forbid_symlinks_write=getattr(args, "forbid_symlinks_write", True),
+            enforce_root_read=getattr(args, "enforce_root_read", False),
+            enforce_root_write=getattr(args, "enforce_root_write", True),
+            file_mode=getattr(args, "file_mode", 0o600),
+            dir_mode=getattr(args, "dir_mode", 0o700),
+            debug_path_policy=False,
+            log_level=getattr(args, "log_level", "INFO"),
+            log_file=getattr(args, "log_file", "vulnparse_pin.log"),
+        )
+        return run_gui_command(gui_args)
+
     if not bool(getattr(args, "no_ui", False)) and sys.stdout.isatty():
+        import logging
+
         try:
             import textual  # noqa: F401
             from vulnparse_pin.ui.app import VppApp
         except ImportError:
             print('Interactive TUI skipped (optional dependency missing). Install with: pip install "vulnparse-pin[ui]"')
             return 0
+        demo_ui_logger = logging.getLogger("vulnparse_pin.demo.ui")
+        if not demo_ui_logger.handlers:
+            demo_ui_logger.addHandler(logging.NullHandler())
+        demo_ui_logger.propagate = False
+        demo_ui_roots = [out_dir.resolve(), db_path.resolve().parent]
+        demo_ui_pfh = PermFileHandler(
+            logger=demo_ui_logger,
+            root_dir=demo_ui_roots[0],
+            allowed_roots=list(dict.fromkeys(demo_ui_roots)),
+            max_log_path_chars=80,
+            hide_home=True,
+            forbid_symlinks_read=bool(getattr(args, "forbid_symlinks_read", True)),
+            forbid_symlinks_write=bool(getattr(args, "forbid_symlinks_write", True)),
+            enforce_roots_on_read=bool(getattr(args, "enforce_root_read", False)),
+            enforce_roots_on_write=bool(getattr(args, "enforce_root_write", True)),
+            file_mode=0o600 if getattr(args, "file_mode", None) is None else int(getattr(args, "file_mode")),
+            dir_mode=0o700 if getattr(args, "dir_mode", None) is None else int(getattr(args, "dir_mode")),
+        )
+        demo_ui_paths = AppPaths.resolve(portable=getattr(args, "portable", None))
         app = VppApp(
             db_path=db_path,
             run_id="demo-current",
             output_dir=out_dir,
             template_dir=getattr(args, "template_dir", None),
+            pfh=demo_ui_pfh,
+            config_bundle=eff_bundle,
+            app_paths=demo_ui_paths,
         )
         app.run()
         if getattr(app, "_exception", None) is not None:
@@ -1202,17 +1346,19 @@ def _make_offline_re_enrich_args(args: Any) -> Any:
 
 
 def _copy_db_to_temp_for_re_enrich(pfh: Any, db_path: Path, tmp_dir: Path) -> Path:
-    """Copy a DuckDB workspace (and WAL if present) into tmp_dir via PFH read validation."""
+    """Copy a DuckDB workspace (and WAL if present) into tmp_dir via PFH read validation at 0o600."""
     temp_db = tmp_dir / db_path.name
+    db_fd = os.open(str(temp_db), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
     with pfh.open_for_read(db_path, mode="rb", label="DuckDB Workspace", log=False) as src_fh:
-        with open(temp_db, "wb") as dst_fh:
+        with os.fdopen(db_fd, "wb") as dst_fh:
             shutil.copyfileobj(src_fh, dst_fh, length=1024 * 1024)
     wal_path = Path(f"{db_path}.wal")
     if os.path.lexists(str(wal_path)):
         _check_no_symlinks_or_loops(wal_path, label="DuckDB WAL sidecar")
         temp_wal = tmp_dir / wal_path.name
+        wal_fd = os.open(str(temp_wal), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
         with pfh.open_for_read(wal_path, mode="rb", label="DuckDB WAL sidecar", log=False) as src_wal:
-            with open(temp_wal, "wb") as dst_wal:
+            with os.fdopen(wal_fd, "wb") as dst_wal:
                 shutil.copyfileobj(src_wal, dst_wal, length=1024 * 1024)
     return temp_db
 
@@ -1426,8 +1572,20 @@ def run_diff_command(args: Any) -> int:
             raise VppError(f"Invalid decisions.yaml '{dec_file}': {exc}", exit_code=1) from exc
         decisions_sha = _stream_file_sha256(dec_file)
 
-    base_is_file = base_arg is not None and Path(base_arg).is_file()
-    target_is_file = target_arg is not None and Path(target_arg).is_file()
+    def _is_file_or_symlink(raw_val: Optional[str]) -> bool:
+        if not raw_val:
+            return False
+        try:
+            st = os.lstat(raw_val)
+        except OSError:
+            return False
+        if stat.S_ISLNK(st.st_mode):
+            pfh.ensure_readable_file(raw_val, label="Diff Input")
+            return True
+        return stat.S_ISREG(st.st_mode)
+
+    base_is_file = _is_file_or_symlink(base_arg)
+    target_is_file = _is_file_or_symlink(target_arg)
     if base_arg is not None and target_arg is not None and (base_is_file != target_is_file):
         raise VppError(
             f"Cannot diff a scan file with a missing path or run ID ('{base_arg}' vs '{target_arg}'). "
@@ -1450,6 +1608,8 @@ def run_diff_command(args: Any) -> int:
                 asset_matcher = AssetContextMatcher.from_file(args.assets, pfh=pfh)
             except Exception as exc:
                 raise VppError(f"Invalid assets.yaml '{args.assets}': {exc}", exit_code=1) from exc
+            if asset_matcher.inline_decisions:
+                decisions_reg = merge_decisions_registries(decisions_reg, asset_matcher.inline_decisions_registry())
         with VppDatabase(":memory:") as db:
             base_id = "diff-base"
             target_id = "diff-target"
@@ -1606,7 +1766,7 @@ def run_diff_command(args: Any) -> int:
                                 "SELECT cvss_provenance FROM enrichment_snapshots WHERE run_id = ? AND UPPER(cve_id) = ?",
                                 [re_enriched_id, cve_u],
                             ).fetchone()
-                            if cur_snap and cur_snap[0] == "Missing":
+                            if cur_snap and str(cur_snap[0] or "").strip().lower() in ("", "missing"):
                                 db.execute(
                                     """
                                     UPDATE enrichment_snapshots
@@ -1678,12 +1838,17 @@ def run_diff_command(args: Any) -> int:
     if getattr(args, "output_json", None):
         out_json = authorize_output_path(pfh, args.output_json, label="JSON Diff Report")
         with pfh.open_for_write(out_json, mode="w", encoding="utf-8", label="JSON Diff Report") as fh:
-            json.dump(report.to_dict(), fh, indent=2)
+            json.dump(report.to_dict(), fh, indent=2, allow_nan=False)
             fh.write("\n")
 
+    fail_on_val = getattr(args, "fail_on", "none")
     try:
-        return evaluate_fail_gate(report, getattr(args, "fail_on", "none"))
+        return evaluate_fail_gate(report, fail_on_val)
     except ValueError as exc:
+        if str(fail_on_val).strip().lower() == "pre-kev":
+            from vulnparse_pin.mcp.tools import _evaluate_fail_gate_compat
+
+            return _evaluate_fail_gate_compat(report, fail_on_val)
         raise VppError(str(exc), exit_code=2) from exc
 
 
@@ -1751,6 +1916,8 @@ def run_ui_command(args: Any) -> int:
         output_dir=getattr(args, "output_dir", "."),
         template_dir=getattr(args, "template_dir", None),
         pfh=runtime.pfh,
+        config_bundle=runtime.config_bundle,
+        app_paths=runtime.paths,
     )
     app.run()
     if getattr(app, "_exception", None) is not None:
@@ -1814,6 +1981,30 @@ def run_export_command(args: Any) -> int:
                     content = _renderer.render_executive_roadmap_html(
                         db, run_id, diff_report=diff_report, template_dir=template_dir
                     )
+            except (TemplateError, FileNotFoundError, ValueError, OSError, duckdb.Error) as exc:
+                raise VppError(f"Failed to render '{fmt}' export: {exc}", exit_code=1) from exc
+
+            if out_arg:
+                written = write_text_via_pfh(pfh, Path(out_arg), content, label=f"Export ({fmt})")
+                print(f"[OK] Exported {fmt}: {written}")
+            else:
+                print(content)
+            return 0
+
+        if fmt in ("remediation-json", "remediation-md", "simulator-html"):
+            from vulnparse_pin.reporting.renderer import (
+                render_remediation_json,
+                render_remediation_markdown,
+                render_simulator_html,
+            )
+
+            try:
+                if fmt == "remediation-json":
+                    content = render_remediation_json(db, run_id)
+                elif fmt == "remediation-md":
+                    content = render_remediation_markdown(db, run_id)
+                else:
+                    content = render_simulator_html(db, run_id)
             except (TemplateError, FileNotFoundError, ValueError, OSError, duckdb.Error) as exc:
                 raise VppError(f"Failed to render '{fmt}' export: {exc}", exit_code=1) from exc
 
@@ -1914,19 +2105,17 @@ def _resolve_manifest_output_path(
     manifest_dir: Optional[Path],
     check_symlinks: bool,
     pfh: Optional[PermFileHandler],
+    rel_path: Optional[str] = None,
 ) -> Path:
-    candidate = Path(str(raw_path))
-    if manifest_dir is not None and not candidate.is_absolute():
-        rel_cand = manifest_dir / candidate
-        if os.path.lexists(str(rel_cand)):
-            candidate = rel_cand
-    elif manifest_dir is not None and candidate.is_absolute() and not os.path.lexists(str(candidate)):
-        # Portable fallback when an output bundle directory has been relocated/copied
-        sibling_name = candidate.name
-        if sibling_name and sibling_name not in (".", ".."):
-            relocated = manifest_dir / sibling_name
-            if os.path.lexists(str(relocated)):
-                candidate = relocated
+    from vulnparse_pin.utils.runmanifest import _resolve_output_artifact_path
+
+    candidate = _resolve_output_artifact_path(
+        str(raw_path),
+        rel_path=rel_path,
+        base_dir=manifest_dir,
+        allow_relocated=True,
+        allow_external=False,
+    )
 
     if check_symlinks:
         _check_no_symlinks_or_loops(candidate, label=f"output artifact '{key}'")
@@ -1951,9 +2140,12 @@ def _verify_listed_manifest_outputs(
         return
 
     outputs = manifest.get("outputs") or {}
+    outputs_rel = manifest.get("outputs_rel") or {}
     output_hashes = manifest.get("output_hashes") or manifest.get("outputs_sha256") or {}
     if not isinstance(outputs, dict):
         return
+    if not isinstance(outputs_rel, dict):
+        raise ValueError("RunManifest validation failed: outputs_rel must be an object.")
 
     check_symlinks = True if pfh is None else bool(getattr(pfh, "forbid_symlinks_read", True))
     file_sha_fn = getattr(rm_module, "_file_sha256", None)
@@ -1967,6 +2159,7 @@ def _verify_listed_manifest_outputs(
             manifest_dir=manifest_dir,
             check_symlinks=check_symlinks,
             pfh=pfh,
+            rel_path=str(outputs_rel[key]) if outputs_rel.get(key) else None,
         )
 
     if isinstance(output_hashes, dict):
@@ -1984,6 +2177,7 @@ def _verify_listed_manifest_outputs(
                     manifest_dir=manifest_dir,
                     check_symlinks=check_symlinks,
                     pfh=pfh,
+                    rel_path=str(outputs_rel[key]) if outputs_rel.get(key) else None,
                 )
             actual_hash = file_sha_fn(out_path) if callable(file_sha_fn) else None
             if not actual_hash or not hmac.compare_digest(str(expected_hash), str(actual_hash)):
@@ -2007,9 +2201,12 @@ def run_verify_command(args: Any) -> int:
             _check_no_symlinks_or_loops(verify_path, label="RunManifest file")
         readable_verify_path = Path(pfh.ensure_readable_file(verify_path, label="RunManifest file"))
         try:
-            manifest = verify_fn(readable_verify_path)
+            manifest = verify_fn(readable_verify_path, pfh=pfh)
         except TypeError:
-            manifest = _rm.verify_runmanifest_file(readable_verify_path)
+            try:
+                manifest = verify_fn(readable_verify_path)
+            except TypeError:
+                manifest = _rm.verify_runmanifest_file(readable_verify_path, pfh=pfh)
         _verify_listed_manifest_outputs(
             manifest, _rm, pfh=pfh, manifest_dir=readable_verify_path.parent
         )
@@ -2038,8 +2235,9 @@ def run_defer_command(args: Any) -> int:
             raise VppError(f"Failed to open DuckDB workspace '{db_path}': {exc}", exit_code=1) from exc
 
     decisions_target = authorize_output_path(pfh, args.decisions, label="Decisions Config")
-    raw_slug = re.sub(r"[^a-z0-9]+", "-", f"{args.cve_or_rule_id}-{args.asset_pattern}".lower()).strip("-")[:48]
-    dec_id = getattr(args, "decision_id", None) or f"dec-{raw_slug or uuid4().hex[:8]}"
+    dec_id = getattr(args, "decision_id", None) or make_deterministic_decision_id(
+        args.cve_or_rule_id, args.asset_pattern
+    )
 
     entry: Dict[str, Any] = {
         "id": dec_id,
@@ -2067,33 +2265,112 @@ def run_defer_command(args: Any) -> int:
     if assumptions:
         entry["assumptions"] = assumptions
 
-    try:
-        saved = upsert_decision(decisions_target, entry, pfh=pfh)
-    except Exception as exc:
-        raise VppError(f"Failed to upsert decision: {exc}", exit_code=1) from exc
+    refreshed_run_id: Optional[str] = None
+    with locked_yaml_file(decisions_target, label="Decisions Config", pfh=pfh) as locked_dec_path:
+        existed_before = os.path.lexists(str(locked_dec_path))
+        orig_bytes: Optional[bytes] = None
+        if existed_before:
+            with pfh.open_for_read(locked_dec_path, mode="rb", label="Decisions Config", log=False) as fh:
+                orig_bytes = fh.read()
+
+        try:
+            saved = upsert_decision(locked_dec_path, entry, pfh=pfh, hold_lock=False)
+        except Exception as exc:
+            raise VppError(f"Failed to upsert decision: {exc}", exit_code=1) from exc
+
+        if db_path is not None:
+            from vulnparse_pin.storage.repositories import _table_exists
+
+            snap_rid: Optional[str] = None
+            snap_run_row = None
+            snap_tables: List[tuple[str, List[str], List[Any]]] = []
+            try:
+                reg = DecisionsRegistry.from_file(locked_dec_path, pfh=pfh)
+                with VppDatabase(db_path) as db:
+                    runs = list_runs(db)
+                    if runs:
+                        req_rid = getattr(args, "run_id", None)
+                        if req_rid:
+                            latest = next((r for r in runs if r["run_id"] == req_rid), None)
+                            if latest is None:
+                                raise ValueError(f"Run '{req_rid}' does not exist in {db_path}.")
+                        else:
+                            latest = runs[0]
+                        snap_rid = latest["run_id"]
+                        snap_run_row = db.execute(
+                            "SELECT decisions_sha256, manifest_digest FROM runs WHERE run_id = ?",
+                            [snap_rid],
+                        ).fetchone()
+                        for tbl in (
+                            "triage_decisions",
+                            "remediation_actions",
+                            "remediation_action_findings",
+                            "ledger_events",
+                        ):
+                            if _table_exists(db.conn, tbl):
+                                cur = db.execute(f"SELECT * FROM {tbl} WHERE run_id = ?", [snap_rid])
+                                snap_tables.append((tbl, [d[0] for d in cur.description], cur.fetchall()))
+                        try:
+                            v2_ctx = _build_v2_ctx(runtime.ctx, db=db, run_id=snap_rid, decisions_registry=reg)
+                            TriageDecisionPass(
+                                runtime.config_bundle.triage_policy,
+                                profile=latest.get("profile") or "default",
+                                decisions_registry=reg,
+                            ).run(v2_ctx)
+                            RemediationPass().run(v2_ctx)
+                            record_deferral_db_update(db, snap_rid, locked_dec_path, v2_ctx, saved)
+                            refreshed_run_id = snap_rid
+                        except Exception as db_exc:
+                            try:
+                                with db.transaction():
+                                    if snap_run_row is not None:
+                                        db.execute(
+                                            "UPDATE runs SET decisions_sha256 = ?, manifest_digest = ? WHERE run_id = ?",
+                                            [snap_run_row[0], snap_run_row[1], snap_rid],
+                                        )
+                                    for tbl, cols_in, rows_in in snap_tables:
+                                        if cols_in and _table_exists(db.conn, tbl):
+                                            db.execute(f"DELETE FROM {tbl} WHERE run_id = ?", [snap_rid])
+                                            if rows_in:
+                                                qmarks = ", ".join(["?"] * len(cols_in))
+                                                db.conn.executemany(
+                                                    f"INSERT INTO {tbl} ({', '.join(cols_in)}) VALUES ({qmarks})",
+                                                    rows_in,
+                                                )
+                            except Exception as rb_exc:
+                                raise RuntimeError(
+                                    f"DuckDB rollback failed after {type(db_exc).__name__} ({db_exc}): {rb_exc}"
+                                ) from db_exc
+                            raise
+            except Exception as exc:
+                # Roll back decisions.yaml atomically under lock so YAML and DuckDB never split-brain
+                yaml_rb_err: Optional[Exception] = None
+                try:
+                    if existed_before and orig_bytes is not None:
+                        atomic_write_yaml_bytes(
+                            locked_dec_path,
+                            orig_bytes,
+                            label="Decisions Config",
+                            pfh=pfh,
+                        )
+                    elif not existed_before and os.path.lexists(str(locked_dec_path)):
+                        locked_dec_path.unlink()
+                except Exception as rb_exc:
+                    yaml_rb_err = rb_exc
+                if yaml_rb_err is not None:
+                    raise VppError(
+                        f"Failed to refresh triage decisions in '{db_path}': {exc} "
+                        f"(and decisions.yaml rollback failed: {yaml_rb_err})",
+                        exit_code=1,
+                    ) from exc
+                raise VppError(f"Failed to refresh triage decisions in '{db_path}': {exc}", exit_code=1) from exc
 
     print(
         f"[OK] Upserted decision '{saved['id']}' ({saved['status']}) for "
         f"{saved['cve_or_rule_id']} on '{saved['asset_pattern']}' -> {decisions_target}"
     )
-
-    if db_path is not None:
-        reg = DecisionsRegistry.from_file(decisions_target, pfh=pfh)
-        try:
-            with VppDatabase(db_path) as db:
-                runs = list_runs(db)
-                if runs:
-                    latest = runs[0]
-                    v2_ctx = _build_v2_ctx(runtime.ctx, db=db, run_id=latest["run_id"], decisions_registry=reg)
-                    TriageDecisionPass(
-                        runtime.config_bundle.triage_policy,
-                        profile=latest.get("profile") or "default",
-                        decisions_registry=reg,
-                    ).run(v2_ctx)
-                    record_deferral_db_update(db, latest["run_id"], decisions_target, v2_ctx, saved)
-                    print(f"[OK] Refreshed triage decisions for run '{latest['run_id']}' in {db_path}")
-        except (duckdb.Error, OSError, ValueError) as exc:
-            raise VppError(f"Failed to refresh triage decisions in '{db_path}': {exc}", exit_code=1) from exc
+    if refreshed_run_id is not None:
+        print(f"[OK] Refreshed triage decisions and remediation actions for run '{refreshed_run_id}' in {db_path}")
     return 0
 
 
@@ -2428,3 +2705,758 @@ def run_intel_command(args: Any) -> int:
 
     print(f"[OK] Synced intel feeds: {', '.join(synced) if synced else 'none'}")
     return 0
+
+
+def _invoke_ml_fn(fn: Any, **candidates: Any) -> Any:
+    try:
+        sig_params = inspect.signature(fn).parameters
+        accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values())
+        if accepts_var_kw:
+            return fn(**{k: v for k, v in candidates.items() if v is not None})
+        filtered = {k: v for k, v in candidates.items() if k in sig_params and v is not None}
+        return fn(**filtered)
+    except (TypeError, ValueError):
+        return fn()
+
+
+def _load_ml_corpus_records(pfh: PermFileHandler, corpus_path: Optional[Path]) -> List[Dict[str, Any]]:
+    if corpus_path is None:
+        return []
+    with pfh.open_for_read(corpus_path, mode="r", encoding="utf-8", label="ML Corpus") as fh:
+        raw = fh.read().strip()
+    if not raw:
+        return []
+    if corpus_path.suffix.lower() in (".jsonl", ".ndjson") or (raw.startswith("{") and "\n{" in raw):
+        records: List[Dict[str, Any]] = []
+        for ln in raw.splitlines():
+            s = ln.strip()
+            if s:
+                obj = json.loads(s)
+                if not isinstance(obj, dict):
+                    raise ValueError("JSONL ML corpus lines must be JSON objects.")
+                records.append(obj)
+        return records
+    parsed = json.loads(raw)
+    if isinstance(parsed, list):
+        return [r for r in parsed if isinstance(r, dict)]
+    if isinstance(parsed, dict) and isinstance(parsed.get("records"), list):
+        return [r for r in parsed["records"] if isinstance(r, dict)]
+    raise ValueError("ML corpus JSON must be a list of objects or {'records': [...]}.")
+
+
+def run_ml_command(args: Any) -> int:
+    args._quiet_banner = True
+    args.no_nvd = True
+    args._suppress_nvd_warning = True
+    runtime = initialize_runtime(args, quiet_banner=True)
+    if runtime.debug_path_policy_only:
+        return 0
+
+    try:
+        from vulnparse_pin.ml import (
+            calibrate_ml_model,
+            evaluate_ml_corpus,
+            get_ml_status,
+            train_ml_model,
+        )
+    except ImportError as exc:
+        raise VppError(f"VulnParse-Pin ML module is unavailable: {exc}", exit_code=1) from exc
+
+    action = str(getattr(args, "action", "status") or "status").strip().lower()
+    pfh = runtime.pfh
+    corpus_arg = getattr(args, "corpus", None)
+    corpus_path = pfh.ensure_readable_file(corpus_arg, label="ML Corpus") if corpus_arg else None
+    out_arg = getattr(args, "output", None)
+    out_path = authorize_output_path(pfh, out_arg, label="ML Output") if out_arg else None
+    model_arg = str(getattr(args, "model", "aci") or "aci").strip()
+    provider_arg = str(getattr(args, "provider", "auto") or "auto").strip()
+    task_arg = str(getattr(args, "task", "pre_kev_breakout") or "pre_kev_breakout").strip()
+
+    try:
+        if action == "status":
+            result = _invoke_ml_fn(
+                get_ml_status,
+                config_or_policy=runtime.config_bundle,
+                ctx=runtime.ctx,
+                provider=provider_arg,
+            )
+        elif action == "eval":
+            if corpus_path is None:
+                raise VppError("'vpp ml eval' requires --corpus PATH.", exit_code=2)
+            records = _load_ml_corpus_records(pfh, corpus_path)
+            result = _invoke_ml_fn(
+                evaluate_ml_corpus,
+                corpus=records,
+                model=model_arg,
+                provider=provider_arg,
+            )
+        elif action == "calibrate":
+            if corpus_path is None:
+                raise VppError("'vpp ml calibrate' requires --corpus PATH.", exit_code=2)
+            records = _load_ml_corpus_records(pfh, corpus_path)
+            result = calibrate_ml_model(
+                model_arg if model_arg not in ("aci", "pre_kev") else ("aci_v3_core" if model_arg == "aci" else "pre_kev_v1_core"),
+                records,
+                output_path=out_path,
+                provider=provider_arg,
+            )
+        elif action == "train":
+            if corpus_path is None:
+                raise VppError("'vpp ml train' requires --corpus PATH.", exit_code=2)
+            records = _load_ml_corpus_records(pfh, corpus_path)
+            result = train_ml_model(
+                records,
+                task=task_arg,
+                output_path=out_path,
+            )
+        else:
+            raise VppError(f"Unsupported ml action: {action}", exit_code=2)
+    except VppError:
+        raise
+    except Exception as exc:
+        raise VppError(f"ML '{action}' failed: {exc}", exit_code=1) from exc
+
+    payload = asdict(result) if is_dataclass(result) else result
+    if isinstance(payload, dict) and "payload" in payload and not getattr(args, "output", None):
+        payload = {k: v for k, v in payload.items() if k != "payload"}
+    if getattr(args, "json_output", False):
+        print(json.dumps(payload, indent=2, default=str))
+    else:
+        if isinstance(payload, dict):
+            print(f"VulnParse-Pin ML ({action}):")
+            for k, v in payload.items():
+                print(f"  - {k}: {v}")
+        else:
+            print(payload)
+    return 0
+
+
+def run_mcp_command(args: Any) -> int:
+    import logging
+    from vulnparse_pin.mcp.server import VppMcpServer, serve_http, validate_http_security
+    from vulnparse_pin.mcp.tools import McpServerConfig
+
+    args._quiet_banner = True
+    paths = AppPaths.resolve(portable=getattr(args, "portable", None))
+    mcp_logger = logging.getLogger("vulnparse_pin.mcp.cli")
+    if not mcp_logger.handlers:
+        mcp_logger.addHandler(logging.NullHandler())
+    mcp_logger.propagate = False
+    pfh = build_pfh(paths, mcp_logger, args)
+
+    if bool(getattr(args, "debug_path_policy", False)):
+        print(pfh.describe_policy(), file=sys.stderr)
+        return 0
+
+    allow_write = bool(getattr(args, "allow_write", False))
+    transport = str(getattr(args, "transport", "stdio") or "stdio").strip().lower()
+    host = str(getattr(args, "host", "127.0.0.1") or "127.0.0.1").strip()
+    raw_port = getattr(args, "port", None)
+    port = int(raw_port) if raw_port is not None else 8765
+    auth_token_env = getattr(args, "auth_token_env", None)
+
+    if transport == "streamable-http":
+        try:
+            validate_http_security(host=host, port=port, auth_token_env=auth_token_env)
+        except ValueError as exc:
+            raise VppError(str(exc), exit_code=1) from exc
+
+    if allow_write:
+        raw_db = Path(args.db)
+        try:
+            _validate_duckdb_paths(raw_db)
+        except ValueError as exc:
+            raise VppError(str(exc), exit_code=1) from exc
+        if os.path.lexists(str(raw_db)):
+            db_path = _authorize_existing_db_path(pfh, raw_db, read_only=False)
+        else:
+            db_path = authorize_output_path(pfh, raw_db, label="DuckDB Workspace")
+    else:
+        db_path = _authorize_existing_db_path(pfh, args.db, read_only=True)
+
+    ws_root_arg = getattr(args, "workspace_root", None)
+    ws_root: Optional[Path] = None
+    if ws_root_arg:
+        ws_root = pfh.allow_workspace_root(ws_root_arg)
+
+    assets_arg = getattr(args, "assets", None)
+    assets_path = pfh.ensure_readable_file(assets_arg, label="Assets Config") if assets_arg else None
+    decisions_arg = getattr(args, "decisions", None)
+    decisions_path: Optional[Path] = None
+    if decisions_arg:
+        raw_dec = Path(decisions_arg)
+        try:
+            _check_no_symlinks_or_loops(raw_dec, label="Decisions Config")
+        except ValueError as exc:
+            raise VppError(str(exc), exit_code=1) from exc
+        if os.path.lexists(str(raw_dec)):
+            decisions_path = pfh.ensure_readable_file(raw_dec, label="Decisions Config")
+        elif allow_write:
+            decisions_path = authorize_output_path(pfh, raw_dec, label="Decisions Config")
+        else:
+            decisions_path = pfh.ensure_readable_file(raw_dec, label="Decisions Config")
+
+    mcp_pfh_roots: List[Path] = []
+    if ws_root is not None:
+        mcp_pfh_roots.append(ws_root.resolve())
+    mcp_pfh_roots.append(db_path.resolve().parent)
+    if assets_path is not None:
+        mcp_pfh_roots.append(assets_path.resolve().parent)
+    if decisions_path is not None:
+        mcp_pfh_roots.append(decisions_path.resolve().parent)
+    if bool(getattr(args, "portable", False)):
+        mcp_pfh_roots.append(Path.cwd().resolve())
+
+    dedup_roots: List[Path] = []
+    for root in mcp_pfh_roots:
+        if root not in dedup_roots:
+            dedup_roots.append(root)
+
+    mcp_pfh = PermFileHandler(
+        logger=mcp_logger,
+        root_dir=dedup_roots[0],
+        allowed_roots=dedup_roots,
+        max_log_path_chars=80,
+        hide_home=True,
+        forbid_symlinks_read=bool(getattr(args, "forbid_symlinks_read", True)),
+        forbid_symlinks_write=bool(getattr(args, "forbid_symlinks_write", True)),
+        enforce_roots_on_read=bool(getattr(args, "enforce_root_read", False)),
+        enforce_roots_on_write=bool(getattr(args, "enforce_root_write", True)),
+        file_mode=0o600 if getattr(args, "file_mode", None) is None else int(getattr(args, "file_mode")),
+        dir_mode=0o700 if getattr(args, "dir_mode", None) is None else int(getattr(args, "dir_mode")),
+    )
+
+    cfg = McpServerConfig(
+        db_path=db_path,
+        allow_write=allow_write,
+        assets_path=assets_path,
+        decisions_path=decisions_path,
+        workspace_root=ws_root,
+        pfh=mcp_pfh,
+        portable=bool(getattr(args, "portable", False)),
+        forbid_symlinks_read=bool(getattr(args, "forbid_symlinks_read", True)),
+        forbid_symlinks_write=bool(getattr(args, "forbid_symlinks_write", True)),
+        enforce_root_read=bool(getattr(args, "enforce_root_read", False)),
+        enforce_root_write=bool(getattr(args, "enforce_root_write", True)),
+    )
+
+    if transport == "stdio":
+        return VppMcpServer(cfg).serve_stdio()
+    if transport == "streamable-http":
+        return serve_http(cfg, host=host, port=port, auth_token_env=auth_token_env)
+    raise VppError(f"Unsupported MCP transport: {transport}", exit_code=2)
+
+
+def run_gui_command(args: Any) -> int:
+    import logging
+    from vulnparse_pin.mcp.server import validate_http_security
+    from vulnparse_pin.ui.gui_server import GuiServerConfig, serve_gui
+
+    args._quiet_banner = True
+    paths = AppPaths.resolve(portable=getattr(args, "portable", None))
+    gui_logger = logging.getLogger("vulnparse_pin.gui.cli")
+    if not gui_logger.handlers:
+        gui_logger.addHandler(logging.NullHandler())
+    gui_logger.propagate = False
+    pfh = build_pfh(paths, gui_logger, args)
+
+    if bool(getattr(args, "debug_path_policy", False)):
+        print(pfh.describe_policy(), file=sys.stderr)
+        return 0
+
+    allow_write = bool(getattr(args, "allow_write", False))
+    host = str(getattr(args, "host", "127.0.0.1") or "127.0.0.1").strip()
+    port = int(getattr(args, "port", 8787) if getattr(args, "port", None) is not None else 8787)
+    auth_token_env = getattr(args, "auth_token_env", None)
+
+    try:
+        validate_http_security(host=host, port=port, auth_token_env=auth_token_env)
+    except ValueError as exc:
+        raise VppError(str(exc), exit_code=1) from exc
+
+    db_path = _authorize_existing_db_path(pfh, args.db, read_only=not allow_write)
+    requested_run_id = getattr(args, "run_id", None)
+    try:
+        with VppDatabase(db_path, read_only=True) as db:
+            runs = list_runs(db)
+            if requested_run_id and not any(r["run_id"] == requested_run_id for r in runs):
+                raise VppError(f"Run '{requested_run_id}' does not exist in {db_path}.", exit_code=1)
+    except VppError:
+        raise
+    except (duckdb.Error, OSError, ValueError) as exc:
+        raise VppError(f"Failed to open DuckDB workspace '{db_path}': {exc}", exit_code=1) from exc
+
+    ws_root_arg = getattr(args, "workspace_root", None)
+    ws_root: Optional[Path] = pfh.allow_workspace_root(ws_root_arg) if ws_root_arg else None
+
+    assets_arg = getattr(args, "assets", None)
+    assets_path: Optional[Path] = None
+    if assets_arg:
+        raw_assets = Path(assets_arg)
+        try:
+            _check_no_symlinks_or_loops(raw_assets, label="Assets Config")
+        except ValueError as exc:
+            raise VppError(str(exc), exit_code=1) from exc
+        if os.path.lexists(str(raw_assets)):
+            assets_path = pfh.ensure_readable_file(raw_assets, label="Assets Config")
+            try:
+                AssetContextMatcher.from_file(assets_path, pfh=pfh)
+            except Exception as exc:
+                raise VppError(f"Invalid assets.yaml '{assets_path}': {exc}", exit_code=1) from exc
+        elif allow_write:
+            assets_path = authorize_output_path(pfh, raw_assets, label="Assets Config")
+        else:
+            assets_path = pfh.ensure_readable_file(raw_assets, label="Assets Config")
+
+    decisions_arg = getattr(args, "decisions", None)
+    decisions_path: Optional[Path] = None
+    if decisions_arg:
+        raw_dec = Path(decisions_arg)
+        try:
+            _check_no_symlinks_or_loops(raw_dec, label="Decisions Config")
+        except ValueError as exc:
+            raise VppError(str(exc), exit_code=1) from exc
+        if os.path.lexists(str(raw_dec)):
+            decisions_path = pfh.ensure_readable_file(raw_dec, label="Decisions Config")
+            try:
+                DecisionsRegistry.from_file(decisions_path, pfh=pfh)
+            except Exception as exc:
+                raise VppError(f"Invalid decisions.yaml '{decisions_path}': {exc}", exit_code=1) from exc
+        elif allow_write:
+            decisions_path = authorize_output_path(pfh, raw_dec, label="Decisions Config")
+        else:
+            decisions_path = pfh.ensure_readable_file(raw_dec, label="Decisions Config")
+
+    template_dir_arg = getattr(args, "template_dir", None)
+    template_dir: Optional[Path] = None
+    if template_dir_arg:
+        raw_tpl = Path(template_dir_arg).expanduser()
+        if bool(getattr(args, "forbid_symlinks_read", True)):
+            try:
+                _check_no_symlinks_or_loops(raw_tpl, label="Template Directory")
+            except ValueError as exc:
+                raise VppError(str(exc), exit_code=1) from exc
+        template_dir = raw_tpl
+
+    gui_roots: List[Path] = []
+    if ws_root is not None:
+        gui_roots.append(ws_root.resolve())
+    gui_roots.append(db_path.resolve().parent)
+    if assets_path is not None:
+        gui_roots.append(assets_path.resolve().parent)
+    if decisions_path is not None:
+        gui_roots.append(decisions_path.resolve().parent)
+    if template_dir is not None and template_dir.exists():
+        gui_roots.append(template_dir.resolve())
+    if bool(getattr(args, "portable", False)):
+        gui_roots.append(Path.cwd().resolve())
+
+    dedup_roots: List[Path] = list(dict.fromkeys(gui_roots))
+    gui_pfh = PermFileHandler(
+        logger=gui_logger,
+        root_dir=dedup_roots[0],
+        allowed_roots=dedup_roots,
+        max_log_path_chars=80,
+        hide_home=True,
+        forbid_symlinks_read=bool(getattr(args, "forbid_symlinks_read", True)),
+        forbid_symlinks_write=bool(getattr(args, "forbid_symlinks_write", True)),
+        enforce_roots_on_read=bool(getattr(args, "enforce_root_read", False)),
+        enforce_roots_on_write=bool(getattr(args, "enforce_root_write", True)),
+        file_mode=0o600 if getattr(args, "file_mode", None) is None else int(getattr(args, "file_mode")),
+        dir_mode=0o700 if getattr(args, "dir_mode", None) is None else int(getattr(args, "dir_mode")),
+    )
+
+    cfg = GuiServerConfig(
+        db_path=db_path,
+        run_id=requested_run_id,
+        allow_write=allow_write,
+        assets_path=assets_path,
+        decisions_path=decisions_path,
+        workspace_root=ws_root,
+        template_dir=template_dir,
+        pfh=gui_pfh,
+        portable=bool(getattr(args, "portable", False)),
+        forbid_symlinks_read=bool(getattr(args, "forbid_symlinks_read", True)),
+        forbid_symlinks_write=bool(getattr(args, "forbid_symlinks_write", True)),
+        enforce_root_read=bool(getattr(args, "enforce_root_read", False)),
+        enforce_root_write=bool(getattr(args, "enforce_root_write", True)),
+    )
+    return serve_gui(
+        cfg,
+        host=host,
+        port=port,
+        auth_token_env=auth_token_env,
+        open_browser=not bool(getattr(args, "no_open", False)),
+    )
+
+
+def run_assets_command(args: Any) -> int:
+    from io import StringIO
+    from ruamel.yaml import YAML
+    from vulnparse_pin.core.inventory_compiler import (
+        audit_assets_against_db,
+        bootstrap_shadow_stubs,
+        compile_inventory_sources,
+        merge_compiled_rules,
+        render_assets_audit_markdown,
+        write_assets_yaml,
+    )
+
+    args._quiet_banner = True
+    args.no_nvd = True
+    args._suppress_nvd_warning = True
+    runtime = initialize_runtime(args, quiet_banner=True)
+    if runtime.debug_path_policy_only:
+        return 0
+    pfh = runtime.pfh
+
+    action = str(getattr(args, "action", "") or "").strip().lower()
+    json_output = bool(getattr(args, "json_output", False))
+
+    if action == "compile":
+        col_map: Dict[str, str] = {}
+        for item in getattr(args, "column_map", None) or []:
+            k, v = str(item).split("=", 1)
+            col_map[k.strip().lower()] = v.strip()
+
+        checked_inputs: List[Path] = []
+        for inp in getattr(args, "inputs", None) or []:
+            try:
+                _check_no_symlinks_or_loops(Path(inp).expanduser(), label="Inventory Export")
+            except ValueError as exc:
+                raise VppError(str(exc), exit_code=1) from exc
+            checked_inputs.append(pfh.ensure_readable_file(inp, label="Inventory Export"))
+        try:
+            compiled = compile_inventory_sources(
+                checked_inputs,
+                source=str(getattr(args, "source", "auto") or "auto"),
+                column_map=col_map or None,
+                include_inactive=bool(getattr(args, "include_inactive", False)),
+                default_private_exposure=getattr(args, "default_private_exposure", None),
+                pfh=pfh,
+            )
+        except Exception as exc:
+            raise VppError(f"Failed to compile inventory sources: {exc}", exit_code=1) from exc
+
+        stats = dict(compiled.get("stats") or {})
+        out_doc: Dict[str, Any] = {"version": "v2", "rules": list(compiled.get("rules") or [])}
+        merge_arg = getattr(args, "merge", None)
+        merge_stats: Optional[Dict[str, int]] = None
+        if merge_arg:
+            try:
+                _check_no_symlinks_or_loops(Path(merge_arg).expanduser(), label="Existing Assets Config")
+            except ValueError as exc:
+                raise VppError(str(exc), exit_code=1) from exc
+            merge_file = pfh.ensure_readable_file(merge_arg, label="Existing Assets Config")
+            try:
+                safe_y = YAML(typ="safe", pure=True)
+                with pfh.open_for_read(merge_file, mode="r", encoding="utf-8", label="Existing Assets Config") as fh:
+                    existing_doc = safe_y.load(fh.read()) or {}
+                if not isinstance(existing_doc, dict):
+                    raise ValueError("Existing assets.yaml root must be a mapping/object.")
+                out_doc, merge_stats = merge_compiled_rules(
+                    existing_doc,
+                    out_doc["rules"],
+                    overwrite_pinned=bool(getattr(args, "overwrite_pinned", False)),
+                )
+            except Exception as exc:
+                raise VppError(f"Failed to merge compiled rules with '{merge_arg}': {exc}", exit_code=1) from exc
+
+        out_arg = getattr(args, "output", None)
+        if out_arg:
+            out_path = authorize_output_path(pfh, out_arg, label="Compiled Assets YAML")
+            try:
+                written = write_assets_yaml(out_path, out_doc, pfh=pfh)
+            except Exception as exc:
+                raise VppError(f"Failed to write compiled assets.yaml: {exc}", exit_code=1) from exc
+            if json_output:
+                print(
+                    json.dumps(
+                        {
+                            "action": "compile",
+                            "output_path": str(written),
+                            "rule_count": len(out_doc.get("rules") or []),
+                            "stats": stats,
+                            "merge_stats": merge_stats,
+                        },
+                        indent=2,
+                        allow_nan=False,
+                    )
+                )
+            else:
+                print(
+                    f"[OK] Compiled {len(out_doc.get('rules') or [])} asset rule(s) -> {written}"
+                    + (f" (merge: +{merge_stats['added']} added, ~{merge_stats['updated']} updated)" if merge_stats else "")
+                )
+            return 0
+
+        if json_output:
+            print(
+                json.dumps(
+                    {
+                        "action": "compile",
+                        "assets": out_doc,
+                        "stats": stats,
+                        "merge_stats": merge_stats,
+                    },
+                    indent=2,
+                    allow_nan=False,
+                )
+            )
+            return 0
+
+        y_out = YAML()
+        y_out.indent(mapping=2, sequence=4, offset=2)
+        buf = StringIO()
+        y_out.dump(out_doc, buf)
+        print(buf.getvalue(), end="")
+        return 0
+
+    if action == "audit":
+        db_path = _authorize_existing_db_path(pfh, args.db, read_only=True)
+        asset_matcher: Optional[AssetContextMatcher] = None
+        assets_arg = getattr(args, "assets", None)
+        if assets_arg:
+            try:
+                _check_no_symlinks_or_loops(Path(assets_arg).expanduser(), label="Assets Config")
+            except ValueError as exc:
+                raise VppError(str(exc), exit_code=1) from exc
+            asset_file = pfh.ensure_readable_file(assets_arg, label="Assets Config")
+            try:
+                asset_matcher = AssetContextMatcher.from_file(asset_file, pfh=pfh)
+            except Exception as exc:
+                raise VppError(f"Invalid assets.yaml '{asset_file}': {exc}", exit_code=1) from exc
+
+        try:
+            with VppDatabase(db_path, read_only=True) as db:
+                runs = list_runs(db)
+                if not runs:
+                    raise VppError(f"No runs recorded in DuckDB workspace: {db_path}.", exit_code=1)
+                run_id = getattr(args, "run_id", None) or runs[0]["run_id"]
+                if not any(r["run_id"] == run_id for r in runs):
+                    raise VppError(f"Run '{run_id}' does not exist in {db_path}.", exit_code=1)
+                audit = audit_assets_against_db(db, run_id, asset_matcher=asset_matcher)
+        except VppError:
+            raise
+        except Exception as exc:
+            raise VppError(f"Assets audit failed: {exc}", exit_code=1) from exc
+
+        if getattr(args, "output_md", None):
+            md_text = render_assets_audit_markdown(audit)
+            written_md = write_text_via_pfh(pfh, Path(args.output_md), md_text, label="Assets Audit Markdown")
+            if not json_output:
+                print(f"[OK] Wrote assets audit report: {written_md}")
+
+        if json_output:
+            print(json.dumps(audit, indent=2, allow_nan=False))
+        else:
+            print(f"VPP Assets Audit ({audit['run_id']}):")
+            print(
+                f"  Assets: {audit['total_assets']} total | {audit['matched_assets']} matched | "
+                f"{audit['shadow_assets_count']} unmatched shadow ({audit['coverage_pct']:.1f}% coverage)"
+            )
+            print(
+                f"  Unknown Exposure (internet_facing=null): {audit['unknown_exposure_count']} | "
+                f"Stale assets.yaml Rules: {audit['stale_rules_count']}"
+            )
+            for sa in audit.get("shadow_assets", [])[:10]:
+                print(
+                    f"    [SHADOW] {sa.get('label') or sa.get('asset_id')} "
+                    f"(findings={sa.get('finding_count', 0)}, kev={sa.get('kev_count', 0)})"
+                )
+            for sr in audit.get("stale_rules", [])[:10]:
+                print(f"    [STALE RULE] {sr.get('rule_id')} (owner={sr.get('owner') or 'unassigned'})")
+
+        fail_on = str(getattr(args, "fail_on", "none") or "none").strip().lower()
+        if fail_on == "shadow" and int(audit.get("shadow_assets_count") or 0) > 0:
+            return 2
+        if fail_on == "stale-rules" and int(audit.get("stale_rules_count") or 0) > 0:
+            return 2
+        if fail_on == "any" and (
+            int(audit.get("shadow_assets_count") or 0) > 0 or int(audit.get("stale_rules_count") or 0) > 0
+        ):
+            return 2
+        return 0
+
+    if action == "bootstrap":
+        db_path = _authorize_existing_db_path(pfh, args.db, read_only=True)
+        try:
+            with VppDatabase(db_path, read_only=True) as db:
+                runs = list_runs(db)
+                if not runs:
+                    raise VppError(f"No runs recorded in DuckDB workspace: {db_path}.", exit_code=1)
+                run_id = getattr(args, "run_id", None) or runs[0]["run_id"]
+                if not any(r["run_id"] == run_id for r in runs):
+                    raise VppError(f"Run '{run_id}' does not exist in {db_path}.", exit_code=1)
+                out_doc = bootstrap_shadow_stubs(
+                    db, run_id, include_matched=bool(getattr(args, "all_assets", False))
+                )
+        except VppError:
+            raise
+        except Exception as exc:
+            raise VppError(f"Assets bootstrap failed: {exc}", exit_code=1) from exc
+
+        merge_arg = getattr(args, "merge", None)
+        merge_stats = None
+        if merge_arg:
+            try:
+                _check_no_symlinks_or_loops(Path(merge_arg).expanduser(), label="Existing Assets Config")
+            except ValueError as exc:
+                raise VppError(str(exc), exit_code=1) from exc
+            merge_file = pfh.ensure_readable_file(merge_arg, label="Existing Assets Config")
+            try:
+                safe_y = YAML(typ="safe", pure=True)
+                with pfh.open_for_read(merge_file, mode="r", encoding="utf-8", label="Existing Assets Config") as fh:
+                    existing_doc = safe_y.load(fh.read()) or {}
+                out_doc, merge_stats = merge_compiled_rules(
+                    existing_doc,
+                    out_doc.get("rules") or [],
+                    overwrite_pinned=bool(getattr(args, "overwrite_pinned", False)),
+                )
+            except Exception as exc:
+                raise VppError(f"Failed to merge bootstrapped stubs with '{merge_arg}': {exc}", exit_code=1) from exc
+
+        out_arg = getattr(args, "output", None)
+        if out_arg:
+            out_path = authorize_output_path(pfh, out_arg, label="Bootstrapped Assets YAML")
+            written = write_assets_yaml(out_path, out_doc, pfh=pfh)
+            if json_output:
+                print(
+                    json.dumps(
+                        {
+                            "action": "bootstrap",
+                            "output_path": str(written),
+                            "rule_count": len(out_doc.get("rules") or []),
+                            "merge_stats": merge_stats,
+                        },
+                        indent=2,
+                        allow_nan=False,
+                    )
+                )
+            else:
+                print(f"[OK] Bootstrapped {len(out_doc.get('rules') or [])} reviewable asset stub(s) -> {written}")
+            return 0
+
+        if json_output:
+            print(json.dumps({"action": "bootstrap", "assets": out_doc, "merge_stats": merge_stats}, indent=2, allow_nan=False))
+            return 0
+
+        y_out = YAML()
+        y_out.indent(mapping=2, sequence=4, offset=2)
+        buf = StringIO()
+        y_out.dump(out_doc, buf)
+        print(buf.getvalue(), end="")
+        return 0
+
+    raise VppError(f"Unsupported assets action: {action}", exit_code=2)
+
+
+def run_simulate_command(args: Any) -> int:
+    from vulnparse_pin.core.passes.Remediation.remediation_pass import simulate_remediation
+    from vulnparse_pin.reporting.renderer import render_simulation_markdown, render_simulator_html
+
+    args._quiet_banner = True
+    args.no_nvd = True
+    args._suppress_nvd_warning = True
+    runtime = initialize_runtime(args, quiet_banner=True)
+    if runtime.debug_path_policy_only:
+        return 0
+    pfh = runtime.pfh
+
+    db_path = _authorize_existing_db_path(pfh, args.db, read_only=True)
+    action_ids = [str(x).strip() for x in (getattr(args, "action_id", None) or []) if str(x).strip()]
+    top_n = getattr(args, "top", None)
+    action_types = [str(x).strip() for x in (getattr(args, "action_type", None) or []) if str(x).strip()]
+    target_filter = getattr(args, "target", None)
+    goal = getattr(args, "goal", None)
+    target_risk_pct = getattr(args, "target_risk_pct", None)
+
+    if not action_ids and top_n is None and not action_types and not target_filter and not goal:
+        top_n = 3
+
+    try:
+        with VppDatabase(db_path, read_only=True) as db:
+            runs = list_runs(db)
+            if not runs:
+                raise VppError(f"No runs recorded in DuckDB workspace: {db_path}.", exit_code=1)
+            run_id = getattr(args, "run_id", None) or runs[0]["run_id"]
+            if not any(r["run_id"] == run_id for r in runs):
+                raise VppError(f"Run '{run_id}' does not exist in {db_path}.", exit_code=1)
+
+            sim = simulate_remediation(
+                db,
+                run_id,
+                action_ids=action_ids or None,
+                top_n=top_n,
+                action_types=action_types or None,
+                target_filter=target_filter,
+                goal=goal,
+                target_risk_pct=target_risk_pct,
+            )
+
+            if getattr(args, "output_html", None):
+                sim_html = render_simulator_html(db, run_id)
+                written_html = write_text_via_pfh(
+                    pfh, Path(args.output_html), sim_html, label="Interactive Simulator HTML"
+                )
+                if not getattr(args, "json_output", False):
+                    print(f"[OK] Exported simulator-html: {written_html}")
+    except VppError:
+        raise
+    except Exception as exc:
+        raise VppError(f"Remediation simulation failed: {exc}", exit_code=1) from exc
+
+    if getattr(args, "output_md", None):
+        md_text = render_simulation_markdown(sim)
+        written_md = write_text_via_pfh(pfh, Path(args.output_md), md_text, label="Simulation QBR Markdown")
+        if not getattr(args, "json_output", False):
+            print(f"[OK] Exported simulation Markdown: {written_md}")
+
+    if getattr(args, "output_json", None):
+        out_json = authorize_output_path(pfh, args.output_json, label="Simulation JSON")
+        with pfh.open_for_write(out_json, mode="w", encoding="utf-8", label="Simulation JSON") as fh:
+            json.dump(sim, fh, indent=2, sort_keys=True, allow_nan=False)
+            fh.write("\n")
+        if not getattr(args, "json_output", False):
+            print(f"[OK] Exported simulation JSON: {out_json}")
+
+    if getattr(args, "json_output", False):
+        print(json.dumps(sim, indent=2, sort_keys=True, allow_nan=False))
+        return 0
+
+    before = sim.get("before") or {}
+    after = sim.get("after") or {}
+    delta = sim.get("delta") or {}
+    selected = sim.get("selected_actions") or []
+    print(f"VPP Counterfactual Remediation Simulation ({sim['run_id']}):")
+    print(f"  Selected Actions : {len(selected)}")
+    print(
+        f"  Operational Risk : {before.get('total_operational_risk', 0.0):.2f} -> "
+        f"{after.get('total_operational_risk', 0.0):.2f} "
+        f"(-{delta.get('total_operational_risk', 0.0):.2f} / -{sim.get('risk_reduction_pct', 0.0):.2f}%)"
+    )
+    print(
+        f"  Active Findings  : {before.get('finding_count', 0)} -> {after.get('finding_count', 0)} "
+        f"(-{delta.get('finding_count', 0)})"
+    )
+    print(
+        f"  KEV / P1 / PreKEV: "
+        f"KEV {before.get('kev_count', 0)}->{after.get('kev_count', 0)} | "
+        f"P1 {before.get('p1_count', 0)}->{after.get('p1_count', 0)} | "
+        f"Pre-KEV {before.get('pre_kev_count', 0)}->{after.get('pre_kev_count', 0)}"
+    )
+    if sim.get("goal_summary"):
+        gs = sim["goal_summary"]
+        print(f"  Goal             : {gs.get('goal')} (met={gs.get('goal_met')}, selected={gs.get('selected_count')})")
+    for act in selected[:10]:
+        print(
+            f"    #{act.get('rank')} [{act.get('action_id')}] ({act.get('action_type')}) "
+            f"{act.get('title')} (-{float(act.get('operational_risk_reduced') or 0.0):.2f} risk, "
+            f"{act.get('finding_count', 0)} findings)"
+        )
+    unresolved_kevs = sim.get("unresolved_kevs") or []
+    if unresolved_kevs:
+        print(f"  [ALERT] Remaining Unresolved KEVs ({len(unresolved_kevs)}): {', '.join(unresolved_kevs[:10])}")
+    return 0
+
+

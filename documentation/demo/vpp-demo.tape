@@ -1,4 +1,4 @@
-# Charm VHS capture script for VulnParse-Pin v2.0.0 offline demo
+# Charm VHS capture script for VulnParse-Pin v2.1.0 offline demo
 # Run from repo root: vhs documentation/demo/vpp-demo.tape
 # Produces: documentation/img/vpp-demo.gif (~15-20s playback)
 

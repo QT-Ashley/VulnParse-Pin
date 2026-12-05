@@ -1,64 +1,47 @@
 # Why VulnParse-Pin Exists
 
-Vulnerability programs rarely fail from lack of data. They fail from lack of usable prioritization.
+Vulnerability programs rarely fail from lack of data. They fail from lack of usable, defensible prioritization and patch guidance.
 
-VulnParse-Pin exists to make vulnerability triage deterministic, explainable, and scalable.
+VulnParse-Pin (`vpp`) exists to make vulnerability triage, patch planning, and waiver governance deterministic, explainable, and offline-ready in **v2.1.0** (`Apache-2.0`).
 
-VulnParse-Pin was created to address the challenges of managing and prioritizing vulnerabilities in complex environments. The problem of vulnerability overload is well-known: organizations are inundated with thousands of findings from various scanners and feeds, making it difficult to identify which vulnerabilities pose the greatest risk and require immediate attention.
+Organizations are inundated with overlapping alerts across infrastructure scanners, container/SAST tools, and DAST probes—making it difficult to answer basic operational questions: *Which few fixes cut the most real-world risk right now? Which deferred waivers just went stale? Which hosts aren't even in our inventory?*
 
-VulnParse-Pin is designed to be a flexible, extensible, and open source solution that can adapt to the unique needs of different organizations. By normalizing and enriching vulnerability data, applying customizable scoring, and providing clear prioritization with explainable artifacts, VulnParse-Pin helps security teams focus their efforts on the most critical issues, ultimately improving their overall security posture.
-
-- Research from FIRST EPSS and CISA KEV consistently shows that a **small** percentage of vulnerabilities are responsible for the majority of real-world exploitation. VulnParse-Pin's scoring and prioritization engine by default, is built around this insight, ensuring that known-exploited vulnerabilities are given the attention they deserve while ***reducing*** noise from less critical findings.
+- Research from FIRST EPSS and CISA KEV consistently shows that only a **small** percentage of vulnerabilities drive the majority of real-world exploitation. VulnParse-Pin's dual-track scoring and CISA BOD 26-04 SSVC engine focus teams on actively exploited and Pre-KEV breakout threats while cutting noise from low-likelihood alerts.
 
 ## The core gap
 
-Scanner output is valuable but fragmented:
+Scanner output is valuable, but raw scan files leave four major gaps between detection and action:
 
-- Different tools emit different schemas
-- Severity labels are not enough for remediation order
-- Teams manually correlate exploitability and threat context
-- Large scans overwhelm analyst bandwidth
+- **Fragmented tools and duplicate noise:** Nessus, OpenVAS, Qualys, Trivy, Semgrep, and Nuclei emit incompatible schemas and repeat alerts across the same assets without a shared reliability weighting.
+- **No action compression:** CVSS severity labels produce hundreds of per-CVE tickets instead of showing which package upgrades, image rebuilds, or service fixes clear the most risk at once.
+- **Drifting inventories and silent waiver rot:** Manual `assets.yaml` files fall behind cloud and network changes, while risk acceptances go stale silently when a CVE enters KEV, EPSS spikes, or exposure changes.
+- **Missing safety rails for AI agents and auditors:** Autonomous coding agents need read-only, workspace-confined proof rather than raw scanner dumps, and auditors or clients expect self-contained evidence—not fragile spreadsheets.
 
-This creates expensive delay between detection and action.
+## What VulnParse-Pin v2.1.0 changes
 
-## What VulnParse-Pin changes
+VulnParse-Pin turns raw multi-scanner exports into a persistent 14-table DuckDB workspace (`.vpp.db`) and a verifiable decision stream:
 
-VulnParse-Pin converts raw scanner artifacts into a normalized, enriched, and ranked decision stream.
-
-It does this with:
-
-- Schema detection and parser normalization
-- Intelligence enrichment (KEV, EPSS, NVD, Exploit-DB, GHSA)
-- Configurable scoring policy
-- Top-N triage pass for asset/finding prioritization
+- **Cross-scanner deduplication & enrichment:** Streaming format detection and normalized `aid_v2_` / `fid_v2_` identities enriched offline with CISA KEV, FIRST EPSS v5 (plus 90-day velocity slopes), NVD CVSS provenance, Exploit-DB, GHSA, and OSV.
+- **Dual-track prioritization & explainable offline ML:** `Scoring@3.0`, `ACI@3.0` / Pre-KEV breakout detection (`vpp ml`), and `Triage@2.0` (`--profile bod-26-04` SSVC and `default`) keep every score backed by an inspectable `score_trace`.
+- **Minimum-patch optimization & counterfactual simulation:** `Remediation@1.0`, `vpp simulate`, and standalone `simulator-html` exports show which ranked patch actions clear KEV, P1, Pre-KEV, or target risk percentages before teams open tickets.
+- **Automated inventory & assumption drift gates:** `vpp assets compile|audit|bootstrap` turns NetBox, AWS EC2, GCP, Azure, CSV, and Nmap exports into `assets.yaml` rules while catching Shadow IT (`--fail-on shadow|stale-rules|any`), and `vpp diff` gates CI on stale waivers or Pre-KEV breakouts (`--fail-on p1|p2|kev|pre-kev|stale-assumption|none`).
+- **Offline workbenches & agent safety rails:** Explore runs in the zero-dependency localhost browser GUI (`vpp gui` / `vpp demo --gui`), optional terminal UI (`vpp ui`), or read-only-by-default MCP server (`vpp mcp` + `ui://vpp/workbench.html`), and verify everything read-only via `RunManifest` v2 (`vpp verify`).
 
 ## Design principles
 
-- **Transparent over opaque:** scoring is policy-driven and inspectable
-- **Deterministic over ad hoc:** stable identity and repeatable pass outputs
-- **Secure-by-default over convenience-only:** hardened file and export handling
-- **Scale-aware over best-case-only:** parallelization paths for large workloads
-- **Composable over monolithic:** pass system for extension without core rewrites
+- **Transparent over opaque:** every score, ML attribution, SSVC branch, and deferral decision carries an inspectable trace.
+- **Deterministic over ad hoc:** stable canonical identities, repeatable DuckDB pass outputs, and signed offline caches.
+- **Secure-by-default over convenience-only:** fail-closed path/symlink checks, read-only-by-default `vpp gui` and `vpp mcp`, 256-bit CSRF/CSP browser protections, and sanitized exports.
+- **Scale-aware over best-case-only:** streaming parsers and DuckDB vectorized execution benchmarked up to `700,000` multi-scanner findings.
+- **Composable over monolithic:** clean pass contracts and 13 focused CLI subcommands (`scan`, `demo`, `diff`, `ui`, `gui`, `export`, `verify`, `defer`, `intel`, `ml`, `mcp`, `assets`, `simulate`).
 
-## Enterprise relevance
+## Who benefits
 
-For organizations, this means:
-
-- Reduced triage time per scan cycle
-- Better alignment to governance and audit expectations
-- Consistent risk interpretation across teams and clients
-- Clearer ROI from vulnerability tooling investments
-
-## Community relevance
-
-For contributors and researchers, this means:
-
-- Open implementation under the permissive Apache License, Version 2.0 (v2.0.0+)
-- Auditable internals for scoring and parser behavior
-- Practical code paths for experimentation in enrichment and ranking
+- **DevSecOps & AppSec teams:** Compress noisy multi-scanner feeds into minimal patch actions and fail CI when waivers go stale or Pre-KEV momentum spikes.
+- **AI / IDE & MCP workflows:** Connect coding and patching agents to a read-only, workspace-confined policy and proof rail.
+- **MSPs, vCISOs & pentesters:** Run live what-if patch simulations, share zero-CDN `remediation_simulator.html` and Executive Roadmaps, and keep client asset inventories current with `vpp assets`.
+- **Federal, GRC & air-gapped teams:** Enforce CISA BOD 26-04 SSVC SLAs offline and verify tamper-evident `RunManifest` chains without network egress.
 
 ## Bottom line
 
-VulnParse-Pin exists because vulnerability management needs a bridge between raw findings and operational decisions.
-
-That bridge must be open, testable, secure, and fast enough for real-world scale.
+VulnParse-Pin exists because vulnerability management needs an open, fast, offline-capable bridge between raw scanner findings and defensible operational decisions.

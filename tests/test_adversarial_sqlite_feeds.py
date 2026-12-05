@@ -16,8 +16,6 @@ class _PFH:
             p.parent.mkdir(parents=True, exist_ok=True)
         if p.exists() and not overwrite:
             return p
-        if not p.exists():
-            p.touch()
         return p
 
     def open_for_read(self, path, mode="r", **kwargs):

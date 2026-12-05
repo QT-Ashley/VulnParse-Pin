@@ -1,16 +1,18 @@
 # ACI Technical Deep Dive
 
-This deep dive documents `ACI@2.0` (`ACIV2Pass`) internals end to end: DuckDB SQL join enrichment, normalized `scanner_sig` token matching parity, Track B integration, confidence and uplift math, ledger persistence, and validation boundaries.
+This deep dive documents `ACI@2.0` (`ACIV2Pass`) and `ACI@3.0` (`ACIV3Pass`) internals end to end: DuckDB SQL join enrichment, normalized `scanner_sig` token matching parity, `ACIModel` (`aci_v3_core`) ML overlay inference, Track B integration, confidence and uplift math, ledger persistence, and validation boundaries.
 
 ## Scope and Implementation Map
 
 Primary implementation files:
 
-- `src/vulnparse_pin/core/passes/ACI/aci_pass.py` (`ACIV2Pass` / `ACI@2.0`, `AttackCapabilityInferencePass` / `ACI@1.0`)
+- `src/vulnparse_pin/core/passes/ACI/aci_pass.py` (`ACIV2Pass` / `ACI@2.0`, `ACIV3Pass` / `ACI@3.0`, `AttackCapabilityInferencePass` / `ACI@1.0`)
+- `src/vulnparse_pin/ml/aci_model.py` (`ACIModel`, `ACI_ML_LABELS`, `OFFENSIVE_ACI_LABELS`, `build_aci_text_and_features`)
 - `src/vulnparse_pin/core/passes/__init__.py` (`run_v2_duckdb_pipeline`)
 - `src/vulnparse_pin/storage/schema.sql` (`aci_signals` table)
 - `src/vulnparse_pin/core/passes/Scoring/scoringPass.py` (`ScoringV3Pass` Track A & Track B consumers)
 - `src/vulnparse_pin/core/passes/Triage/triage_pass.py` (`TriageDecisionPass` SSVC & SAST corroboration consumers)
+- `src/vulnparse_pin/core/passes/Remediation/remediation_pass.py` (`RemediationPass` / `Remediation@1.0`)
 - `src/vulnparse_pin/core/passes/TopN/topn_pass.py` (`TopNV2Pass` tie-break consumer)
 - `src/vulnparse_pin/core/passes/TopN/TN_triage_semantics.py` & `src/vulnparse_pin/core/schemas/topN.schema.json`
 - `src/vulnparse_pin/reporting/renderer.py` & `src/vulnparse_pin/ui/app.py`
@@ -23,10 +25,11 @@ In `run_v2_duckdb_pipeline()`, `ACI@2.0` runs **ahead of** scoring and triage:
 2. `ACI@2.0` (`ACIV2Pass`, `requires_passes = ()`)
 3. `Scoring@3.0` (`ScoringV3Pass`)
 4. `Triage@2.0` (`TriageDecisionPass`, `requires_passes = ("Scoring@3.0", "ACI@2.0")`)
-5. `TopN@2.0` (`TopNV2Pass`, `requires_passes = ("Triage@2.0",)`)
-6. `Summary@2.0` (`SummaryV2Pass`)
+5. `Remediation@1.0` (`RemediationPass`, `requires_passes = ("Triage@2.0",)`)
+6. `TopN@2.0` (`TopNV2Pass`, `requires_passes = ("Triage@2.0",)`)
+7. `Summary@2.0` (`SummaryV2Pass`)
 
-This ordering allows `Scoring@3.0` Track B (`exposure_weakness`) to incorporate `aci_signals` directly into `raw_risk_score` and `operational_score` without a second scoring pass.
+This ordering allows `Scoring@3.0` Track B (`exposure_weakness`) to incorporate `aci_signals` directly into `raw_risk_score` and `operational_score` without a second scoring pass. `ACIV3Pass` (`ACI@3.0`) inherits from `AttackCapabilityInferencePass` with `version = "3.0"` for callers explicitly invoking the versioned `ACI@3.0` pass identifier, while `ACIV2Pass._run_duckdb()` already executes `ACIModel` (`aci_v3_core`) inference directly when `ml_pol.mode != "off"`.
 
 ## DuckDB Storage & SQL Join Enrichment
 
@@ -42,6 +45,10 @@ CREATE TABLE IF NOT EXISTS aci_signals (
     matched_tokens_json VARCHAR,
     confidence DOUBLE,
     uplift_score DOUBLE,
+    ml_capabilities_json VARCHAR DEFAULT '{}',
+    ml_attributions_json VARCHAR DEFAULT '[]',
+    ml_confidence DOUBLE,
+    ml_model_id VARCHAR,
     PRIMARY KEY (run_id, finding_id)
 );
 ```
@@ -56,6 +63,14 @@ CREATE TABLE IF NOT EXISTS aci_signals (
 4. `finding_evidence` (`fe_sig` subquery): `LIST(DISTINCT scanner_sig ORDER BY scanner_sig)` aggregating every contributing scanner rule/template/plugin signature across deduplicated detections.
 
 Results are written back to `aci_signals` inside an explicit transaction using `conn.appender("aci_signals")` in `25,000`-row batches.
+
+### `ACIModel` (`aci_v3_core`) ML Inference in `_run_duckdb`
+
+When `resolve_ml_policy(self.ml_policy, ctx=ctx)` resolves `ml_pol.mode != "off"` (`"shadow"` by default, `"active"` opt-in), `ACIV2Pass._run_duckdb()` loads `ACIModel.load(ml_pol.aci_model_path, provider=ml_pol.provider)` (`aci_v3_core` signed artifact) and executes `aci_ml_model.predict_finding(...)` per unique finding signature memoized in `ml_memo` (bounded to `100,000` entries):
+
+- **Inputs:** `title`, `description`, `plugin_output`, `tags`, normalized `cwes`, `scanner_sigs`, `references`, `affected_port`, `has_exploit`, and `in_kev` (with `top_k = ml_pol.top_k_attributions`).
+- **Persisted columns:** `ml_capabilities_json` (calibrated probabilities over `ACI_ML_LABELS`: 8 offensive labels plus `negated_false_positive`), `ml_attributions_json` (top-K signed attributions), `ml_confidence`, and `ml_model_id`.
+- **When `ml_pol.mode == "off"`:** Skips loading `ACIModel` and writes `"{}"`, `"[]"`, `None`, `None`.
 
 ## Signal Extraction & `scanner_sig` Matching Parity
 

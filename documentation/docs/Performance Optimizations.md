@@ -1,6 +1,6 @@
 # Performance Optimizations
 
-VulnParse-Pin v2.0 (`Apache-2.0`) replaces in-memory full-DOM loading and `ProcessPoolExecutor` pickling with a streaming ingestion, columnar DuckDB (`.vpp.db`) execution, and memoized SQL/vectorized pass architecture built to scale to `500,000–700,000+` multi-scanner findings while keeping interactive UI queries under `1.0s`.
+VulnParse-Pin v2.1.0 (`Apache-2.0`) replaces in-memory full-DOM loading and `ProcessPoolExecutor` pickling with a streaming ingestion, columnar DuckDB (`.vpp.db`) execution, and memoized SQL/vectorized pass architecture built to scale to `500,000–700,000+` multi-scanner findings while keeping interactive UI queries under `1.0s`.
 
 See [Benchmarks](Benchmarks.md) and `benchmarks/bench_scale.py` for the reproducible multi-scanner benchmark harness and empirical measurements.
 
@@ -11,7 +11,7 @@ See [Benchmarks](Benchmarks.md) and `benchmarks/bench_scale.py` for the reproduc
 - **SARIF 2.1.0 (`_FastSarifStreamReader` in `src/vulnparse_pin/parsers/sarif_parser.py`):**
   - Streams documents using `4 MiB` (`4 * 1024 * 1024` bytes) incremental UTF-8 reads and C-backed `json.JSONDecoder.raw_decode` instead of full-file `json.load()` or pure-Python token parsing across large `results` arrays.
   - Uses bounded `ijson` sniffing only on the initial head window (`64 KiB` / `HEAD_SNIFF_BYTES`) for schema detection, plus O(1)-memory `_skip_json_value()` skipping for unneeded top-level SARIF properties.
-- **Hardened Streaming XML (`src/vulnparse_pin/parsers/_xml_security.py` & `nessusXML_parser.py` / `openvasXML_parser.py` / `qualysXML_parser.py`):**
+- **Hardened Streaming XML (`src/vulnparse_pin/parsers/_xml_security.py` & `nessusXML_parser.py` / `openvasXML_parser.py` / `qualys_parser.py`):**
   - Uses `lxml.etree.iterparse` (`safe_iterparse`) with explicit `tag=(...)` filtering and immediate `prune_element(elem)` after each processed node so memory stays flat across 100 MB+ XML reports (zero `defusedxml` overhead).
   - Builds per-host context once per `<ReportHost>` (`_build_host_ctx` single-pass host context) instead of re-deriving host properties per finding.
 - **C Substring Pre-Guards (`src/vulnparse_pin/parsers/base_parser.py`):**
@@ -29,21 +29,24 @@ Implemented in `src/vulnparse_pin/storage/repositories.py`:
 
 ---
 
-## 3. Pass DAG Optimizations (`ACI@2.0`, `Scoring@3.0`, `Triage@2.0`)
+## 3. Pass DAG Optimizations (`ACI@2.0`, `Scoring@3.0`, `Triage@2.0`, `Remediation@1.0`)
 
 Executed via `run_v2_duckdb_pipeline()` (`src/vulnparse_pin/core/passes/__init__.py`):
 
-- **`ACI@2.0` (`src/vulnparse_pin/core/passes/ACI/aci_pass.py`):**
+- **`ACI@2.0` (`src/vulnparse_pin/core/passes/ACI/aci_pass.py` & `src/vulnparse_pin/ml/distilled.py`):**
   - `_scan_sig` fast-skips pure numeric `nessus:<id>`, `qualys:<id>`, and `openvas:<id>` signatures unless digit/prefix tokens match.
   - Bounded memoization caches (`text_field_memo`, `cwes_memo`, `tags_memo`, `sig_memo`, `refs_memo`, `eval_memo`) deduplicate repeated plugin text and rule evaluations.
+  - When `ACIModel` ML inference is active (`ml_pol.mode != "off"`), `ACIV2Pass._run_duckdb()` memoizes predictions per unique finding signature in `ml_memo` (up to `100,000` entries), and `DistilledLinearModel` (`predict_signature` / `score_signatures_batch`) uses bounded thread-safe signature and matched-vocabulary caches (`_sig_cache`, `_prob_cache`, `_vocab_sig_cache`, capped at `100,000` entries).
   - Appends `aci_signals` via `25,000`-row DuckDB `appender` batches; only materializes per-finding `ACIFindingSemantic` dicts when `row_cnt <= 10_000`.
 - **`Scoring@3.0` (`src/vulnparse_pin/core/passes/Scoring/scoringPass.py`):**
   - Probes whether `finding_cves` contains links absent from `findings.cves_json` (`need_fc_join`) and skips the expensive `335k+` `list(cve_id) GROUP BY` join when `findings.cves_json` already holds all CVE links.
-  - Memoizes equivalent `(track, cve_tuple, scanner_cvss, detection_mode, signal_reliability, exploit, facing, criticality, aci)` score tuples (`memo`, bounded to `200,000` entries).
+  - Memoizes equivalent `(track, cve_tuple, scanner_cvss, detection_mode, signal_reliability, exploit, facing, criticality, aci)` score tuples (`memo`, bounded to `200,000` entries) and ML overlay evaluations (`ml_overlay_memo`, bounded to `50,000` entries).
   - Writes `scores` in `50,000`-row `appender` batches, bulk-updates `findings.signal_reliability` in SQL, and bulk-updates `assets.derived_criticality` via a temp `_stg_asset_crit` table + `appender`.
 - **`Triage@2.0` (`src/vulnparse_pin/core/passes/Triage/triage_pass.py`):**
   - **`DecisionsRegistry` Exact vs Wildcard Indexing:** Checks `exact_finding_ids` and `has_wildcard_finding_ids`; when wildcard-free and no finding CVE/ID/`scanner_sig` hits the index, bypasses `DecisionsRegistry.evaluate()` completely.
   - **SSVC & Triage Memoization (`triage_memo`):** Memoizes identical `(profile, internet_facing, kev, exploit, epss_cutoffs, track, sig_rel, score_cutoffs, cvss_vec, aci, sast_fields)` tuples and flushes `triage_decisions` via `25,000`-row `appender` batches.
+- **`Remediation@1.0` (`src/vulnparse_pin/core/passes/Remediation/remediation_pass.py`):**
+  - Clusters active (non-suppressed) findings into remediation targets and solves Minimum Patch Sets via a heap-backed greedy weighted set-cover (`heapq`), flushing `remediation_actions` and `remediation_action_findings` via `upsert_remediation_actions`.
 
 ---
 
@@ -57,9 +60,9 @@ Interactive TUI (`vpp ui`), dossier rendering, and summary banners remain `< 1.0
 
 ---
 
-## 5. Verified Empirical Scale Results (`benchmarks/bench_scale.py`)
+## 5. Verified Historical `v2.0` Empirical Scale Results (`benchmarks/bench_scale.py`)
 
-Measured with cold caches and isolated subprocess RSS tracking (`--profile bod-26-04`, mixed Nessus + Trivy SARIF + Nuclei JSONL + Semgrep SARIF + Nmap, see [Benchmarks](Benchmarks.md)):
+Measured on `2026-11-24` (historical `v2.0` 12-table baseline predating `v2.1.0`'s `Remediation@1.0` and 14-table schema) with cold caches and isolated subprocess RSS tracking (`--profile bod-26-04`, mixed Nessus + Trivy SARIF + Nuclei JSONL + Semgrep SARIF + Nmap, see [Benchmarks](Benchmarks.md)):
 
 | Raw Findings | Canonical Unique | Parse+Ingest | Enrich | Pipeline DAG | UI+Summary | Total Time | Peak RSS | `.vpp.db` Size |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |

@@ -1,16 +1,16 @@
 # Getting Started In 5 Minutes
 
-This guide gets you from zero to a persisted `.vpp.db` workspace, an audit-ready Decision Defense Dossier, an Executive Client Roadmap, an interactive Textual TUI workbench, and a verified `RunManifest` in VulnParse-Pin **v2.0.0** (`Apache-2.0`).
+This guide gets you from zero to a persisted `.vpp.db` workspace, an audit-ready Decision Defense Dossier, an Executive Client Roadmap, an interactive Remediation Simulator, a browser or terminal workbench, and a verified `RunManifest` in VulnParse-Pin **v2.1.0** (`Apache-2.0`).
 
 ## 1) Install
 
-Install VulnParse-Pin with optional interactive TUI support (`[ui]`):
+The core install already includes the **zero-dependency browser workbench (`vpp gui`)**, offline ML inference (`ACI@3.0` and `Pre-KEV`), `Remediation@1.0`, and the stdlib MCP server (`vpp mcp`). Install with optional `[ui]` only if you also want the Textual terminal UI (`vpp ui`):
 
 ```bash
 pipx install "vulnparse-pin[ui]"
 ```
 
-For headless CI/automation without the TUI:
+For headless CI/automation or browser-GUI-only workstations (without Textual `[ui]`):
 
 ```bash
 pipx install vulnparse-pin
@@ -35,13 +35,17 @@ See [Installation](Installation.md) for environment variables, virtual environme
 
 ## 2) Run the 2-Second Offline Demo (`vpp demo`)
 
-Experience the full v2.0 pipeline 100% offline using the bundled multi-scanner demo pack (Nessus XML + Trivy SARIF + Nuclei JSONL + Semgrep SARIF + Nmap XML + `assets.yaml` + `decisions.yaml` + miniature threat-intel snapshot):
+Experience the full v2.1.0 pipeline 100% offline using the bundled multi-scanner demo pack (Nessus XML + Trivy SARIF + Nuclei JSONL + Semgrep SARIF + Nmap XML + `assets.yaml` + `decisions.yaml` + miniature threat-intel snapshot):
 
 ```bash
+# Opens the Textual terminal UI (if [ui] is installed)
 vpp demo
+
+# Or launch the built-in browser GUI workbench (works on core install)
+vpp demo --gui
 ```
 
-In headless shells or CI (skipping the interactive TUI launch):
+In headless shells or CI (skipping any interactive UI launch; `--gui` cannot be combined with `--no-ui`):
 
 ```bash
 vpp demo --no-ui
@@ -52,6 +56,7 @@ vpp demo --no-ui
 - `.vpp-demo.db`: DuckDB workspace containing both `demo-baseline` and `demo-current` runs
 - `vpp_demo_output/dossier.html` and `vpp_demo_output/dossier.md`: Decision Defense Dossier
 - `vpp_demo_output/executive_roadmap.html`: Executive Client Roadmap
+- `vpp_demo_output/remediation_simulator.html`: Self-contained offline What-If Remediation Simulator
 - `vpp_demo_output/runmanifest.json`: Cryptographically digest-sealed `RunManifest` with hash-chained decision ledger
 
 > [!NOTE]
@@ -87,9 +92,15 @@ This writes `.vpp.db` (owner-only `0o600` POSIX permissions) alongside `out/tria
 > [!TIP]
 > Running in an air-gapped or restricted network environment? Add `--offline` (after syncing local caches with `vpp intel sync`), or add `--portable` when `$HOME` / `XDG_DATA_HOME` is read-only. See [Workflow Examples](Workflow%20Examples.md) for copy-pasteable MSSP, air-gapped, and scheduled drift scripts.
 
-## 4) Triage Interactively (`vpp ui`)
+## 4) Triage Interactively (`vpp gui` or `vpp ui`)
 
-Launch the Textual TUI workbench over your `.vpp.db` workspace (or inspect `.vpp-demo.db`):
+Launch the built-in **browser GUI workbench** (`127.0.0.1:8787`, read-only by default — works with the core install, no `[ui]` extra required):
+
+```bash
+vpp gui --db .vpp.db --decisions decisions.yaml
+```
+
+Or launch the **Textual terminal TUI** (`vpp ui`, requires `[ui]` extra) over your `.vpp.db` workspace:
 
 ```bash
 vpp ui --db .vpp.db --decisions decisions.yaml
@@ -104,6 +115,8 @@ Key TUI shortcuts (`vpp ui`):
 | `t` | Cycle scoring track (`cve_threat` / `exposure_weakness` / all; auto-switches to **Findings**) |
 | `k` | Toggle CISA KEV filter (auto-switches to **Findings**) |
 | `u` | Toggle unmatched shadow assets filter (auto-switches to **Findings**) |
+| `b` | Toggle Pre-KEV breakout watchlist filter (auto-switches to **Findings**) |
+| `a` | Toggle `Remediation@1.0` Remediation Plan panel & counterfactual selection |
 | `/` | Focus search box (`Esc` returns to findings table) |
 | `i` | Toggle focus between findings table and inspector pane (`Up`/`Down`/`PageDown` to scroll; `Esc` returns to table) |
 | `[` / `]` | Previous / next page |
@@ -131,28 +144,28 @@ vpp verify out/runmanifest.json
 
 ## 6) Understand What Just Happened
 
-The v2.0 DuckDB pipeline runs end-to-end:
+The v2.1.0 DuckDB pipeline runs end-to-end:
 
 1. **Validate & Sniff**: Enforce path/symlink policy (`PermFileHandler`) and classify input formats via bounded 64 KB sniffing (`SchemaDetector`).
 2. **Stream & Normalize**: Stream findings in 10,000-row batches (`iter_batches`) into `.vpp.db` with canonical `aid_v2_` / `fid_v2_` identity and cross-scanner deduplication.
-3. **Hydrate Threat Intel**: Populate `enrichment_snapshots` for scan-matched CVEs and PURLs from NVD (CVSS v4.0/v3.x/v2.0), EPSS v5, CISA KEV, Exploit-DB, and optional GHSA/OSV.
-4. **Execute Pass DAG**: Run `NmapAdapter@1.0` (if `--nmap` supplied) → `ACI@2.0` → `Scoring@3.0` (dual-track `cve_threat` + `exposure_weakness`) → `Triage@2.0` (`default` or `bod-26-04` SSVC) → `TopN@2.0` → `Summary@2.0`.
-5. **Persist, Diff & Export**: Store results in `.vpp.db`, compute scan-over-scan diffs (`--baseline-run-id`), and export Decision Defense Dossiers, Executive Roadmaps, JSON (`derived["Scoring@3.0"]`, `derived["ACI@2.0"]`, `derived["Triage@2.0"]`, `derived["TopN@2.0"]`, `derived["Summary@2.0"]`), CSV, and `RunManifest`.
+3. **Hydrate Threat Intel & Pre-KEV**: Populate `enrichment_snapshots` for scan-matched CVEs and PURLs from NVD (CVSS v4.0/v3.x/v2.0), EPSS v5 (plus 90-day velocity slopes), CISA KEV, Exploit-DB, optional GHSA/OSV, and offline Pre-KEV breakout scoring.
+4. **Execute Pass DAG**: Run `NmapAdapter@1.0` (if `--nmap` supplied) → `ACI@2.0` + explainable offline `ACI@3.0` ML (`ml.mode: shadow` by default, recording signed attributions in `score_trace["ml_aci"]` without altering v2.0 baseline scores) → `Scoring@3.0` (dual-track `cve_threat` + `exposure_weakness`) → `Triage@2.0` (`default` or `bod-26-04` SSVC) → `Remediation@1.0` (minimum-patch-set set-cover optimizer) → `TopN@2.0` → `Summary@2.0`.
+5. **Persist, Diff & Export**: Store results in `.vpp.db`, compute scan-over-scan diffs (`--baseline-run-id`), and export Decision Defense Dossiers, Executive Roadmaps, Remediation Plans, Interactive What-If Simulators, JSON (`derived["Scoring@3.0"]`, `derived["ACI@2.0"]`, `derived["Triage@2.0"]`), CSV, and `RunManifest`.
 
 ## Next Steps
 
-- [Operator Tutorial](Operator%20Tutorial.md) — End-to-end engineering walkthrough (multi-scanner fusion, 5-tier `assets.yaml`, `Scoring@3.0` + `BOD 26-04`, full `vpp ui` keymap, drift gates, dossiers, and air-gapped/container ops)
-- [Usage](Usage.md) — Authoritative reference for all 8 subcommands, flags, and exit codes
-- [Workflow Examples](Workflow%20Examples.md) — End-to-end MSSP, air-gapped, CI, and scheduled drift workflows
-- [Deployment Options](Deployment%20Options.md) — Docker, Docker Compose, Kubernetes CronJob, and systemd units
-- [Output Interpretation](Output%20Interpretation.md) — Reading Dossiers, Roadmaps, `score_trace`, SSVC paths, and `RunManifest`
-- [Upgrade and Migration](Upgrade%20and%20Migration.md) — Upgrading from `v1.2.x` to `v2.0.0`
-- [Troubleshooting](Troubleshooting.md) — Quick fixes for DuckDB permissions, offline caches, and TUI setup
+- [Operator Tutorial](Operator%20Tutorial.md) — End-to-end engineering walkthrough (multi-scanner fusion, 5-tier `assets.yaml`, `vpp assets`, `Scoring@3.0` + `BOD 26-04`, `Remediation@1.0` / `vpp simulate`, `vpp gui` & `vpp ui`, drift gates, dossiers, and air-gapped/container ops)
+- [Usage](Usage.md) — Authoritative reference for all 13 subcommands, flags, and exit codes
+- [Workflow Examples](Workflow%20Examples.md) — End-to-end MSSP, air-gapped, CI, `vpp assets`, `vpp simulate`, and scheduled drift workflows
+- [Deployment Options](Deployment%20Options.md) — `vpp gui`, Docker, Docker Compose, Kubernetes CronJob, and systemd units
+- [Output Interpretation](Output%20Interpretation.md) — Reading Dossiers, Roadmaps, Remediation Plans, Simulator HTML, `score_trace`, SSVC paths, and `RunManifest`
+- [Upgrade and Migration](Upgrade%20and%20Migration.md) — Upgrading from `v1.2.x` to `v2.x`
+- [Troubleshooting](Troubleshooting.md) — Quick fixes for DuckDB permissions, `vpp gui`/`vpp mcp` HTTP auth, `vpp assets`, offline caches, and TUI setup
 
 ## 5-Minute Checklist
 
-- [ ] Install `vulnparse-pin[ui]` via `pipx` or `uv`
-- [ ] Run `vpp demo` and explore `.vpp-demo.db` in `vpp ui`
+- [ ] Install `vulnparse-pin` (includes `vpp gui`) or `vulnparse-pin[ui]` (adds Textual TUI) via `pipx` or `uv`
+- [ ] Run `vpp demo --gui` (or `vpp demo`) and explore `.vpp-demo.db` and `vpp_demo_output/remediation_simulator.html`
 - [ ] Run `vpp scan` on a real report to generate `.vpp.db`, a Decision Defense Dossier, and `runmanifest.json`
-- [ ] Confirm `Scoring@3.0`, `ACI@2.0`, `Triage@2.0`, `TopN@2.0`, and `Summary@2.0` in JSON output or `vpp ui`
+- [ ] Run `vpp simulate` or `vpp export --format remediation-md` to inspect minimum-patch remediation actions
 - [ ] Run `vpp verify` on your `runmanifest.json` and `vpp diff` between two runs

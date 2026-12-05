@@ -1,6 +1,6 @@
 # Attack Capability Inference (ACI) Feature Explanation
 
-This page explains what `ACI@2.0` is, what problem it solves across CVE and non-CVE scanner findings, what DuckDB inputs it consumes, and how its outputs appear in scoring, triage, the Textual TUI, and Decision Defense Dossiers.
+This page explains what Attack Capability Inference (`ACI@2.0` and its offline `ACIModel` ML overlay in VulnParse-Pin v2.1.0) is, what problem it solves across CVE and non-CVE scanner findings, what DuckDB inputs it consumes, and how its outputs appear in scoring, triage, the Textual TUI, and Decision Defense Dossiers.
 
 ## Why ACI Exists
 
@@ -32,11 +32,19 @@ ACI is decision support—not:
 
 ## Inputs ACI@2.0 Uses
 
-In the v2.0 DuckDB pipeline, `ACIV2Pass` joins:
+In the v2.1.0 DuckDB pipeline, `ACIV2Pass` joins:
 
 - **`findings`**: `title`, `description`, `plugin_output`, `references_json`, `tags_json`, `cwes_json`, `affected_port`, `exploit_evidence`
 - **`finding_cves` + `enrichment_snapshots`**: `BOOL_OR` union of `in_kev` and `verified_exploit` across **all** linked CVEs (both `primary_cve` and secondary CVEs)
 - **`finding_evidence`**: distinct `scanner_sig` values aggregated across deduplicated cross-scanner evidence rows, parsed via `_scan_sig`
+
+## Offline ML Inference (`ACIModel` / `aci_v3_core`)
+
+In v2.1.0, `ACIV2Pass._run_duckdb` also runs optional, 100% offline distilled ML inference (`ACIModel` backed by the signed `aci_v3_core` model artifact) whenever `ml.mode` is not `"off"`:
+
+- **`shadow` mode (default):** Runs `ACIModel` inference and stores calibrated capability probabilities, top-K signed feature attributions, confidence, and `model_id` in `aci_signals` for analyst inspection and evaluation (`vpp ml eval`), while adding **`0.0`** to risk scores.
+- **`active` mode (`--ml-mode active`):** Keeps the exact same deterministic rule outputs and additionally allows `Scoring@3.0` to apply a bounded ML capability uplift (`ml_uplift`, up to `1.25` points) when offensive capability probability is high (`>= 0.60`) and the negated-false-positive guard is below `0.50`.
+- **`off` mode (`--ml-mode off`):** Skips loading `ACIModel` and leaves the ML columns empty (`"{}"`, `"[]"`, `NULL`, `NULL`).
 
 ## Outputs ACI@2.0 Produces
 
@@ -49,6 +57,10 @@ For every finding in a run, `ACIV2Pass` writes one row to `aci_signals`:
 - `matched_tokens_json`: normalized tokens/signals that triggered inference
 - `confidence`: bounded float in `[0.0, 1.0]`
 - `uplift_score`: bounded float in `[0.0, max_uplift]`
+- `ml_capabilities_json`: JSON map of calibrated `ACIModel` capability probabilities (default `'{}'`)
+- `ml_attributions_json`: JSON list of top-K signed token/feature attributions explaining the ML prediction (default `'[]'`)
+- `ml_confidence`: peak calibrated ML capability probability (`DOUBLE`, `NULL` when `--ml-mode off`)
+- `ml_model_id`: identifier of the signed model artifact used (for example `aci_v3_core`, `NULL` when `--ml-mode off`)
 
 ### Metrics & Derived Output
 
@@ -56,7 +68,7 @@ For runs up to `10,000` findings, `DerivedPassResult` also populates `finding_se
 
 ## How ACI Integrates with Scoring@3.0, Triage@2.0, and TopN@2.0
 
-Unlike v1.x (where `ACI@1.0` ran after `Scoring@2.0`), in v2.0 **`ACI@2.0` runs before `Scoring@3.0`**:
+Unlike v1.x (where `ACI@1.0` ran after `Scoring@2.0`), in v2.1.0 **`ACI@2.0` runs before `Scoring@3.0`**:
 
 1. **Track B (`exposure_weakness`) in `Scoring@3.0`:** Non-CVE findings (Nuclei, Semgrep, misconfigurations) receive `+3.5` for high-impact ACI capabilities (or `+2.0` for general ACI capabilities) and `+1.0` for `aci_chains`, before applying `signal_reliability`.
 2. **SSVC & Guardrails in `Triage@2.0`:**

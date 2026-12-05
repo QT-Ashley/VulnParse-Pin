@@ -1,17 +1,17 @@
 # Enrichment Deep Dive
 
-This document explains VulnParse-Pin v2.0.0 (`Apache-2.0`) threat-intelligence enrichment sources, unified CVSS provenance, DuckDB snapshot hydration (`enrichment_snapshots`), and fail-closed security controls.
+This document explains VulnParse-Pin v2.1.0 (`Apache-2.0`) threat-intelligence enrichment sources, unified CVSS provenance, EPSS velocity and Pre-KEV hydration, DuckDB snapshot hydration (`enrichment_snapshots`), and fail-closed security controls.
 
 ## Purpose
 
-Enrichment augments normalized findings with external threat intelligence and authoritative severity/exploitability provenance without overwriting raw scanner observations. In v2.0.0, matched CVE and Package URL (`package_purl`) intelligence is hydrated per `run_id` into DuckDB's `enrichment_snapshots` table and `runs.intel_metadata_json`.
+Enrichment augments normalized findings with external threat intelligence and authoritative severity/exploitability provenance without overwriting raw scanner observations. In v2.1.0, matched CVE and Package URL (`package_purl`) intelligence—alongside trailing EPSS velocity metrics and optional offline `PreKEVModel` breakout predictions—is hydrated per `run_id` into DuckDB's `enrichment_snapshots` table and `runs.intel_metadata_json`.
 
 ## Enrichment Sources (6 Source Families)
 
 | Source | Cache / Storage | Lookup Keys | Key Signals Hydrated |
 | --- | --- | --- | --- |
 | **CISA KEV** | `kev_cache.json` + `kev_cache.sqlite3` | `CVE` | `in_kev`, `kev_date_added`, `kev_due_date`, `kev_ransomware`, `kev_required_action`, `catalog_version` |
-| **EPSS v5** | `epss_cache.csv` + `epss_cache.sqlite3` | `CVE` | `epss_score`, `epss_percentile`, `epss_model_version` (`#model_version`), `epss_date` |
+| **EPSS v5** | `epss_cache.csv` + `epss_cache.sqlite3` (`epss_scores`, `epss_history`) | `CVE` | `epss_score`, `epss_percentile`, `epss_model_version` (`#model_version`), `epss_date`, `epss_delta_7d`, `epss_delta_30d`, `epss_slope` |
 | **NVD** | `nvd/feeds/*.json.gz` + `nvd_cache.sqlite3` | `CVE` | CVSS v4.0/v3.1/v3.0/v2.0 vector & score, `cvss_provenance` (`NVD` vs `CNA`), `source_identifier` |
 | **GHSA** | `ghsa_cache.sqlite3` (API or offline JSON/dir) | `CVE`, `GHSA`, `package_purl` | Advisory IDs, CVSS v4/v3, references (`ghsa_package_index` PURL matching) |
 | **OSV** | `osv_cache.sqlite3` (offline JSON/dir/`.zip`) | `CVE`, `GHSA`, `package_purl` | Advisory IDs, CVSS v4/v3/v2, references (`osv_package_index` PURL matching) |
@@ -22,10 +22,13 @@ Enrichment augments normalized findings with external threat intelligence and au
 - Uses `FeedCacheManager` for remote/offline retrieval (`known_exploited_vulnerabilities.json`) and indexes records in `kev_cache.sqlite3` (signed `.sig.json`).
 - Hydrates full KEV fields into `enrichment_snapshots`: `in_kev`, `kev_date_added`, `kev_due_date`, `kev_ransomware`, and `kev_required_action`.
 
-### EPSS v5 (`EPSSFeedCache`)
+### EPSS v5 (`EPSSFeedCache`), Trajectory History, & Pre-KEV Hydration
 
 - Parses FIRST EPSS v5 comment headers (`#model_version:...,score_date:...`) and extracts both raw probability (`epss_score`) and FIRST percentile (`epss_percentile`).
+- Maintains a trailing `epss_history(cve_id, score_date, epss_score, epss_percentile)` table inside `epss_cache.sqlite3` (`src/vulnparse_pin/utils/enricher.py`) so historical EPSS observations persist across feed refreshes.
 - Stores `epss_model_version` and `epss_date` in `epss_cache.sqlite3`, `enrichment_snapshots`, and `runs.intel_metadata_json` so `DiffEngine` can track model changes and threshold crossings (`0.04`/`0.10`, percentile `0.90`/`0.95`).
+- `populate_enrichment_snapshots()` queries `EPSSFeedCache.query_history()` (falling back to prior DuckDB `enrichment_snapshots` when fewer than 2 distinct dates exist) and runs `compute_epss_velocity()` (`src/vulnparse_pin/ml/pre_kev.py`) to compute `epss_delta_7d`, `epss_delta_30d`, and `epss_slope` (trailing log-odds OLS slope).
+- When `ml_pol.mode != "off"` (default `"shadow"`) and `epss_score` is present, `PreKEVModel` (`pre_kev_v1_core`) scores breakout likelihood and writes `pre_kev_score`, `pre_kev_flag`, and `pre_kev_reasons_json` into `enrichment_snapshots` (consumable by `vpp diff --fail-on pre-kev` and `Remediation@1.0`).
 
 ### NVD (`NVDFeedCache`)
 
@@ -65,7 +68,7 @@ NVD > CNA > GHSA > OSV > Scanner-Supplied > Missing
 In `vpp scan`, `populate_enrichment_snapshots()` (`src/vulnparse_pin/app/enrichment.py`):
 
 1. Queries `.vpp.db` for only the distinct CVEs (`finding_cves` / `findings.primary_cve`) and `package_purl`s present in the current `run_id`.
-2. Hydrates KEV, EPSS v5, NVD, GHSA, OSV, and Exploit-DB records and computes source-attributed confidence (`enrichment.confidence`, `model_version: v2`).
+2. Hydrates KEV, EPSS v5 (plus `epss_delta_7d`, `epss_delta_30d`, `epss_slope`, and `PreKEVModel` fields when `ml.mode != "off"`), NVD, GHSA, OSV, and Exploit-DB records and computes source-attributed confidence (`enrichment.confidence`, `model_version: v2`).
 3. Bulk-inserts snapshot rows via DuckDB `appender` into `_stg_enrich_snap` -> `INSERT OR REPLACE INTO enrichment_snapshots` and updates `runs.intel_metadata_json`.
 
 ## Integrity, Network & Inspection Controls

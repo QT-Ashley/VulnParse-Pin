@@ -1,6 +1,6 @@
 # Testing Guide
 
-This guide documents test workflows, v2.0.0 test suites, regression guards, and scale benchmarking for contributors and maintainers.
+This guide explains how to run tests, check `v2.1.0` feature suites, and verify performance benchmarks in VulnParse-Pin.
 
 ## Prerequisites
 
@@ -20,20 +20,34 @@ pip install -e ".[dev,ui]"
 ```
 
 > [!NOTE]
-> `test_tui_pilot.py` and interactive `vpp ui` checks require the `[ui]` extra (`textual>=2.1.0`). Headless environments can run core tests without `[ui]` if those UI tests are excluded or skipped, while full CI parity uses `.[dev,ui,sbom]`.
+> `test_tui_pilot.py` and interactive `vpp ui` checks require the `[ui]` extra (`textual>=2.1.0`), whereas `vpp gui` and `test_gui_workbench.py` run with zero extra dependencies. Optional extras `[ml]` (`onnxruntime`) and `[ml-train]` (`scikit-learn`) unlock ONNX inference and model retraining checks, while full CI parity uses `.[dev,ui,mcp,sbom]` alongside the system packages `groff-base`, `gnupg`, and `zstd`.
 
-## Test Suite Layout (`v2.0.0`)
+## Test Suite Layout (`v2.1.0`)
+
+### Core v2.1 ML, Remediation, Workbench & Inventory Suites
+
+- `tests/test_ml_aci_v3.py`: `ACI@3.0` distilled ML capability inference, `ml.mode: shadow` parity (scores unchanged unless `active`), signed artifact validation (`VP_MODEL_HMAC_KEY`), and size/symlink guards
+- `tests/test_epss_velocity_pre_kev.py`: `EPSSFeedCache` 90-day `epss_history` tracking, EPSS velocity deltas (`7d`/`30d`/slope), Pre-KEV predictions, and `enrichment_snapshots` persistence
+- `tests/test_vpp_ml_cli.py`: `vpp ml` subcommands (`status`, `eval`, `calibrate`, `train`) and JSON outputs
+- `tests/test_remediation_optimizer.py`: `Remediation@1.0` minimum-patch-set clustering, set-cover ranking, `remediation_actions` / `remediation_action_findings` tables (14-table DuckDB schema), and read-only simulation
+- `tests/test_simulate_cli_and_qbr.py`: `vpp simulate` flags (`--top`, `--goal`, `--action-id`, `--target`), QBR Markdown/JSON exports, and standalone `simulator-html`
+- `tests/test_mcp_server.py`: `vpp mcp` (`stdio` and `streamable-http`), `--allow-write` gating, `Host`/`Origin`/Bearer security checks, and SEP-1865 workbench resource
+- `tests/test_gui_workbench.py`: `vpp gui` local HTTP workbench (`X-VPP-CSRF`, zero-CDN CSP, read-only default vs `--allow-write` deferral/Shadow-IT promotion, exports)
+- `tests/test_inventory_compiler.py`: `vpp assets` (`compile`, `audit`, `bootstrap`), multi-source CMDB/cloud/Nmap compilation, pinned-field preservation, and `--fail-on` exit codes
+- `tests/test_cli_v21_roundtable.py`: End-to-end `v2.1.0` cross-feature CLI integration (all 13 subcommands, `ml_governance` in `RunManifest`, `--fail-on pre-kev`, and `ensure_v21_schema()` migration)
+- `tests/test_validation_showcase.py`: Sanitized multi-scanner operational validation showcase checks
+- `tests/test_cicd_codeql_and_py311_gates.py`: CI/CD workflow CodeQL anti-cache-poisoning and tag-gating checks, `ci.yml`/`release.yml` dependency parity, `.gitignore` and `0o644` static asset hygiene, and repo-wide Python 3.11+ syntax compatibility
 
 ### Core v2.0 DuckDB, Pipeline, CLI & TUI Suites
 
-- `tests/test_storage_duckdb.py`: 12-table DuckDB `.vpp.db` schema, `0o600` POSIX permissions, symlink rejection, appender ingestion, deduplication, and parameterized UI/summary queries
+- `tests/test_storage_duckdb.py`: 14-table DuckDB `.vpp.db` schema (including `v2.0.x -> v2.1.0` automatic migration), `0o600` POSIX permissions, symlink rejection, appender ingestion, deduplication, and parameterized UI/summary queries
 - `tests/test_assets_context.py`: `AssetContextMatcher` (5-tier IP/FQDN/URI/CIDR/glob matching & shadow assets) and `DecisionsRegistry` predicates + comment-preserving `upsert_decision`
 - `tests/test_bod_26_04.py`: `--profile bod-26-04` vs `default` SSVC actions (`Act`/`Attend`/`Track*`/`Track`), SLA buckets, and `static_sast` P1-cap guardrail
 - `tests/test_scoring_v2.py`: `Scoring@3.0` dual-track (`cve_threat` + `exposure_weakness`), EPSS v5 monotonic piecewise breakpoints, Signal Reliability weighting, and `score_trace`
 - `tests/test_aci_v2.py`: `ACI@2.0` DuckDB signal enrichment across `finding_cves`, `finding_evidence`, and non-CVE Track B findings
 - `tests/test_diff_engine.py`: `DiffEngine` scan-over-scan deltas, stale-assumption deferral invalidations, and `evaluate_fail_gate` exit code `2`
-- `tests/test_reporting_v2.py`: Decision Defense Dossiers (HTML/MD), Executive Roadmaps, Diff PR comments, streaming DuckDB CSV/JSON exports, and `RunManifest` digest sealing
-- `tests/test_cli_v2.py`: Subcommand CLI (`scan`, `demo`, `diff`, `ui`, `export`, `verify`, `defer`, `intel`), read-only `vpp verify`, exit codes, and legacy compatibility shims
+- `tests/test_reporting_v2.py`: Decision Defense Dossiers (HTML/MD), Executive Roadmaps, Remediation & Simulator exports, Diff PR comments, streaming DuckDB CSV/JSON exports, and `RunManifest` digest sealing
+- `tests/test_cli_v2.py`: Subcommand CLI (13 subcommands), read-only `vpp verify`, exit codes, and legacy compatibility shims
 - `tests/test_tui_pilot.py`: Textual `VppApp` pilot tests (tier/track/KEV/shadow filters, search, pagination, diff tab, dossier export, and deferral modal)
 - `tests/test_demo_offline.py`: 100% offline `vpp demo` end-to-end execution and bundled multi-scanner fixture validation
 
@@ -50,16 +64,28 @@ pip install -e ".[dev,ui]"
 - `tests/test_parser_*.py`, `tests/test_xml_parsers_realworld.py`: Parser behavior, fallback paths, and real-world XML fixture checks
 - `tests/test_pass_contracts.py`: Pass interface, dependency DAG, and backward-compatibility checks
 - `tests/test_cvss_utils.py`: Clean-room Apache-2.0 CVSS v2.0 / v3.x / v4.0 calculator and `resolve_effective_cvss_fields`
-- `tests/test_runmanifest.py`: `RunManifest` v2 schema, SHA-256 hash-chained decision ledger, and `vpp verify` enforcement
+- `tests/test_runmanifest.py`: `RunManifest` v2 schema, `ml_governance`, SHA-256 hash-chained decision ledger, and `vpp verify` enforcement
 - `tests/test_security_hardening.py`, `tests/test_pfh.py`, `tests/test_csv_sanitization.py`: `PermFileHandler` path policy, CSV formula sanitization, and symlink/root confinement
-- `tests/test_aci_phrase_benchmark.py`, `tests/test_topn_inference_reliability_benchmark.py`: Phrase-quality and inference reliability guards
+- `tests/test_topn_exposure_inference.py`: Exposure and finding-text inference reliability guards (consolidates the former `test_topn_finding_text_inference.py` and `test_topn_inference_reliability_benchmark.py`)
 
 ## Recommended Test Commands
 
 ### Full suite
 
+Run the entire test suite directly on a fresh clone (all required fixtures are bundled in the repository):
+
 ```bash
+# Verbose run
 pytest tests/ -v
+
+# Quiet summary run
+pytest -q
+```
+
+### Targeted v2.1 ML, Remediation, Workbench & Inventory verification
+
+```bash
+pytest tests/test_ml_aci_v3.py tests/test_epss_velocity_pre_kev.py tests/test_vpp_ml_cli.py tests/test_remediation_optimizer.py tests/test_simulate_cli_and_qbr.py tests/test_mcp_server.py tests/test_gui_workbench.py tests/test_inventory_compiler.py tests/test_cli_v21_roundtable.py tests/test_validation_showcase.py tests/test_cicd_codeql_and_py311_gates.py -v
 ```
 
 ### Targeted v2.0 pipeline & storage verification
@@ -86,10 +112,9 @@ pytest tests/test_xxe_hardening.py tests/test_streaming_parsers.py tests/test_in
 pytest tests/test_iter1_intel_sec.py tests/test_iter1_math_diff.py tests/test_iter1_parsers_cli.py tests/test_iter2_cross_component.py -v
 ```
 
-## Baseline Fixture & Invariant Notes
+## Exposure Inference Invariant Notes
 
-- **`tests/test_aci_phrase_benchmark.py`**: Exercises legacy in-memory `AttackCapabilityInferencePass` (`ACI@1.0` over `ScoringPass`) against `tests/benchmarks/aci_phrase_benchmark.json`, asserting expected/rejected capability sets and `min_confidence` / `max_confidence` bounds. Keep this green whenever tuning `tn_triage.json` or ACI phrase rules.
-- **`TestOpenVASXMLExpanded` (`tests/test_xml_parsers_realworld.py`)**: Parametrized regression tests (`openvas_expanded_3a_150.json` and `openvas_expanded_4a_200.json` under `tests/regression_testing/openvas_json/`) verifying legacy OpenVAS JSON expanded fixtures parse cleanly alongside streaming XML coverage. Ensure regression fixture paths remain intact when running full-suite checks from the repository root.
+- **`tests/test_topn_exposure_inference.py`**: Consolidated regression and reliability suite covering finding-text and exposure inference rules (replacing the former `test_topn_finding_text_inference.py` and `test_topn_inference_reliability_benchmark.py`). Run it whenever adjusting `tn_triage.json`, exposure rules, or TopN ranking logic.
 
 ## Scale & Performance Validation (`benchmarks/bench_scale.py`)
 
@@ -108,14 +133,14 @@ See [Benchmarks](Benchmarks.md) and [Performance Optimizations](Performance%20Op
 ## Test Expectations for Changes
 
 1. **Parser changes**: Preserve `iter_batches()` streaming, XXE/prolog safety, `--allow-large` (up to 50 GiB), and ingestion confidence/evidence fidelity.
-2. **Scoring & triage changes**: Preserve deterministic `Scoring@3.0`, `ACI@2.0`, `Triage@2.0` (`default` and `bod-26-04`), and `DiffEngine` stale-assumption contracts.
-3. **Schema or output changes**: Update schemas under `src/vulnparse_pin/core/schemas/`, `storage/schema.sql`, and validation tests together.
-4. **RunManifest & CLI changes**: Validate read-only `vpp verify`, exit codes (`0`, `1`, `2`), and `RunManifest` digest/ledger verification.
+2. **Scoring, ML, remediation & triage changes**: Preserve deterministic `Scoring@3.0`, `ACI@2.0`/`ACI@3.0` (`ml.mode: shadow` score parity), `Triage@2.0` (`default` and `bod-26-04`), `Remediation@1.0`, and `DiffEngine` stale-assumption contracts.
+3. **Schema or output changes**: Update schemas under `src/vulnparse_pin/core/schemas/`, `storage/schema.sql`, `ensure_v21_schema()`, and validation tests together.
+4. **RunManifest & CLI changes**: Validate read-only `vpp verify`, exit codes (`0`, `1`, `2`), and `RunManifest` digest/ledger/`ml_governance` verification.
 
 ## PR Verification Checklist
 
-1. Run focused tests for changed modules (and full `pytest tests/ -v` for non-trivial changes).
-2. Confirm `test_aci_phrase_benchmark.py` and `test_topn_inference_reliability_benchmark.py` pass when touching scoring/ACI/triage rules.
+1. Run focused tests for changed modules (and the full suite via `pytest tests/ -v` or `pytest -q` for non-trivial changes).
+2. Confirm `tests/test_topn_exposure_inference.py` passes when touching scoring, ACI, exposure inference, or triage rules.
 3. Include exact commands and observed pass/fail counts in your PR description.
 
 ## Related Docs

@@ -1,0 +1,66 @@
+version: v2
+defaults:
+  criticality: medium
+  internet_facing: false
+rules:
+  - id: edge-api
+    aliases:
+      - "172.28.10.10"
+      - "http://172.28.10.10:8080"
+      - "http://172.28.10.10:8081"
+      - "edge-api"
+      - "edge-api.lab.vpp"
+      - "edge-api.lab.vpp:2.1.0"
+      - "/targets-ro/edge-api"
+    images:
+      - "edge-api.lab.vpp*"
+      - "/targets-ro/edge-api*"
+    internet_facing: true
+    criticality: critical
+    owner: platform-sec@vpp.lab
+    env:
+      - lab
+      - dmz
+    tags:
+      tier: tier0
+
+  - id: internal-tier
+    cidrs:
+      - "172.28.20.0/24"
+    aliases:
+      - "172.28.20.20"
+      - "http://172.28.20.20:9000"
+      - "internal-svc"
+      - "internal-svc.lab.vpp"
+      - "/targets-ro/internal-svc"
+    images:
+      - "internal-svc.lab.vpp*"
+      - "/targets-ro/internal-svc*"
+    internet_facing: false
+    criticality: medium
+    owner: core-infra@vpp.lab
+    env:
+      - lab
+      - internal
+    tags:
+      tier: tier2
+
+  - id: juice-shop
+    aliases:
+      - "172.28.30.10"
+      - "http://172.28.30.10:3000"
+      - "juice-shop"
+      - "juice-shop.lab.vpp"
+      - "/targets-ro/juice-shop"
+    images:
+      - "juice-shop.lab.vpp*"
+      - "bkimminich/juice-shop*"
+      - "/targets-ro/juice-shop*"
+    internet_facing: true
+    criticality: high
+    owner: appsec@vpp.lab
+    env:
+      - lab
+      - web
+    tags:
+      app: juice-shop
