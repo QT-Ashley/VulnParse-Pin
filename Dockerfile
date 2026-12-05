@@ -12,7 +12,7 @@
 #     vulnparse-pin:2.1.0 demo --no-ui --output-dir /work/vpp_demo_output --db /work/.vpp-demo.db
 
 # --- Stage 1: Build virtual environment and install VulnParse-Pin from source ---
-FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS builder
+FROM python:3.15-slim@sha256:08a4c22c92b79ec821a7ad49768480039ee5b7accac3955228e75366e30abc8e AS builder
 
 ARG EXTRAS="ui,mcp"
 ARG PIP_NO_INDEX="0"
@@ -111,7 +111,7 @@ print(f"Stage-1 OCI zero-copyleft audit passed ({len(metadata_files)} distributi
 PY
 
 # --- Stage 2: Minimal non-root runtime compatible with --read-only rootfs ---
-FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS runtime
+FROM python:3.15-slim@sha256:08a4c22c92b79ec821a7ad49768480039ee5b7accac3955228e75366e30abc8e AS runtime
 
 ARG VPP_VERSION="2.1.0"
 
