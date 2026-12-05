@@ -1,6 +1,9 @@
 # Detection and Parsing
 
-This document explains how VulnParse-Pin v2.0.0 (`Apache-2.0`) validates input files, selects parsers safely in O(1) bounded memory, and streams normalized records into the DuckDB workspace (`.vpp.db`).
+This document explains how VulnParse-Pin v2.1.0 (`Apache-2.0`) validates input files, selects parsers safely in O(1) bounded memory, and streams normalized records into the DuckDB workspace (`.vpp.db`).
+
+> [!NOTE]
+> Looking for a quick operator reference of accepted scanner exports, exact CSV column aliases, XML tag variants, or unsupported format gaps? See [Input Scan Schemas](Input_Scan_Schemas.md).
 
 ## Input validation (`FileInputValidator`)
 
@@ -11,7 +14,7 @@ Before parser selection, `validate_scanner_input()` (`src/vulnparse_pin/app/norm
   - Default maximum file size: **500 MiB** (`max_size_mb = 500`).
   - Large-report ceiling with `--allow-large` (`-al`): **50 GiB** (`50 * 1024 * 1024 * 1024` bytes).
 - **Streaming format & safety checks:**
-  - **XML / `.nessus`:** Detects BOM and BOM-less UTF-16LE/BE or UTF-32 encodings and validates the XML prolog up to 1 MiB via `inspect_xml_prolog()`.
+  - **XML / `.nessus`:** `FileInputValidator._validate_xml_stream()` detects and rejects BOM-less UTF-16LE/BE XML (UTF-16 inputs require a BOM, otherwise UTF-8 must be provided) and validates the XML prolog up to 1 MiB via `inspect_xml_prolog()`.
   - **JSON / `.sarif`:** Strips UTF-8 BOM (`\xef\xbb\xbf`), detects accidental JSONL payloads, runs full `ijson.basic_parse` for files `<= 2 MiB`, and bounded prefix `ijson` + `IncompleteJSONError` sniffing (256 KiB prefix) for larger files.
   - **JSONL / `.ndjson`:** Validates up to 16 non-empty lines with a per-line cap of **8 MiB** (`_MAX_JSONL_LINE_BYTES`).
   - **CSV:** Rejects NUL bytes (`\x00`), XML/JSON prefixes, and headers without recognized delimiters (`,`, `;`, `\t`, `|`).
@@ -22,7 +25,7 @@ Schema detection lives in `src/vulnparse_pin/core/schema_detector.py`, with regi
 
 1. **Single bounded read (64 KiB):** `SchemaDetector.select()` enforces PFH read checks and reads at most `_SNIFF_READ_BYTES = 65_536` bytes once per input file, passing `head_bytes` to candidate `detect_file()` methods.
 2. **Format classification (`_classify_head_bytes`):**
-   - Handles UTF-16 BOM (`\xff\xfe`, `\xfe\xff`) and UTF-8 BOM (`\xef\xbb\xbf`).
+   - Handles UTF-32 BOM (`\xff\xfe\x00\x00`, `\x00\x00\xfe\xff`), UTF-16 BOM (`\xff\xfe`, `\xfe\xff`), and UTF-8 BOM (`\xef\xbb\xbf`).
    - Classifies `xml`, `jsonl`, `sarif` (`.sarif` suffix or `"runs"` + `"2.1.0"`/`sarif`/`tool.driver`), `json`, `csv`, or `unknown`.
 3. **Graduated confidence scoring:** `detect_file()` returns `(confidence, evidence)` where `confidence >= 0.50` counts as matched. Legacy boolean `detect_file()` hooks map `True -> 0.9`, `False -> 0.0`.
 4. **Deterministic tie-breaking (`_pick_winner`):** Highest `confidence`, then lowest `ParserSpec.priority`, then `parser_name`.
@@ -47,7 +50,7 @@ Schema detection lives in `src/vulnparse_pin/core/schema_detector.py`, with regi
 
 ## Hardened streaming XML parsing (`_xml_security.py`)
 
-VulnParse-Pin v2.0.0 does **not** use `defusedxml`. All XML parsers (`nessus-xml`, `openvas-xml`, `qualys-xml`, `nmap-xml`, and `NmapAdapterPass`) use hardened streaming `lxml.etree.iterparse` and `lxml.etree.XMLPullParser` helpers in `src/vulnparse_pin/parsers/_xml_security.py`:
+VulnParse-Pin v2.1.0 does **not** use `defusedxml`. All XML parsers (`nessus-xml`, `openvas-xml`, `qualys-xml`, `nmap-xml`, and `NmapAdapterPass`) use hardened streaming `lxml.etree.iterparse` and `lxml.etree.XMLPullParser` helpers in `src/vulnparse_pin/parsers/_xml_security.py`:
 
 - **XML prolog inspection (`inspect_xml_prolog`, `_PrologGuardedStream`):**
   - Bounds prolog bytes before the root element to `MAX_XML_PROLOG_BYTES = 1 MiB`.
@@ -80,19 +83,19 @@ VulnParse-Pin v2.0.0 does **not** use `defusedxml`. All XML parsers (`nessus-xml
   - **Per-row CVSS precedence (`CVSS v4.0 > CVSS v3.x > CVSS v2.0`):** Orders candidate score and vector columns by CVSS version priority (`CVSS v4.0 Base Score` > `CVSS v3.0/v3.1 Base Score` > `CVSS v2.0 Base Score`) and resolves per row so empty v4/v3 cells fall back cleanly to populated v2 while populated higher versions take precedence. Strips `CVSS2#`, `CVSS3#`, and enclosing `(...)`.
   - **Tenable.sc & host aliases:** Recognizes Tenable.sc `Plugin Text` as plugin output alongside `Plugin Output`, and maps `DNS`, `DNS Name`, `NetBIOS`, and `NetBIOS Name` host/asset columns.
 - **Qualys VMDR XML (`qualys-xml`) & Qualys CSV (`qualys-csv`):**
-  - **Three Qualys XML schemas:** Supports Scan Report XML (`<SCAN>` / `<SCAN_REPORT>`), Asset Data Report XML (`<ASSET_DATA_REPORT>` → `<HOST_LIST><HOST>` → `<VULN_INFO_LIST><VULN_INFO>` with optional `<GLOSSARY><VULN_DETAILS_LIST><VULN_DETAILS id="...">` lookups), and VM Detection API XML (`<HOST_LIST_VM_DETECTION_OUTPUT>` → `<RESPONSE><HOST_LIST><HOST>` → `<DETECTION_LIST><DETECTION>`), preferring `CVSS3.1` / `CVSS3` over v2 `CVSS` tags and stripping `CVSS2#`/`CVSS3#`/`(...)`.
-  - **Qualys CSV report preambles:** Scans up to the first 25 non-empty CSV rows in both `detect_file` and `_stream_batches` to skip Qualys VMDR report metadata preamble lines until locating the real header row (`qid` + host/IP/DNS + title/severity/type/vuln status), applies per-row `CVSS3.1 Base > CVSS3 Base > CVSS Base` precedence, and recognizes plural `Results` as plugin output.
+  - **Three Qualys XML schemas:** Supports Scan Report XML (`<SCAN>` / `<SCAN_REPORT>`), Asset Data Report XML (`<ASSET_DATA_REPORT>` → `<HOST_LIST><HOST>` → `<VULN_INFO_LIST><VULN_INFO>` with optional `<GLOSSARY><VULN_DETAILS_LIST><VULN_DETAILS id="...">` lookups), and VM Detection API XML (`<HOST_LIST_VM_DETECTION_OUTPUT>` → `<RESPONSE><HOST_LIST><HOST>` → `<DETECTION_LIST><DETECTION>`), preferring `CVSS4` > `CVSS3.1` > `CVSS3` > v2 `CVSS` tags and stripping `CVSS2#`/`CVSS3#`/`(...)`.
+  - **Qualys CSV report preambles:** Scans up to the first 25 non-empty CSV rows in both `detect_file` and `_stream_batches` to skip Qualys VMDR report metadata preamble lines until locating the real header row (`qid` + host/IP/DNS + title/severity/type/vuln status), applies per-row `CVSS4 Base > CVSS3.1 Base > CVSS3 Base > CVSS Base` precedence, and recognizes plural `Results` as plugin output.
 - **Nmap port-only XML vs. `--nmap` exposure context:**
   - Passing an Nmap XML file as a **primary positional input** (`vpp scan nmap.xml`) invokes `NmapXMLParser` (`nmap-xml`, `detection_mode = "network_probe"`), emitting `Informational` open-port findings for port-only scans and `High` findings only when NSE scripts report CVEs or `"vulnerable"`.
-  - Passing an Nmap XML file via **`--nmap nmap.xml`** alongside primary scanners (`vpp scan nessus.xml --nmap nmap.xml`) invokes `NmapAdapterPass` (`NmapAdapter@1.0`) to reconcile open ports onto matching `.vpp.db` assets, surface `unmatched_shadow` hosts, and inform TopN port tiebreaking (`port_tiebreak_enabled`) / `scoring_port_bonus` without creating informational port findings. See [Nmap Context Deep Dive](Nmap%20Context%20Deep%20Dive.md).
+  - Passing an Nmap XML file via **`--nmap nmap.xml`** alongside primary scanners (`vpp scan nessus.xml --nmap nmap.xml`) invokes `NmapAdapterPass` (`NmapAdapter@1.0`) to enrich `.vpp.db` `assets` (`open_ports_json`, `internet_facing`, `os`), reconcile multi-scanner shadow-IP assets, and surface `unmatched_shadow` hosts without creating informational port findings (`port_tiebreak_enabled` / `scoring_port_bonus` apply only to legacy `TopN@1.0` / `Scoring@2.0`). See [Nmap Context Deep Dive](Nmap%20Context%20Deep%20Dive.md).
 
 ## Ingestion quality metadata & batch gates
 
 Every parser emits normalized records (`NormalizedFindingRecord`) via `iter_batches()` carrying:
 
 - `detection_mode` (`credentialed_host`, `active_dast`, `sca_container`, `uncredentialed_banner`, `static_sast`, `network_probe`)
-- `signal_reliability`, `ingestion_confidence`, `fidelity_tier` (`full`, `partial`, `minimal`), `degraded_input`, `source_format`
-- Provenance sentinels when optional fields are absent (e.g., `SENTINEL:No_Description`, `SENTINEL:No_Plugin_Output`, `SENTINEL:Vector_Unavailable`).
+- `ingestion_confidence`, `fidelity_tier` (`high`, `medium`, `low`), `degraded_input`, `source_format` (with `""`/`None` for absent optional fields)
+- During DuckDB ingestion (`src/vulnparse_pin/storage/repositories.py`), `signal_reliability` is computed from `detection_mode`. When materializing compatibility `ScanResult` objects via `BaseParser._build_scan_result_from_batches()`, `fidelity_tier` maps to `full` / `partial` / `minimal` (`fidelity_to_scanresult()`) and absent description/output fields receive `SENTINEL:No_Description` / `SENTINEL:No_Plugin_Output`.
 
 `enforce_batch_ingestion_gates()` (`src/vulnparse_pin/app/normalization.py`) enforces `--strict-ingestion`, `--no-allow-degraded-input`, and `--min-ingestion-confidence` per streamed batch and logs gate rejections to `LedgerService`.
 

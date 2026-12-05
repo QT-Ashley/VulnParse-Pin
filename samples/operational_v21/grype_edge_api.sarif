@@ -1,0 +1,3295 @@
+{
+  "version": "2.1.0",
+  "$schema": "https://docs.oasis-open.org/sarif/sarif/v2.1.0/errata01/os/schemas/sarif-schema-2.1.0.json",
+  "runs": [
+    {
+      "tool": {
+        "driver": {
+          "name": "grype",
+          "version": "0.122.1",
+          "informationUri": "https://github.com/anchore/grype",
+          "rules": [
+            {
+              "id": "GHSA-jfh8-c2jp-5v3q-log4j-core",
+              "name": "JavaMatcherExactDirectMatch",
+              "shortDescription": {
+                "text": "GHSA-jfh8-c2jp-5v3q critical vulnerability for log4j-core package"
+              },
+              "fullDescription": {
+                "text": "Remote code injection in Log4j"
+              },
+              "helpUri": "https://github.com/advisories/GHSA-jfh8-c2jp-5v3q",
+              "help": {
+                "text": "Vulnerability GHSA-jfh8-c2jp-5v3q\nSeverity: critical\nPackage: log4j-core\nVersion: 2.14.1\nFix Version: 2.15.0\nType: java-archive\nLocation: /pom.xml\nData Namespace: github:language:java\nLink: [GHSA-jfh8-c2jp-5v3q](https://github.com/advisories/GHSA-jfh8-c2jp-5v3q)",
+                "markdown": "**Vulnerability GHSA-jfh8-c2jp-5v3q**\n| Severity | Package | Version | Fix Version | Type | Location | Data Namespace | Link |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| critical  | log4j-core  | 2.14.1  | 2.15.0  | java-archive  | /pom.xml  | github:language:java  | [GHSA-jfh8-c2jp-5v3q](https://github.com/advisories/GHSA-jfh8-c2jp-5v3q)  |\n"
+              },
+              "properties": {
+                "purls": [
+                  "pkg:maven/org.apache.logging.log4j/log4j-core@2.14.1"
+                ],
+                "security-severity": "10.0"
+              }
+            },
+            {
+              "id": "GHSA-7rjr-3q55-vv33-log4j-core",
+              "name": "JavaMatcherExactDirectMatch",
+              "shortDescription": {
+                "text": "GHSA-7rjr-3q55-vv33 critical vulnerability for log4j-core package"
+              },
+              "fullDescription": {
+                "text": "Incomplete fix for Apache Log4j vulnerability"
+              },
+              "helpUri": "https://github.com/advisories/GHSA-7rjr-3q55-vv33",
+              "help": {
+                "text": "Vulnerability GHSA-7rjr-3q55-vv33\nSeverity: critical\nPackage: log4j-core\nVersion: 2.14.1\nFix Version: 2.16.0\nType: java-archive\nLocation: /pom.xml\nData Namespace: github:language:java\nLink: [GHSA-7rjr-3q55-vv33](https://github.com/advisories/GHSA-7rjr-3q55-vv33)",
+                "markdown": "**Vulnerability GHSA-7rjr-3q55-vv33**\n| Severity | Package | Version | Fix Version | Type | Location | Data Namespace | Link |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| critical  | log4j-core  | 2.14.1  | 2.16.0  | java-archive  | /pom.xml  | github:language:java  | [GHSA-7rjr-3q55-vv33](https://github.com/advisories/GHSA-7rjr-3q55-vv33)  |\n"
+              },
+              "properties": {
+                "purls": [
+                  "pkg:maven/org.apache.logging.log4j/log4j-core@2.14.1"
+                ],
+                "security-severity": "9.0"
+              }
+            },
+            {
+              "id": "GHSA-p6xc-xr62-6r2g-log4j-core",
+              "name": "JavaMatcherExactDirectMatch",
+              "shortDescription": {
+                "text": "GHSA-p6xc-xr62-6r2g high vulnerability for log4j-core package"
+              },
+              "fullDescription": {
+                "text": "Apache Log4j2 vulnerable to Improper Input Validation and Uncontrolled Recursion"
+              },
+              "helpUri": "https://github.com/advisories/GHSA-p6xc-xr62-6r2g",
+              "help": {
+                "text": "Vulnerability GHSA-p6xc-xr62-6r2g\nSeverity: high\nPackage: log4j-core\nVersion: 2.14.1\nFix Version: 2.17.0\nType: java-archive\nLocation: /pom.xml\nData Namespace: github:language:java\nLink: [GHSA-p6xc-xr62-6r2g](https://github.com/advisories/GHSA-p6xc-xr62-6r2g)",
+                "markdown": "**Vulnerability GHSA-p6xc-xr62-6r2g**\n| Severity | Package | Version | Fix Version | Type | Location | Data Namespace | Link |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| high  | log4j-core  | 2.14.1  | 2.17.0  | java-archive  | /pom.xml  | github:language:java  | [GHSA-p6xc-xr62-6r2g](https://github.com/advisories/GHSA-p6xc-xr62-6r2g)  |\n"
+              },
+              "properties": {
+                "purls": [
+                  "pkg:maven/org.apache.logging.log4j/log4j-core@2.14.1"
+                ],
+                "security-severity": "8.6"
+              }
+            },
+            {
+              "id": "GHSA-8489-44mv-ggj8-log4j-core",
+              "name": "JavaMatcherExactDirectMatch",
+              "shortDescription": {
+                "text": "GHSA-8489-44mv-ggj8 medium vulnerability for log4j-core package"
+              },
+              "fullDescription": {
+                "text": "Improper Input Validation and Injection in Apache Log4j2"
+              },
+              "helpUri": "https://github.com/advisories/GHSA-8489-44mv-ggj8",
+              "help": {
+                "text": "Vulnerability GHSA-8489-44mv-ggj8\nSeverity: medium\nPackage: log4j-core\nVersion: 2.14.1\nFix Version: 2.17.1\nType: java-archive\nLocation: /pom.xml\nData Namespace: github:language:java\nLink: [GHSA-8489-44mv-ggj8](https://github.com/advisories/GHSA-8489-44mv-ggj8)",
+                "markdown": "**Vulnerability GHSA-8489-44mv-ggj8**\n| Severity | Package | Version | Fix Version | Type | Location | Data Namespace | Link |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| medium  | log4j-core  | 2.14.1  | 2.17.1  | java-archive  | /pom.xml  | github:language:java  | [GHSA-8489-44mv-ggj8](https://github.com/advisories/GHSA-8489-44mv-ggj8)  |\n"
+              },
+              "properties": {
+                "purls": [
+                  "pkg:maven/org.apache.logging.log4j/log4j-core@2.14.1"
+                ],
+                "security-severity": "6.6"
+              }
+            },
+            {
+              "id": "GHSA-35jh-r3h4-6jhm-lodash",
+              "name": "JavascriptMatcherExactDirectMatch",
+              "shortDescription": {
+                "text": "GHSA-35jh-r3h4-6jhm high vulnerability for lodash package"
+              },
+              "fullDescription": {
+                "text": "Command Injection in lodash"
+              },
+              "helpUri": "https://github.com/advisories/GHSA-35jh-r3h4-6jhm",
+              "help": {
+                "text": "Vulnerability GHSA-35jh-r3h4-6jhm\nSeverity: high\nPackage: lodash\nVersion: 4.17.20\nFix Version: 4.17.21\nType: npm\nLocation: /package-lock.json\nData Namespace: github:language:javascript\nLink: [GHSA-35jh-r3h4-6jhm](https://github.com/advisories/GHSA-35jh-r3h4-6jhm)",
+                "markdown": "**Vulnerability GHSA-35jh-r3h4-6jhm**\n| Severity | Package | Version | Fix Version | Type | Location | Data Namespace | Link |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| high  | lodash  | 4.17.20  | 4.17.21  | npm  | /package-lock.json  | github:language:javascript  | [GHSA-35jh-r3h4-6jhm](https://github.com/advisories/GHSA-35jh-r3h4-6jhm)  |\n"
+              },
+              "properties": {
+                "purls": [
+                  "pkg:npm/lodash@4.17.20"
+                ],
+                "security-severity": "7.2"
+              }
+            },
+            {
+              "id": "GHSA-8q59-q68h-6hv4-pyyaml",
+              "name": "PythonMatcherExactDirectMatch",
+              "shortDescription": {
+                "text": "GHSA-8q59-q68h-6hv4 critical vulnerability for pyyaml package"
+              },
+              "fullDescription": {
+                "text": "Improper Input Validation in PyYAML"
+              },
+              "helpUri": "https://github.com/advisories/GHSA-8q59-q68h-6hv4",
+              "help": {
+                "text": "Vulnerability GHSA-8q59-q68h-6hv4\nSeverity: critical\nPackage: pyyaml\nVersion: 5.3.1\nFix Version: 5.4\nType: python\nLocation: /requirements.txt\nData Namespace: github:language:python\nLink: [GHSA-8q59-q68h-6hv4](https://github.com/advisories/GHSA-8q59-q68h-6hv4)",
+                "markdown": "**Vulnerability GHSA-8q59-q68h-6hv4**\n| Severity | Package | Version | Fix Version | Type | Location | Data Namespace | Link |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| critical  | pyyaml  | 5.3.1  | 5.4  | python  | /requirements.txt  | github:language:python  | [GHSA-8q59-q68h-6hv4](https://github.com/advisories/GHSA-8q59-q68h-6hv4)  |\n"
+              },
+              "properties": {
+                "purls": [
+                  "pkg:pypi/pyyaml@5.3.1"
+                ],
+                "security-severity": "9.8"
+              }
+            },
+            {
+              "id": "CVE-2020-36242-cryptography",
+              "name": "PythonMatcherExactDirectMatch",
+              "shortDescription": {
+                "text": "CVE-2020-36242 critical vulnerability for cryptography package"
+              },
+              "fullDescription": {
+                "text": "In the cryptography package before 3.3.2 for Python, certain sequences of update calls to symmetrically encrypt multi-GB values could result in an integer overflow and buffer overflow, as demonstrated by the Fernet class."
+              },
+              "helpUri": "https://nvd.nist.gov/vuln/detail/CVE-2020-36242",
+              "help": {
+                "text": "Vulnerability CVE-2020-36242\nSeverity: critical\nPackage: cryptography\nVersion: 3.3.1\nFix Version: 3.3.2\nType: python\nLocation: /requirements.txt\nData Namespace: nvd:language:python\nLink: [CVE-2020-36242](https://nvd.nist.gov/vuln/detail/CVE-2020-36242)",
+                "markdown": "**Vulnerability CVE-2020-36242**\n| Severity | Package | Version | Fix Version | Type | Location | Data Namespace | Link |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| critical  | cryptography  | 3.3.1  | 3.3.2  | python  | /requirements.txt  | nvd:language:python  | [CVE-2020-36242](https://nvd.nist.gov/vuln/detail/CVE-2020-36242)  |\n"
+              },
+              "properties": {
+                "purls": [
+                  "pkg:pypi/cryptography@3.3.1"
+                ],
+                "security-severity": "9.1"
+              }
+            },
+            {
+              "id": "GHSA-rhm9-p9w5-fwm7-cryptography",
+              "name": "PythonMatcherExactDirectMatch",
+              "shortDescription": {
+                "text": "GHSA-rhm9-p9w5-fwm7 high vulnerability for cryptography package"
+              },
+              "fullDescription": {
+                "text": "PyCA Cryptography symmetrically encrypting large values can lead to integer overflow"
+              },
+              "helpUri": "https://github.com/advisories/GHSA-rhm9-p9w5-fwm7",
+              "help": {
+                "text": "Vulnerability GHSA-rhm9-p9w5-fwm7\nSeverity: high\nPackage: cryptography\nVersion: 3.3.1\nFix Version: 3.3.2\nType: python\nLocation: /requirements.txt\nData Namespace: github:language:python\nLink: [GHSA-rhm9-p9w5-fwm7](https://github.com/advisories/GHSA-rhm9-p9w5-fwm7)",
+                "markdown": "**Vulnerability GHSA-rhm9-p9w5-fwm7**\n| Severity | Package | Version | Fix Version | Type | Location | Data Namespace | Link |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| high  | cryptography  | 3.3.1  | 3.3.2  | python  | /requirements.txt  | github:language:python  | [GHSA-rhm9-p9w5-fwm7](https://github.com/advisories/GHSA-rhm9-p9w5-fwm7)  |\n"
+              },
+              "properties": {
+                "purls": [
+                  "pkg:pypi/cryptography@3.3.1"
+                ],
+                "security-severity": "9.1"
+              }
+            },
+            {
+              "id": "GHSA-2g68-c3qc-8985-werkzeug",
+              "name": "PythonMatcherExactDirectMatch",
+              "shortDescription": {
+                "text": "GHSA-2g68-c3qc-8985 high vulnerability for werkzeug package"
+              },
+              "fullDescription": {
+                "text": "Werkzeug debugger vulnerable to remote execution when interacting with attacker controlled domain"
+              },
+              "helpUri": "https://github.com/advisories/GHSA-2g68-c3qc-8985",
+              "help": {
+                "text": "Vulnerability GHSA-2g68-c3qc-8985\nSeverity: high\nPackage: werkzeug\nVersion: 2.2.2\nFix Version: 3.0.3\nType: python\nLocation: /requirements.txt\nData Namespace: github:language:python\nLink: [GHSA-2g68-c3qc-8985](https://github.com/advisories/GHSA-2g68-c3qc-8985)",
+                "markdown": "**Vulnerability GHSA-2g68-c3qc-8985**\n| Severity | Package | Version | Fix Version | Type | Location | Data Namespace | Link |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| high  | werkzeug  | 2.2.2  | 3.0.3  | python  | /requirements.txt  | github:language:python  | [GHSA-2g68-c3qc-8985](https://github.com/advisories/GHSA-2g68-c3qc-8985)  |\n"
+              },
+              "properties": {
+                "purls": [
+                  "pkg:pypi/werkzeug@2.2.2"
+                ],
+                "security-severity": "7.5"
+              }
+            },
+            {
+              "id": "GHSA-x4qr-2fvf-3mr5-cryptography",
+              "name": "PythonMatcherExactDirectMatch",
+              "shortDescription": {
+                "text": "GHSA-x4qr-2fvf-3mr5 high vulnerability for cryptography package"
+              },
+              "fullDescription": {
+                "text": "Vulnerable OpenSSL included in cryptography wheels"
+              },
+              "helpUri": "https://github.com/advisories/GHSA-x4qr-2fvf-3mr5",
+              "help": {
+                "text": "Vulnerability GHSA-x4qr-2fvf-3mr5\nSeverity: high\nPackage: cryptography\nVersion: 3.3.1\nFix Version: 39.0.1\nType: python\nLocation: /requirements.txt\nData Namespace: github:language:python\nLink: [GHSA-x4qr-2fvf-3mr5](https://github.com/advisories/GHSA-x4qr-2fvf-3mr5)",
+                "markdown": "**Vulnerability GHSA-x4qr-2fvf-3mr5**\n| Severity | Package | Version | Fix Version | Type | Location | Data Namespace | Link |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| high  | cryptography  | 3.3.1  | 39.0.1  | python  | /requirements.txt  | github:language:python  | [GHSA-x4qr-2fvf-3mr5](https://github.com/advisories/GHSA-x4qr-2fvf-3mr5)  |\n"
+              },
+              "properties": {
+                "purls": [
+                  "pkg:pypi/cryptography@3.3.1"
+                ],
+                "security-severity": "7.4"
+              }
+            },
+            {
+              "id": "GHSA-29mw-wpgm-hmr9-lodash",
+              "name": "JavascriptMatcherExactDirectMatch",
+              "shortDescription": {
+                "text": "GHSA-29mw-wpgm-hmr9 medium vulnerability for lodash package"
+              },
+              "fullDescription": {
+                "text": "Regular Expression Denial of Service (ReDoS) in lodash"
+              },
+              "helpUri": "https://github.com/advisories/GHSA-29mw-wpgm-hmr9",
+              "help": {
+                "text": "Vulnerability GHSA-29mw-wpgm-hmr9\nSeverity: medium\nPackage: lodash\nVersion: 4.17.20\nFix Version: 4.17.21\nType: npm\nLocation: /package-lock.json\nData Namespace: github:language:javascript\nLink: [GHSA-29mw-wpgm-hmr9](https://github.com/advisories/GHSA-29mw-wpgm-hmr9)",
+                "markdown": "**Vulnerability GHSA-29mw-wpgm-hmr9**\n| Severity | Package | Version | Fix Version | Type | Location | Data Namespace | Link |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| medium  | lodash  | 4.17.20  | 4.17.21  | npm  | /package-lock.json  | github:language:javascript  | [GHSA-29mw-wpgm-hmr9](https://github.com/advisories/GHSA-29mw-wpgm-hmr9)  |\n"
+              },
+              "properties": {
+                "purls": [
+                  "pkg:npm/lodash@4.17.20"
+                ],
+                "security-severity": "5.3"
+              }
+            },
+            {
+              "id": "GHSA-38jv-5279-wg99-urllib3",
+              "name": "PythonMatcherExactDirectMatch",
+              "shortDescription": {
+                "text": "GHSA-38jv-5279-wg99 high vulnerability for urllib3 package"
+              },
+              "fullDescription": {
+                "text": "Decompression-bomb safeguards bypassed when following HTTP redirects (streaming API)"
+              },
+              "helpUri": "https://github.com/advisories/GHSA-38jv-5279-wg99",
+              "help": {
+                "text": "Vulnerability GHSA-38jv-5279-wg99\nSeverity: high\nPackage: urllib3\nVersion: 1.26.4\nFix Version: 2.6.3\nType: python\nLocation: /requirements.txt\nData Namespace: github:language:python\nLink: [GHSA-38jv-5279-wg99](https://github.com/advisories/GHSA-38jv-5279-wg99)",
+                "markdown": "**Vulnerability GHSA-38jv-5279-wg99**\n| Severity | Package | Version | Fix Version | Type | Location | Data Namespace | Link |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| high  | urllib3  | 1.26.4  | 2.6.3  | python  | /requirements.txt  | github:language:python  | [GHSA-38jv-5279-wg99](https://github.com/advisories/GHSA-38jv-5279-wg99)  |\n"
+              },
+              "properties": {
+                "purls": [
+                  "pkg:pypi/urllib3@1.26.4"
+                ],
+                "security-severity": "8.9"
+              }
+            },
+            {
+              "id": "GHSA-r5fr-rjxr-66jc-lodash",
+              "name": "JavascriptMatcherExactDirectMatch",
+              "shortDescription": {
+                "text": "GHSA-r5fr-rjxr-66jc high vulnerability for lodash package"
+              },
+              "fullDescription": {
+                "text": "lodash vulnerable to Code Injection via `_.template` imports key names"
+              },
+              "helpUri": "https://github.com/advisories/GHSA-r5fr-rjxr-66jc",
+              "help": {
+                "text": "Vulnerability GHSA-r5fr-rjxr-66jc\nSeverity: high\nPackage: lodash\nVersion: 4.17.20\nFix Version: 4.18.0\nType: npm\nLocation: /package-lock.json\nData Namespace: github:language:javascript\nLink: [GHSA-r5fr-rjxr-66jc](https://github.com/advisories/GHSA-r5fr-rjxr-66jc)",
+                "markdown": "**Vulnerability GHSA-r5fr-rjxr-66jc**\n| Severity | Package | Version | Fix Version | Type | Location | Data Namespace | Link |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| high  | lodash  | 4.17.20  | 4.18.0  | npm  | /package-lock.json  | github:language:javascript  | [GHSA-r5fr-rjxr-66jc](https://github.com/advisories/GHSA-r5fr-rjxr-66jc)  |\n"
+              },
+              "properties": {
+                "purls": [
+                  "pkg:npm/lodash@4.17.20"
+                ],
+                "security-severity": "8.1"
+              }
+            },
+            {
+              "id": "GHSA-q2q7-5pp4-w6pg-urllib3",
+              "name": "PythonMatcherExactDirectMatch",
+              "shortDescription": {
+                "text": "GHSA-q2q7-5pp4-w6pg high vulnerability for urllib3 package"
+              },
+              "fullDescription": {
+                "text": "Catastrophic backtracking in URL authority parser when passed URL containing many @ characters"
+              },
+              "helpUri": "https://github.com/advisories/GHSA-q2q7-5pp4-w6pg",
+              "help": {
+                "text": "Vulnerability GHSA-q2q7-5pp4-w6pg\nSeverity: high\nPackage: urllib3\nVersion: 1.26.4\nFix Version: 1.26.5\nType: python\nLocation: /requirements.txt\nData Namespace: github:language:python\nLink: [GHSA-q2q7-5pp4-w6pg](https://github.com/advisories/GHSA-q2q7-5pp4-w6pg)",
+                "markdown": "**Vulnerability GHSA-q2q7-5pp4-w6pg**\n| Severity | Package | Version | Fix Version | Type | Location | Data Namespace | Link |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| high  | urllib3  | 1.26.4  | 1.26.5  | python  | /requirements.txt  | github:language:python  | [GHSA-q2q7-5pp4-w6pg](https://github.com/advisories/GHSA-q2q7-5pp4-w6pg)  |\n"
+              },
+              "properties": {
+                "purls": [
+                  "pkg:pypi/urllib3@1.26.4"
+                ],
+                "security-severity": "8.7"
+              }
+            },
+            {
+              "id": "GHSA-xxjr-mmjv-4gpg-lodash",
+              "name": "JavascriptMatcherExactDirectMatch",
+              "shortDescription": {
+                "text": "GHSA-xxjr-mmjv-4gpg medium vulnerability for lodash package"
+              },
+              "fullDescription": {
+                "text": "Lodash has Prototype Pollution Vulnerability in `_.unset`, `_.omit`, and `_.pullAt` functions"
+              },
+              "helpUri": "https://github.com/advisories/GHSA-xxjr-mmjv-4gpg",
+              "help": {
+                "text": "Vulnerability GHSA-xxjr-mmjv-4gpg\nSeverity: medium\nPackage: lodash\nVersion: 4.17.20\nFix Version: 4.17.23\nType: npm\nLocation: /package-lock.json\nData Namespace: github:language:javascript\nLink: [GHSA-xxjr-mmjv-4gpg](https://github.com/advisories/GHSA-xxjr-mmjv-4gpg)",
+                "markdown": "**Vulnerability GHSA-xxjr-mmjv-4gpg**\n| Severity | Package | Version | Fix Version | Type | Location | Data Namespace | Link |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| medium  | lodash  | 4.17.20  | 4.17.23  | npm  | /package-lock.json  | github:language:javascript  | [GHSA-xxjr-mmjv-4gpg](https://github.com/advisories/GHSA-xxjr-mmjv-4gpg)  |\n"
+              },
+              "properties": {
+                "purls": [
+                  "pkg:npm/lodash@4.17.20"
+                ],
+                "security-severity": "6.9"
+              }
+            },
+            {
+              "id": "GHSA-9v9h-cgj8-h64p-cryptography",
+              "name": "PythonMatcherExactDirectMatch",
+              "shortDescription": {
+                "text": "GHSA-9v9h-cgj8-h64p medium vulnerability for cryptography package"
+              },
+              "fullDescription": {
+                "text": "Null pointer dereference in PKCS12 parsing"
+              },
+              "helpUri": "https://github.com/advisories/GHSA-9v9h-cgj8-h64p",
+              "help": {
+                "text": "Vulnerability GHSA-9v9h-cgj8-h64p\nSeverity: medium\nPackage: cryptography\nVersion: 3.3.1\nFix Version: 42.0.2\nType: python\nLocation: /requirements.txt\nData Namespace: github:language:python\nLink: [GHSA-9v9h-cgj8-h64p](https://github.com/advisories/GHSA-9v9h-cgj8-h64p)",
+                "markdown": "**Vulnerability GHSA-9v9h-cgj8-h64p**\n| Severity | Package | Version | Fix Version | Type | Location | Data Namespace | Link |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| medium  | cryptography  | 3.3.1  | 42.0.2  | python  | /requirements.txt  | github:language:python  | [GHSA-9v9h-cgj8-h64p](https://github.com/advisories/GHSA-9v9h-cgj8-h64p)  |\n"
+              },
+              "properties": {
+                "purls": [
+                  "pkg:pypi/cryptography@3.3.1"
+                ],
+                "security-severity": "5.5"
+              }
+            },
+            {
+              "id": "GHSA-72xf-g2v4-qvf3-tough-cookie",
+              "name": "JavascriptMatcherExactDirectMatch",
+              "shortDescription": {
+                "text": "GHSA-72xf-g2v4-qvf3 medium vulnerability for tough-cookie package"
+              },
+              "fullDescription": {
+                "text": "tough-cookie Prototype Pollution vulnerability"
+              },
+              "helpUri": "https://github.com/advisories/GHSA-72xf-g2v4-qvf3",
+              "help": {
+                "text": "Vulnerability GHSA-72xf-g2v4-qvf3\nSeverity: medium\nPackage: tough-cookie\nVersion: 4.1.2\nFix Version: 4.1.3\nType: npm\nLocation: /package-lock.json\nData Namespace: github:language:javascript\nLink: [GHSA-72xf-g2v4-qvf3](https://github.com/advisories/GHSA-72xf-g2v4-qvf3)",
+                "markdown": "**Vulnerability GHSA-72xf-g2v4-qvf3**\n| Severity | Package | Version | Fix Version | Type | Location | Data Namespace | Link |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| medium  | tough-cookie  | 4.1.2  | 4.1.3  | npm  | /package-lock.json  | github:language:javascript  | [GHSA-72xf-g2v4-qvf3](https://github.com/advisories/GHSA-72xf-g2v4-qvf3)  |\n"
+              },
+              "properties": {
+                "purls": [
+                  "pkg:npm/tough-cookie@4.1.2"
+                ],
+                "security-severity": "6.5"
+              }
+            },
+            {
+              "id": "GHSA-j8r2-6x86-q33q-requests",
+              "name": "PythonMatcherExactDirectMatch",
+              "shortDescription": {
+                "text": "GHSA-j8r2-6x86-q33q medium vulnerability for requests package"
+              },
+              "fullDescription": {
+                "text": "Unintended leak of Proxy-Authorization header in requests"
+              },
+              "helpUri": "https://github.com/advisories/GHSA-j8r2-6x86-q33q",
+              "help": {
+                "text": "Vulnerability GHSA-j8r2-6x86-q33q\nSeverity: medium\nPackage: requests\nVersion: 2.25.0\nFix Version: 2.31.0\nType: python\nLocation: /requirements.txt\nData Namespace: github:language:python\nLink: [GHSA-j8r2-6x86-q33q](https://github.com/advisories/GHSA-j8r2-6x86-q33q)",
+                "markdown": "**Vulnerability GHSA-j8r2-6x86-q33q**\n| Severity | Package | Version | Fix Version | Type | Location | Data Namespace | Link |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| medium  | requests  | 2.25.0  | 2.31.0  | python  | /requirements.txt  | github:language:python  | [GHSA-j8r2-6x86-q33q](https://github.com/advisories/GHSA-j8r2-6x86-q33q)  |\n"
+              },
+              "properties": {
+                "purls": [
+                  "pkg:pypi/requests@2.25.0"
+                ],
+                "security-severity": "6.1"
+              }
+            },
+            {
+              "id": "GHSA-v845-jxx5-vc9f-urllib3",
+              "name": "PythonMatcherExactDirectMatch",
+              "shortDescription": {
+                "text": "GHSA-v845-jxx5-vc9f high vulnerability for urllib3 package"
+              },
+              "fullDescription": {
+                "text": "`Cookie` HTTP header isn't stripped on cross-origin redirects"
+              },
+              "helpUri": "https://github.com/advisories/GHSA-v845-jxx5-vc9f",
+              "help": {
+                "text": "Vulnerability GHSA-v845-jxx5-vc9f\nSeverity: high\nPackage: urllib3\nVersion: 1.26.4\nFix Version: 1.26.17\nType: python\nLocation: /requirements.txt\nData Namespace: github:language:python\nLink: [GHSA-v845-jxx5-vc9f](https://github.com/advisories/GHSA-v845-jxx5-vc9f)",
+                "markdown": "**Vulnerability GHSA-v845-jxx5-vc9f**\n| Severity | Package | Version | Fix Version | Type | Location | Data Namespace | Link |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| high  | urllib3  | 1.26.4  | 1.26.17  | python  | /requirements.txt  | github:language:python  | [GHSA-v845-jxx5-vc9f](https://github.com/advisories/GHSA-v845-jxx5-vc9f)  |\n"
+              },
+              "properties": {
+                "purls": [
+                  "pkg:pypi/urllib3@1.26.4"
+                ],
+                "security-severity": "7.4"
+              }
+            },
+            {
+              "id": "GHSA-xg9f-g7g7-2323-werkzeug",
+              "name": "PythonMatcherExactDirectMatch",
+              "shortDescription": {
+                "text": "GHSA-xg9f-g7g7-2323 high vulnerability for werkzeug package"
+              },
+              "fullDescription": {
+                "text": "High resource usage when parsing multipart form data with many fields"
+              },
+              "helpUri": "https://github.com/advisories/GHSA-xg9f-g7g7-2323",
+              "help": {
+                "text": "Vulnerability GHSA-xg9f-g7g7-2323\nSeverity: high\nPackage: werkzeug\nVersion: 2.2.2\nFix Version: 2.2.3\nType: python\nLocation: /requirements.txt\nData Namespace: github:language:python\nLink: [GHSA-xg9f-g7g7-2323](https://github.com/advisories/GHSA-xg9f-g7g7-2323)",
+                "markdown": "**Vulnerability GHSA-xg9f-g7g7-2323**\n| Severity | Package | Version | Fix Version | Type | Location | Data Namespace | Link |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| high  | werkzeug  | 2.2.2  | 2.2.3  | python  | /requirements.txt  | github:language:python  | [GHSA-xg9f-g7g7-2323](https://github.com/advisories/GHSA-xg9f-g7g7-2323)  |\n"
+              },
+              "properties": {
+                "purls": [
+                  "pkg:pypi/werkzeug@2.2.2"
+                ],
+                "security-severity": "7.5"
+              }
+            },
+            {
+              "id": "GHSA-3ww4-gg4f-jr7f-cryptography",
+              "name": "PythonMatcherExactDirectMatch",
+              "shortDescription": {
+                "text": "GHSA-3ww4-gg4f-jr7f high vulnerability for cryptography package"
+              },
+              "fullDescription": {
+                "text": "Python Cryptography package vulnerable to Bleichenbacher timing oracle attack"
+              },
+              "helpUri": "https://github.com/advisories/GHSA-3ww4-gg4f-jr7f",
+              "help": {
+                "text": "Vulnerability GHSA-3ww4-gg4f-jr7f\nSeverity: high\nPackage: cryptography\nVersion: 3.3.1\nFix Version: 42.0.0\nType: python\nLocation: /requirements.txt\nData Namespace: github:language:python\nLink: [GHSA-3ww4-gg4f-jr7f](https://github.com/advisories/GHSA-3ww4-gg4f-jr7f)",
+                "markdown": "**Vulnerability GHSA-3ww4-gg4f-jr7f**\n| Severity | Package | Version | Fix Version | Type | Location | Data Namespace | Link |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| high  | cryptography  | 3.3.1  | 42.0.0  | python  | /requirements.txt  | github:language:python  | [GHSA-3ww4-gg4f-jr7f](https://github.com/advisories/GHSA-3ww4-gg4f-jr7f)  |\n"
+              },
+              "properties": {
+                "purls": [
+                  "pkg:pypi/cryptography@3.3.1"
+                ],
+                "security-severity": "8.7"
+              }
+            },
+            {
+              "id": "GHSA-q34m-jh98-gwm2-werkzeug",
+              "name": "PythonMatcherExactDirectMatch",
+              "shortDescription": {
+                "text": "GHSA-q34m-jh98-gwm2 medium vulnerability for werkzeug package"
+              },
+              "fullDescription": {
+                "text": "Werkzeug possible resource exhaustion when parsing file data in forms"
+              },
+              "helpUri": "https://github.com/advisories/GHSA-q34m-jh98-gwm2",
+              "help": {
+                "text": "Vulnerability GHSA-q34m-jh98-gwm2\nSeverity: medium\nPackage: werkzeug\nVersion: 2.2.2\nFix Version: 3.0.6\nType: python\nLocation: /requirements.txt\nData Namespace: github:language:python\nLink: [GHSA-q34m-jh98-gwm2](https://github.com/advisories/GHSA-q34m-jh98-gwm2)",
+                "markdown": "**Vulnerability GHSA-q34m-jh98-gwm2**\n| Severity | Package | Version | Fix Version | Type | Location | Data Namespace | Link |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| medium  | werkzeug  | 2.2.2  | 3.0.6  | python  | /requirements.txt  | github:language:python  | [GHSA-q34m-jh98-gwm2](https://github.com/advisories/GHSA-q34m-jh98-gwm2)  |\n"
+              },
+              "properties": {
+                "purls": [
+                  "pkg:pypi/werkzeug@2.2.2"
+                ],
+                "security-severity": "7.5"
+              }
+            },
+            {
+              "id": "CVE-2023-50782-cryptography",
+              "name": "PythonMatcherExactDirectMatch",
+              "shortDescription": {
+                "text": "CVE-2023-50782 high vulnerability for cryptography package"
+              },
+              "fullDescription": {
+                "text": "A flaw was found in the python-cryptography package. This issue may allow a remote attacker to decrypt captured messages in TLS servers that use RSA key exchanges, which may lead to exposure of confidential or sensitive data."
+              },
+              "helpUri": "https://nvd.nist.gov/vuln/detail/CVE-2023-50782",
+              "help": {
+                "text": "Vulnerability CVE-2023-50782\nSeverity: high\nPackage: cryptography\nVersion: 3.3.1\nFix Version: 42.0.0\nType: python\nLocation: /requirements.txt\nData Namespace: nvd:language:python\nLink: [CVE-2023-50782](https://nvd.nist.gov/vuln/detail/CVE-2023-50782)",
+                "markdown": "**Vulnerability CVE-2023-50782**\n| Severity | Package | Version | Fix Version | Type | Location | Data Namespace | Link |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| high  | cryptography  | 3.3.1  | 42.0.0  | python  | /requirements.txt  | nvd:language:python  | [CVE-2023-50782](https://nvd.nist.gov/vuln/detail/CVE-2023-50782)  |\n"
+              },
+              "properties": {
+                "purls": [
+                  "pkg:pypi/cryptography@3.3.1"
+                ],
+                "security-severity": "7.5"
+              }
+            },
+            {
+              "id": "CVE-2023-49083-cryptography",
+              "name": "PythonMatcherExactDirectMatch",
+              "shortDescription": {
+                "text": "CVE-2023-49083 high vulnerability for cryptography package"
+              },
+              "fullDescription": {
+                "text": "cryptography is a package designed to expose cryptographic primitives and recipes to Python developers. Calling `load_pem_pkcs7_certificates` or `load_der_pkcs7_certificates` could lead to a NULL-pointer dereference and segfault. Exploitation of this vulnerability poses a serious risk of Denial of Service (DoS) for any application attempting to deserialize a PKCS7 blob/certificate. The consequences extend to potential disruptions in system availability and stability. This vulnerability has been patched in version 41.0.6."
+              },
+              "helpUri": "https://nvd.nist.gov/vuln/detail/CVE-2023-49083",
+              "help": {
+                "text": "Vulnerability CVE-2023-49083\nSeverity: high\nPackage: cryptography\nVersion: 3.3.1\nFix Version: 41.0.6\nType: python\nLocation: /requirements.txt\nData Namespace: nvd:language:python\nLink: [CVE-2023-49083](https://nvd.nist.gov/vuln/detail/CVE-2023-49083)",
+                "markdown": "**Vulnerability CVE-2023-49083**\n| Severity | Package | Version | Fix Version | Type | Location | Data Namespace | Link |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| high  | cryptography  | 3.3.1  | 41.0.6  | python  | /requirements.txt  | nvd:language:python  | [CVE-2023-49083](https://nvd.nist.gov/vuln/detail/CVE-2023-49083)  |\n"
+              },
+              "properties": {
+                "purls": [
+                  "pkg:pypi/cryptography@3.3.1"
+                ],
+                "security-severity": "7.5"
+              }
+            },
+            {
+              "id": "GHSA-w7pp-m8wf-vj6r-cryptography",
+              "name": "PythonMatcherExactDirectMatch",
+              "shortDescription": {
+                "text": "GHSA-w7pp-m8wf-vj6r medium vulnerability for cryptography package"
+              },
+              "fullDescription": {
+                "text": "Cipher.update_into can corrupt memory if passed an immutable python object as the outbuf"
+              },
+              "helpUri": "https://github.com/advisories/GHSA-w7pp-m8wf-vj6r",
+              "help": {
+                "text": "Vulnerability GHSA-w7pp-m8wf-vj6r\nSeverity: medium\nPackage: cryptography\nVersion: 3.3.1\nFix Version: 39.0.1\nType: python\nLocation: /requirements.txt\nData Namespace: github:language:python\nLink: [GHSA-w7pp-m8wf-vj6r](https://github.com/advisories/GHSA-w7pp-m8wf-vj6r)",
+                "markdown": "**Vulnerability GHSA-w7pp-m8wf-vj6r**\n| Severity | Package | Version | Fix Version | Type | Location | Data Namespace | Link |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| medium  | cryptography  | 3.3.1  | 39.0.1  | python  | /requirements.txt  | github:language:python  | [GHSA-w7pp-m8wf-vj6r](https://github.com/advisories/GHSA-w7pp-m8wf-vj6r)  |\n"
+              },
+              "properties": {
+                "purls": [
+                  "pkg:pypi/cryptography@3.3.1"
+                ],
+                "security-severity": "6.9"
+              }
+            },
+            {
+              "id": "GHSA-hrfv-mqp8-q5rw-werkzeug",
+              "name": "PythonMatcherExactDirectMatch",
+              "shortDescription": {
+                "text": "GHSA-hrfv-mqp8-q5rw medium vulnerability for werkzeug package"
+              },
+              "fullDescription": {
+                "text": "Werkzeug DoS: High resource usage when parsing multipart/form-data containing a large part with CR/LF character at the beginning"
+              },
+              "helpUri": "https://github.com/advisories/GHSA-hrfv-mqp8-q5rw",
+              "help": {
+                "text": "Vulnerability GHSA-hrfv-mqp8-q5rw\nSeverity: medium\nPackage: werkzeug\nVersion: 2.2.2\nFix Version: 2.3.8\nType: python\nLocation: /requirements.txt\nData Namespace: github:language:python\nLink: [GHSA-hrfv-mqp8-q5rw](https://github.com/advisories/GHSA-hrfv-mqp8-q5rw)",
+                "markdown": "**Vulnerability GHSA-hrfv-mqp8-q5rw**\n| Severity | Package | Version | Fix Version | Type | Location | Data Namespace | Link |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| medium  | werkzeug  | 2.2.2  | 2.3.8  | python  | /requirements.txt  | github:language:python  | [GHSA-hrfv-mqp8-q5rw](https://github.com/advisories/GHSA-hrfv-mqp8-q5rw)  |\n"
+              },
+              "properties": {
+                "purls": [
+                  "pkg:pypi/werkzeug@2.2.2"
+                ],
+                "security-severity": "5.7"
+              }
+            },
+            {
+              "id": "GHSA-3pxv-7cmr-fjr4-log4j-core",
+              "name": "JavaMatcherExactDirectMatch",
+              "shortDescription": {
+                "text": "GHSA-3pxv-7cmr-fjr4 medium vulnerability for log4j-core package"
+              },
+              "fullDescription": {
+                "text": "Apache Log4j Core: Silent log event loss in XmlLayout due to unescaped XML 1.0 forbidden characters"
+              },
+              "helpUri": "https://github.com/advisories/GHSA-3pxv-7cmr-fjr4",
+              "help": {
+                "text": "Vulnerability GHSA-3pxv-7cmr-fjr4\nSeverity: medium\nPackage: log4j-core\nVersion: 2.14.1\nFix Version: 2.25.4\nType: java-archive\nLocation: /pom.xml\nData Namespace: github:language:java\nLink: [GHSA-3pxv-7cmr-fjr4](https://github.com/advisories/GHSA-3pxv-7cmr-fjr4)",
+                "markdown": "**Vulnerability GHSA-3pxv-7cmr-fjr4**\n| Severity | Package | Version | Fix Version | Type | Location | Data Namespace | Link |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| medium  | log4j-core  | 2.14.1  | 2.25.4  | java-archive  | /pom.xml  | github:language:java  | [GHSA-3pxv-7cmr-fjr4](https://github.com/advisories/GHSA-3pxv-7cmr-fjr4)  |\n"
+              },
+              "properties": {
+                "purls": [
+                  "pkg:maven/org.apache.logging.log4j/log4j-core@2.14.1"
+                ],
+                "security-severity": "6.9"
+              }
+            },
+            {
+              "id": "CVE-2023-23931-cryptography",
+              "name": "PythonMatcherExactDirectMatch",
+              "shortDescription": {
+                "text": "CVE-2023-23931 medium vulnerability for cryptography package"
+              },
+              "fullDescription": {
+                "text": "cryptography is a package designed to expose cryptographic primitives and recipes to Python developers. In affected versions `Cipher.update_into` would accept Python objects which implement the buffer protocol, but provide only immutable buffers. This would allow immutable objects (such as `bytes`) to be mutated, thus violating fundamental rules of Python and resulting in corrupted output. This now correctly raises an exception. This issue has been present since `update_into` was originally introduced in cryptography 1.8."
+              },
+              "helpUri": "https://nvd.nist.gov/vuln/detail/CVE-2023-23931",
+              "help": {
+                "text": "Vulnerability CVE-2023-23931\nSeverity: medium\nPackage: cryptography\nVersion: 3.3.1\nFix Version: 39.0.1\nType: python\nLocation: /requirements.txt\nData Namespace: nvd:language:python\nLink: [CVE-2023-23931](https://nvd.nist.gov/vuln/detail/CVE-2023-23931)",
+                "markdown": "**Vulnerability CVE-2023-23931**\n| Severity | Package | Version | Fix Version | Type | Location | Data Namespace | Link |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| medium  | cryptography  | 3.3.1  | 39.0.1  | python  | /requirements.txt  | nvd:language:python  | [CVE-2023-23931](https://nvd.nist.gov/vuln/detail/CVE-2023-23931)  |\n"
+              },
+              "properties": {
+                "purls": [
+                  "pkg:pypi/cryptography@3.3.1"
+                ],
+                "security-severity": "6.5"
+              }
+            },
+            {
+              "id": "GHSA-34jh-p97f-mpxf-urllib3",
+              "name": "PythonMatcherExactDirectMatch",
+              "shortDescription": {
+                "text": "GHSA-34jh-p97f-mpxf medium vulnerability for urllib3 package"
+              },
+              "fullDescription": {
+                "text": "urllib3's Proxy-Authorization request header isn't stripped during cross-origin redirects"
+              },
+              "helpUri": "https://github.com/advisories/GHSA-34jh-p97f-mpxf",
+              "help": {
+                "text": "Vulnerability GHSA-34jh-p97f-mpxf\nSeverity: medium\nPackage: urllib3\nVersion: 1.26.4\nFix Version: 1.26.19\nType: python\nLocation: /requirements.txt\nData Namespace: github:language:python\nLink: [GHSA-34jh-p97f-mpxf](https://github.com/advisories/GHSA-34jh-p97f-mpxf)",
+                "markdown": "**Vulnerability GHSA-34jh-p97f-mpxf**\n| Severity | Package | Version | Fix Version | Type | Location | Data Namespace | Link |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| medium  | urllib3  | 1.26.4  | 1.26.19  | python  | /requirements.txt  | github:language:python  | [GHSA-34jh-p97f-mpxf](https://github.com/advisories/GHSA-34jh-p97f-mpxf)  |\n"
+              },
+              "properties": {
+                "purls": [
+                  "pkg:pypi/urllib3@1.26.4"
+                ],
+                "security-severity": "4.4"
+              }
+            },
+            {
+              "id": "GHSA-9hjg-9r4m-mvj7-requests",
+              "name": "PythonMatcherExactDirectMatch",
+              "shortDescription": {
+                "text": "GHSA-9hjg-9r4m-mvj7 medium vulnerability for requests package"
+              },
+              "fullDescription": {
+                "text": "Requests vulnerable to .netrc credentials leak via malicious URLs"
+              },
+              "helpUri": "https://github.com/advisories/GHSA-9hjg-9r4m-mvj7",
+              "help": {
+                "text": "Vulnerability GHSA-9hjg-9r4m-mvj7\nSeverity: medium\nPackage: requests\nVersion: 2.25.0\nFix Version: 2.32.4\nType: python\nLocation: /requirements.txt\nData Namespace: github:language:python\nLink: [GHSA-9hjg-9r4m-mvj7](https://github.com/advisories/GHSA-9hjg-9r4m-mvj7)",
+                "markdown": "**Vulnerability GHSA-9hjg-9r4m-mvj7**\n| Severity | Package | Version | Fix Version | Type | Location | Data Namespace | Link |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| medium  | requests  | 2.25.0  | 2.32.4  | python  | /requirements.txt  | github:language:python  | [GHSA-9hjg-9r4m-mvj7](https://github.com/advisories/GHSA-9hjg-9r4m-mvj7)  |\n"
+              },
+              "properties": {
+                "purls": [
+                  "pkg:pypi/requests@2.25.0"
+                ],
+                "security-severity": "5.3"
+              }
+            },
+            {
+              "id": "GHSA-jfhm-5ghh-2f97-cryptography",
+              "name": "PythonMatcherExactDirectMatch",
+              "shortDescription": {
+                "text": "GHSA-jfhm-5ghh-2f97 medium vulnerability for cryptography package"
+              },
+              "fullDescription": {
+                "text": "cryptography vulnerable to NULL-dereference when loading PKCS7 certificates"
+              },
+              "helpUri": "https://github.com/advisories/GHSA-jfhm-5ghh-2f97",
+              "help": {
+                "text": "Vulnerability GHSA-jfhm-5ghh-2f97\nSeverity: medium\nPackage: cryptography\nVersion: 3.3.1\nFix Version: 41.0.6\nType: python\nLocation: /requirements.txt\nData Namespace: github:language:python\nLink: [GHSA-jfhm-5ghh-2f97](https://github.com/advisories/GHSA-jfhm-5ghh-2f97)",
+                "markdown": "**Vulnerability GHSA-jfhm-5ghh-2f97**\n| Severity | Package | Version | Fix Version | Type | Location | Data Namespace | Link |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| medium  | cryptography  | 3.3.1  | 41.0.6  | python  | /requirements.txt  | github:language:python  | [GHSA-jfhm-5ghh-2f97](https://github.com/advisories/GHSA-jfhm-5ghh-2f97)  |\n"
+              },
+              "properties": {
+                "purls": [
+                  "pkg:pypi/cryptography@3.3.1"
+                ],
+                "security-severity": "5.9"
+              }
+            },
+            {
+              "id": "GHSA-2xpw-w6gg-jr37-urllib3",
+              "name": "PythonMatcherExactDirectMatch",
+              "shortDescription": {
+                "text": "GHSA-2xpw-w6gg-jr37 high vulnerability for urllib3 package"
+              },
+              "fullDescription": {
+                "text": "urllib3 streaming API improperly handles highly compressed data"
+              },
+              "helpUri": "https://github.com/advisories/GHSA-2xpw-w6gg-jr37",
+              "help": {
+                "text": "Vulnerability GHSA-2xpw-w6gg-jr37\nSeverity: high\nPackage: urllib3\nVersion: 1.26.4\nFix Version: 2.6.0\nType: python\nLocation: /requirements.txt\nData Namespace: github:language:python\nLink: [GHSA-2xpw-w6gg-jr37](https://github.com/advisories/GHSA-2xpw-w6gg-jr37)",
+                "markdown": "**Vulnerability GHSA-2xpw-w6gg-jr37**\n| Severity | Package | Version | Fix Version | Type | Location | Data Namespace | Link |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| high  | urllib3  | 1.26.4  | 2.6.0  | python  | /requirements.txt  | github:language:python  | [GHSA-2xpw-w6gg-jr37](https://github.com/advisories/GHSA-2xpw-w6gg-jr37)  |\n"
+              },
+              "properties": {
+                "purls": [
+                  "pkg:pypi/urllib3@1.26.4"
+                ],
+                "security-severity": "8.9"
+              }
+            },
+            {
+              "id": "GHSA-gm62-xv2j-4w53-urllib3",
+              "name": "PythonMatcherExactDirectMatch",
+              "shortDescription": {
+                "text": "GHSA-gm62-xv2j-4w53 high vulnerability for urllib3 package"
+              },
+              "fullDescription": {
+                "text": "urllib3 allows an unbounded number of links in the decompression chain"
+              },
+              "helpUri": "https://github.com/advisories/GHSA-gm62-xv2j-4w53",
+              "help": {
+                "text": "Vulnerability GHSA-gm62-xv2j-4w53\nSeverity: high\nPackage: urllib3\nVersion: 1.26.4\nFix Version: 2.6.0\nType: python\nLocation: /requirements.txt\nData Namespace: github:language:python\nLink: [GHSA-gm62-xv2j-4w53](https://github.com/advisories/GHSA-gm62-xv2j-4w53)",
+                "markdown": "**Vulnerability GHSA-gm62-xv2j-4w53**\n| Severity | Package | Version | Fix Version | Type | Location | Data Namespace | Link |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| high  | urllib3  | 1.26.4  | 2.6.0  | python  | /requirements.txt  | github:language:python  | [GHSA-gm62-xv2j-4w53](https://github.com/advisories/GHSA-gm62-xv2j-4w53)  |\n"
+              },
+              "properties": {
+                "purls": [
+                  "pkg:pypi/urllib3@1.26.4"
+                ],
+                "security-severity": "8.9"
+              }
+            },
+            {
+              "id": "GHSA-f9vj-2wh5-fj8j-werkzeug",
+              "name": "PythonMatcherExactDirectMatch",
+              "shortDescription": {
+                "text": "GHSA-f9vj-2wh5-fj8j medium vulnerability for werkzeug package"
+              },
+              "fullDescription": {
+                "text": "Werkzeug safe_join not safe on Windows"
+              },
+              "helpUri": "https://github.com/advisories/GHSA-f9vj-2wh5-fj8j",
+              "help": {
+                "text": "Vulnerability GHSA-f9vj-2wh5-fj8j\nSeverity: medium\nPackage: werkzeug\nVersion: 2.2.2\nFix Version: 3.0.6\nType: python\nLocation: /requirements.txt\nData Namespace: github:language:python\nLink: [GHSA-f9vj-2wh5-fj8j](https://github.com/advisories/GHSA-f9vj-2wh5-fj8j)",
+                "markdown": "**Vulnerability GHSA-f9vj-2wh5-fj8j**\n| Severity | Package | Version | Fix Version | Type | Location | Data Namespace | Link |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| medium  | werkzeug  | 2.2.2  | 3.0.6  | python  | /requirements.txt  | github:language:python  | [GHSA-f9vj-2wh5-fj8j](https://github.com/advisories/GHSA-f9vj-2wh5-fj8j)  |\n"
+              },
+              "properties": {
+                "purls": [
+                  "pkg:pypi/werkzeug@2.2.2"
+                ],
+                "security-severity": "6.3"
+              }
+            },
+            {
+              "id": "GHSA-h383-gmxw-35v2-log4j-core",
+              "name": "JavaMatcherExactDirectMatch",
+              "shortDescription": {
+                "text": "GHSA-h383-gmxw-35v2 medium vulnerability for log4j-core package"
+              },
+              "fullDescription": {
+                "text": "Apache Log4j 1 to Log4j 2 bridge: silent log event loss in Log4j1XmlLayout due to unescaped XML 1.0 forbidden characters"
+              },
+              "helpUri": "https://github.com/advisories/GHSA-h383-gmxw-35v2",
+              "help": {
+                "text": "Vulnerability GHSA-h383-gmxw-35v2\nSeverity: medium\nPackage: log4j-core\nVersion: 2.14.1\nFix Version: 2.25.4\nType: java-archive\nLocation: /pom.xml\nData Namespace: github:language:java\nLink: [GHSA-h383-gmxw-35v2](https://github.com/advisories/GHSA-h383-gmxw-35v2)",
+                "markdown": "**Vulnerability GHSA-h383-gmxw-35v2**\n| Severity | Package | Version | Fix Version | Type | Location | Data Namespace | Link |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| medium  | log4j-core  | 2.14.1  | 2.25.4  | java-archive  | /pom.xml  | github:language:java  | [GHSA-h383-gmxw-35v2](https://github.com/advisories/GHSA-h383-gmxw-35v2)  |\n"
+              },
+              "properties": {
+                "purls": [
+                  "pkg:maven/org.apache.logging.log4j/log4j-core@2.14.1"
+                ],
+                "security-severity": "6.9"
+              }
+            },
+            {
+              "id": "GHSA-h5c8-rqwp-cp95-jinja2",
+              "name": "PythonMatcherExactDirectMatch",
+              "shortDescription": {
+                "text": "GHSA-h5c8-rqwp-cp95 medium vulnerability for jinja2 package"
+              },
+              "fullDescription": {
+                "text": "Jinja vulnerable to HTML attribute injection when passing user input as keys to xmlattr filter"
+              },
+              "helpUri": "https://github.com/advisories/GHSA-h5c8-rqwp-cp95",
+              "help": {
+                "text": "Vulnerability GHSA-h5c8-rqwp-cp95\nSeverity: medium\nPackage: jinja2\nVersion: 3.0.3\nFix Version: 3.1.3\nType: python\nLocation: /requirements.txt\nData Namespace: github:language:python\nLink: [GHSA-h5c8-rqwp-cp95](https://github.com/advisories/GHSA-h5c8-rqwp-cp95)",
+                "markdown": "**Vulnerability GHSA-h5c8-rqwp-cp95**\n| Severity | Package | Version | Fix Version | Type | Location | Data Namespace | Link |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| medium  | jinja2  | 3.0.3  | 3.1.3  | python  | /requirements.txt  | github:language:python  | [GHSA-h5c8-rqwp-cp95](https://github.com/advisories/GHSA-h5c8-rqwp-cp95)  |\n"
+              },
+              "properties": {
+                "purls": [
+                  "pkg:pypi/jinja2@3.0.3"
+                ],
+                "security-severity": "5.4"
+              }
+            },
+            {
+              "id": "GHSA-h75v-3vvj-5mfj-jinja2",
+              "name": "PythonMatcherExactDirectMatch",
+              "shortDescription": {
+                "text": "GHSA-h75v-3vvj-5mfj medium vulnerability for jinja2 package"
+              },
+              "fullDescription": {
+                "text": "Jinja vulnerable to HTML attribute injection when passing user input as keys to xmlattr filter"
+              },
+              "helpUri": "https://github.com/advisories/GHSA-h75v-3vvj-5mfj",
+              "help": {
+                "text": "Vulnerability GHSA-h75v-3vvj-5mfj\nSeverity: medium\nPackage: jinja2\nVersion: 3.0.3\nFix Version: 3.1.4\nType: python\nLocation: /requirements.txt\nData Namespace: github:language:python\nLink: [GHSA-h75v-3vvj-5mfj](https://github.com/advisories/GHSA-h75v-3vvj-5mfj)",
+                "markdown": "**Vulnerability GHSA-h75v-3vvj-5mfj**\n| Severity | Package | Version | Fix Version | Type | Location | Data Namespace | Link |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| medium  | jinja2  | 3.0.3  | 3.1.4  | python  | /requirements.txt  | github:language:python  | [GHSA-h75v-3vvj-5mfj](https://github.com/advisories/GHSA-h75v-3vvj-5mfj)  |\n"
+              },
+              "properties": {
+                "purls": [
+                  "pkg:pypi/jinja2@3.0.3"
+                ],
+                "security-severity": "5.4"
+              }
+            },
+            {
+              "id": "GHSA-vc5p-v9hr-52mj-log4j-core",
+              "name": "JavaMatcherExactDirectMatch",
+              "shortDescription": {
+                "text": "GHSA-vc5p-v9hr-52mj medium vulnerability for log4j-core package"
+              },
+              "fullDescription": {
+                "text": "Apache Log4j does not verify the TLS hostname in its Socket Appender"
+              },
+              "helpUri": "https://github.com/advisories/GHSA-vc5p-v9hr-52mj",
+              "help": {
+                "text": "Vulnerability GHSA-vc5p-v9hr-52mj\nSeverity: medium\nPackage: log4j-core\nVersion: 2.14.1\nFix Version: 2.25.3\nType: java-archive\nLocation: /pom.xml\nData Namespace: github:language:java\nLink: [GHSA-vc5p-v9hr-52mj](https://github.com/advisories/GHSA-vc5p-v9hr-52mj)",
+                "markdown": "**Vulnerability GHSA-vc5p-v9hr-52mj**\n| Severity | Package | Version | Fix Version | Type | Location | Data Namespace | Link |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| medium  | log4j-core  | 2.14.1  | 2.25.3  | java-archive  | /pom.xml  | github:language:java  | [GHSA-vc5p-v9hr-52mj](https://github.com/advisories/GHSA-vc5p-v9hr-52mj)  |\n"
+              },
+              "properties": {
+                "purls": [
+                  "pkg:maven/org.apache.logging.log4j/log4j-core@2.14.1"
+                ],
+                "security-severity": "6.3"
+              }
+            },
+            {
+              "id": "GHSA-hgf8-39gv-g3f2-werkzeug",
+              "name": "PythonMatcherExactDirectMatch",
+              "shortDescription": {
+                "text": "GHSA-hgf8-39gv-g3f2 medium vulnerability for werkzeug package"
+              },
+              "fullDescription": {
+                "text": "Werkzeug safe_join() allows Windows special device names"
+              },
+              "helpUri": "https://github.com/advisories/GHSA-hgf8-39gv-g3f2",
+              "help": {
+                "text": "Vulnerability GHSA-hgf8-39gv-g3f2\nSeverity: medium\nPackage: werkzeug\nVersion: 2.2.2\nFix Version: 3.1.4\nType: python\nLocation: /requirements.txt\nData Namespace: github:language:python\nLink: [GHSA-hgf8-39gv-g3f2](https://github.com/advisories/GHSA-hgf8-39gv-g3f2)",
+                "markdown": "**Vulnerability GHSA-hgf8-39gv-g3f2**\n| Severity | Package | Version | Fix Version | Type | Location | Data Namespace | Link |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| medium  | werkzeug  | 2.2.2  | 3.1.4  | python  | /requirements.txt  | github:language:python  | [GHSA-hgf8-39gv-g3f2](https://github.com/advisories/GHSA-hgf8-39gv-g3f2)  |\n"
+              },
+              "properties": {
+                "purls": [
+                  "pkg:pypi/werkzeug@2.2.2"
+                ],
+                "security-severity": "6.3"
+              }
+            },
+            {
+              "id": "GHSA-29vq-49wr-vm6x-werkzeug",
+              "name": "PythonMatcherExactDirectMatch",
+              "shortDescription": {
+                "text": "GHSA-29vq-49wr-vm6x medium vulnerability for werkzeug package"
+              },
+              "fullDescription": {
+                "text": "Werkzeug safe_join() allows Windows special device names"
+              },
+              "helpUri": "https://github.com/advisories/GHSA-29vq-49wr-vm6x",
+              "help": {
+                "text": "Vulnerability GHSA-29vq-49wr-vm6x\nSeverity: medium\nPackage: werkzeug\nVersion: 2.2.2\nFix Version: 3.1.6\nType: python\nLocation: /requirements.txt\nData Namespace: github:language:python\nLink: [GHSA-29vq-49wr-vm6x](https://github.com/advisories/GHSA-29vq-49wr-vm6x)",
+                "markdown": "**Vulnerability GHSA-29vq-49wr-vm6x**\n| Severity | Package | Version | Fix Version | Type | Location | Data Namespace | Link |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| medium  | werkzeug  | 2.2.2  | 3.1.6  | python  | /requirements.txt  | github:language:python  | [GHSA-29vq-49wr-vm6x](https://github.com/advisories/GHSA-29vq-49wr-vm6x)  |\n"
+              },
+              "properties": {
+                "purls": [
+                  "pkg:pypi/werkzeug@2.2.2"
+                ],
+                "security-severity": "6.3"
+              }
+            },
+            {
+              "id": "GHSA-vxq7-64xx-v4gw-urllib3",
+              "name": "PythonMatcherExactDirectMatch",
+              "shortDescription": {
+                "text": "GHSA-vxq7-64xx-v4gw high vulnerability for urllib3 package"
+              },
+              "fullDescription": {
+                "text": "urllib3: HTTPResponse.stream()/read_chunked() buffers an unbounded chunk-size line into memory"
+              },
+              "helpUri": "https://github.com/advisories/GHSA-vxq7-64xx-v4gw",
+              "help": {
+                "text": "Vulnerability GHSA-vxq7-64xx-v4gw\nSeverity: high\nPackage: urllib3\nVersion: 1.26.4\nFix Version: 2.8.0\nType: python\nLocation: /requirements.txt\nData Namespace: github:language:python\nLink: [GHSA-vxq7-64xx-v4gw](https://github.com/advisories/GHSA-vxq7-64xx-v4gw)",
+                "markdown": "**Vulnerability GHSA-vxq7-64xx-v4gw**\n| Severity | Package | Version | Fix Version | Type | Location | Data Namespace | Link |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| high  | urllib3  | 1.26.4  | 2.8.0  | python  | /requirements.txt  | github:language:python  | [GHSA-vxq7-64xx-v4gw](https://github.com/advisories/GHSA-vxq7-64xx-v4gw)  |\n"
+              },
+              "properties": {
+                "purls": [
+                  "pkg:pypi/urllib3@1.26.4"
+                ],
+                "security-severity": "8.9"
+              }
+            },
+            {
+              "id": "GHSA-q2x7-8rv6-6q7h-jinja2",
+              "name": "PythonMatcherExactDirectMatch",
+              "shortDescription": {
+                "text": "GHSA-q2x7-8rv6-6q7h medium vulnerability for jinja2 package"
+              },
+              "fullDescription": {
+                "text": "Jinja has a sandbox breakout through indirect reference to format method"
+              },
+              "helpUri": "https://github.com/advisories/GHSA-q2x7-8rv6-6q7h",
+              "help": {
+                "text": "Vulnerability GHSA-q2x7-8rv6-6q7h\nSeverity: medium\nPackage: jinja2\nVersion: 3.0.3\nFix Version: 3.1.5\nType: python\nLocation: /requirements.txt\nData Namespace: github:language:python\nLink: [GHSA-q2x7-8rv6-6q7h](https://github.com/advisories/GHSA-q2x7-8rv6-6q7h)",
+                "markdown": "**Vulnerability GHSA-q2x7-8rv6-6q7h**\n| Severity | Package | Version | Fix Version | Type | Location | Data Namespace | Link |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| medium  | jinja2  | 3.0.3  | 3.1.5  | python  | /requirements.txt  | github:language:python  | [GHSA-q2x7-8rv6-6q7h](https://github.com/advisories/GHSA-q2x7-8rv6-6q7h)  |\n"
+              },
+              "properties": {
+                "purls": [
+                  "pkg:pypi/jinja2@3.0.3"
+                ],
+                "security-severity": "7.8"
+              }
+            },
+            {
+              "id": "GHSA-r6ph-v2qm-q3c2-cryptography",
+              "name": "PythonMatcherExactDirectMatch",
+              "shortDescription": {
+                "text": "GHSA-r6ph-v2qm-q3c2 high vulnerability for cryptography package"
+              },
+              "fullDescription": {
+                "text": "cryptography Vulnerable to a Subgroup Attack Due to Missing Subgroup Validation for SECT Curves"
+              },
+              "helpUri": "https://github.com/advisories/GHSA-r6ph-v2qm-q3c2",
+              "help": {
+                "text": "Vulnerability GHSA-r6ph-v2qm-q3c2\nSeverity: high\nPackage: cryptography\nVersion: 3.3.1\nFix Version: 46.0.5\nType: python\nLocation: /requirements.txt\nData Namespace: github:language:python\nLink: [GHSA-r6ph-v2qm-q3c2](https://github.com/advisories/GHSA-r6ph-v2qm-q3c2)",
+                "markdown": "**Vulnerability GHSA-r6ph-v2qm-q3c2**\n| Severity | Package | Version | Fix Version | Type | Location | Data Namespace | Link |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| high  | cryptography  | 3.3.1  | 46.0.5  | python  | /requirements.txt  | github:language:python  | [GHSA-r6ph-v2qm-q3c2](https://github.com/advisories/GHSA-r6ph-v2qm-q3c2)  |\n"
+              },
+              "properties": {
+                "purls": [
+                  "pkg:pypi/cryptography@3.3.1"
+                ],
+                "security-severity": "8.2"
+              }
+            },
+            {
+              "id": "GHSA-87hc-h4r5-73f7-werkzeug",
+              "name": "PythonMatcherExactDirectMatch",
+              "shortDescription": {
+                "text": "GHSA-87hc-h4r5-73f7 medium vulnerability for werkzeug package"
+              },
+              "fullDescription": {
+                "text": "Werkzeug safe_join() allows Windows special device names with compound extensions"
+              },
+              "helpUri": "https://github.com/advisories/GHSA-87hc-h4r5-73f7",
+              "help": {
+                "text": "Vulnerability GHSA-87hc-h4r5-73f7\nSeverity: medium\nPackage: werkzeug\nVersion: 2.2.2\nFix Version: 3.1.5\nType: python\nLocation: /requirements.txt\nData Namespace: github:language:python\nLink: [GHSA-87hc-h4r5-73f7](https://github.com/advisories/GHSA-87hc-h4r5-73f7)",
+                "markdown": "**Vulnerability GHSA-87hc-h4r5-73f7**\n| Severity | Package | Version | Fix Version | Type | Location | Data Namespace | Link |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| medium  | werkzeug  | 2.2.2  | 3.1.5  | python  | /requirements.txt  | github:language:python  | [GHSA-87hc-h4r5-73f7](https://github.com/advisories/GHSA-87hc-h4r5-73f7)  |\n"
+              },
+              "properties": {
+                "purls": [
+                  "pkg:pypi/werkzeug@2.2.2"
+                ],
+                "security-severity": "6.3"
+              }
+            },
+            {
+              "id": "GHSA-g4mx-q9vg-27p4-urllib3",
+              "name": "PythonMatcherExactDirectMatch",
+              "shortDescription": {
+                "text": "GHSA-g4mx-q9vg-27p4 medium vulnerability for urllib3 package"
+              },
+              "fullDescription": {
+                "text": "urllib3's request body not stripped after redirect from 303 status changes request method to GET"
+              },
+              "helpUri": "https://github.com/advisories/GHSA-g4mx-q9vg-27p4",
+              "help": {
+                "text": "Vulnerability GHSA-g4mx-q9vg-27p4\nSeverity: medium\nPackage: urllib3\nVersion: 1.26.4\nFix Version: 1.26.18\nType: python\nLocation: /requirements.txt\nData Namespace: github:language:python\nLink: [GHSA-g4mx-q9vg-27p4](https://github.com/advisories/GHSA-g4mx-q9vg-27p4)",
+                "markdown": "**Vulnerability GHSA-g4mx-q9vg-27p4**\n| Severity | Package | Version | Fix Version | Type | Location | Data Namespace | Link |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| medium  | urllib3  | 1.26.4  | 1.26.18  | python  | /requirements.txt  | github:language:python  | [GHSA-g4mx-q9vg-27p4](https://github.com/advisories/GHSA-g4mx-q9vg-27p4)  |\n"
+              },
+              "properties": {
+                "purls": [
+                  "pkg:pypi/urllib3@1.26.4"
+                ],
+                "security-severity": "5.7"
+              }
+            },
+            {
+              "id": "GHSA-cpwx-vrp4-4pq7-jinja2",
+              "name": "PythonMatcherExactDirectMatch",
+              "shortDescription": {
+                "text": "GHSA-cpwx-vrp4-4pq7 medium vulnerability for jinja2 package"
+              },
+              "fullDescription": {
+                "text": "Jinja2 vulnerable to sandbox breakout through attr filter selecting format method"
+              },
+              "helpUri": "https://github.com/advisories/GHSA-cpwx-vrp4-4pq7",
+              "help": {
+                "text": "Vulnerability GHSA-cpwx-vrp4-4pq7\nSeverity: medium\nPackage: jinja2\nVersion: 3.0.3\nFix Version: 3.1.6\nType: python\nLocation: /requirements.txt\nData Namespace: github:language:python\nLink: [GHSA-cpwx-vrp4-4pq7](https://github.com/advisories/GHSA-cpwx-vrp4-4pq7)",
+                "markdown": "**Vulnerability GHSA-cpwx-vrp4-4pq7**\n| Severity | Package | Version | Fix Version | Type | Location | Data Namespace | Link |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| medium  | jinja2  | 3.0.3  | 3.1.6  | python  | /requirements.txt  | github:language:python  | [GHSA-cpwx-vrp4-4pq7](https://github.com/advisories/GHSA-cpwx-vrp4-4pq7)  |\n"
+              },
+              "properties": {
+                "purls": [
+                  "pkg:pypi/jinja2@3.0.3"
+                ],
+                "security-severity": "5.4"
+              }
+            },
+            {
+              "id": "GHSA-g6x2-hccm-hh4m-werkzeug",
+              "name": "PythonMatcherExactDirectMatch",
+              "shortDescription": {
+                "text": "GHSA-g6x2-hccm-hh4m medium vulnerability for werkzeug package"
+              },
+              "fullDescription": {
+                "text": "Werkzeug safe_join() allows Windows special device names"
+              },
+              "helpUri": "https://github.com/advisories/GHSA-g6x2-hccm-hh4m",
+              "help": {
+                "text": "Vulnerability GHSA-g6x2-hccm-hh4m\nSeverity: medium\nPackage: werkzeug\nVersion: 2.2.2\nFix Version: 3.1.9\nType: python\nLocation: /requirements.txt\nData Namespace: github:language:python\nLink: [GHSA-g6x2-hccm-hh4m](https://github.com/advisories/GHSA-g6x2-hccm-hh4m)",
+                "markdown": "**Vulnerability GHSA-g6x2-hccm-hh4m**\n| Severity | Package | Version | Fix Version | Type | Location | Data Namespace | Link |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| medium  | werkzeug  | 2.2.2  | 3.1.9  | python  | /requirements.txt  | github:language:python  | [GHSA-g6x2-hccm-hh4m](https://github.com/advisories/GHSA-g6x2-hccm-hh4m)  |\n"
+              },
+              "properties": {
+                "purls": [
+                  "pkg:pypi/werkzeug@2.2.2"
+                ],
+                "security-severity": "6.3"
+              }
+            },
+            {
+              "id": "GHSA-pq67-6m6q-mj2v-urllib3",
+              "name": "PythonMatcherExactDirectMatch",
+              "shortDescription": {
+                "text": "GHSA-pq67-6m6q-mj2v medium vulnerability for urllib3 package"
+              },
+              "fullDescription": {
+                "text": "urllib3 redirects are not disabled when retries are disabled on PoolManager instantiation"
+              },
+              "helpUri": "https://github.com/advisories/GHSA-pq67-6m6q-mj2v",
+              "help": {
+                "text": "Vulnerability GHSA-pq67-6m6q-mj2v\nSeverity: medium\nPackage: urllib3\nVersion: 1.26.4\nFix Version: 2.5.0\nType: python\nLocation: /requirements.txt\nData Namespace: github:language:python\nLink: [GHSA-pq67-6m6q-mj2v](https://github.com/advisories/GHSA-pq67-6m6q-mj2v)",
+                "markdown": "**Vulnerability GHSA-pq67-6m6q-mj2v**\n| Severity | Package | Version | Fix Version | Type | Location | Data Namespace | Link |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| medium  | urllib3  | 1.26.4  | 2.5.0  | python  | /requirements.txt  | github:language:python  | [GHSA-pq67-6m6q-mj2v](https://github.com/advisories/GHSA-pq67-6m6q-mj2v)  |\n"
+              },
+              "properties": {
+                "purls": [
+                  "pkg:pypi/urllib3@1.26.4"
+                ],
+                "security-severity": "5.3"
+              }
+            },
+            {
+              "id": "GHSA-6hg6-v5c8-fphq-log4j-core",
+              "name": "JavaMatcherExactDirectMatch",
+              "shortDescription": {
+                "text": "GHSA-6hg6-v5c8-fphq medium vulnerability for log4j-core package"
+              },
+              "fullDescription": {
+                "text": "Apache Log4j Core: `verifyHostName` attribute silently ignored in TLS configuration"
+              },
+              "helpUri": "https://github.com/advisories/GHSA-6hg6-v5c8-fphq",
+              "help": {
+                "text": "Vulnerability GHSA-6hg6-v5c8-fphq\nSeverity: medium\nPackage: log4j-core\nVersion: 2.14.1\nFix Version: 2.25.4\nType: java-archive\nLocation: /pom.xml\nData Namespace: github:language:java\nLink: [GHSA-6hg6-v5c8-fphq](https://github.com/advisories/GHSA-6hg6-v5c8-fphq)",
+                "markdown": "**Vulnerability GHSA-6hg6-v5c8-fphq**\n| Severity | Package | Version | Fix Version | Type | Location | Data Namespace | Link |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| medium  | log4j-core  | 2.14.1  | 2.25.4  | java-archive  | /pom.xml  | github:language:java  | [GHSA-6hg6-v5c8-fphq](https://github.com/advisories/GHSA-6hg6-v5c8-fphq)  |\n"
+              },
+              "properties": {
+                "purls": [
+                  "pkg:maven/org.apache.logging.log4j/log4j-core@2.14.1"
+                ],
+                "security-severity": "6.3"
+              }
+            },
+            {
+              "id": "GHSA-qccp-gfcp-xxvc-urllib3",
+              "name": "PythonMatcherExactDirectMatch",
+              "shortDescription": {
+                "text": "GHSA-qccp-gfcp-xxvc high vulnerability for urllib3 package"
+              },
+              "fullDescription": {
+                "text": "urllib3: Sensitive headers forwarded across origins in proxied low-level redirects"
+              },
+              "helpUri": "https://github.com/advisories/GHSA-qccp-gfcp-xxvc",
+              "help": {
+                "text": "Vulnerability GHSA-qccp-gfcp-xxvc\nSeverity: high\nPackage: urllib3\nVersion: 1.26.4\nFix Version: 2.7.0\nType: python\nLocation: /requirements.txt\nData Namespace: github:language:python\nLink: [GHSA-qccp-gfcp-xxvc](https://github.com/advisories/GHSA-qccp-gfcp-xxvc)",
+                "markdown": "**Vulnerability GHSA-qccp-gfcp-xxvc**\n| Severity | Package | Version | Fix Version | Type | Location | Data Namespace | Link |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| high  | urllib3  | 1.26.4  | 2.7.0  | python  | /requirements.txt  | github:language:python  | [GHSA-qccp-gfcp-xxvc](https://github.com/advisories/GHSA-qccp-gfcp-xxvc)  |\n"
+              },
+              "properties": {
+                "purls": [
+                  "pkg:pypi/urllib3@1.26.4"
+                ],
+                "security-severity": "8.2"
+              }
+            },
+            {
+              "id": "CVE-2026-26007-cryptography",
+              "name": "PythonMatcherExactDirectMatch",
+              "shortDescription": {
+                "text": "CVE-2026-26007 medium vulnerability for cryptography package"
+              },
+              "fullDescription": {
+                "text": "cryptography is a package designed to expose cryptographic primitives and recipes to Python developers. Prior to 46.0.5, the public_key_from_numbers (or EllipticCurvePublicNumbers.public_key()), EllipticCurvePublicNumbers.public_key(), load_der_public_key() and load_pem_public_key() functions do not verify that the point belongs to the expected prime-order subgroup of the curve. This missing validation allows an attacker to provide a public key point P from a small-order subgroup. This can lead to security issues in various situations, such as the most commonly used signature verification (ECDSA) and shared key negotiation (ECDH). When the victim computes the shared secret as S = [victim_private_key]P via ECDH, this leaks information about victim_private_key mod (small_subgroup_order). For curves with cofactor \u003e 1, this reveals the least significant bits of the private key. When these weak public keys are used in ECDSA , it's easy to forge signatures on the small subgroup. Only SECT curves are impacted by this. This vulnerability is fixed in 46.0.5."
+              },
+              "helpUri": "https://nvd.nist.gov/vuln/detail/CVE-2026-26007",
+              "help": {
+                "text": "Vulnerability CVE-2026-26007\nSeverity: medium\nPackage: cryptography\nVersion: 3.3.1\nFix Version: 46.0.5\nType: python\nLocation: /requirements.txt\nData Namespace: nvd:language:python\nLink: [CVE-2026-26007](https://nvd.nist.gov/vuln/detail/CVE-2026-26007)",
+                "markdown": "**Vulnerability CVE-2026-26007**\n| Severity | Package | Version | Fix Version | Type | Location | Data Namespace | Link |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| medium  | cryptography  | 3.3.1  | 46.0.5  | python  | /requirements.txt  | nvd:language:python  | [CVE-2026-26007](https://nvd.nist.gov/vuln/detail/CVE-2026-26007)  |\n"
+              },
+              "properties": {
+                "purls": [
+                  "pkg:pypi/cryptography@3.3.1"
+                ],
+                "security-severity": "8.2"
+              }
+            },
+            {
+              "id": "GHSA-gmj6-6f8f-6699-jinja2",
+              "name": "PythonMatcherExactDirectMatch",
+              "shortDescription": {
+                "text": "GHSA-gmj6-6f8f-6699 medium vulnerability for jinja2 package"
+              },
+              "fullDescription": {
+                "text": "Jinja has a sandbox breakout through malicious filenames"
+              },
+              "helpUri": "https://github.com/advisories/GHSA-gmj6-6f8f-6699",
+              "help": {
+                "text": "Vulnerability GHSA-gmj6-6f8f-6699\nSeverity: medium\nPackage: jinja2\nVersion: 3.0.3\nFix Version: 3.1.5\nType: python\nLocation: /requirements.txt\nData Namespace: github:language:python\nLink: [GHSA-gmj6-6f8f-6699](https://github.com/advisories/GHSA-gmj6-6f8f-6699)",
+                "markdown": "**Vulnerability GHSA-gmj6-6f8f-6699**\n| Severity | Package | Version | Fix Version | Type | Location | Data Namespace | Link |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| medium  | jinja2  | 3.0.3  | 3.1.5  | python  | /requirements.txt  | github:language:python  | [GHSA-gmj6-6f8f-6699](https://github.com/advisories/GHSA-gmj6-6f8f-6699)  |\n"
+              },
+              "properties": {
+                "purls": [
+                  "pkg:pypi/jinja2@3.0.3"
+                ],
+                "security-severity": "8.8"
+              }
+            },
+            {
+              "id": "GHSA-8988-9cw3-xx77-urllib3",
+              "name": "PythonMatcherExactDirectMatch",
+              "shortDescription": {
+                "text": "GHSA-8988-9cw3-xx77 high vulnerability for urllib3 package"
+              },
+              "fullDescription": {
+                "text": "urllib3: HTTPS proxy TLS configuration may be ignored or overridden"
+              },
+              "helpUri": "https://github.com/advisories/GHSA-8988-9cw3-xx77",
+              "help": {
+                "text": "Vulnerability GHSA-8988-9cw3-xx77\nSeverity: high\nPackage: urllib3\nVersion: 1.26.4\nFix Version: 2.8.0\nType: python\nLocation: /requirements.txt\nData Namespace: github:language:python\nLink: [GHSA-8988-9cw3-xx77](https://github.com/advisories/GHSA-8988-9cw3-xx77)",
+                "markdown": "**Vulnerability GHSA-8988-9cw3-xx77**\n| Severity | Package | Version | Fix Version | Type | Location | Data Namespace | Link |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| high  | urllib3  | 1.26.4  | 2.8.0  | python  | /requirements.txt  | github:language:python  | [GHSA-8988-9cw3-xx77](https://github.com/advisories/GHSA-8988-9cw3-xx77)  |\n"
+              },
+              "properties": {
+                "purls": [
+                  "pkg:pypi/urllib3@1.26.4"
+                ],
+                "security-severity": "7.6"
+              }
+            },
+            {
+              "id": "GHSA-9wx4-h78v-vm56-requests",
+              "name": "PythonMatcherExactDirectMatch",
+              "shortDescription": {
+                "text": "GHSA-9wx4-h78v-vm56 medium vulnerability for requests package"
+              },
+              "fullDescription": {
+                "text": "Requests `Session` object does not verify requests after making first request with verify=False"
+              },
+              "helpUri": "https://github.com/advisories/GHSA-9wx4-h78v-vm56",
+              "help": {
+                "text": "Vulnerability GHSA-9wx4-h78v-vm56\nSeverity: medium\nPackage: requests\nVersion: 2.25.0\nFix Version: 2.32.0\nType: python\nLocation: /requirements.txt\nData Namespace: github:language:python\nLink: [GHSA-9wx4-h78v-vm56](https://github.com/advisories/GHSA-9wx4-h78v-vm56)",
+                "markdown": "**Vulnerability GHSA-9wx4-h78v-vm56**\n| Severity | Package | Version | Fix Version | Type | Location | Data Namespace | Link |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| medium  | requests  | 2.25.0  | 2.32.0  | python  | /requirements.txt  | github:language:python  | [GHSA-9wx4-h78v-vm56](https://github.com/advisories/GHSA-9wx4-h78v-vm56)  |\n"
+              },
+              "properties": {
+                "purls": [
+                  "pkg:pypi/requests@2.25.0"
+                ],
+                "security-severity": "5.6"
+              }
+            },
+            {
+              "id": "CVE-2026-69248-cryptography",
+              "name": "PythonMatcherExactDirectMatch",
+              "shortDescription": {
+                "text": "CVE-2026-69248 medium vulnerability for cryptography package"
+              },
+              "fullDescription": {
+                "text": "cryptography is a package designed to expose cryptographic primitives and recipes to Python developers. In versions 45.0.0 through 48.0.0, if an intermediate constrained CA permits the DNS name foo.example.com, and the leaf certificate has a wildcard in its DNS SAN of *.example.com, python-cryptography's verifier accepts which allows escaping outside of the permitted names. The core issue is in DNSConstraint::matches, where a wildcard pattern was treated as matching a more-specific permitted constraint even though *.example.com can expand to sibling names such as bar.example.com outside foo.example.com. This allows acceptance of an invalid certificate chain. This issue is fixed in 49.0.0."
+              },
+              "helpUri": "https://nvd.nist.gov/vuln/detail/CVE-2026-69248",
+              "help": {
+                "text": "Vulnerability CVE-2026-69248\nSeverity: medium\nPackage: cryptography\nVersion: 3.3.1\nFix Version: 49.0.0\nType: python\nLocation: /requirements.txt\nData Namespace: nvd:language:python\nLink: [CVE-2026-69248](https://nvd.nist.gov/vuln/detail/CVE-2026-69248)",
+                "markdown": "**Vulnerability CVE-2026-69248**\n| Severity | Package | Version | Fix Version | Type | Location | Data Namespace | Link |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| medium  | cryptography  | 3.3.1  | 49.0.0  | python  | /requirements.txt  | nvd:language:python  | [CVE-2026-69248](https://nvd.nist.gov/vuln/detail/CVE-2026-69248)  |\n"
+              },
+              "properties": {
+                "purls": [
+                  "pkg:pypi/cryptography@3.3.1"
+                ],
+                "security-severity": "6.9"
+              }
+            },
+            {
+              "id": "GHSA-px8h-6qxv-m22q-werkzeug",
+              "name": "PythonMatcherExactDirectMatch",
+              "shortDescription": {
+                "text": "GHSA-px8h-6qxv-m22q low vulnerability for werkzeug package"
+              },
+              "fullDescription": {
+                "text": "Incorrect parsing of nameless cookies leads to __Host- cookies bypass"
+              },
+              "helpUri": "https://github.com/advisories/GHSA-px8h-6qxv-m22q",
+              "help": {
+                "text": "Vulnerability GHSA-px8h-6qxv-m22q\nSeverity: low\nPackage: werkzeug\nVersion: 2.2.2\nFix Version: 2.2.3\nType: python\nLocation: /requirements.txt\nData Namespace: github:language:python\nLink: [GHSA-px8h-6qxv-m22q](https://github.com/advisories/GHSA-px8h-6qxv-m22q)",
+                "markdown": "**Vulnerability GHSA-px8h-6qxv-m22q**\n| Severity | Package | Version | Fix Version | Type | Location | Data Namespace | Link |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| low  | werkzeug  | 2.2.2  | 2.2.3  | python  | /requirements.txt  | github:language:python  | [GHSA-px8h-6qxv-m22q](https://github.com/advisories/GHSA-px8h-6qxv-m22q)  |\n"
+              },
+              "properties": {
+                "purls": [
+                  "pkg:pypi/werkzeug@2.2.2"
+                ],
+                "security-severity": "2.6"
+              }
+            },
+            {
+              "id": "GHSA-gc5v-m9x4-r6x2-requests",
+              "name": "PythonMatcherExactDirectMatch",
+              "shortDescription": {
+                "text": "GHSA-gc5v-m9x4-r6x2 medium vulnerability for requests package"
+              },
+              "fullDescription": {
+                "text": "Requests has Insecure Temp File Reuse in its extract_zipped_paths() utility function"
+              },
+              "helpUri": "https://github.com/advisories/GHSA-gc5v-m9x4-r6x2",
+              "help": {
+                "text": "Vulnerability GHSA-gc5v-m9x4-r6x2\nSeverity: medium\nPackage: requests\nVersion: 2.25.0\nFix Version: 2.33.0\nType: python\nLocation: /requirements.txt\nData Namespace: github:language:python\nLink: [GHSA-gc5v-m9x4-r6x2](https://github.com/advisories/GHSA-gc5v-m9x4-r6x2)",
+                "markdown": "**Vulnerability GHSA-gc5v-m9x4-r6x2**\n| Severity | Package | Version | Fix Version | Type | Location | Data Namespace | Link |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| medium  | requests  | 2.25.0  | 2.33.0  | python  | /requirements.txt  | github:language:python  | [GHSA-gc5v-m9x4-r6x2](https://github.com/advisories/GHSA-gc5v-m9x4-r6x2)  |\n"
+              },
+              "properties": {
+                "purls": [
+                  "pkg:pypi/requests@2.25.0"
+                ],
+                "security-severity": "4.4"
+              }
+            },
+            {
+              "id": "CVE-2026-34073-cryptography",
+              "name": "PythonMatcherExactDirectMatch",
+              "shortDescription": {
+                "text": "CVE-2026-34073 medium vulnerability for cryptography package"
+              },
+              "fullDescription": {
+                "text": "cryptography is a package designed to expose cryptographic primitives and recipes to Python developers. Prior to version 46.0.6, DNS name constraints were only validated against SANs within child certificates, and not the \"peer name\" presented during each validation. Consequently, cryptography would allow a peer named bar.example.com to validate against a wildcard leaf certificate for *.example.com, even if the leaf's parent certificate (or upwards) contained an excluded subtree constraint for bar.example.com. This issue has been patched in version 46.0.6."
+              },
+              "helpUri": "https://nvd.nist.gov/vuln/detail/CVE-2026-34073",
+              "help": {
+                "text": "Vulnerability CVE-2026-34073\nSeverity: medium\nPackage: cryptography\nVersion: 3.3.1\nFix Version: 46.0.6\nType: python\nLocation: /requirements.txt\nData Namespace: nvd:language:python\nLink: [CVE-2026-34073](https://nvd.nist.gov/vuln/detail/CVE-2026-34073)",
+                "markdown": "**Vulnerability CVE-2026-34073**\n| Severity | Package | Version | Fix Version | Type | Location | Data Namespace | Link |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| medium  | cryptography  | 3.3.1  | 46.0.6  | python  | /requirements.txt  | nvd:language:python  | [CVE-2026-34073](https://nvd.nist.gov/vuln/detail/CVE-2026-34073)  |\n"
+              },
+              "properties": {
+                "purls": [
+                  "pkg:pypi/cryptography@3.3.1"
+                ],
+                "security-severity": "5.3"
+              }
+            },
+            {
+              "id": "GHSA-m959-cc7f-wv43-cryptography",
+              "name": "PythonMatcherExactDirectMatch",
+              "shortDescription": {
+                "text": "GHSA-m959-cc7f-wv43 low vulnerability for cryptography package"
+              },
+              "fullDescription": {
+                "text": "cryptography has incomplete DNS name constraint enforcement on peer names"
+              },
+              "helpUri": "https://github.com/advisories/GHSA-m959-cc7f-wv43",
+              "help": {
+                "text": "Vulnerability GHSA-m959-cc7f-wv43\nSeverity: low\nPackage: cryptography\nVersion: 3.3.1\nFix Version: 46.0.6\nType: python\nLocation: /requirements.txt\nData Namespace: github:language:python\nLink: [GHSA-m959-cc7f-wv43](https://github.com/advisories/GHSA-m959-cc7f-wv43)",
+                "markdown": "**Vulnerability GHSA-m959-cc7f-wv43**\n| Severity | Package | Version | Fix Version | Type | Location | Data Namespace | Link |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| low  | cryptography  | 3.3.1  | 46.0.6  | python  | /requirements.txt  | github:language:python  | [GHSA-m959-cc7f-wv43](https://github.com/advisories/GHSA-m959-cc7f-wv43)  |\n"
+              },
+              "properties": {
+                "purls": [
+                  "pkg:pypi/cryptography@3.3.1"
+                ],
+                "security-severity": "5.3"
+              }
+            },
+            {
+              "id": "GHSA-537c-gmf6-5ccf-cryptography",
+              "name": "PythonMatcherExactDirectMatch",
+              "shortDescription": {
+                "text": "GHSA-537c-gmf6-5ccf high vulnerability for cryptography package"
+              },
+              "fullDescription": {
+                "text": "Vulnerable OpenSSL included in cryptography wheels"
+              },
+              "helpUri": "https://github.com/advisories/GHSA-537c-gmf6-5ccf",
+              "help": {
+                "text": "Vulnerability GHSA-537c-gmf6-5ccf\nSeverity: high\nPackage: cryptography\nVersion: 3.3.1\nFix Version: 48.0.1\nType: python\nLocation: /requirements.txt\nData Namespace: github:language:python\nLink: [GHSA-537c-gmf6-5ccf](https://github.com/advisories/GHSA-537c-gmf6-5ccf)",
+                "markdown": "**Vulnerability GHSA-537c-gmf6-5ccf**\n| Severity | Package | Version | Fix Version | Type | Location | Data Namespace | Link |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| high  | cryptography  | 3.3.1  | 48.0.1  | python  | /requirements.txt  | github:language:python  | [GHSA-537c-gmf6-5ccf](https://github.com/advisories/GHSA-537c-gmf6-5ccf)  |\n"
+              },
+              "properties": {
+                "purls": [
+                  "pkg:pypi/cryptography@3.3.1"
+                ],
+                "security-severity": "7.5"
+              }
+            },
+            {
+              "id": "GHSA-5cpq-8wj7-hf2v-cryptography",
+              "name": "PythonMatcherExactDirectMatch",
+              "shortDescription": {
+                "text": "GHSA-5cpq-8wj7-hf2v low vulnerability for cryptography package"
+              },
+              "fullDescription": {
+                "text": "Vulnerable OpenSSL included in cryptography wheels"
+              },
+              "helpUri": "https://github.com/advisories/GHSA-5cpq-8wj7-hf2v",
+              "help": {
+                "text": "Vulnerability GHSA-5cpq-8wj7-hf2v\nSeverity: low\nPackage: cryptography\nVersion: 3.3.1\nFix Version: 41.0.0\nType: python\nLocation: /requirements.txt\nData Namespace: github:language:python\nLink: [GHSA-5cpq-8wj7-hf2v](https://github.com/advisories/GHSA-5cpq-8wj7-hf2v)",
+                "markdown": "**Vulnerability GHSA-5cpq-8wj7-hf2v**\n| Severity | Package | Version | Fix Version | Type | Location | Data Namespace | Link |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| low  | cryptography  | 3.3.1  | 41.0.0  | python  | /requirements.txt  | github:language:python  | [GHSA-5cpq-8wj7-hf2v](https://github.com/advisories/GHSA-5cpq-8wj7-hf2v)  |\n"
+              },
+              "properties": {
+                "purls": [
+                  "pkg:pypi/cryptography@3.3.1"
+                ],
+                "security-severity": "1.0"
+              }
+            },
+            {
+              "id": "GHSA-jm77-qphf-c4w8-cryptography",
+              "name": "PythonMatcherExactDirectMatch",
+              "shortDescription": {
+                "text": "GHSA-jm77-qphf-c4w8 low vulnerability for cryptography package"
+              },
+              "fullDescription": {
+                "text": "pyca/cryptography's wheels include vulnerable OpenSSL"
+              },
+              "helpUri": "https://github.com/advisories/GHSA-jm77-qphf-c4w8",
+              "help": {
+                "text": "Vulnerability GHSA-jm77-qphf-c4w8\nSeverity: low\nPackage: cryptography\nVersion: 3.3.1\nFix Version: 41.0.3\nType: python\nLocation: /requirements.txt\nData Namespace: github:language:python\nLink: [GHSA-jm77-qphf-c4w8](https://github.com/advisories/GHSA-jm77-qphf-c4w8)",
+                "markdown": "**Vulnerability GHSA-jm77-qphf-c4w8**\n| Severity | Package | Version | Fix Version | Type | Location | Data Namespace | Link |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| low  | cryptography  | 3.3.1  | 41.0.3  | python  | /requirements.txt  | github:language:python  | [GHSA-jm77-qphf-c4w8](https://github.com/advisories/GHSA-jm77-qphf-c4w8)  |\n"
+              },
+              "properties": {
+                "purls": [
+                  "pkg:pypi/cryptography@3.3.1"
+                ],
+                "security-severity": "1.0"
+              }
+            },
+            {
+              "id": "GHSA-v8gr-m533-ghj9-cryptography",
+              "name": "PythonMatcherExactDirectMatch",
+              "shortDescription": {
+                "text": "GHSA-v8gr-m533-ghj9 low vulnerability for cryptography package"
+              },
+              "fullDescription": {
+                "text": "Vulnerable OpenSSL included in cryptography wheels"
+              },
+              "helpUri": "https://github.com/advisories/GHSA-v8gr-m533-ghj9",
+              "help": {
+                "text": "Vulnerability GHSA-v8gr-m533-ghj9\nSeverity: low\nPackage: cryptography\nVersion: 3.3.1\nFix Version: 41.0.4\nType: python\nLocation: /requirements.txt\nData Namespace: github:language:python\nLink: [GHSA-v8gr-m533-ghj9](https://github.com/advisories/GHSA-v8gr-m533-ghj9)",
+                "markdown": "**Vulnerability GHSA-v8gr-m533-ghj9**\n| Severity | Package | Version | Fix Version | Type | Location | Data Namespace | Link |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n| low  | cryptography  | 3.3.1  | 41.0.4  | python  | /requirements.txt  | github:language:python  | [GHSA-v8gr-m533-ghj9](https://github.com/advisories/GHSA-v8gr-m533-ghj9)  |\n"
+              },
+              "properties": {
+                "purls": [
+                  "pkg:pypi/cryptography@3.3.1"
+                ],
+                "security-severity": "1.0"
+              }
+            }
+          ]
+        }
+      },
+      "results": [
+        {
+          "ruleId": "GHSA-jfh8-c2jp-5v3q-log4j-core",
+          "level": "error",
+          "message": {
+            "text": "A critical vulnerability in java-archive package: log4j-core, version 2.14.1 was found at: /pom.xml"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "/pom.xml"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1,
+                  "endLine": 1,
+                  "endColumn": 1
+                }
+              },
+              "logicalLocations": [
+                {
+                  "name": "/pom.xml",
+                  "fullyQualifiedName": "edge-api.lab.vpp://pom.xml"
+                }
+              ]
+            }
+          ],
+          "partialFingerprints": {
+            "primaryLocationLineHash": "bf6c9dbf3bc7f1a8f6afd961e13d7f84d3e5f682dbf58b7128807b0ca5000a6b:1"
+          }
+        },
+        {
+          "ruleId": "GHSA-7rjr-3q55-vv33-log4j-core",
+          "level": "error",
+          "message": {
+            "text": "A critical vulnerability in java-archive package: log4j-core, version 2.14.1 was found at: /pom.xml"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "/pom.xml"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1,
+                  "endLine": 1,
+                  "endColumn": 1
+                }
+              },
+              "logicalLocations": [
+                {
+                  "name": "/pom.xml",
+                  "fullyQualifiedName": "edge-api.lab.vpp://pom.xml"
+                }
+              ]
+            }
+          ],
+          "partialFingerprints": {
+            "primaryLocationLineHash": "bf6c9dbf3bc7f1a8f6afd961e13d7f84d3e5f682dbf58b7128807b0ca5000a6b:1"
+          }
+        },
+        {
+          "ruleId": "GHSA-p6xc-xr62-6r2g-log4j-core",
+          "level": "error",
+          "message": {
+            "text": "A high vulnerability in java-archive package: log4j-core, version 2.14.1 was found at: /pom.xml"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "/pom.xml"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1,
+                  "endLine": 1,
+                  "endColumn": 1
+                }
+              },
+              "logicalLocations": [
+                {
+                  "name": "/pom.xml",
+                  "fullyQualifiedName": "edge-api.lab.vpp://pom.xml"
+                }
+              ]
+            }
+          ],
+          "partialFingerprints": {
+            "primaryLocationLineHash": "bf6c9dbf3bc7f1a8f6afd961e13d7f84d3e5f682dbf58b7128807b0ca5000a6b:1"
+          }
+        },
+        {
+          "ruleId": "GHSA-8489-44mv-ggj8-log4j-core",
+          "level": "warning",
+          "message": {
+            "text": "A medium vulnerability in java-archive package: log4j-core, version 2.14.1 was found at: /pom.xml"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "/pom.xml"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1,
+                  "endLine": 1,
+                  "endColumn": 1
+                }
+              },
+              "logicalLocations": [
+                {
+                  "name": "/pom.xml",
+                  "fullyQualifiedName": "edge-api.lab.vpp://pom.xml"
+                }
+              ]
+            }
+          ],
+          "partialFingerprints": {
+            "primaryLocationLineHash": "bf6c9dbf3bc7f1a8f6afd961e13d7f84d3e5f682dbf58b7128807b0ca5000a6b:1"
+          }
+        },
+        {
+          "ruleId": "GHSA-35jh-r3h4-6jhm-lodash",
+          "level": "error",
+          "message": {
+            "text": "A high vulnerability in npm package: lodash, version 4.17.20 was found at: /package-lock.json"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "/package-lock.json"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1,
+                  "endLine": 1,
+                  "endColumn": 1
+                }
+              },
+              "logicalLocations": [
+                {
+                  "name": "/package-lock.json",
+                  "fullyQualifiedName": "edge-api.lab.vpp://package-lock.json"
+                }
+              ]
+            }
+          ],
+          "partialFingerprints": {
+            "primaryLocationLineHash": "68ed898dafdf089b9dcd2f0c264bebf5903f576b614ea5a9a445b9739c540d4c:1"
+          }
+        },
+        {
+          "ruleId": "GHSA-8q59-q68h-6hv4-pyyaml",
+          "level": "error",
+          "message": {
+            "text": "A critical vulnerability in python package: pyyaml, version 5.3.1 was found at: /requirements.txt"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "/requirements.txt"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1,
+                  "endLine": 1,
+                  "endColumn": 1
+                }
+              },
+              "logicalLocations": [
+                {
+                  "name": "/requirements.txt",
+                  "fullyQualifiedName": "edge-api.lab.vpp://requirements.txt"
+                }
+              ]
+            }
+          ],
+          "partialFingerprints": {
+            "primaryLocationLineHash": "8d1a62cec5a7a1ab177fac57f184d44c4692a58676c79b5670cbd0610099b4bd:1"
+          }
+        },
+        {
+          "ruleId": "CVE-2020-36242-cryptography",
+          "level": "error",
+          "message": {
+            "text": "A critical vulnerability in python package: cryptography, version 3.3.1 was found at: /requirements.txt"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "/requirements.txt"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1,
+                  "endLine": 1,
+                  "endColumn": 1
+                }
+              },
+              "logicalLocations": [
+                {
+                  "name": "/requirements.txt",
+                  "fullyQualifiedName": "edge-api.lab.vpp://requirements.txt"
+                }
+              ]
+            }
+          ],
+          "partialFingerprints": {
+            "primaryLocationLineHash": "5a235c454b2976d34da742631fe7dc490a115771b588c82132f01b2397206136:1"
+          }
+        },
+        {
+          "ruleId": "GHSA-rhm9-p9w5-fwm7-cryptography",
+          "level": "error",
+          "message": {
+            "text": "A high vulnerability in python package: cryptography, version 3.3.1 was found at: /requirements.txt"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "/requirements.txt"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1,
+                  "endLine": 1,
+                  "endColumn": 1
+                }
+              },
+              "logicalLocations": [
+                {
+                  "name": "/requirements.txt",
+                  "fullyQualifiedName": "edge-api.lab.vpp://requirements.txt"
+                }
+              ]
+            }
+          ],
+          "partialFingerprints": {
+            "primaryLocationLineHash": "5a235c454b2976d34da742631fe7dc490a115771b588c82132f01b2397206136:1"
+          }
+        },
+        {
+          "ruleId": "GHSA-2g68-c3qc-8985-werkzeug",
+          "level": "error",
+          "message": {
+            "text": "A high vulnerability in python package: werkzeug, version 2.2.2 was found at: /requirements.txt"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "/requirements.txt"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1,
+                  "endLine": 1,
+                  "endColumn": 1
+                }
+              },
+              "logicalLocations": [
+                {
+                  "name": "/requirements.txt",
+                  "fullyQualifiedName": "edge-api.lab.vpp://requirements.txt"
+                }
+              ]
+            }
+          ],
+          "partialFingerprints": {
+            "primaryLocationLineHash": "7d79b520edefa6d2efbae8b696e0da331e368eb59e8df8bff65dd8e2f7cd9567:1"
+          }
+        },
+        {
+          "ruleId": "GHSA-x4qr-2fvf-3mr5-cryptography",
+          "level": "error",
+          "message": {
+            "text": "A high vulnerability in python package: cryptography, version 3.3.1 was found at: /requirements.txt"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "/requirements.txt"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1,
+                  "endLine": 1,
+                  "endColumn": 1
+                }
+              },
+              "logicalLocations": [
+                {
+                  "name": "/requirements.txt",
+                  "fullyQualifiedName": "edge-api.lab.vpp://requirements.txt"
+                }
+              ]
+            }
+          ],
+          "partialFingerprints": {
+            "primaryLocationLineHash": "5a235c454b2976d34da742631fe7dc490a115771b588c82132f01b2397206136:1"
+          }
+        },
+        {
+          "ruleId": "GHSA-29mw-wpgm-hmr9-lodash",
+          "level": "warning",
+          "message": {
+            "text": "A medium vulnerability in npm package: lodash, version 4.17.20 was found at: /package-lock.json"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "/package-lock.json"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1,
+                  "endLine": 1,
+                  "endColumn": 1
+                }
+              },
+              "logicalLocations": [
+                {
+                  "name": "/package-lock.json",
+                  "fullyQualifiedName": "edge-api.lab.vpp://package-lock.json"
+                }
+              ]
+            }
+          ],
+          "partialFingerprints": {
+            "primaryLocationLineHash": "68ed898dafdf089b9dcd2f0c264bebf5903f576b614ea5a9a445b9739c540d4c:1"
+          }
+        },
+        {
+          "ruleId": "GHSA-38jv-5279-wg99-urllib3",
+          "level": "error",
+          "message": {
+            "text": "A high vulnerability in python package: urllib3, version 1.26.4 was found at: /requirements.txt"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "/requirements.txt"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1,
+                  "endLine": 1,
+                  "endColumn": 1
+                }
+              },
+              "logicalLocations": [
+                {
+                  "name": "/requirements.txt",
+                  "fullyQualifiedName": "edge-api.lab.vpp://requirements.txt"
+                }
+              ]
+            }
+          ],
+          "partialFingerprints": {
+            "primaryLocationLineHash": "4c584c5ccd9141b85acc40ee9f5fbb611e5389096b7853a744e284aa9edbe125:1"
+          }
+        },
+        {
+          "ruleId": "GHSA-r5fr-rjxr-66jc-lodash",
+          "level": "error",
+          "message": {
+            "text": "A high vulnerability in npm package: lodash, version 4.17.20 was found at: /package-lock.json"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "/package-lock.json"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1,
+                  "endLine": 1,
+                  "endColumn": 1
+                }
+              },
+              "logicalLocations": [
+                {
+                  "name": "/package-lock.json",
+                  "fullyQualifiedName": "edge-api.lab.vpp://package-lock.json"
+                }
+              ]
+            }
+          ],
+          "partialFingerprints": {
+            "primaryLocationLineHash": "68ed898dafdf089b9dcd2f0c264bebf5903f576b614ea5a9a445b9739c540d4c:1"
+          }
+        },
+        {
+          "ruleId": "GHSA-q2q7-5pp4-w6pg-urllib3",
+          "level": "error",
+          "message": {
+            "text": "A high vulnerability in python package: urllib3, version 1.26.4 was found at: /requirements.txt"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "/requirements.txt"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1,
+                  "endLine": 1,
+                  "endColumn": 1
+                }
+              },
+              "logicalLocations": [
+                {
+                  "name": "/requirements.txt",
+                  "fullyQualifiedName": "edge-api.lab.vpp://requirements.txt"
+                }
+              ]
+            }
+          ],
+          "partialFingerprints": {
+            "primaryLocationLineHash": "4c584c5ccd9141b85acc40ee9f5fbb611e5389096b7853a744e284aa9edbe125:1"
+          }
+        },
+        {
+          "ruleId": "GHSA-xxjr-mmjv-4gpg-lodash",
+          "level": "warning",
+          "message": {
+            "text": "A medium vulnerability in npm package: lodash, version 4.17.20 was found at: /package-lock.json"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "/package-lock.json"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1,
+                  "endLine": 1,
+                  "endColumn": 1
+                }
+              },
+              "logicalLocations": [
+                {
+                  "name": "/package-lock.json",
+                  "fullyQualifiedName": "edge-api.lab.vpp://package-lock.json"
+                }
+              ]
+            }
+          ],
+          "partialFingerprints": {
+            "primaryLocationLineHash": "68ed898dafdf089b9dcd2f0c264bebf5903f576b614ea5a9a445b9739c540d4c:1"
+          }
+        },
+        {
+          "ruleId": "GHSA-9v9h-cgj8-h64p-cryptography",
+          "level": "warning",
+          "message": {
+            "text": "A medium vulnerability in python package: cryptography, version 3.3.1 was found at: /requirements.txt"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "/requirements.txt"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1,
+                  "endLine": 1,
+                  "endColumn": 1
+                }
+              },
+              "logicalLocations": [
+                {
+                  "name": "/requirements.txt",
+                  "fullyQualifiedName": "edge-api.lab.vpp://requirements.txt"
+                }
+              ]
+            }
+          ],
+          "partialFingerprints": {
+            "primaryLocationLineHash": "5a235c454b2976d34da742631fe7dc490a115771b588c82132f01b2397206136:1"
+          }
+        },
+        {
+          "ruleId": "GHSA-72xf-g2v4-qvf3-tough-cookie",
+          "level": "warning",
+          "message": {
+            "text": "A medium vulnerability in npm package: tough-cookie, version 4.1.2 was found at: /package-lock.json"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "/package-lock.json"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1,
+                  "endLine": 1,
+                  "endColumn": 1
+                }
+              },
+              "logicalLocations": [
+                {
+                  "name": "/package-lock.json",
+                  "fullyQualifiedName": "edge-api.lab.vpp://package-lock.json"
+                }
+              ]
+            }
+          ],
+          "partialFingerprints": {
+            "primaryLocationLineHash": "24096408c4e2ac37ff49eb68a1c5201a749067321ba2f29dd9460b94cb76faeb:1"
+          }
+        },
+        {
+          "ruleId": "GHSA-j8r2-6x86-q33q-requests",
+          "level": "warning",
+          "message": {
+            "text": "A medium vulnerability in python package: requests, version 2.25.0 was found at: /requirements.txt"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "/requirements.txt"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1,
+                  "endLine": 1,
+                  "endColumn": 1
+                }
+              },
+              "logicalLocations": [
+                {
+                  "name": "/requirements.txt",
+                  "fullyQualifiedName": "edge-api.lab.vpp://requirements.txt"
+                }
+              ]
+            }
+          ],
+          "partialFingerprints": {
+            "primaryLocationLineHash": "bb4b5428cdee0c65fb27359336a8ef4e21594b9cf130280ac1763b2d6cabccc2:1"
+          }
+        },
+        {
+          "ruleId": "GHSA-v845-jxx5-vc9f-urllib3",
+          "level": "error",
+          "message": {
+            "text": "A high vulnerability in python package: urllib3, version 1.26.4 was found at: /requirements.txt"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "/requirements.txt"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1,
+                  "endLine": 1,
+                  "endColumn": 1
+                }
+              },
+              "logicalLocations": [
+                {
+                  "name": "/requirements.txt",
+                  "fullyQualifiedName": "edge-api.lab.vpp://requirements.txt"
+                }
+              ]
+            }
+          ],
+          "partialFingerprints": {
+            "primaryLocationLineHash": "4c584c5ccd9141b85acc40ee9f5fbb611e5389096b7853a744e284aa9edbe125:1"
+          }
+        },
+        {
+          "ruleId": "GHSA-xg9f-g7g7-2323-werkzeug",
+          "level": "error",
+          "message": {
+            "text": "A high vulnerability in python package: werkzeug, version 2.2.2 was found at: /requirements.txt"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "/requirements.txt"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1,
+                  "endLine": 1,
+                  "endColumn": 1
+                }
+              },
+              "logicalLocations": [
+                {
+                  "name": "/requirements.txt",
+                  "fullyQualifiedName": "edge-api.lab.vpp://requirements.txt"
+                }
+              ]
+            }
+          ],
+          "partialFingerprints": {
+            "primaryLocationLineHash": "7d79b520edefa6d2efbae8b696e0da331e368eb59e8df8bff65dd8e2f7cd9567:1"
+          }
+        },
+        {
+          "ruleId": "GHSA-3ww4-gg4f-jr7f-cryptography",
+          "level": "error",
+          "message": {
+            "text": "A high vulnerability in python package: cryptography, version 3.3.1 was found at: /requirements.txt"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "/requirements.txt"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1,
+                  "endLine": 1,
+                  "endColumn": 1
+                }
+              },
+              "logicalLocations": [
+                {
+                  "name": "/requirements.txt",
+                  "fullyQualifiedName": "edge-api.lab.vpp://requirements.txt"
+                }
+              ]
+            }
+          ],
+          "partialFingerprints": {
+            "primaryLocationLineHash": "5a235c454b2976d34da742631fe7dc490a115771b588c82132f01b2397206136:1"
+          }
+        },
+        {
+          "ruleId": "GHSA-q34m-jh98-gwm2-werkzeug",
+          "level": "warning",
+          "message": {
+            "text": "A medium vulnerability in python package: werkzeug, version 2.2.2 was found at: /requirements.txt"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "/requirements.txt"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1,
+                  "endLine": 1,
+                  "endColumn": 1
+                }
+              },
+              "logicalLocations": [
+                {
+                  "name": "/requirements.txt",
+                  "fullyQualifiedName": "edge-api.lab.vpp://requirements.txt"
+                }
+              ]
+            }
+          ],
+          "partialFingerprints": {
+            "primaryLocationLineHash": "7d79b520edefa6d2efbae8b696e0da331e368eb59e8df8bff65dd8e2f7cd9567:1"
+          }
+        },
+        {
+          "ruleId": "CVE-2023-50782-cryptography",
+          "level": "error",
+          "message": {
+            "text": "A high vulnerability in python package: cryptography, version 3.3.1 was found at: /requirements.txt"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "/requirements.txt"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1,
+                  "endLine": 1,
+                  "endColumn": 1
+                }
+              },
+              "logicalLocations": [
+                {
+                  "name": "/requirements.txt",
+                  "fullyQualifiedName": "edge-api.lab.vpp://requirements.txt"
+                }
+              ]
+            }
+          ],
+          "partialFingerprints": {
+            "primaryLocationLineHash": "5a235c454b2976d34da742631fe7dc490a115771b588c82132f01b2397206136:1"
+          }
+        },
+        {
+          "ruleId": "CVE-2023-49083-cryptography",
+          "level": "error",
+          "message": {
+            "text": "A high vulnerability in python package: cryptography, version 3.3.1 was found at: /requirements.txt"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "/requirements.txt"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1,
+                  "endLine": 1,
+                  "endColumn": 1
+                }
+              },
+              "logicalLocations": [
+                {
+                  "name": "/requirements.txt",
+                  "fullyQualifiedName": "edge-api.lab.vpp://requirements.txt"
+                }
+              ]
+            }
+          ],
+          "partialFingerprints": {
+            "primaryLocationLineHash": "5a235c454b2976d34da742631fe7dc490a115771b588c82132f01b2397206136:1"
+          }
+        },
+        {
+          "ruleId": "GHSA-w7pp-m8wf-vj6r-cryptography",
+          "level": "warning",
+          "message": {
+            "text": "A medium vulnerability in python package: cryptography, version 3.3.1 was found at: /requirements.txt"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "/requirements.txt"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1,
+                  "endLine": 1,
+                  "endColumn": 1
+                }
+              },
+              "logicalLocations": [
+                {
+                  "name": "/requirements.txt",
+                  "fullyQualifiedName": "edge-api.lab.vpp://requirements.txt"
+                }
+              ]
+            }
+          ],
+          "partialFingerprints": {
+            "primaryLocationLineHash": "5a235c454b2976d34da742631fe7dc490a115771b588c82132f01b2397206136:1"
+          }
+        },
+        {
+          "ruleId": "GHSA-hrfv-mqp8-q5rw-werkzeug",
+          "level": "warning",
+          "message": {
+            "text": "A medium vulnerability in python package: werkzeug, version 2.2.2 was found at: /requirements.txt"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "/requirements.txt"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1,
+                  "endLine": 1,
+                  "endColumn": 1
+                }
+              },
+              "logicalLocations": [
+                {
+                  "name": "/requirements.txt",
+                  "fullyQualifiedName": "edge-api.lab.vpp://requirements.txt"
+                }
+              ]
+            }
+          ],
+          "partialFingerprints": {
+            "primaryLocationLineHash": "7d79b520edefa6d2efbae8b696e0da331e368eb59e8df8bff65dd8e2f7cd9567:1"
+          }
+        },
+        {
+          "ruleId": "GHSA-3pxv-7cmr-fjr4-log4j-core",
+          "level": "warning",
+          "message": {
+            "text": "A medium vulnerability in java-archive package: log4j-core, version 2.14.1 was found at: /pom.xml"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "/pom.xml"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1,
+                  "endLine": 1,
+                  "endColumn": 1
+                }
+              },
+              "logicalLocations": [
+                {
+                  "name": "/pom.xml",
+                  "fullyQualifiedName": "edge-api.lab.vpp://pom.xml"
+                }
+              ]
+            }
+          ],
+          "partialFingerprints": {
+            "primaryLocationLineHash": "bf6c9dbf3bc7f1a8f6afd961e13d7f84d3e5f682dbf58b7128807b0ca5000a6b:1"
+          }
+        },
+        {
+          "ruleId": "CVE-2023-23931-cryptography",
+          "level": "warning",
+          "message": {
+            "text": "A medium vulnerability in python package: cryptography, version 3.3.1 was found at: /requirements.txt"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "/requirements.txt"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1,
+                  "endLine": 1,
+                  "endColumn": 1
+                }
+              },
+              "logicalLocations": [
+                {
+                  "name": "/requirements.txt",
+                  "fullyQualifiedName": "edge-api.lab.vpp://requirements.txt"
+                }
+              ]
+            }
+          ],
+          "partialFingerprints": {
+            "primaryLocationLineHash": "5a235c454b2976d34da742631fe7dc490a115771b588c82132f01b2397206136:1"
+          }
+        },
+        {
+          "ruleId": "GHSA-34jh-p97f-mpxf-urllib3",
+          "level": "warning",
+          "message": {
+            "text": "A medium vulnerability in python package: urllib3, version 1.26.4 was found at: /requirements.txt"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "/requirements.txt"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1,
+                  "endLine": 1,
+                  "endColumn": 1
+                }
+              },
+              "logicalLocations": [
+                {
+                  "name": "/requirements.txt",
+                  "fullyQualifiedName": "edge-api.lab.vpp://requirements.txt"
+                }
+              ]
+            }
+          ],
+          "partialFingerprints": {
+            "primaryLocationLineHash": "4c584c5ccd9141b85acc40ee9f5fbb611e5389096b7853a744e284aa9edbe125:1"
+          }
+        },
+        {
+          "ruleId": "GHSA-9hjg-9r4m-mvj7-requests",
+          "level": "warning",
+          "message": {
+            "text": "A medium vulnerability in python package: requests, version 2.25.0 was found at: /requirements.txt"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "/requirements.txt"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1,
+                  "endLine": 1,
+                  "endColumn": 1
+                }
+              },
+              "logicalLocations": [
+                {
+                  "name": "/requirements.txt",
+                  "fullyQualifiedName": "edge-api.lab.vpp://requirements.txt"
+                }
+              ]
+            }
+          ],
+          "partialFingerprints": {
+            "primaryLocationLineHash": "bb4b5428cdee0c65fb27359336a8ef4e21594b9cf130280ac1763b2d6cabccc2:1"
+          }
+        },
+        {
+          "ruleId": "GHSA-jfhm-5ghh-2f97-cryptography",
+          "level": "warning",
+          "message": {
+            "text": "A medium vulnerability in python package: cryptography, version 3.3.1 was found at: /requirements.txt"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "/requirements.txt"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1,
+                  "endLine": 1,
+                  "endColumn": 1
+                }
+              },
+              "logicalLocations": [
+                {
+                  "name": "/requirements.txt",
+                  "fullyQualifiedName": "edge-api.lab.vpp://requirements.txt"
+                }
+              ]
+            }
+          ],
+          "partialFingerprints": {
+            "primaryLocationLineHash": "5a235c454b2976d34da742631fe7dc490a115771b588c82132f01b2397206136:1"
+          }
+        },
+        {
+          "ruleId": "GHSA-2xpw-w6gg-jr37-urllib3",
+          "level": "error",
+          "message": {
+            "text": "A high vulnerability in python package: urllib3, version 1.26.4 was found at: /requirements.txt"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "/requirements.txt"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1,
+                  "endLine": 1,
+                  "endColumn": 1
+                }
+              },
+              "logicalLocations": [
+                {
+                  "name": "/requirements.txt",
+                  "fullyQualifiedName": "edge-api.lab.vpp://requirements.txt"
+                }
+              ]
+            }
+          ],
+          "partialFingerprints": {
+            "primaryLocationLineHash": "4c584c5ccd9141b85acc40ee9f5fbb611e5389096b7853a744e284aa9edbe125:1"
+          }
+        },
+        {
+          "ruleId": "GHSA-gm62-xv2j-4w53-urllib3",
+          "level": "error",
+          "message": {
+            "text": "A high vulnerability in python package: urllib3, version 1.26.4 was found at: /requirements.txt"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "/requirements.txt"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1,
+                  "endLine": 1,
+                  "endColumn": 1
+                }
+              },
+              "logicalLocations": [
+                {
+                  "name": "/requirements.txt",
+                  "fullyQualifiedName": "edge-api.lab.vpp://requirements.txt"
+                }
+              ]
+            }
+          ],
+          "partialFingerprints": {
+            "primaryLocationLineHash": "4c584c5ccd9141b85acc40ee9f5fbb611e5389096b7853a744e284aa9edbe125:1"
+          }
+        },
+        {
+          "ruleId": "GHSA-f9vj-2wh5-fj8j-werkzeug",
+          "level": "warning",
+          "message": {
+            "text": "A medium vulnerability in python package: werkzeug, version 2.2.2 was found at: /requirements.txt"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "/requirements.txt"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1,
+                  "endLine": 1,
+                  "endColumn": 1
+                }
+              },
+              "logicalLocations": [
+                {
+                  "name": "/requirements.txt",
+                  "fullyQualifiedName": "edge-api.lab.vpp://requirements.txt"
+                }
+              ]
+            }
+          ],
+          "partialFingerprints": {
+            "primaryLocationLineHash": "7d79b520edefa6d2efbae8b696e0da331e368eb59e8df8bff65dd8e2f7cd9567:1"
+          }
+        },
+        {
+          "ruleId": "GHSA-h383-gmxw-35v2-log4j-core",
+          "level": "warning",
+          "message": {
+            "text": "A medium vulnerability in java-archive package: log4j-core, version 2.14.1 was found at: /pom.xml"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "/pom.xml"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1,
+                  "endLine": 1,
+                  "endColumn": 1
+                }
+              },
+              "logicalLocations": [
+                {
+                  "name": "/pom.xml",
+                  "fullyQualifiedName": "edge-api.lab.vpp://pom.xml"
+                }
+              ]
+            }
+          ],
+          "partialFingerprints": {
+            "primaryLocationLineHash": "bf6c9dbf3bc7f1a8f6afd961e13d7f84d3e5f682dbf58b7128807b0ca5000a6b:1"
+          }
+        },
+        {
+          "ruleId": "GHSA-h5c8-rqwp-cp95-jinja2",
+          "level": "warning",
+          "message": {
+            "text": "A medium vulnerability in python package: jinja2, version 3.0.3 was found at: /requirements.txt"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "/requirements.txt"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1,
+                  "endLine": 1,
+                  "endColumn": 1
+                }
+              },
+              "logicalLocations": [
+                {
+                  "name": "/requirements.txt",
+                  "fullyQualifiedName": "edge-api.lab.vpp://requirements.txt"
+                }
+              ]
+            }
+          ],
+          "partialFingerprints": {
+            "primaryLocationLineHash": "1c762c0baf2995089dd68d33bf7894d6f71fb1a483932cc26b6b54b3aea7bd8f:1"
+          }
+        },
+        {
+          "ruleId": "GHSA-h75v-3vvj-5mfj-jinja2",
+          "level": "warning",
+          "message": {
+            "text": "A medium vulnerability in python package: jinja2, version 3.0.3 was found at: /requirements.txt"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "/requirements.txt"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1,
+                  "endLine": 1,
+                  "endColumn": 1
+                }
+              },
+              "logicalLocations": [
+                {
+                  "name": "/requirements.txt",
+                  "fullyQualifiedName": "edge-api.lab.vpp://requirements.txt"
+                }
+              ]
+            }
+          ],
+          "partialFingerprints": {
+            "primaryLocationLineHash": "1c762c0baf2995089dd68d33bf7894d6f71fb1a483932cc26b6b54b3aea7bd8f:1"
+          }
+        },
+        {
+          "ruleId": "GHSA-vc5p-v9hr-52mj-log4j-core",
+          "level": "warning",
+          "message": {
+            "text": "A medium vulnerability in java-archive package: log4j-core, version 2.14.1 was found at: /pom.xml"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "/pom.xml"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1,
+                  "endLine": 1,
+                  "endColumn": 1
+                }
+              },
+              "logicalLocations": [
+                {
+                  "name": "/pom.xml",
+                  "fullyQualifiedName": "edge-api.lab.vpp://pom.xml"
+                }
+              ]
+            }
+          ],
+          "partialFingerprints": {
+            "primaryLocationLineHash": "bf6c9dbf3bc7f1a8f6afd961e13d7f84d3e5f682dbf58b7128807b0ca5000a6b:1"
+          }
+        },
+        {
+          "ruleId": "GHSA-hgf8-39gv-g3f2-werkzeug",
+          "level": "warning",
+          "message": {
+            "text": "A medium vulnerability in python package: werkzeug, version 2.2.2 was found at: /requirements.txt"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "/requirements.txt"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1,
+                  "endLine": 1,
+                  "endColumn": 1
+                }
+              },
+              "logicalLocations": [
+                {
+                  "name": "/requirements.txt",
+                  "fullyQualifiedName": "edge-api.lab.vpp://requirements.txt"
+                }
+              ]
+            }
+          ],
+          "partialFingerprints": {
+            "primaryLocationLineHash": "7d79b520edefa6d2efbae8b696e0da331e368eb59e8df8bff65dd8e2f7cd9567:1"
+          }
+        },
+        {
+          "ruleId": "GHSA-29vq-49wr-vm6x-werkzeug",
+          "level": "warning",
+          "message": {
+            "text": "A medium vulnerability in python package: werkzeug, version 2.2.2 was found at: /requirements.txt"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "/requirements.txt"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1,
+                  "endLine": 1,
+                  "endColumn": 1
+                }
+              },
+              "logicalLocations": [
+                {
+                  "name": "/requirements.txt",
+                  "fullyQualifiedName": "edge-api.lab.vpp://requirements.txt"
+                }
+              ]
+            }
+          ],
+          "partialFingerprints": {
+            "primaryLocationLineHash": "7d79b520edefa6d2efbae8b696e0da331e368eb59e8df8bff65dd8e2f7cd9567:1"
+          }
+        },
+        {
+          "ruleId": "GHSA-vxq7-64xx-v4gw-urllib3",
+          "level": "error",
+          "message": {
+            "text": "A high vulnerability in python package: urllib3, version 1.26.4 was found at: /requirements.txt"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "/requirements.txt"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1,
+                  "endLine": 1,
+                  "endColumn": 1
+                }
+              },
+              "logicalLocations": [
+                {
+                  "name": "/requirements.txt",
+                  "fullyQualifiedName": "edge-api.lab.vpp://requirements.txt"
+                }
+              ]
+            }
+          ],
+          "partialFingerprints": {
+            "primaryLocationLineHash": "4c584c5ccd9141b85acc40ee9f5fbb611e5389096b7853a744e284aa9edbe125:1"
+          }
+        },
+        {
+          "ruleId": "GHSA-q2x7-8rv6-6q7h-jinja2",
+          "level": "warning",
+          "message": {
+            "text": "A medium vulnerability in python package: jinja2, version 3.0.3 was found at: /requirements.txt"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "/requirements.txt"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1,
+                  "endLine": 1,
+                  "endColumn": 1
+                }
+              },
+              "logicalLocations": [
+                {
+                  "name": "/requirements.txt",
+                  "fullyQualifiedName": "edge-api.lab.vpp://requirements.txt"
+                }
+              ]
+            }
+          ],
+          "partialFingerprints": {
+            "primaryLocationLineHash": "1c762c0baf2995089dd68d33bf7894d6f71fb1a483932cc26b6b54b3aea7bd8f:1"
+          }
+        },
+        {
+          "ruleId": "GHSA-r6ph-v2qm-q3c2-cryptography",
+          "level": "error",
+          "message": {
+            "text": "A high vulnerability in python package: cryptography, version 3.3.1 was found at: /requirements.txt"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "/requirements.txt"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1,
+                  "endLine": 1,
+                  "endColumn": 1
+                }
+              },
+              "logicalLocations": [
+                {
+                  "name": "/requirements.txt",
+                  "fullyQualifiedName": "edge-api.lab.vpp://requirements.txt"
+                }
+              ]
+            }
+          ],
+          "partialFingerprints": {
+            "primaryLocationLineHash": "5a235c454b2976d34da742631fe7dc490a115771b588c82132f01b2397206136:1"
+          }
+        },
+        {
+          "ruleId": "GHSA-87hc-h4r5-73f7-werkzeug",
+          "level": "warning",
+          "message": {
+            "text": "A medium vulnerability in python package: werkzeug, version 2.2.2 was found at: /requirements.txt"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "/requirements.txt"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1,
+                  "endLine": 1,
+                  "endColumn": 1
+                }
+              },
+              "logicalLocations": [
+                {
+                  "name": "/requirements.txt",
+                  "fullyQualifiedName": "edge-api.lab.vpp://requirements.txt"
+                }
+              ]
+            }
+          ],
+          "partialFingerprints": {
+            "primaryLocationLineHash": "7d79b520edefa6d2efbae8b696e0da331e368eb59e8df8bff65dd8e2f7cd9567:1"
+          }
+        },
+        {
+          "ruleId": "GHSA-g4mx-q9vg-27p4-urllib3",
+          "level": "warning",
+          "message": {
+            "text": "A medium vulnerability in python package: urllib3, version 1.26.4 was found at: /requirements.txt"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "/requirements.txt"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1,
+                  "endLine": 1,
+                  "endColumn": 1
+                }
+              },
+              "logicalLocations": [
+                {
+                  "name": "/requirements.txt",
+                  "fullyQualifiedName": "edge-api.lab.vpp://requirements.txt"
+                }
+              ]
+            }
+          ],
+          "partialFingerprints": {
+            "primaryLocationLineHash": "4c584c5ccd9141b85acc40ee9f5fbb611e5389096b7853a744e284aa9edbe125:1"
+          }
+        },
+        {
+          "ruleId": "GHSA-cpwx-vrp4-4pq7-jinja2",
+          "level": "warning",
+          "message": {
+            "text": "A medium vulnerability in python package: jinja2, version 3.0.3 was found at: /requirements.txt"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "/requirements.txt"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1,
+                  "endLine": 1,
+                  "endColumn": 1
+                }
+              },
+              "logicalLocations": [
+                {
+                  "name": "/requirements.txt",
+                  "fullyQualifiedName": "edge-api.lab.vpp://requirements.txt"
+                }
+              ]
+            }
+          ],
+          "partialFingerprints": {
+            "primaryLocationLineHash": "1c762c0baf2995089dd68d33bf7894d6f71fb1a483932cc26b6b54b3aea7bd8f:1"
+          }
+        },
+        {
+          "ruleId": "GHSA-g6x2-hccm-hh4m-werkzeug",
+          "level": "warning",
+          "message": {
+            "text": "A medium vulnerability in python package: werkzeug, version 2.2.2 was found at: /requirements.txt"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "/requirements.txt"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1,
+                  "endLine": 1,
+                  "endColumn": 1
+                }
+              },
+              "logicalLocations": [
+                {
+                  "name": "/requirements.txt",
+                  "fullyQualifiedName": "edge-api.lab.vpp://requirements.txt"
+                }
+              ]
+            }
+          ],
+          "partialFingerprints": {
+            "primaryLocationLineHash": "7d79b520edefa6d2efbae8b696e0da331e368eb59e8df8bff65dd8e2f7cd9567:1"
+          }
+        },
+        {
+          "ruleId": "GHSA-pq67-6m6q-mj2v-urllib3",
+          "level": "warning",
+          "message": {
+            "text": "A medium vulnerability in python package: urllib3, version 1.26.4 was found at: /requirements.txt"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "/requirements.txt"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1,
+                  "endLine": 1,
+                  "endColumn": 1
+                }
+              },
+              "logicalLocations": [
+                {
+                  "name": "/requirements.txt",
+                  "fullyQualifiedName": "edge-api.lab.vpp://requirements.txt"
+                }
+              ]
+            }
+          ],
+          "partialFingerprints": {
+            "primaryLocationLineHash": "4c584c5ccd9141b85acc40ee9f5fbb611e5389096b7853a744e284aa9edbe125:1"
+          }
+        },
+        {
+          "ruleId": "GHSA-6hg6-v5c8-fphq-log4j-core",
+          "level": "warning",
+          "message": {
+            "text": "A medium vulnerability in java-archive package: log4j-core, version 2.14.1 was found at: /pom.xml"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "/pom.xml"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1,
+                  "endLine": 1,
+                  "endColumn": 1
+                }
+              },
+              "logicalLocations": [
+                {
+                  "name": "/pom.xml",
+                  "fullyQualifiedName": "edge-api.lab.vpp://pom.xml"
+                }
+              ]
+            }
+          ],
+          "partialFingerprints": {
+            "primaryLocationLineHash": "bf6c9dbf3bc7f1a8f6afd961e13d7f84d3e5f682dbf58b7128807b0ca5000a6b:1"
+          }
+        },
+        {
+          "ruleId": "GHSA-qccp-gfcp-xxvc-urllib3",
+          "level": "error",
+          "message": {
+            "text": "A high vulnerability in python package: urllib3, version 1.26.4 was found at: /requirements.txt"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "/requirements.txt"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1,
+                  "endLine": 1,
+                  "endColumn": 1
+                }
+              },
+              "logicalLocations": [
+                {
+                  "name": "/requirements.txt",
+                  "fullyQualifiedName": "edge-api.lab.vpp://requirements.txt"
+                }
+              ]
+            }
+          ],
+          "partialFingerprints": {
+            "primaryLocationLineHash": "4c584c5ccd9141b85acc40ee9f5fbb611e5389096b7853a744e284aa9edbe125:1"
+          }
+        },
+        {
+          "ruleId": "CVE-2026-26007-cryptography",
+          "level": "warning",
+          "message": {
+            "text": "A medium vulnerability in python package: cryptography, version 3.3.1 was found at: /requirements.txt"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "/requirements.txt"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1,
+                  "endLine": 1,
+                  "endColumn": 1
+                }
+              },
+              "logicalLocations": [
+                {
+                  "name": "/requirements.txt",
+                  "fullyQualifiedName": "edge-api.lab.vpp://requirements.txt"
+                }
+              ]
+            }
+          ],
+          "partialFingerprints": {
+            "primaryLocationLineHash": "5a235c454b2976d34da742631fe7dc490a115771b588c82132f01b2397206136:1"
+          }
+        },
+        {
+          "ruleId": "GHSA-gmj6-6f8f-6699-jinja2",
+          "level": "warning",
+          "message": {
+            "text": "A medium vulnerability in python package: jinja2, version 3.0.3 was found at: /requirements.txt"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "/requirements.txt"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1,
+                  "endLine": 1,
+                  "endColumn": 1
+                }
+              },
+              "logicalLocations": [
+                {
+                  "name": "/requirements.txt",
+                  "fullyQualifiedName": "edge-api.lab.vpp://requirements.txt"
+                }
+              ]
+            }
+          ],
+          "partialFingerprints": {
+            "primaryLocationLineHash": "1c762c0baf2995089dd68d33bf7894d6f71fb1a483932cc26b6b54b3aea7bd8f:1"
+          }
+        },
+        {
+          "ruleId": "GHSA-8988-9cw3-xx77-urllib3",
+          "level": "error",
+          "message": {
+            "text": "A high vulnerability in python package: urllib3, version 1.26.4 was found at: /requirements.txt"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "/requirements.txt"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1,
+                  "endLine": 1,
+                  "endColumn": 1
+                }
+              },
+              "logicalLocations": [
+                {
+                  "name": "/requirements.txt",
+                  "fullyQualifiedName": "edge-api.lab.vpp://requirements.txt"
+                }
+              ]
+            }
+          ],
+          "partialFingerprints": {
+            "primaryLocationLineHash": "4c584c5ccd9141b85acc40ee9f5fbb611e5389096b7853a744e284aa9edbe125:1"
+          }
+        },
+        {
+          "ruleId": "GHSA-9wx4-h78v-vm56-requests",
+          "level": "warning",
+          "message": {
+            "text": "A medium vulnerability in python package: requests, version 2.25.0 was found at: /requirements.txt"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "/requirements.txt"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1,
+                  "endLine": 1,
+                  "endColumn": 1
+                }
+              },
+              "logicalLocations": [
+                {
+                  "name": "/requirements.txt",
+                  "fullyQualifiedName": "edge-api.lab.vpp://requirements.txt"
+                }
+              ]
+            }
+          ],
+          "partialFingerprints": {
+            "primaryLocationLineHash": "bb4b5428cdee0c65fb27359336a8ef4e21594b9cf130280ac1763b2d6cabccc2:1"
+          }
+        },
+        {
+          "ruleId": "CVE-2026-69248-cryptography",
+          "level": "warning",
+          "message": {
+            "text": "A medium vulnerability in python package: cryptography, version 3.3.1 was found at: /requirements.txt"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "/requirements.txt"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1,
+                  "endLine": 1,
+                  "endColumn": 1
+                }
+              },
+              "logicalLocations": [
+                {
+                  "name": "/requirements.txt",
+                  "fullyQualifiedName": "edge-api.lab.vpp://requirements.txt"
+                }
+              ]
+            }
+          ],
+          "partialFingerprints": {
+            "primaryLocationLineHash": "5a235c454b2976d34da742631fe7dc490a115771b588c82132f01b2397206136:1"
+          }
+        },
+        {
+          "ruleId": "GHSA-px8h-6qxv-m22q-werkzeug",
+          "level": "note",
+          "message": {
+            "text": "A low vulnerability in python package: werkzeug, version 2.2.2 was found at: /requirements.txt"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "/requirements.txt"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1,
+                  "endLine": 1,
+                  "endColumn": 1
+                }
+              },
+              "logicalLocations": [
+                {
+                  "name": "/requirements.txt",
+                  "fullyQualifiedName": "edge-api.lab.vpp://requirements.txt"
+                }
+              ]
+            }
+          ],
+          "partialFingerprints": {
+            "primaryLocationLineHash": "7d79b520edefa6d2efbae8b696e0da331e368eb59e8df8bff65dd8e2f7cd9567:1"
+          }
+        },
+        {
+          "ruleId": "GHSA-gc5v-m9x4-r6x2-requests",
+          "level": "warning",
+          "message": {
+            "text": "A medium vulnerability in python package: requests, version 2.25.0 was found at: /requirements.txt"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "/requirements.txt"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1,
+                  "endLine": 1,
+                  "endColumn": 1
+                }
+              },
+              "logicalLocations": [
+                {
+                  "name": "/requirements.txt",
+                  "fullyQualifiedName": "edge-api.lab.vpp://requirements.txt"
+                }
+              ]
+            }
+          ],
+          "partialFingerprints": {
+            "primaryLocationLineHash": "bb4b5428cdee0c65fb27359336a8ef4e21594b9cf130280ac1763b2d6cabccc2:1"
+          }
+        },
+        {
+          "ruleId": "CVE-2026-34073-cryptography",
+          "level": "warning",
+          "message": {
+            "text": "A medium vulnerability in python package: cryptography, version 3.3.1 was found at: /requirements.txt"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "/requirements.txt"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1,
+                  "endLine": 1,
+                  "endColumn": 1
+                }
+              },
+              "logicalLocations": [
+                {
+                  "name": "/requirements.txt",
+                  "fullyQualifiedName": "edge-api.lab.vpp://requirements.txt"
+                }
+              ]
+            }
+          ],
+          "partialFingerprints": {
+            "primaryLocationLineHash": "5a235c454b2976d34da742631fe7dc490a115771b588c82132f01b2397206136:1"
+          }
+        },
+        {
+          "ruleId": "GHSA-m959-cc7f-wv43-cryptography",
+          "level": "note",
+          "message": {
+            "text": "A low vulnerability in python package: cryptography, version 3.3.1 was found at: /requirements.txt"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "/requirements.txt"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1,
+                  "endLine": 1,
+                  "endColumn": 1
+                }
+              },
+              "logicalLocations": [
+                {
+                  "name": "/requirements.txt",
+                  "fullyQualifiedName": "edge-api.lab.vpp://requirements.txt"
+                }
+              ]
+            }
+          ],
+          "partialFingerprints": {
+            "primaryLocationLineHash": "5a235c454b2976d34da742631fe7dc490a115771b588c82132f01b2397206136:1"
+          }
+        },
+        {
+          "ruleId": "GHSA-537c-gmf6-5ccf-cryptography",
+          "level": "error",
+          "message": {
+            "text": "A high vulnerability in python package: cryptography, version 3.3.1 was found at: /requirements.txt"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "/requirements.txt"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1,
+                  "endLine": 1,
+                  "endColumn": 1
+                }
+              },
+              "logicalLocations": [
+                {
+                  "name": "/requirements.txt",
+                  "fullyQualifiedName": "edge-api.lab.vpp://requirements.txt"
+                }
+              ]
+            }
+          ],
+          "partialFingerprints": {
+            "primaryLocationLineHash": "5a235c454b2976d34da742631fe7dc490a115771b588c82132f01b2397206136:1"
+          }
+        },
+        {
+          "ruleId": "GHSA-5cpq-8wj7-hf2v-cryptography",
+          "level": "note",
+          "message": {
+            "text": "A low vulnerability in python package: cryptography, version 3.3.1 was found at: /requirements.txt"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "/requirements.txt"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1,
+                  "endLine": 1,
+                  "endColumn": 1
+                }
+              },
+              "logicalLocations": [
+                {
+                  "name": "/requirements.txt",
+                  "fullyQualifiedName": "edge-api.lab.vpp://requirements.txt"
+                }
+              ]
+            }
+          ],
+          "partialFingerprints": {
+            "primaryLocationLineHash": "5a235c454b2976d34da742631fe7dc490a115771b588c82132f01b2397206136:1"
+          }
+        },
+        {
+          "ruleId": "GHSA-jm77-qphf-c4w8-cryptography",
+          "level": "note",
+          "message": {
+            "text": "A low vulnerability in python package: cryptography, version 3.3.1 was found at: /requirements.txt"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "/requirements.txt"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1,
+                  "endLine": 1,
+                  "endColumn": 1
+                }
+              },
+              "logicalLocations": [
+                {
+                  "name": "/requirements.txt",
+                  "fullyQualifiedName": "edge-api.lab.vpp://requirements.txt"
+                }
+              ]
+            }
+          ],
+          "partialFingerprints": {
+            "primaryLocationLineHash": "5a235c454b2976d34da742631fe7dc490a115771b588c82132f01b2397206136:1"
+          }
+        },
+        {
+          "ruleId": "GHSA-v8gr-m533-ghj9-cryptography",
+          "level": "note",
+          "message": {
+            "text": "A low vulnerability in python package: cryptography, version 3.3.1 was found at: /requirements.txt"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "/requirements.txt"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1,
+                  "endLine": 1,
+                  "endColumn": 1
+                }
+              },
+              "logicalLocations": [
+                {
+                  "name": "/requirements.txt",
+                  "fullyQualifiedName": "edge-api.lab.vpp://requirements.txt"
+                }
+              ]
+            }
+          ],
+          "partialFingerprints": {
+            "primaryLocationLineHash": "5a235c454b2976d34da742631fe7dc490a115771b588c82132f01b2397206136:1"
+          }
+        }
+      ]
+    }
+  ]
+}

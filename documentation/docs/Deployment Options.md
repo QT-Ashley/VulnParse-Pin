@@ -1,13 +1,15 @@
 # Deployment Options
 
-VulnParse-Pin (`vpp`) v2.0.0 is licensed under **Apache-2.0** with zero copyleft Python runtime dependencies, allowing unrestricted internal SOC, MSSP/consulting, CI/CD, and commercial enclave deployment.
+VulnParse-Pin (`vpp`) v2.1.0 is licensed under **Apache-2.0** with zero copyleft Python runtime dependencies, allowing unrestricted internal SOC, MSSP/consulting, CI/CD, agentic MCP, and commercial enclave deployment.
 
 ## Deployment Matrix
 
 | Option | Best For | Persistence | Non-Root / Hardening | Offline / Air-Gap | Template |
 | --- | --- | --- | --- | --- | --- |
-| **Isolated CLI (`pipx` / `uv tool`)** | Analyst workstations, MSSP laptops, `vpp ui` | Local `.vpp.db` + XDG or `./data` | `PermFileHandler` (`0o600`/`0o700`, symlink reject) | Supported via wheelhouse + `--offline` | [Installation](Installation.md) |
-| **Container / Compose (`ghcr.io` or Local Build)** | Reproducible runners, isolated multi-user hosts | Host bind `/work` + volume `/cache` | `uid=10001`, `--read-only`, `cap_drop: ALL` | Supported via wheelhouse `--build-arg PIP_NO_INDEX=1` | [Root `Dockerfile`](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/Dockerfile), [`examples/deploy/Dockerfile`](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/examples/deploy/Dockerfile), [`docker-compose.yml`](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/examples/deploy/docker-compose.yml) |
+| **Native Linux Packages (`.deb`/APT & `.rpm`/DNF)** | Debian/Ubuntu/Kali & RHEL/Rocky/Alma/Fedora hosts with zero system Python setup | Local `.vpp.db` + XDG or `./data` | Self-contained `/opt/vulnparse-pin` (CPython `3.12.16` + `[ui]`), GPG-signed repos & `SHA256SUMS.asc`, `PermFileHandler` (`0o600`/`0o700`) | First-class (`dpkg -i` / `rpm -Uvh` + `--offline`) | [Installation](Installation.md) |
+| **Homebrew (`macOS` & Linux)** | Apple Silicon macOS (`arm64_sequoia`) & Linux developer/analyst workstations | Local `.vpp.db` + XDG or `./data` | Precompiled bottles from `QT-Ashley/homebrew-tap-vpp`, `python@3.12` + `[ui]`, isolated `-I` launcher, `PermFileHandler` (`0o600`/`0o700`) | Supported with `--offline` after bottle install | [Installation](Installation.md) |
+| **Isolated CLI (`pipx` / `uv tool`) & `vpp gui`** | Analyst workstations, MSSP laptops, local browser GUI, `vpp ui` | Local `.vpp.db` + XDG or `./data` | `PermFileHandler` (`0o600`/`0o700`, symlink reject); `vpp gui` loopback + read-only by default | Supported via wheelhouse + `--offline` | [Installation](Installation.md) |
+| **Container / Compose (`ghcr.io` or Local Build)** | Reproducible runners, isolated multi-user hosts | Host bind `/work` + volume `/cache` | `uid=10001`, `--read-only`, `cap_drop: ALL`, `@sha256:` pinned base images, Stage-1 copyleft audit | Supported via `./wheelhouse/` (`--build-arg PIP_NO_INDEX=1 --build-arg PIP_FIND_LINKS=/wheels`, fail-closed) | [Root `Dockerfile`](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/Dockerfile), [`examples/deploy/Dockerfile`](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/examples/deploy/Dockerfile), [`docker-compose.yml`](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/examples/deploy/docker-compose.yml) |
 | **CI/CD Runners** | PR priority gates, stale-assumption checks | CI cache for `.vpp.db` + artifact upload | Ephemeral runner + exit codes `0`/`1`/`2` | Supported with cached wheelhouse & feeds | [`github-actions`](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/examples/ci/github-actions-trivy-vpp.yml), [`gitlab-ci`](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/examples/ci/gitlab-ci-trivy-vpp.yml) |
 | **Kubernetes `CronJob`** | Daily KEV/EPSS drift checks across clusters | `PersistentVolumeClaim` + `Secret` | `runAsNonRoot`, `readOnlyRootFilesystem`, `RuntimeDefault` | Supported via pre-seeded PVC & private registry | [`k8s-cronjob-vpp-drift.yaml`](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/examples/deploy/k8s-cronjob-vpp-drift.yaml) |
 | **`systemd` Service & Timer** | Linux bastion / VM scheduled drift alerts | `/var/lib/vulnparse-pin` + `/var/cache/vulnparse-pin` | `ProtectSystem=strict`, `NoNewPrivileges=yes`, `UMask=0077` | Supported via `--offline` + synced cache | [`vpp-drift.service`](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/examples/deploy/systemd/vpp-drift.service), [`vpp-drift.timer`](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/examples/deploy/systemd/vpp-drift.timer) |
@@ -15,19 +17,28 @@ VulnParse-Pin (`vpp`) v2.0.0 is licensed under **Apache-2.0** with zero copyleft
 
 ---
 
-## 1. Isolated CLI (`pipx` / `uv tool`)
+## 1. Native Packages, Homebrew & Isolated CLI (`pipx` / `uv tool`)
 
-For workstations and jump hosts, isolate `vpp` dependencies from the system Python:
+For Linux servers, bastions, and analyst workstations, install either a self-contained native OS package, a Homebrew bottle, or an isolated Python CLI environment:
+
+- **Native Linux (`.deb` / `.rpm` via signed APT or DNF repo):** Bundles relocatable CPython `3.12.16` and `[ui]` (`textual`) under `/opt/vulnparse-pin` alongside `/usr/bin/vpp`, `/usr/bin/vulnparse-pin`, man pages, and `bash`/`zsh`/`fish` completions—zero system Python required (see [Installation](Installation.md) for APT/DNF repo setup).
+- **Homebrew (`macOS` & Linux):** Installs precompiled bottles (`arm64_sequoia`, `x86_64_linux`, `arm64_linux`) from `QT-Ashley/homebrew-tap-vpp` with `python@3.12`, `[ui]`, man pages, and shell completions:
 
 ```bash
-# Using pipx (with interactive Textual TUI)
-pipx install "vulnparse-pin[ui]"
+brew install qt-ashley/tap-vpp/vulnparse-pin
+```
 
-# Using pipx (minimal headless CLI for automation/CI)
+- **Isolated Python CLI (`pipx` / `uv tool`):** Keeps `vpp` dependencies isolated from your system Python:
+
+```bash
+# Using pipx (with interactive Textual TUI + MCP server extras)
+pipx install "vulnparse-pin[ui,mcp]"
+
+# Using pipx (minimal headless CLI for automation/CI; includes stdlib MCP & core ML)
 pipx install vulnparse-pin
 
 # Using uv tool
-uv tool install "vulnparse-pin[ui]"
+uv tool install "vulnparse-pin[ui,mcp]"
 # or headless:
 uv tool install vulnparse-pin
 ```
@@ -37,6 +48,24 @@ Verify both entrypoints and runtime policy:
 ```bash
 vpp --version
 vpp scan --debug-path-policy
+```
+
+### Browser GUI Workbench Deployment (`vpp gui`)
+
+`vpp gui` runs directly on the core install with no optional extras and serves the zero-CDN 7-tab HTML/JS workbench over Python's stdlib `ThreadingHTTPServer`:
+
+- **Default local posture (read-only loopback):** Binds to `127.0.0.1:8787` (`--port 0` selects an ephemeral port), opens `.vpp.db` read-only, blocks write modals, and validates `Host`, `Origin`, `X-VPP-CSRF`, and `Content-Type: application/json` alongside strict `Content-Security-Policy` and `X-Frame-Options: DENY` headers.
+- **Headless / port-forwarded sessions:** Pass `--no-open` to skip opening a local browser tab.
+- **Non-loopback bind posture:** Binding to a non-loopback `--host` refuses startup unless `--auth-token-env <ENV_VAR>` points to an environment variable containing at least `16` characters (verified in constant time via `hmac.compare_digest` on `Authorization: Bearer ...`). Always terminate TLS in front of any non-loopback deployment.
+- **Write-enabled sessions (`--allow-write`):** Explicitly unlocks falsifiable deferrals (`GUI_DEFERRAL_RECORDED`) and Shadow-IT promotion (`GUI_ASSET_RULE_PROMOTED`) into `--decisions` / `--assets` and `.vpp.db`. Use `--workspace-root DIR` to anchor `PermFileHandler` path confinement.
+
+```bash
+# Headless read-only local session on ephemeral port
+vpp gui --db .vpp.db --assets assets.yaml --port 0 --no-open
+
+# Authenticated non-loopback session behind TLS / SSH tunnel
+export VPP_GUI_TOKEN="replace-with-at-least-16-char-random-secret"
+vpp gui --db .vpp.db --host 0.0.0.0 --port 8787 --auth-token-env VPP_GUI_TOKEN --no-open
 ```
 
 ---
@@ -93,17 +122,19 @@ Tagged releases publish attested multi-arch (`linux/amd64`, `linux/arm64`) OCI i
 
 ```bash
 # 1. Pull the multi-arch GHCR image
-docker pull ghcr.io/qt-ashley/vulnparse-pin:2.0.0
+docker pull ghcr.io/qt-ashley/vulnparse-pin:2.1.0
 
-# 2. Or build directly from this repository checkout (root Dockerfile)
-docker build -t vulnparse-pin:2.0.0 .
+# 2. Or build directly from this repository checkout (root Dockerfile defaults to EXTRAS="ui,mcp")
+docker build -t vulnparse-pin:2.1.0 .
 
-# Minimal headless image without Textual TUI extras
-docker build --build-arg EXTRAS="" -t vulnparse-pin:2.0.0-headless .
+# Minimal headless image without TUI/MCP extras
+docker build --build-arg EXTRAS="" -t vulnparse-pin:2.1.0-headless .
 
 # Or build standalone from PyPI / offline wheelhouse without cloning repo source
-docker build -t vulnparse-pin:2.0.0-pypi -f examples/deploy/Dockerfile .
+docker build -t vulnparse-pin:2.1.0-pypi -f examples/deploy/Dockerfile .
 ```
+
+Both the root `Dockerfile` and `examples/deploy/Dockerfile` pin multi-arch `python:3.12-slim@sha256:...` base images in both build and runtime stages. Stage 1 of the root `Dockerfile` automatically stages an optional local `./wheelhouse/` directory (allowed through `.dockerignore`) into `/wheels/` and runs an inline RFC 822 zero-copyleft and `Apache-2.0` license audit over every installed wheel across both `linux/amd64` and `linux/arm64` builds. For air-gapped Docker builds, place your wheels in `./wheelhouse/` and pass `--build-arg PIP_NO_INDEX=1 --build-arg PIP_FIND_LINKS=/wheels`: the build fails closed if `PIP_FIND_LINKS` is unset, uses a remote `http://`/`https://`/`ftp://` URL, or is not an existing local directory, and exports both variables into the PEP 517 build environment so no online PyPI fallback occurs.
 
 The image runs as non-root `vpp` (`uid=10001`, `gid=10001`), sets `HOME=/work` and `XDG_*` under `/cache`, and operates cleanly with `--read-only` rootfs:
 
@@ -115,7 +146,15 @@ docker run --rm \
   --tmpfs /tmp:rw,noexec,nosuid \
   -v "$PWD:/work" \
   -v "vpp-cache:/cache" \
-  vulnparse-pin:2.0.0 demo --no-ui --output-dir /work/vpp_demo_output --db /work/.vpp-demo.db
+  vulnparse-pin:2.1.0 demo --no-ui --output-dir /work/vpp_demo_output --db /work/.vpp-demo.db
+```
+
+For containerized `vpp mcp --transport streamable-http` usage on a bound interface, always supply a >= 16-character secret via `--auth-token-env`:
+
+```bash
+docker run --rm -i --read-only --cap-drop=ALL --security-opt=no-new-privileges:true \
+  --tmpfs /tmp:rw,noexec,nosuid -v "$PWD:/work" -v "vpp-cache:/cache" \
+  vulnparse-pin:2.1.0 mcp --transport stdio --db /work/.vpp.db
 ```
 
 ### Docker Compose Stack
@@ -150,9 +189,9 @@ Both workflows restore `.vpp.db` from runner cache, scan Trivy SARIF with `--ass
 
 | Exit Code | Meaning | Common Triggers |
 | --- | --- | --- |
-| `0` | Success / gate passed | Scan, export, verify, intel sync, or `vpp diff` passed with zero policy violations |
+| `0` | Success / gate passed | Scan, export, verify, intel sync, `vpp diff`, or `vpp assets audit` passed with zero policy violations |
 | `1` | Runtime, I/O, or integrity failure | Missing/corrupt input file, `RunManifest` verification failure, DuckDB symlink/path-policy error, unhandled exception |
-| `2` | Policy breach or invalid invocation | `vpp diff --fail-on <p1\|p2\|kev\|stale-assumption>` triggered; `--no-csv-sanitize` without `--confirm-unsafe-csv`; invalid CLI flags (`argparse`); `--offline` with HTTP feed URL |
+| `2` | Policy breach or invalid invocation | `vpp diff --fail-on <p1\|p2\|kev\|pre-kev\|stale-assumption>` triggered; `vpp assets audit --fail-on <shadow\|stale-rules\|any>` triggered; `--no-csv-sanitize` without `--confirm-unsafe-csv`; invalid CLI flags (`argparse`); `--offline` with HTTP feed URL |
 
 ---
 
@@ -164,7 +203,7 @@ Both workflows restore `.vpp.db` from runner cache, scan Trivy SARIF with `--ass
 - `PersistentVolumeClaim` (`vpp-workspace-pvc`) persisting `.vpp.db`, `decisions.yaml`, outputs, and `/cache`.
 - `CronJob` (`vpp-kev-drift-check`) with `runAsNonRoot: true`, `runAsUser: 10001`, `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, `capabilities: {drop: ["ALL"]}`, `seccompProfile: {type: RuntimeDefault}`, and an `emptyDir` mounted at `/tmp`.
 
-Using `ghcr.io/qt-ashley/vulnparse-pin:2.0.0` (or mirroring/pushing a local build from `Dockerfile` to a private enclave registry), update the `Secret` values, seed `.vpp.db` + `decisions.yaml` onto the PVC, and apply:
+Using `ghcr.io/qt-ashley/vulnparse-pin:2.1.0` (or mirroring/pushing a local build from `Dockerfile` to a private enclave registry), update the `Secret` values, seed `.vpp.db` + `decisions.yaml` onto the PVC, and apply:
 
 ```bash
 kubectl apply -f examples/deploy/k8s-cronjob-vpp-drift.yaml
@@ -210,9 +249,29 @@ Hardening enforced by `vpp-drift.service`: `NoNewPrivileges=yes`, `ProtectSystem
 
 ---
 
-## 7. Air-Gapped Offline Wheelhouse & HMAC Feed Bundle Transfer
+## 7. Air-Gapped Native Packages, Wheelhouse & HMAC Feed Bundle Transfer
 
-### Step A: Build an Offline Wheelhouse (Connected Host Matching Target OS/Python)
+### Step A1: Offline Native Packages (`.deb` / `.rpm` — Zero System Python Required)
+
+For air-gapped Linux enclaves without Python `3.11+` or build tooling, download the universal `.deb` (`amd64` or `arm64`) or `.rpm` (`x86_64` or `aarch64`) package, `SHA256SUMS`, and `SHA256SUMS.asc` from [GitHub Releases](https://github.com/QT-Ashley/VulnParse-Pin/releases) (plus the public signing key from `https://pkg.vulnparse-pin.com/gpg.key`), verify signatures and provenance, and transfer the package across the air-gap:
+
+```bash
+# On a connected staging host (or enclave with imported gpg.key):
+gpg --import gpg.key
+gpg --verify SHA256SUMS.asc SHA256SUMS
+sha256sum -c --ignore-missing SHA256SUMS
+gh attestation verify vulnparse-pin_2.1.0-1_amd64.deb --repo QT-Ashley/VulnParse-Pin
+
+# Inside the air-gapped enclave (Debian / Ubuntu / Kali):
+sudo dpkg -i vulnparse-pin_2.1.0-1_amd64.deb
+
+# Or on RHEL / Rocky / Alma / Fedora:
+sudo rpm -Uvh vulnparse-pin-2.1.0-1.x86_64.rpm
+```
+
+Each package unpacks a complete, self-contained CPython `3.12.16` + `[ui]` runtime into `/opt/vulnparse-pin` with zero external network calls or system Python dependencies.
+
+### Step A2: Build an Offline Wheelhouse (Connected Host Matching Target OS/Python)
 
 ```bash
 mkdir -p wheelhouse

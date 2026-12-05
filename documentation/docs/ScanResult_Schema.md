@@ -1,12 +1,15 @@
 # ScanResult, DuckDB, and Context Schemas
 
-VulnParse-Pin v2.0 (`Apache-2.0`) persists every scan run in a 12-table **DuckDB workspace (`.vpp.db`)** and validates JSON exports, asset inventories, triage decisions, and manifests with **JSON Schema Draft 2020-12** contracts under `src/vulnparse_pin/core/schemas/`.
+VulnParse-Pin v2.1.0 (`Apache-2.0`) persists every scan run in a 14-table **DuckDB workspace (`.vpp.db`)** and validates JSON exports, asset inventories, triage decisions, and manifests with **JSON Schema Draft 2020-12** contracts under `src/vulnparse_pin/core/schemas/`.
+
+> [!NOTE]
+> This page documents `vpp`'s **output** `ScanResult` JSON schema, DuckDB workspace tables, and context configuration schemas (`assets.yaml`, `decisions.yaml`). For supported **input** scanner formats, XML tags, and CSV columns accepted by `vpp scan`, see [Input Scan Schemas](Input_Scan_Schemas.md).
 
 ---
 
-## 1. DuckDB Workspace Schema (`.vpp.db` — 12 Tables)
+## 1. DuckDB Workspace Schema (`.vpp.db` — 14 Tables)
 
-Defined in `src/vulnparse_pin/storage/schema.sql` and managed by `VppDatabase` (`src/vulnparse_pin/storage/db.py`) and `src/vulnparse_pin/storage/repositories.py`:
+Defined in `src/vulnparse_pin/storage/schema.sql` and managed by `VppDatabase` (`src/vulnparse_pin/storage/db.py`) and `src/vulnparse_pin/storage/repositories.py` (with automatic idempotent `ensure_v21_schema()` migration for existing `v2.0.x` workspaces):
 
 | Table | Primary Key | Purpose |
 | --- | --- | --- |
@@ -16,12 +19,14 @@ Defined in `src/vulnparse_pin/storage/schema.sql` and managed by `VppDatabase` (
 | `findings` | `(run_id, finding_id)` | Deduplicated canonical findings (`scoring_track` [`cve_threat` \| `exposure_weakness`], `primary_cve`, `cves_json`, `cwes_json`, `ghsa_ids_json`, `title`, `description`, `solution`, `plugin_output`, `affected_port`, `protocol`, `service_name`, `location_uri`, `line_number`, `package_purl`, `scanner_severity`, `scanner_cvss_score`, `scanner_cvss_vector`, `detection_mode`, `signal_reliability`, `ingestion_confidence`, `fidelity_tier`, `source_format`, `references_json`, `tags_json`, `exploit_evidence`, `is_deduplicated`, `source_count`) |
 | `finding_evidence` | — | Per-detection cross-scanner provenance (`run_id`, `finding_id`, `evidence_idx`, `source_format`, `scanner_sig`, `raw_severity`, `raw_cvss`, `raw_location`, `evidence_excerpt`) |
 | `finding_cves` | `(run_id, finding_id, cve_id)` | Normalized many-to-many CVE links per finding |
-| `enrichment_snapshots` | `(run_id, cve_id)` | Run-pinned CVE intel (`cvss_score`, `cvss_vector`, `cvss_version`, `cvss_provenance`, `epss_score`, `epss_percentile`, `epss_model_version`, `epss_date`, `in_kev`, `kev_date_added`, `kev_due_date`, `kev_ransomware`, `kev_required_action`, `verified_exploit`, `heuristic_exploit_mention`, `exploit_refs_json`, `ghsa_ids_json`, `osv_ids_json`, `enrichment_confidence`, `sources_json`) |
-| `aci_signals` | `(run_id, finding_id)` | `ACI@2.0` inference (`asset_id`, `capabilities_json`, `chains_json`, `matched_tokens_json`, `confidence`, `uplift_score`) |
+| `enrichment_snapshots` | `(run_id, cve_id)` | Run-pinned CVE intel (`cvss_score`, `cvss_vector`, `cvss_version`, `cvss_provenance`, `epss_score`, `epss_percentile`, `epss_model_version`, `epss_date`, `in_kev`, `kev_date_added`, `kev_due_date`, `kev_ransomware`, `kev_required_action`, `verified_exploit`, `heuristic_exploit_mention`, `exploit_refs_json`, `ghsa_ids_json`, `osv_ids_json`, `enrichment_confidence`, `sources_json`, plus v2.1.0 velocity/Pre-KEV columns `epss_delta_7d`, `epss_delta_30d`, `epss_slope`, `pre_kev_score`, `pre_kev_flag`, `pre_kev_reasons_json`) |
+| `aci_signals` | `(run_id, finding_id)` | `ACI@2.0`/`ACI@3.0` inference (`asset_id`, `capabilities_json`, `chains_json`, `matched_tokens_json`, `confidence`, `uplift_score`, plus v2.1.0 ML columns `ml_capabilities_json`, `ml_attributions_json`, `ml_confidence`, `ml_model_id`) |
 | `scores` | `(run_id, finding_id)` | `Scoring@3.0` dual-track scores (`asset_id`, `scoring_track`, `raw_risk_score`, `operational_score`, `risk_band`, `score_trace_json`) |
 | `triage_decisions` | `(run_id, finding_id)` | `Triage@2.0` outputs (`asset_id`, `profile`, `priority_tier`, `oal_compat`, `ssvc_action`, `sla_bucket`, `sla_days`, `decision_status`, `decision_id`, `assumed_state_json`, `rationale_summary`) |
 | `diff_events` | — | Persisted `DiffEngine` events (`diff_id`, `base_run_id`, `target_run_id`, `category`, `finding_id`, `asset_id`, `cve_id`, `details_json`) |
 | `ledger_events` | `(run_id, seq)` | Append-only SHA-256 hash-chained events (`ts`, `component`, `event_type`, `subject_ref`, `why`, `evidence_digest`, `prev_hash`, `entry_hash`) |
+| `remediation_actions` | `(run_id, action_id)` | `Remediation@1.0` minimum-patch-set actions (`rank`, `action_type`, `target_key`, `title`, `summary`, `finding_count`, `asset_count`, `kev_count`, `p1_count`, `p2_count`, `pre_kev_count`, `operational_risk_reduced`, `cumulative_risk_share`, `metadata_json`) |
+| `remediation_action_findings` | `(run_id, action_id, finding_id)` | Many-to-many links between remediation actions and covered active findings (`is_primary_action`) |
 
 ---
 
@@ -113,12 +118,12 @@ Location: `src/vulnparse_pin/core/schemas/assets.schema.json` (Draft 2020-12, `a
 Defines pattern-based inventory context rules (`--assets assets.yaml`) used by `AssetContextMatcher` (`src/vulnparse_pin/core/assets_context.py`):
 
 - **`version`**: `"v1"` or `"v2"`
-- **`defaults`**: optional `criticality` (`critical|high|medium|low`), `internet_facing` (`boolean|null`), `owner`, `env` (string or list), `tags` (`{key: string}`)
+- **`defaults`**: optional `criticality` (`critical|high|medium|low|null`), `internet_facing` (`boolean|null`), `owner`, `env` (string, string list, or `null`), `tags` (`{key: string}`)
 - **`rules[]`** (`AssetRule`, `required: ["id"]`):
-  - Identity / matchers: `id`, `asset_id`, `aliases[]`, `cidrs[]`, `hostnames[]`, `uris[]`, `images[]`, `repos[]`
-  - Context attributes: `internet_facing`, `criticality`, `owner`, `env`, `tags`
+  - Identity / matchers: `id` (`minLength: 1`, `maxLength: 128`, non-whitespace `pattern: "\\S"`), `asset_id` (`string|null`, non-whitespace `pattern: "\\S"`), `aliases[]`, `cidrs[]`, `hostnames[]`, `uris[]`, `images[]`, `repos[]`
+  - Context attributes: `internet_facing` (`boolean|null`), `criticality` (`critical|high|medium|low|null`), `owner`, `env`, `tags`
   - Matching precedence: `alias`/`asset_id` → exact IP/FQDN/URI/image → longest-prefix CIDR → most-specific `fnmatchcase` glob → `unmatched_shadow`
-- **`decisions[]`** *(optional inline `InlineDecisionEntry` list)*: same fields as `decisions.schema.json`
+- **`decisions[]`** *(optional inline `InlineDecisionEntry` list)*: same fields as `decisions.schema.json`, including non-whitespace `pattern: "\\S"` validation on `id`, `cve_or_rule_id`, and `rationale` (plus `status` enum `["deferred", "accepted", "mitigated"]`)
 
 ---
 
@@ -140,7 +145,7 @@ Defines explicit risk-acceptance, deferral, and mitigation records (`--decisions
     - `internet_facing` (`boolean|null`)
     - `max_cvss` (`0.0–10.0`)
 
-Any violated assumption flips the finding to `deferred_invalidated` / `accepted_invalidated` in `Triage@2.0` and triggers `DiffEngine` (`--fail-on stale-assumption`).
+During `TriageDecisionPass` (`Triage@2.0`), violated assumptions flip `deferred` to `deferred_invalidated` and `accepted` to `accepted_invalidated` (while `mitigated` remains `"mitigated"`). During stored-assumption re-evaluation in `vpp diff`, any violated assumption (including `mitigated`) emits `<status>_invalidated` (`deferred_invalidated`, `accepted_invalidated`, `mitigated_invalidated`) and triggers `DiffEngine` (`--fail-on stale-assumption`).
 
 ## Related Docs
 

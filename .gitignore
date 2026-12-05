@@ -30,3 +30,44 @@ logs/
 !src/vulnparse_pin/core/schemas/*
 **/__pycache__/
 *.py[cod]
+
+# Internal NAS / operational dev lab harness (local/Antigravity only)
+Dockerfile.lab
+Dockerfile.lab.dockerignore
+docker-compose.lab.yml
+scripts/*
+!scripts/generate_validation_showcase.py
+.lab_targets/
+.agents/
+FINDINGS_BOARD.md
+
+# Tracked sanitized v2.1 operational multi-scanner sample pack & validation showcase
+!samples/operational_v21/
+!samples/operational_v21/**
+!examples/validation-reports/
+!examples/validation-reports/**
+!packaging/
+!packaging/**
+
+# Tracked MCP plugin manifests & reproducible ML benchmark scorecard (exact-file negations)
+!plugins/vpp-mcp/plugin.json
+!plugins/vpp-mcp/mcp_config.json
+!plugins/vpp-mcp/.mcp.json
+!benchmarks/ml/scorecard.json
+
+# Sensitive keys, signatures, env files, runtime DBs & built package artifacts (ordered after all ! negations)
+.env
+.env.*
+*.env
+.vpp*.db*
+*.key
+*.pem
+*.asc
+*.gpg
+*.p12
+*.deb
+*.rpm
+*.tar.gz
+*.whl
+packaging/**/__pycache__/
+packaging/**/*.py[cod]

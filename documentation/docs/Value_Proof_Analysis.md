@@ -1,19 +1,20 @@
 # VulnParse-Pin Value Proof & Methodology Analysis
 
-**Objective:** Document how VulnParse-Pin v2.0 (`Apache-2.0`) converts noisy, multi-scanner output into auditable, evidence-backed remediation queues—and clearly separate **historical v1.x dataset measurements** from **verified v2.0 scale benchmarks**.
+**Objective:** Document how VulnParse-Pin **v2.1.0** (`Apache-2.0`) converts noisy, multi-scanner output into auditable, evidence-backed remediation plans and patch simulations—while clearly separating **historical v1.x dataset measurements** from **verified v2.0+ scale benchmarks**.
 
 ---
 
 ## Executive Summary
 
-Static CVSS-only triage treats every `9.8` finding as an emergency while burying `3.7–5.5` CVEs that are actively exploited in the wild—and ignores non-CVE exposures (Nuclei default logins, exposed admin panels, SAST findings) altogether.
+Static CVSS-only triage treats every `9.8` finding as an emergency while burying `3.7–5.5` CVEs that are actively exploited in the wild—and ignores non-CVE exposures (Nuclei default logins, exposed admin panels, SAST findings) and patch-action consolidation altogether.
 
-VulnParse-Pin v2.0 addresses this with a deterministic, offline-capable DuckDB pipeline:
+VulnParse-Pin v2.1.0 addresses this with a deterministic, offline-capable 14-table DuckDB pipeline:
 
-1. **Dual-Track Scoring (`Scoring@3.0`):** Track A (`cve_threat`) blends authoritative CVSS (`NVD > CNA > GHSA > OSV > Scanner-Supplied`), EPSS v5 piecewise probabilities + FIRST percentiles, non-double-counted CISA KEV + verified exploit signals, and `assets.yaml` exposure; Track B (`exposure_weakness`) scores non-CVE Nuclei/SAST/exposure findings weighted by `detection_mode` `signal_reliability`.
+1. **Dual-Track Scoring & Explainable Offline ML (`Scoring@3.0` + `ACI@3.0` + `vpp ml`):** Track A (`cve_threat`) blends authoritative CVSS (`NVD > CNA > GHSA > OSV > Scanner-Supplied`), EPSS v5 piecewise probabilities + FIRST percentiles + 90-day EPSS velocity slopes, signed `< 2 MB` Pre-KEV breakout alerts, non-double-counted CISA KEV + verified exploit signals, and `assets.yaml` exposure; Track B (`exposure_weakness`) scores non-CVE Nuclei/SAST/exposure findings weighted by `detection_mode` `signal_reliability`.
 2. **Decision-Ready SSVC & SLAs (`Triage@2.0`):** Maps every finding to `default` or `--profile bod-26-04` SSVC actions (`Act`, `Attend`, `Track*`, `Track`) and concrete SLAs (`3-day + Forensic Triage`, `14-day`, `60-day`, `Fix on Upgrade`), with static SAST P1-cap guardrails.
-3. **Continuous Assumption Governance (`vpp diff`):** Detects newly introduced high-risk findings, threat-intel escalations, verified remediations, shadow-asset deltas, and **stale-assumption deferral invalidations** (including `60-day -> 14-day/3-day` baseline drift under `--fail-on stale-assumption`).
-4. **Audit-Defensible Artifacts:** Emits self-contained **Decision Defense Dossiers** (`dossier.html`, `dossier.md`), **Executive Client Roadmaps**, and strictly read-only verifiable **RunManifest v2** chains (`vpp verify`).
+3. **Minimum-Patch-Set Optimization & What-If Simulation (`Remediation@1.0` + `vpp simulate`):** Groups active findings into ranked `upgrade_package`, `rebuild_image`, `remediate_service`, and `fix_code_location` actions (`remediation_actions` / `remediation_action_findings`), letting engineers, pentesters, and AI agents simulate counterfactual risk reduction (`--goal clear-kev|clear-p1|clear-3day|clear-pre-kev|risk-pct`) and share standalone zero-CDN `remediation_simulator.html` deliverables.
+4. **Automated Inventory & Assumption Governance (`vpp assets` + `vpp diff`):** Compiles `assets.yaml` from NetBox, AWS EC2, GCP, Azure, CSV, and Nmap (`--merge` preserves pinned overrides; private-only assets stay honestly `internet_facing: null`), catches Shadow IT / rule drift (`vpp assets audit --fail-on shadow|stale-rules|any`), and gates CI on stale waivers or Pre-KEV breakouts (`vpp diff --fail-on stale-assumption`, `vpp diff --fail-on pre-kev`).
+5. **Audit-Defensible Artifacts, Local GUI & Agent Safety Rail:** Emits self-contained **Decision Defense Dossiers** (`dossier.html`, `dossier.md`), **Executive Client Roadmaps**, standalone **What-If Simulators**, core-install **`vpp gui`** browser workbenches, read-only-by-default **`vpp mcp`** agent servers (`ui://vpp/workbench.html`), and strictly read-only verifiable **RunManifest v2** chains (`vpp verify`).
 
 ---
 
@@ -62,31 +63,39 @@ In that historical 5,000-finding v1.0.1 run:
 
 ---
 
-## Qualitative Value Drivers Introduced in v2.0
+## Qualitative Value Drivers (`v2.0.0` Baseline + `v2.1.0` Additions)
 
-| Operational Challenge | v2.0 Capability | Auditable Output |
+| Operational Challenge | v2.0.0 / v2.1.0 Capability | Auditable Output |
 | --- | --- | --- |
-| **Non-CVE exposure & SAST noise** | Track B `exposure_weakness` + `ACI@2.0` + `signal_reliability` (`0.55` SAST + P1-cap) | `scores.score_trace_json`, `triage_decisions`, `dossier.html` |
-| **Federal / BOD 26-04 compliance** | `--profile bod-26-04` SSVC decision tree (`Act`/`Attend`/`Track*`/`Track`) | `3-day + Forensic Triage`, `14-day`, `60-day`, `Fix on Upgrade` buckets |
-| **Stale risk acceptances & silent drift** | `decisions.yaml` assumption predicates + `vpp diff --fail-on stale-assumption` | Exit code `2` in CI + `diff_pr_comment.md` + Dossier invalidation alerts |
-| **Unowned / shadow infrastructure** | 5-tier `assets.yaml` matching + `unmatched_shadow` disclosure | Shadow Asset table in CLI summary, TUI, Roadmap, and Dossier |
-| **Auditor & tamper-resistance demands** | `RunManifest` v2 + `ledger_events` SHA-256 chain + read-only `vpp verify` | `runmanifest.json` verified without write permissions |
+| **Too many per-CVE tickets** (`v2.1.0`) | `Remediation@1.0` weighted set-cover + `vpp simulate` (`--goal clear-kev\|clear-p1\|clear-3day\|clear-pre-kev\|risk-pct`) | `remediation_actions`, QBR Markdown/JSON, standalone `remediation_simulator.html` |
+| **Manual `assets.yaml` drift** (`v2.1.0`) | `vpp assets compile\|audit\|bootstrap` (NetBox, AWS EC2, GCP, Azure, CSV, Nmap) + `--merge` | Schema-valid `assets.yaml` + `--fail-on shadow\|stale-rules\|any` audit reports |
+| **Emerging KEV momentum** (`v2.1.0`) | `ACI@3.0` + 90-day EPSS velocity + `PreKEVModel` + `vpp diff --fail-on pre-kev` | `score_trace["ml_aci"]`, `enrichment_snapshots` velocity fields, `ml_governance` hashes |
+| **Agentic & local triage UX** (`v2.1.0`) | Read-only-by-default `vpp gui` (`--allow-write` + `X-VPP-CSRF`) & `vpp mcp` (`ui://vpp/workbench.html`) | Hash-chained `GUI_DEFERRAL_RECORDED`, `GUI_ASSET_RULE_PROMOTED`, `MCP_DEFERRAL_PROPOSED` |
+| **Non-CVE exposure & SAST noise** (`v2.0.0`) | Track B `exposure_weakness` + `ACI@2.0` + `signal_reliability` (`0.55` SAST + P1-cap) | `scores.score_trace_json`, `triage_decisions`, `dossier.html` |
+| **Federal / BOD 26-04 compliance** (`v2.0.0`) | `--profile bod-26-04` SSVC decision tree (`Act`/`Attend`/`Track*`/`Track`) | `3-day + Forensic Triage`, `14-day`, `60-day`, `Fix on Upgrade` buckets |
+| **Stale risk acceptances & silent drift** (`v2.0.0`) | `decisions.yaml` assumption predicates + `vpp diff --fail-on stale-assumption` | Exit code `2` in CI + `diff_pr_comment.md` + Dossier invalidation alerts |
+| **Unowned / shadow infrastructure** (`v2.0.0`) | 5-tier `assets.yaml` matching + `unmatched_shadow` disclosure | Shadow Asset table in CLI summary, GUI, TUI, Roadmap, and Dossier |
+| **Auditor & tamper-resistance demands** (`v2.0.0`) | `RunManifest` v2 + `ledger_events` SHA-256 chain + read-only `vpp verify` | `runmanifest.json` verified without write permissions |
 
 ---
 
 ## Reproduce Locally in 30 Seconds (100% Offline)
 
 ```bash
-# Run the bundled multi-scanner v2.0 demo (Nessus + Trivy + Nuclei + Semgrep + Nmap + diff)
+# Run the bundled multi-scanner v2.1.0 demo headless (or pass --gui for the browser workbench)
 vpp demo --no-ui --profile bod-26-04 --output-dir out/demo
+
+# Run a counterfactual patch simulation on the demo workspace
+vpp simulate --db .vpp-demo.db --goal clear-kev --output-md out/demo/qbr_simulation.md
 
 # Verify the generated RunManifest strictly read-only
 vpp verify out/demo/runmanifest.json
 
-# Or run your own scan and diff against a baseline run
+# Or run your own scan, audit inventory drift, and diff against a baseline run
 vpp scan current.nessus --assets assets.yaml --decisions decisions.yaml \
   --profile bod-26-04 --baseline-run-id run_base --db workspace.vpp.db \
   --output-all out/current
+vpp assets audit --db workspace.vpp.db --assets assets.yaml --fail-on shadow
 ```
 
 ## Related Docs

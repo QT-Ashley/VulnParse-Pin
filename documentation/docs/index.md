@@ -15,6 +15,7 @@ Welcome to the VulnParse-Pin documentation index! This page serves as a comprehe
 - [Troubleshooting](Troubleshooting.md)
 - [Output Interpretation](Output%20Interpretation.md)
 - [RunManifest Overview](RunManifest.md)
+- [Input Scan Schemas](Input_Scan_Schemas.md)
 - [ScanResult Schema](ScanResult_Schema.md)
 
 ## Product and strategy
@@ -22,6 +23,7 @@ Welcome to the VulnParse-Pin documentation index! This page serves as a comprehe
 - [Why VulnParse-Pin Exists](Why%20VulnParse-Pin%20Exists.md)
 - [Mission Statement](Mission%20Statement.md)
 - [How Does it Bring Value (Value Proof Analysis)](Value_Proof_Analysis.md)
+- [Operational Lab Validation (6-Scanner Case Study)](Operational_Validation_Case_Study.md)
 - [CVSS vs VulnParse Scoring Comparison](CVSS_vs_VulnParse_Scoring_Comparison.md)
 - [Value Proposition One Pager](Value_Proposition_One_Pager.md)
 - [Licensing](Licensing.md)
@@ -45,6 +47,7 @@ Welcome to the VulnParse-Pin documentation index! This page serves as a comprehe
 - [ACI Feature Explanation](ACI%20Feature%20Explanation.md)
 - [ACI Rule Authoring Tutorial](ACI%20Rule%20Authoring%20Tutorial.md)
 - [ACI Technical Deep Dive](ACI%20Technical%20Deep%20Dive.md)
+- [ML Calibration and Benchmarks](ML%20Calibration%20and%20Benchmarks.md)
 
 ## Security and governance
 
@@ -55,6 +58,8 @@ Welcome to the VulnParse-Pin documentation index! This page serves as a comprehe
 - [ADR Template](adr/ADR-Template.md)
 - [ADR-0001: Config Seam Architecture](adr/ADR-0001-config-seam.md)
 - [ADR-0002: Enrichment Seam Architecture](adr/ADR-0002-enrichment-seam.md)
+- [ADR-0003: Agentic MCP Server & SEP-1865 Workbench Seam](adr/ADR-0003-mcp-agentic-seam.md)
+- [ADR-0004: Explainable Offline ML Seam](adr/ADR-0004-explainable-offline-ml.md)
 - [Architecture Review Checklist](Architecture%20Review%20Checklist.md)
 - [Deprecation and Versioning Policy](Deprecation%20and%20Versioning%20Policy.md)
 

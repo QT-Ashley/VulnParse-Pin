@@ -1239,6 +1239,7 @@ class ScoringV3Pass(Pass):
         self,
         policy: Optional[Any] = None,
         *,
+        ml_policy: Optional[Any] = None,
         critical_extreme_min_critical: int = 3,
         critical_high_min_critical: int = 1,
         critical_high_min_high: int = 2,
@@ -1246,11 +1247,77 @@ class ScoringV3Pass(Pass):
         critical_medium_min_medium: int = 5,
     ) -> None:
         self.policy = _coerce_v2_scoring_policy(policy)
+        self.ml_policy = ml_policy
         self.critical_extreme_min_critical = max(1, int(critical_extreme_min_critical))
         self.critical_high_min_critical = max(1, int(critical_high_min_critical))
         self.critical_high_min_high = max(1, int(critical_high_min_high))
         self.critical_medium_min_high = max(1, int(critical_medium_min_high))
         self.critical_medium_min_medium = max(1, int(critical_medium_min_medium))
+
+    @staticmethod
+    def _evaluate_ml_aci_overlay(
+        ml_pol: Any,
+        *,
+        ml_caps_json: Optional[str],
+        ml_attr_json: Optional[str],
+        ml_confidence: Optional[float],
+        ml_model_id: Optional[str],
+        ml_model_sha256: Optional[str] = None,
+    ) -> Tuple[float, Dict[str, Any]]:
+        mode = str(getattr(ml_pol, "mode", "shadow") or "shadow").strip().lower()
+        if mode == "off":
+            return 0.0, {"ml_mode": "off", "enabled": False, "applied_uplift": 0.0}
+
+        from vulnparse_pin.ml.aci_model import OFFENSIVE_ACI_LABELS
+
+        ml_caps: Dict[str, float] = {}
+        if ml_caps_json and ml_caps_json != "{}":
+            try:
+                parsed_c = json.loads(ml_caps_json)
+                if isinstance(parsed_c, dict):
+                    ml_caps = {str(k): float(v) for k, v in parsed_c.items()}
+            except Exception:
+                ml_caps = {}
+
+        ml_attrs: List[Dict[str, Any]] = []
+        if ml_attr_json and ml_attr_json != "[]":
+            try:
+                parsed_a = json.loads(ml_attr_json)
+                if isinstance(parsed_a, list):
+                    ml_attrs = [dict(x) for x in parsed_a if isinstance(x, dict)]
+            except Exception:
+                ml_attrs = []
+
+        negated_prob = float(ml_caps.get("negated_false_positive", 0.0) or 0.0)
+        max_off_prob = max(
+            (float(ml_caps.get(cap, 0.0) or 0.0) for cap in OFFENSIVE_ACI_LABELS),
+            default=0.0,
+        )
+        max_uplift = max(0.0, float(getattr(ml_pol, "max_aci_uplift", 1.25) or 0.0))
+
+        applied_uplift = 0.0
+        if mode == "active" and ml_caps and negated_prob < 0.50 and max_off_prob >= 0.60:
+            candidate = ((max_off_prob - 0.50) / 0.50) * max_uplift
+            applied_uplift = round(min(max_uplift, max(0.0, candidate)), 4)
+
+        ml_conf_val = _safe_float(ml_confidence)
+        if ml_conf_val is None and ml_caps:
+            ml_conf_val = round(max(ml_caps.values(), default=0.0), 4)
+
+        payload: Dict[str, Any] = {
+            "ml_mode": mode,
+            "enabled": True,
+            "model_id": ml_model_id,
+            "ml_confidence": ml_conf_val,
+            "ml_capabilities": ml_caps,
+            "ml_attributions": ml_attrs,
+            "applied_uplift": applied_uplift,
+            "max_aci_uplift": max_uplift,
+            "negated_guarded": bool(negated_prob >= 0.50),
+        }
+        if ml_model_sha256:
+            payload["model_sha256"] = ml_model_sha256
+        return applied_uplift, payload
 
     def _band(self, raw_score: float) -> str:
         bands = self.policy.bands
@@ -1288,6 +1355,7 @@ class ScoringV3Pass(Pass):
         asset_inventory_status: Optional[str],
         internet_facing: bool,
         declared_criticality: Optional[str],
+        ml_aci_overlay: Optional[Tuple[float, Dict[str, Any]]] = None,
     ) -> Tuple[float, float, str, Dict[str, Any]]:
         pol = self.policy
         contributors: List[Dict[str, Any]] = []
@@ -1408,8 +1476,9 @@ class ScoringV3Pass(Pass):
         exposure_pts = float(pol.exposure_bonus) if internet_facing else 0.0
         crit_key = str(declared_criticality or "").strip().lower()
         crit_pts = float(pol.criticality_bonuses.get(crit_key, 0.0))
+        ml_uplift = max(0.0, float(ml_aci_overlay[0])) if ml_aci_overlay is not None else 0.0
 
-        pre_clamp_raw = stacked_cve_raw + exposure_pts + crit_pts
+        pre_clamp_raw = stacked_cve_raw + exposure_pts + crit_pts + ml_uplift
         max_raw = float(pol.max_raw_risk)
         max_op = float(pol.max_operational_risk)
         raw_score = round(max(0.0, min(max_raw, pre_clamp_raw)), 4)
@@ -1473,6 +1542,10 @@ class ScoringV3Pass(Pass):
                 "cve_count": len(contributors),
             },
         }
+        if ml_aci_overlay is not None:
+            trace["ml_aci"] = dict(ml_aci_overlay[1])
+            if ml_uplift > 0.0:
+                trace["breakdown"]["ml_aci_uplift"] = round(ml_uplift, 4)
         return raw_score, operational_score, risk_band, trace
 
     def _score_track_b(
@@ -1490,6 +1563,7 @@ class ScoringV3Pass(Pass):
         asset_inventory_status: Optional[str],
         internet_facing: bool,
         declared_criticality: Optional[str],
+        ml_aci_overlay: Optional[Tuple[float, Dict[str, Any]]] = None,
     ) -> Tuple[float, float, str, Dict[str, Any]]:
         pol = self.policy
         exp_cfg = pol.exposure_track or {}
@@ -1539,8 +1613,9 @@ class ScoringV3Pass(Pass):
         cwe_bonus = float(exp_cfg.get("cwe_high_impact_bonus", 1.5)) if any(c in _HIGH_IMPACT_CWES for c in cwes) else 0.0
         exposure_pts = float(exp_cfg.get("exposure_bonus", 1.5)) if internet_facing else 0.0
 
+        ml_uplift = max(0.0, float(ml_aci_overlay[0])) if ml_aci_overlay is not None else 0.0
         unweighted_raw = base_score + aci_cap_bonus + aci_chain_bonus + cwe_bonus + exposure_pts
-        weighted_raw = unweighted_raw * float(signal_reliability)
+        weighted_raw = (unweighted_raw * float(signal_reliability)) + ml_uplift
 
         max_raw = float(pol.max_raw_risk)
         max_op = float(pol.max_operational_risk)
@@ -1585,6 +1660,10 @@ class ScoringV3Pass(Pass):
                 "operational_score": operational_score,
             },
         }
+        if ml_aci_overlay is not None:
+            trace["ml_aci"] = dict(ml_aci_overlay[1])
+            if ml_uplift > 0.0:
+                trace["breakdown"]["ml_aci_uplift"] = round(ml_uplift, 4)
         return raw_score, operational_score, risk_band, trace
 
     def run(self, ctx: "RunContext", scan: Optional["ScanResult"] = None) -> "DerivedPassResult":
@@ -1696,6 +1775,36 @@ class ScoringV3Pass(Pass):
             and 0.0 <= snap[0] <= 10.0
             and _CVSS_PROVENANCE_RANK.get(_norm_provenance(snap[2]), 0) >= _CVSS_PROVENANCE_RANK["OSV"]
         }
+        from vulnparse_pin.ml import resolve_ml_policy
+
+        ml_pol = resolve_ml_policy(self.ml_policy, ctx=ctx)
+        known_aci_model_hashes: Dict[str, str] = {}
+        try:
+            row_meta = conn.execute(
+                "SELECT intel_metadata_json FROM runs WHERE run_id = ?",
+                [run_id],
+            ).fetchone()
+            if row_meta and row_meta[0]:
+                meta_obj = json.loads(str(row_meta[0]))
+                if isinstance(meta_obj, dict) and meta_obj.get("aci_model_id") and meta_obj.get("aci_model_sha256"):
+                    known_aci_model_hashes[str(meta_obj["aci_model_id"])] = str(meta_obj["aci_model_sha256"])
+        except Exception:
+            pass
+        if ml_pol.aci_model_path and ml_pol.mode != "off":
+            try:
+                from vulnparse_pin.ml.registry import load_signed_model
+
+                loaded_cfg_aci = load_signed_model(ml_pol.aci_model_path, provider=ml_pol.provider)
+                known_aci_model_hashes.setdefault(loaded_cfg_aci.model_id, loaded_cfg_aci.sha256)
+            except Exception:
+                pass
+        aci_cols = {
+            str(r[1]) for r in conn.execute("PRAGMA table_info('aci_signals')").fetchall() if r and len(r) > 1
+        }
+        has_ml_aci_cols = {"ml_capabilities_json", "ml_attributions_json", "ml_confidence", "ml_model_id"}.issubset(
+            aci_cols
+        )
+
         rel_pol = self.policy.signal_reliability
         row_cnt = int((conn.execute("SELECT COUNT(*) FROM findings WHERE run_id = ?", [run_id]).fetchone() or (0,))[0] or 0)
         populate_derived = row_cnt <= 10_000
@@ -1770,6 +1879,8 @@ class ScoringV3Pass(Pass):
                 cwe_list_cache[raw_s] = tup
             return tup
 
+        ml_overlay_memo: Dict[Tuple[Any, ...], Tuple[float, Dict[str, Any]]] = {}
+
         def _score_signature(
             track_hint: Any,
             primary_cve: Any,
@@ -1788,6 +1899,10 @@ class ScoringV3Pass(Pass):
             caps_json: Any,
             chains_json: Any,
             cve_list: Any,
+            ml_caps_json: Any = None,
+            ml_attr_json: Any = None,
+            ml_conf: Any = None,
+            ml_model_id: Any = None,
         ) -> Tuple[str, float, float, str, int, str, Dict[str, Any]]:
             if cve_list:
                 cve_tuple = tuple(dict.fromkeys(str(c).strip().upper() for c in cve_list if c))
@@ -1850,6 +1965,10 @@ class ScoringV3Pass(Pass):
                     inv_status,
                     caps_json,
                     chains_json,
+                    ml_caps_json,
+                    ml_attr_json,
+                    ml_conf,
+                    ml_model_id,
                 )
             else:
                 memo_key = (
@@ -1866,12 +1985,29 @@ class ScoringV3Pass(Pass):
                     inv_status,
                     caps_json,
                     chains_json,
+                    ml_caps_json,
+                    ml_attr_json,
+                    ml_conf,
+                    ml_model_id,
                 )
 
             cached_score = memo.get(memo_key)
             if cached_score is None:
                 caps = _parse_json_tuple(caps_json)
                 chains = _parse_json_tuple(chains_json)
+                ov_key = (ml_caps_json, ml_attr_json, ml_conf, ml_model_id)
+                ml_overlay = ml_overlay_memo.get(ov_key)
+                if ml_overlay is None:
+                    ml_overlay = self._evaluate_ml_aci_overlay(
+                        ml_pol,
+                        ml_caps_json=ml_caps_json,
+                        ml_attr_json=ml_attr_json,
+                        ml_confidence=ml_conf,
+                        ml_model_id=ml_model_id,
+                        ml_model_sha256=known_aci_model_hashes.get(str(ml_model_id)) if ml_model_id else None,
+                    )
+                    if len(ml_overlay_memo) < 50_000:
+                        ml_overlay_memo[ov_key] = ml_overlay
 
                 if use_track_a:
                     raw_s, op_s, band, trace = self._score_track_a(
@@ -1887,6 +2023,7 @@ class ScoringV3Pass(Pass):
                         asset_inventory_status=inv_status,
                         internet_facing=facing_bool,
                         declared_criticality=declared_crit,
+                        ml_aci_overlay=ml_overlay,
                     )
                     track = "cve_threat"
                 else:
@@ -1904,6 +2041,7 @@ class ScoringV3Pass(Pass):
                         asset_inventory_status=inv_status,
                         internet_facing=facing_bool,
                         declared_criticality=declared_crit,
+                        ml_aci_overlay=ml_overlay,
                     )
                     track = "exposure_weakness"
 
@@ -1944,6 +2082,25 @@ class ScoringV3Pass(Pass):
                     fc_outer_sql = ", CAST(NULL AS VARCHAR[]) AS cve_list"
                     fc_join_pred = ""
 
+                ml_aci_select_sql = (
+                    ",\n                            aci.ml_capabilities_json,\n                            aci.ml_attributions_json,\n                            aci.ml_confidence,\n                            aci.ml_model_id"
+                    if has_ml_aci_cols
+                    else ",\n                            CAST(NULL AS VARCHAR) AS ml_capabilities_json,\n                            CAST(NULL AS VARCHAR) AS ml_attributions_json,\n                            CAST(NULL AS DOUBLE) AS ml_confidence,\n                            CAST(NULL AS VARCHAR) AS ml_model_id"
+                )
+                ml_aci_group_sql = (
+                    ",\n                            aci.ml_capabilities_json,\n                            aci.ml_attributions_json,\n                            aci.ml_confidence,\n                            aci.ml_model_id"
+                    if has_ml_aci_cols
+                    else ""
+                )
+                ml_aci_join_sql = (
+                    "\n                     AND ds.ml_capabilities_json IS NOT DISTINCT FROM aci.ml_capabilities_json"
+                    "\n                     AND ds.ml_attributions_json IS NOT DISTINCT FROM aci.ml_attributions_json"
+                    "\n                     AND ds.ml_confidence IS NOT DISTINCT FROM aci.ml_confidence"
+                    "\n                     AND ds.ml_model_id IS NOT DISTINCT FROM aci.ml_model_id"
+                    if has_ml_aci_cols
+                    else ""
+                )
+
                 conn.execute(
                     f"""
                     CREATE OR REPLACE TEMP TABLE _stg_distinct_sigs AS
@@ -1967,7 +2124,7 @@ class ScoringV3Pass(Pass):
                             a.declared_criticality,
                             a.inventory_status,
                             aci.capabilities_json,
-                            aci.chains_json{fc_select_sql}
+                            aci.chains_json{ml_aci_select_sql}{fc_select_sql}
                         FROM findings f
                         LEFT JOIN assets a
                           ON a.run_id = f.run_id AND a.asset_id = f.asset_id
@@ -1991,7 +2148,7 @@ class ScoringV3Pass(Pass):
                             a.declared_criticality,
                             a.inventory_status,
                             aci.capabilities_json,
-                            aci.chains_json{fc_group_sql}
+                            aci.chains_json{ml_aci_group_sql}{fc_group_sql}
                     ) d
                     """,
                     [run_id],
@@ -2030,6 +2187,10 @@ class ScoringV3Pass(Pass):
                         inventory_status,
                         capabilities_json,
                         chains_json,
+                        ml_capabilities_json,
+                        ml_attributions_json,
+                        ml_confidence,
+                        ml_model_id,
                         cve_list
                     FROM _stg_distinct_sigs
                     """
@@ -2057,6 +2218,10 @@ class ScoringV3Pass(Pass):
                         inv_status,
                         caps_json,
                         chains_json,
+                        ml_caps_json,
+                        ml_attr_json,
+                        ml_conf,
+                        ml_model_id,
                         cve_list,
                     ) in chunk:
                         track, raw_s, op_s, band, _bidx, trace_json_str, _trace_dict = _score_signature(
@@ -2077,6 +2242,10 @@ class ScoringV3Pass(Pass):
                             caps_json,
                             chains_json,
                             cve_list,
+                            ml_caps_json,
+                            ml_attr_json,
+                            ml_conf,
+                            ml_model_id,
                         )
                         scored_sig_rows.append((sig_id, track, raw_s, op_s, band, trace_json_str))
 
@@ -2128,7 +2297,7 @@ class ScoringV3Pass(Pass):
                      AND ds.declared_criticality IS NOT DISTINCT FROM a.declared_criticality
                      AND ds.inventory_status IS NOT DISTINCT FROM a.inventory_status
                      AND ds.capabilities_json IS NOT DISTINCT FROM aci.capabilities_json
-                     AND ds.chains_json IS NOT DISTINCT FROM aci.chains_json{fc_join_pred}
+                     AND ds.chains_json IS NOT DISTINCT FROM aci.chains_json{ml_aci_join_sql}{fc_join_pred}
                     JOIN _stg_scored_sigs ss
                       ON ss.sig_id = ds.sig_id
                     WHERE f.run_id = ?
@@ -2194,9 +2363,14 @@ class ScoringV3Pass(Pass):
                 if need_fc_join:
                     conn.execute("DROP TABLE IF EXISTS _stg_fc")
             else:
+                ml_aci_cols_sql = (
+                    "aci.ml_capabilities_json, aci.ml_attributions_json, aci.ml_confidence, aci.ml_model_id,"
+                    if has_ml_aci_cols
+                    else "NULL AS ml_capabilities_json, NULL AS ml_attributions_json, NULL AS ml_confidence, NULL AS ml_model_id,"
+                )
                 if need_fc_join:
                     cursor.execute(
-                        """
+                        f"""
                         SELECT
                             f.finding_id,
                             f.asset_id,
@@ -2216,6 +2390,7 @@ class ScoringV3Pass(Pass):
                             a.inventory_status,
                             aci.capabilities_json,
                             aci.chains_json,
+                            {ml_aci_cols_sql}
                             fc.cve_list
                         FROM findings f
                         LEFT JOIN assets a
@@ -2235,7 +2410,7 @@ class ScoringV3Pass(Pass):
                     )
                 else:
                     cursor.execute(
-                        """
+                        f"""
                         SELECT
                             f.finding_id,
                             f.asset_id,
@@ -2255,6 +2430,7 @@ class ScoringV3Pass(Pass):
                             a.inventory_status,
                             aci.capabilities_json,
                             aci.chains_json,
+                            {ml_aci_cols_sql}
                             NULL AS cve_list
                         FROM findings f
                         LEFT JOIN assets a
@@ -2292,6 +2468,10 @@ class ScoringV3Pass(Pass):
                             inv_status,
                             caps_json,
                             chains_json,
+                            ml_caps_json,
+                            ml_attr_json,
+                            ml_conf,
+                            ml_model_id,
                             cve_list,
                         ) in chunk:
                             total_findings += 1
@@ -2313,6 +2493,10 @@ class ScoringV3Pass(Pass):
                                 caps_json,
                                 chains_json,
                                 cve_list,
+                                ml_caps_json,
+                                ml_attr_json,
+                                ml_conf,
+                                ml_model_id,
                             )
                             batch_rows.append(
                                 (
@@ -2485,6 +2669,14 @@ class ScoringV3Pass(Pass):
 
     def _run_scan_result(self, ctx: "RunContext", scan: "ScanResult") -> "DerivedPassResult":
         """In-memory ScanResult compatibility mode for Scoring@3.0."""
+        from vulnparse_pin.ml import ACIModel, resolve_ml_policy
+
+        ml_pol = resolve_ml_policy(self.ml_policy, ctx=ctx)
+        aci_ml_model = (
+            ACIModel.load(ml_pol.aci_model_path, provider=ml_pol.provider)
+            if ml_pol.mode != "off"
+            else None
+        )
         scored_findings: Dict[str, ScoredFinding] = {}
         asset_scores: Dict[str, float] = {}
         asset_counts: Dict[str, Dict[str, int]] = {}
@@ -2521,6 +2713,35 @@ class ScoringV3Pass(Pass):
                 in_kev = bool(getattr(f, "cisa_kev", False) or getattr(f, "in_kev", False))
                 scanner_cvss = _safe_float(getattr(f, "cvss_score", None))
                 scanner_vec = getattr(f, "cvss_vector", None)
+
+                if aci_ml_model is not None:
+                    pred_ml = aci_ml_model.predict_finding(
+                        title=str(getattr(f, "title", None) or ""),
+                        description=str(getattr(f, "description", None) or ""),
+                        plugin_output=str(getattr(f, "plugin_output", None) or ""),
+                        tags=tuple(str(t) for t in (getattr(f, "tags", None) or ()) if t),
+                        cwes=tuple(str(c) for c in (getattr(f, "cwes", None) or ()) if c),
+                        affected_port=getattr(f, "affected_port", None),
+                        has_exploit=bool(ver_exp or heur_exp),
+                        in_kev=in_kev,
+                        top_k=int(ml_pol.top_k_attributions),
+                    )
+                    ml_overlay = self._evaluate_ml_aci_overlay(
+                        ml_pol,
+                        ml_caps_json=json.dumps(pred_ml.capabilities, sort_keys=True, ensure_ascii=True),
+                        ml_attr_json=json.dumps(pred_ml.attributions, ensure_ascii=True),
+                        ml_confidence=pred_ml.confidence,
+                        ml_model_id=pred_ml.model_id,
+                        ml_model_sha256=pred_ml.model_sha256,
+                    )
+                else:
+                    ml_overlay = self._evaluate_ml_aci_overlay(
+                        ml_pol,
+                        ml_caps_json=None,
+                        ml_attr_json=None,
+                        ml_confidence=None,
+                        ml_model_id=None,
+                    )
 
                 if cve_tuple:
                     enrich_local: Dict[str, Tuple[Any, ...]] = {}
@@ -2560,6 +2781,7 @@ class ScoringV3Pass(Pass):
                         asset_inventory_status=inv_status,
                         internet_facing=internet_facing,
                         declared_criticality=declared_crit,
+                        ml_aci_overlay=ml_overlay,
                     )
                 else:
                     cwes = tuple(c for c in (_norm_cwe(x) for x in (getattr(f, "cwes", None) or ())) if c)
@@ -2576,6 +2798,7 @@ class ScoringV3Pass(Pass):
                         asset_inventory_status=inv_status,
                         internet_facing=internet_facing,
                         declared_criticality=declared_crit,
+                        ml_aci_overlay=ml_overlay,
                     )
 
                 sf = ScoredFinding(

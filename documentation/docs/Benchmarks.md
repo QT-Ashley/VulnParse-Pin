@@ -1,21 +1,21 @@
 # Benchmarks
 
-This document tracks both the **v2.0 DuckDB Scale Benchmark Harness** (`benchmarks/bench_scale.py`) and **historical v1.x in-memory pipeline baselines**.
+This document tracks the **DuckDB Scale Benchmark Harness** (`benchmarks/bench_scale.py`), the historical `v2.0` 12-table DuckDB baseline, and **historical v1.x in-memory pipeline baselines**.
 
 ---
 
-## v2.0 DuckDB Scale Benchmarks (Streaming + `.vpp.db`)
+## v2.1.0 DuckDB Scale Benchmarks (Streaming + `.vpp.db`)
 
-VulnParse-Pin v2.0.0 replaces full-DOM XML/JSON loading, in-memory `ScanResult` duplication, and `ProcessPoolExecutor` pickling with:
+VulnParse-Pin v2.1.0 replaces full-DOM XML/JSON loading, in-memory `ScanResult` duplication, and `ProcessPoolExecutor` pickling with:
 
 1. **Streaming ingestion (`iter_batches`)**: Hardened `lxml.etree.iterparse` (XML), C-backed chunked `json.JSONDecoder.raw_decode` streaming (with bounded `ijson` sniffing) for SARIF 2.1.0, and line-streaming JSONL/CSV feeding `VppDatabase.ingest_normalized_batches()` via DuckDB `appender`.
-2. **Matched-CVE snapshot hydration (`populate_enrichment_snapshots`)**: Queries distinct matched CVEs/PURLs in `.vpp.db` and hydrates only scan-relevant records from NVD, EPSS v5, CISA KEV, Exploit-DB, GHSA, and OSV.
-3. **DuckDB Pass DAG (`run_v2_duckdb_pipeline`)**: `NmapAdapter@1.0` → `ACI@2.0` → `Scoring@3.0` → `Triage@2.0` → `TopN@2.0` → `Summary@2.0`, using memoized scoring/ACI and columnar `appender` writes.
+2. **Matched-CVE snapshot hydration (`populate_enrichment_snapshots`)**: Queries distinct matched CVEs/PURLs in `.vpp.db` and hydrates only scan-relevant records from NVD, EPSS v5, CISA KEV, Exploit-DB, GHSA, and OSV (plus EPSS velocity and optional `PreKEVModel` scoring).
+3. **DuckDB Pass DAG (`run_v2_duckdb_pipeline`)**: `NmapAdapter@1.0` → `ACI@2.0` → `Scoring@3.0` → `Triage@2.0` → `Remediation@1.0` → `TopN@2.0` → `Summary@2.0`, using memoized scoring/ACI, greedy set-cover remediation planning, and columnar `appender` writes across the 14-table DuckDB schema.
 4. **Parameterized UI & Summary Queries**: `query_findings_page(..., priority_tier="P1", limit=100)` + `get_run_summary_counts()` + `get_shadow_assets()`.
 
 ### Reproducible Harness (`benchmarks/bench_scale.py`)
 
-`benchmarks/bench_scale.py` generates realistic multi-scanner synthetic datasets (mixed Nessus `.nessus` XML + Trivy `.sarif` + Nuclei `.jsonl` + Semgrep `.sarif` + Nmap `.xml` + pattern `assets.yaml` + `decisions.yaml` + miniature EPSS v5 / KEV / NVD / Exploit-DB snapshots) and executes all four v2.0 pipeline stages end-to-end in isolated per-scale processes so `ru_maxrss` is measured cleanly for each target size.
+`benchmarks/bench_scale.py` generates realistic multi-scanner synthetic datasets (mixed Nessus `.nessus` XML + Trivy `.sarif` + Nuclei `.jsonl` + Semgrep `.sarif` + Nmap `.xml` + pattern `assets.yaml` + `decisions.yaml` + miniature EPSS v5 / KEV / NVD / Exploit-DB snapshots) and executes all four DuckDB pipeline stages end-to-end in isolated per-scale processes so `ru_maxrss` is measured cleanly for each target size.
 
 Run the full 500k–700k scale benchmark:
 
@@ -29,17 +29,20 @@ Quick developer smoke test (`5,000` or `10,000` findings):
 python benchmarks/bench_scale.py --findings 10000
 ```
 
-### Empirical v2.0 Results
+### Empirical Historical `v2.0` Results (12-Table Baseline)
 
-- **Measured on**: `2026-11-24T14:34:55Z` · Python `3.12.3` · `Linux-6.18.58.1-microsoft-standard-WSL2-x86_64-with-glibc2.39` (`32` CPUs) · profile `bod-26-04` · streaming `batch_size=10000` (cold cache, subprocess-isolated per scale).
+> [!NOTE]
+> The `2026-11-24` measurements below are a **historical `v2.0` 12-table DuckDB baseline** captured before `v2.1.0` added the `Remediation@1.0` (`RemediationPass`) stage, the `remediation_actions` and `remediation_action_findings` tables (14 tables total), and `v2.1.0` ML shadow columns/models.
+
+- **Measured on**: `2026-11-24T14:34:55Z` (`v2.0` baseline) · Python `3.12.3` · `Linux-6.18.58.1-microsoft-standard-WSL2-x86_64-with-glibc2.39` (`32` CPUs) · profile `bod-26-04` · streaming `batch_size=10000` (cold cache, subprocess-isolated per scale).
 
 | Raw Findings | Unique Findings | Assets (Shadow) | Parse+Ingest (s) | Enrich (s) | Pipeline DAG (s) | UI+Summary (s) | Total (s) | Throughput (raw/s) | Peak RSS (MiB) | `.vpp.db` (MiB) |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | 500,000 | 335,758 | 1,170 (178) | 39.215 | 8.572 | 38.705 | 0.8695 | 87.362 | 5,723.3 | 2364.70 | 278.76 |
 | 700,000 | 420,846 | 1,170 (178) | 162.117 | 6.631 | 41.830 | 0.9523 | 211.531 | 3,309.2 | 2633.21 | 351.26 |
 
-- `500,000` breakdown: `56,327` cross-scanner deduplicated findings merged into `335,758` canonical rows; `107,669` P1 (`bod-26-04`) findings; `11,601` KEV-matched findings (`3,843.3 unique/s`, UI+Summary `<0.87s`).
-- `700,000` breakdown: `102,225` cross-scanner deduplicated findings merged into `420,846` canonical rows; `139,501` P1 (`bod-26-04`) findings; `14,423` KEV-matched findings (`1,989.5 unique/s`, UI+Summary `<0.96s`) — matching the legacy `v1.0.0rc1` 700k single-scanner wall time (`210.65s`) while executing 4 scanners + Nmap + cold EPSS v5/KEV/Exploit-DB/NVD hydration + 12-table DuckDB + `ACI@2.0` + `Scoring@3.0` + `Triage@2.0` (`bod-26-04`) + paged TUI queries.
+- `500,000` breakdown (`v2.0` baseline): `56,327` cross-scanner deduplicated findings merged into `335,758` canonical rows; `107,669` P1 (`bod-26-04`) findings; `11,601` KEV-matched findings (`3,843.3 unique/s`, UI+Summary `<0.87s`).
+- `700,000` breakdown (`v2.0` baseline): `102,225` cross-scanner deduplicated findings merged into `420,846` canonical rows; `139,501` P1 (`bod-26-04`) findings; `14,423` KEV-matched findings (`1,989.5 unique/s`, UI+Summary `<0.96s`) — matching the legacy `v1.0.0rc1` 700k single-scanner wall time (`210.65s`) while executing 4 scanners + Nmap + cold EPSS v5/KEV/Exploit-DB/NVD hydration + 12-table `v2.0` DuckDB + `ACI@2.0` + `Scoring@3.0` + `Triage@2.0` (`bod-26-04`) + paged TUI queries.
 
 ---
 

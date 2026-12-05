@@ -598,6 +598,18 @@ def test_decision_defense_dossier_sections_and_single_finding_bundle(tmp_path: P
         assert "PCI DSS v4.0.1" in output
         assert "CISA BOD 26-04" in output
         assert "sha256:" in output  # RunManifest digest / intel sha256
+        assert "Offline, tamper-evident record of which vulnerabilities require scheduled patching" in output
+        assert "How to Read Key" in output
+        assert "Posture changes between the baseline scan and this run" in output
+        assert "http://" not in output.lower()
+
+    assert '<details class="legend-box">' in dossier_html
+    assert "How to Read Key Dossier Fields &amp; Metrics" in dossier_html
+    assert '<th title="' in dossier_html
+    assert 'xmlns="http://' not in dossier_html.lower()
+    assert "src=\"http" not in dossier_html.lower()
+    assert "href=\"http" not in dossier_html.lower()
+    assert "> **How to Read Key Fields:**" in dossier_md
 
     # Single-finding mode + bundle export
     edge_log4j_id = ws["edge_log4j_id"]

@@ -1,15 +1,15 @@
 # Configs
 
-This page is the technical reference for VulnParse-Pin v2.0.0 configuration files, workspace context YAML (`assets.yaml` and `decisions.yaml`), environment variables, and CLI policy overrides.
+This page is the technical reference for VulnParse-Pin v2.1.0 configuration files, workspace context YAML (`assets.yaml` and `decisions.yaml`), environment variables, and CLI policy overrides.
 
 ## Configuration Surfaces
 
 VulnParse-Pin separates **engine policy** (user/system defaults) from **engagement context** (per-workspace inventory & triage decisions):
 
 1. **Engine policy files** (`src/vulnparse_pin/resources/` provisioned into `paths.config_dir`):
-   - `config.yaml` (`version: v2`) — runtime profile, `signal_reliability`, `triage`, `feed_cache`, `enrichment`, `nmap_ctx`, `summary`, `webhook`
+   - `config.yaml` (`version: v2`) — runtime profile, `signal_reliability`, `triage`, `feed_cache`, `enrichment`, `nmap_ctx`, `summary`, `webhook`, `ml`
    - `scoring.json` (`version: v2`) — EPSS v5 breakpoints, Track A/B evidence points, risk bands, multi-CVE decay
-   - `tn_triage.json` (`version: v2`) — `topn` decay/limits, `inference` predicates, and `aci` token rules
+   - `tn_triage.json` (`meta.version: "1"`) — `topn` decay/limits, `inference` predicates, and `aci` token rules
 2. **Workspace context configs** (supplied via `--assets` and `--decisions`):
    - `assets.yaml` (`src/vulnparse_pin/core/schemas/assets.schema.json`) — inventory matching rules (`aliases`, `cidrs`, `hostnames`, `uris`, `images`, `repos`), `criticality`, `internet_facing`, `owner`, `env`, `tags`, and optional inline `decisions`
    - `decisions.yaml` (`src/vulnparse_pin/core/schemas/decisions.schema.json`) — audit-defensible `deferred`, `accepted`, and `mitigated` entries with expiration and assumption predicates (`vpp defer`)
@@ -40,7 +40,7 @@ Path layout is resolved by `AppPaths.resolve()` (`src/vulnparse_pin/core/apppath
 
 ### Feed TTL & NVD / OSV Controls
 
-- `feed_cache.defaults.ttl_hours` (`24`) and per-feed `feed_cache.ttl_hours.{exploit_db,kev,epss,nvd_yearly,nvd_modified,osv,ghsa}` (`0` = always stale, `< 0` = never expires, `> 0` = TTL hours).
+- `feed_cache.defaults.ttl_hours` (`24`) and per-feed `feed_cache.ttl_hours.{exploit_db,kev,epss,nvd_yearly,nvd_modified,osv,ghsa}` (integer TTL hours constrained by `config.schema.json` to `1–8760`).
 - `feed_cache.feeds.nvd`: `enabled`, `start_year` (`2002`), `end_year` (`null`), `ttl_yearly`, `ttl_modified`, `sqlite_enforce_permissions` (`true`), `sqlite_file_mode` (`"0o600"`), `sqlite_max_age_hours` (`336`), `sqlite_max_rows` (`500000`).
 - `feed_cache.feeds.osv`: `enabled`, `ttl_hours` (`24`).
 
@@ -68,6 +68,15 @@ Path layout is resolved by `AppPaths.resolve()` (`src/vulnparse_pin/core/apppath
 - `enabled`, `signing_key_env` (`"VP_WEBHOOK_HMAC_KEY"`), `key_id` (`"primary"`), `timeout_seconds` (`5`), `connect_timeout_seconds` (`3`), `read_timeout_seconds` (`5`), `max_retries` (`2`), `max_payload_bytes` (`262144`), `replay_window_seconds` (`300`), `allow_spool` (`true`), `spool_subdir` (`"webhook_spool"`), `endpoints[]` (`url`, `enabled`, `oal_filter` in `all|P1|P1b|P2`, `format`).
 - Endpoints must use `https://` without embedded credentials, and `timeout_seconds >= max(connect_timeout_seconds, read_timeout_seconds)`.
 
+### Explainable Offline ML (`ml` / `MLPolicyV2`)
+
+- `mode`: `"off"` | `"shadow"` | `"active"` (default: `"shadow"` — preserves deterministic `v2.0.x` numeric scores and priority tiers while recording `score_trace["ml_aci"]` attributions and Pre-KEV momentum; `"active"` applies bounded uplift). Can be overridden per invocation via `--ml-mode`.
+- `max_aci_uplift`: bounded positive adjustment cap in `active` mode (`0.0–2.5`, default `1.25`). Hard CISA KEV, `BOD 26-04` SSVC, and `static_sast_p1_cap` controls always take precedence.
+- `pre_kev_threshold`: calibrated Pre-KEV breakout trigger threshold (`0.05–0.99`, default `0.65`).
+- `top_k_attributions`: maximum signed token/feature attributions retained per finding in `score_trace["ml_aci"]["ml_attributions"]` (default `5`).
+- `aci_model_path` / `pre_kev_model_path`: optional custom signed JSON artifact paths (`null` loads bundled core weights).
+- `provider`: `"auto"` | `"core"` | `"onnx"` (default `"auto"`, seamlessly falling back to pure Python core inference when optional `onnxruntime` `[ml]` extra is absent).
+
 ## `scoring.json` Reference (`version: v2`)
 
 Maps to `ScoringPolicyV2` (`src/vulnparse_pin/core/config_projector.py`):
@@ -76,25 +85,35 @@ Maps to `ScoringPolicyV2` (`src/vulnparse_pin/core/config_projector.py`):
 - `evidence_points`: `kev` (`4.5`), `verified_exploit` (`2.0`), `verified_exploit_with_kev` (`0.5`), `heuristic_exploit` (`0.0`).
 - `bands`: strictly monotonic `critical` (`12.8`) > `high` (`9.6`) > `medium` (`6.4`) > `low` (`3.2`) >= `0`.
 - `risk_ceiling`: `max_raw_risk` (`16.0`), `max_operational_risk` (`10.0`).
-- `aggregation`: `cve_aggregation_mode` (`"stacked_decay"`), `cve_aggregation_decay` (`0.35`), `cve_aggregation_max_contributors` (`8`).
+- `aggregation`: `asset_score` (`"max"`), `finding_cve_score` (`"stacked_decay"`), `finding_cve_decay` (`0.35`), `finding_cve_max_contributors` (`8`).
 - `exposure_track`: Track B (`exposure_weakness`) severity base and `ACI@2.0` uplift parameters.
 
-## `tn_triage.json` Reference (`version: v2`)
+## `tn_triage.json` Reference (`meta.version: "1"`)
 
 Controls `TopN@2.0` / `TopNPass` (`decay` starting at `1.0`, non-increasing in `[0, 1]`), exposure inference `rules[].when` predicates validated against `allow_predicates`, and `aci` token/uplift settings (`token_mode`, `disabled_core_tokens`, `min_confidence`, `max_uplift`, `asset_uplift_weight`).
 
 ## `assets.yaml` Reference (`assets.schema.json`)
 
-Passed via `vpp scan --assets <PATH>` (or `vpp diff --assets <PATH>`):
+Passed via `vpp scan --assets <PATH>`, `vpp diff --assets <PATH>`, `vpp assets audit --assets <PATH>`, `vpp gui --assets <PATH>`, or `vpp mcp --assets <PATH>` (and generated or maintained with `vpp assets compile|audit|bootstrap`):
 
 - `version`: `"v1"` | `"v2"`
-- `defaults`: fallback `criticality` (`critical|high|medium|low`), `internet_facing`, `owner`, `env`, `tags`
-- `rules[]`: ordered pattern entries (`id` required; optional `asset_id`, `aliases[]`, `cidrs[]`, `hostnames[]`, `uris[]`, `images[]`, `repos[]`, `internet_facing`, `criticality`, `owner`, `env`, `tags`) matched via 5-tier precedence (`alias` -> `exact` -> longest-prefix `cidr` -> `glob` -> `unmatched_shadow`)
+- `defaults`: fallback `criticality` (`critical|high|medium|low|null`), `internet_facing` (`boolean|null`), `owner`, `env`, `tags`
+- `rules[]`: ordered pattern entries (`id` required; optional `asset_id`, `aliases[]`, `cidrs[]`, `hostnames[]`, `uris[]`, `images[]`, `repos[]`, `internet_facing` (`boolean|null`), `criticality` (`critical|high|medium|low|null`), `owner`, `env`, `tags`) matched via 5-tier precedence (`alias` -> `exact` -> longest-prefix `cidr` -> `glob` -> `unmatched_shadow`)
 - `decisions[]`: optional inline decision entries evaluated alongside `decisions.yaml`
+
+### Automated `assets.yaml` Compilation & Merge (`vpp assets`)
+
+`vpp assets compile` translates offline CMDB/cloud/Nmap exports (`netbox-json`, `netbox-csv`, `aws-ec2`, `gcp-compute`, `azure-vm`, `csv`, `nmap-xml`) into schema-valid `v2` `assets.yaml` documents (enforcing a `64 MiB` input cap and rejecting symlinks):
+
+- `--default-private-exposure true|false`: optional fallback for private-only cloud/CMDB assets when exposure is not explicitly tagged (default `None` leaves `internet_facing: null` so unknown posture stays visible in `vpp assets audit`).
+- `--column-map FIELD=HEADER`: repeatable CSV header override (for example `--column-map owner=TeamOwner`).
+- `--include-inactive`: include stopped, offline, or decommissioned records during `compile`.
+- `--merge <PATH>`: idempotently merge `compile` or `bootstrap` rules into an existing `assets.yaml`, preserving `defaults`, inline `decisions`, hand-authored rules, and manually pinned `criticality`/`internet_facing`/`owner` fields unless `--overwrite-pinned` is passed.
+- `vpp gui --assets <PATH>` (with `--allow-write`) can also promote unmatched shadow assets directly into `assets.yaml`, recording a hash-chained `GUI_ASSET_RULE_PROMOTED` ledger event.
 
 ## `decisions.yaml` Reference (`decisions.schema.json`)
 
-Passed via `vpp scan --decisions <PATH>`, `vpp diff --decisions <PATH>`, `vpp ui --decisions <PATH>`, or updated via `vpp defer`:
+Passed via `vpp scan --decisions <PATH>`, `vpp diff --decisions <PATH>`, `vpp ui --decisions <PATH>`, `vpp gui --decisions <PATH>`, or `vpp mcp --decisions <PATH>`, or updated via `vpp defer` (`--run-id` targets a specific run when refreshing `--db`, defaulting to the latest run):
 
 - `version`: `"v1"` | `"v2"`
 - `decisions[]`: entries with `id`, `cve_or_rule_id`, `status` (`deferred|accepted|mitigated`), `rationale`, optional `asset_id` / `asset_pattern` (glob), `owner`, `created_at`, `expires_at`, and `assumptions`:
@@ -112,9 +131,14 @@ Passed via `vpp scan --decisions <PATH>`, `vpp diff --decisions <PATH>`, `vpp ui
 | `VP_SQLITE_HMAC_KEY` | HMAC-SHA256 key for all 5 SQLite `.sig.json` caches (`nvd`, `epss`, `kev`, `ghsa`, `osv`) |
 | `VP_GHSA_TK` / `GITHUB_TOKEN` | GitHub PAT for online GHSA advisory prefetch |
 | `VP_WEBHOOK_HMAC_KEY` | Default HMAC-SHA256 signing key for webhook deliveries (`signing_key_env`) |
+| `VP_MODEL_HMAC_KEY` | Optional HMAC-SHA256 signing/verification key for ML model `.sig.json` manifests |
 | `VULNPARSE_PIN_PORTABLE` | Truthy (`1`/`true`/`yes`/`on`) enables `--portable` `./data/` layout |
 
 ## Related deep dives
+
+- [ML Calibration and Benchmarks](ML%20Calibration%20and%20Benchmarks.md)
+- [ADR-0003: Agentic MCP Server & SEP-1865 UI](adr/ADR-0003-mcp-agentic-seam.md)
+- [ADR-0004: Explainable Offline ML Seam](adr/ADR-0004-explainable-offline-ml.md)
 
 - [Config Seam Contract](Config%20Seam%20Contract.md)
 - [Caching Deep Dive](Caching%20Deep%20Dive.md)

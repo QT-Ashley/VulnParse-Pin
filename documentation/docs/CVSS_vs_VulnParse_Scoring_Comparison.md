@@ -1,6 +1,6 @@
 # CVSS vs VulnParse-Pin: Technical Scoring Comparison
 
-**Objective:** Compare static CVSS-only vulnerability triage against VulnParse-Pin v2.0 (`Apache-2.0`) dual-track scoring (`Scoring@3.0`), Attack Capability Inference (`ACI@2.0`), CISA BOD 26-04 SSVC triage (`Triage@2.0`), and cross-run drift detection (`DiffEngine`).
+**Objective:** Compare static CVSS-only vulnerability triage against VulnParse-Pin v2.1.0 (`Apache-2.0`) dual-track scoring (`Scoring@3.0`), Attack Capability Inference (`ACI@2.0` + optional offline `ACIModel` uplift), CISA BOD 26-04 SSVC triage (`Triage@2.0`), and cross-run drift detection (`DiffEngine`).
 
 ---
 
@@ -13,17 +13,17 @@ CVSS base scores measure **technical severity at disclosure** assuming theoretic
 3. **Whether a finding is CVE-backed or an exposure/SAST weakness** (Nuclei default-logins/misconfigs, Semgrep/CodeQL SAST rules, uncredentialed banners).
 4. **Whether a 60-day deferral or baseline assumption became stale** between scans (KEV addition, EPSS spike, or exposure flip).
 
-VulnParse-Pin v2.0 computes exact **CVSS v2.0, v3.0, v3.1, and v4.0** base scores using a clean-room stdlib-only Apache-2.0 engine (`src/vulnparse_pin/utils/cvss_utils.py`, zero LGPL `cvss` dependency), resolves authoritative provenance (`NVD > CNA > GHSA > OSV > Scanner-Supplied > Missing`), and feeds CVSS into a multi-signal decision pipeline rather than treating CVSS as the final priority.
+VulnParse-Pin v2.1.0 computes exact **CVSS v2.0, v3.0, v3.1, and v4.0** base scores using a clean-room stdlib-only Apache-2.0 engine (`src/vulnparse_pin/utils/cvss_utils.py`, zero LGPL `cvss` dependency), resolves authoritative provenance (`NVD > CNA > GHSA > OSV > Scanner-Supplied > Missing`), and feeds CVSS into a multi-signal decision pipeline rather than treating CVSS as the final priority.
 
 ---
 
-## Concrete Comparison Case Studies (v2.0 `Scoring@3.0` + `Triage@2.0`)
+## Concrete Comparison Case Studies (v2.1.0 `Scoring@3.0` + `Triage@2.0`)
 
 ### Case Study 1: Low/Medium CVSS, Active Exploitation
 
 **Scenario:** An internet-facing edge service carries **CVE-2020-10148** (CVSS `3.7` Low / or similar Low-CVSS auth bypass) that is listed in **CISA KEV**, has a **verified public exploit**, and has **EPSS v5 = 0.89 (`99th` percentile)**.
 
-| Dimension | CVSS-Only Scanner | VulnParse-Pin v2.0 (`Scoring@3.0` + `Triage@2.0`) |
+| Dimension | CVSS-Only Scanner | VulnParse-Pin v2.1.0 (`Scoring@3.0` + `Triage@2.0`) |
 | --- | --- | --- |
 | Base CVSS Signal | `3.7` (**Low**) | `3.7` (NVD provenance retained as base input) |
 | EPSS v5 Piecewise | Ignored | `+4.82` pts (interpolated on `[0.50→4.2, 1.0→5.0]`) |
@@ -38,7 +38,7 @@ VulnParse-Pin v2.0 computes exact **CVSS v2.0, v3.0, v3.1, and v4.0** base score
 
 **Scenario:** An internal, non-internet-facing host (`internet_facing=false`, `declared_criticality=medium`) has a CVE with **CVSS `9.8`**, **CISA KEV = `false`**, **verified exploit = `false`**, and **EPSS v5 = `0.008` (`< 4%`, `~60th` percentile)**.
 
-| Dimension | CVSS-Only Scanner | VulnParse-Pin v2.0 (`Scoring@3.0` + `Triage@2.0`) |
+| Dimension | CVSS-Only Scanner | VulnParse-Pin v2.1.0 (`Scoring@3.0` + `Triage@2.0`) |
 | --- | --- | --- |
 | Base CVSS Signal | `9.8` (**Critical**) | `9.8` (authoritative provenance preserved) |
 | EPSS v5 Piecewise | Ignored | `+0.36` pts (`0.008 / 0.04 * 1.8`) |
@@ -61,7 +61,7 @@ CVSS-only tools struggle when findings have **no CVE** (e.g., Nuclei `default-lo
 
 ## Side-by-Side Model Comparison
 
-| Capability | Static CVSS Only | VulnParse-Pin v2.0 (`Scoring@3.0` + `Triage@2.0`) |
+| Capability | Static CVSS Only | VulnParse-Pin v2.1.0 (`Scoring@3.0` + `Triage@2.0`) |
 | --- | --- | --- |
 | **CVSS Versions & Engine** | Depends on scanner output; often mixed v2/v3 without provenance | Clean-room Apache-2.0 CVSS **v2.0 / v3.0 / v3.1 / v4.0** calculator; `NVD > CNA > GHSA > OSV > Scanner-Supplied > Missing` |
 | **Exploitation Likelihood** | Static base severity | **EPSS v5** monotonic piecewise breakpoints + **FIRST percentile** (`>= 90th`, `>= 95th`) |
@@ -75,7 +75,9 @@ CVSS-only tools struggle when findings have **no CVE** (e.g., Nuclei `default-lo
 
 ---
 
-## v2.0 `Scoring@3.0` Formula Reference
+## v2.1.0 `Scoring@3.0` Formula Reference
+
+By default (`--ml-mode shadow` or `off`), the offline `ACIModel` ML overlay (`ml_uplift`) adds `0.0` points so scores remain strictly deterministic and rule-only. When you opt in with `--ml-mode active`, high-confidence offensive ML capability predictions (not flagged as negated false positives) can contribute up to `1.25` points (`ml_uplift`) before clamping to `16.0`:
 
 ```text
 Track A (cve_threat):
@@ -85,22 +87,24 @@ Track A (cve_threat):
           + (0.5 if verified_exploit and in_kev else 2.0 if verified_exploit else 0.0)
 
   stacked_cve_raw = sum(sorted_cve_raw[i] * (0.35 ** i) for i in range(min(n, 8)))
-  raw_score = clamp(stacked_cve_raw + (1.25 if internet_facing else 0.0) + criticality_bonus, 0.0, 16.0)
+  # ml_uplift is 0.0 in default shadow/off mode, or up to 1.25 with --ml-mode active
+  raw_score = clamp(stacked_cve_raw + (1.25 if internet_facing else 0.0) + criticality_bonus + ml_uplift, 0.0, 16.0)
   operational_score = (raw_score / 16.0) * 10.0
 
 Track B (exposure_weakness):
   base_score = scanner_cvss_score (or vector) else severity_base[scanner_severity]
   unweighted_raw = base_score + aci_cap_bonus + aci_chain_bonus + cwe_bonus + (1.5 if internet_facing else 0.0)
-  raw_score = clamp(unweighted_raw * signal_reliability, 0.0, 16.0)
+  # ml_uplift is 0.0 in default shadow/off mode, or up to 1.25 with --ml-mode active
+  raw_score = clamp((unweighted_raw * signal_reliability) + ml_uplift, 0.0, 16.0)
   operational_score = (raw_score / 16.0) * 10.0
 
 Risk Bands (raw_score):
   Critical >= 12.8 | High >= 9.6 | Medium >= 6.4 | Low >= 3.2 | Informational < 3.2
 ```
 
-### Verified v2.0 Empirical Scale Context
+### Verified Historical v2.0 Empirical Scale Context
 
-In `benchmarks/bench_scale.py` (see [Benchmarks](Benchmarks.md) for full environment details and stage timings):
+In `benchmarks/bench_scale.py` (see [Benchmarks](Benchmarks.md) for environment details, stage timings, and v2.1.0 schema notes):
 
 - **500,000 raw findings** (`335,758` canonical after cross-scanner deduplication across Nessus, Trivy, Nuclei, Semgrep, and Nmap) processed in `87.362s` (`5,723.3 raw/s`), isolating **`107,669` `P1`** findings under `--profile bod-26-04` and **`11,601` KEV-matched** findings, with `< 0.87s` UI/Summary query time.
 - **700,000 raw findings** (`420,846` canonical) processed in `211.531s` (`3,309.2 raw/s`), isolating **`139,501` `P1`** findings and **`14,423` KEV-matched** findings with `< 0.96s` UI/Summary query time.
@@ -154,6 +158,12 @@ VulnParse-Pin models **asset-context exposure** (`assets.yaml` `internet_facing`
     "finding_cve_decay": 0.35,
     "finding_cve_max_contributors": 8
   },
+  "weights": {
+    "epss_high": 1.0,
+    "epss_medium": 1.0,
+    "kev": 1.0,
+    "exploit": 1.0
+  },
   "risk_ceiling": {
     "max_raw_risk": 16.0,
     "max_operational_risk": 10.0
@@ -168,6 +178,31 @@ VulnParse-Pin models **asset-context exposure** (`assets.yaml` `internet_facing`
       "static_sast": 0.55,
       "network_probe": 0.8
     }
+  },
+  "exposure_track": {
+    "severity_base": {
+      "critical": 8.5,
+      "high": 7.0,
+      "medium": 4.5,
+      "low": 2.0,
+      "informational": 0.5,
+      "info": 0.5
+    },
+    "aci_high_impact_caps": [
+      "remote_execution",
+      "command_execution",
+      "auth_bypass",
+      "sql_injection",
+      "privilege_escalation",
+      "initial_access",
+      "deserialization",
+      "ssrf"
+    ],
+    "aci_high_impact_bonus": 3.5,
+    "aci_exposure_bonus": 2.0,
+    "aci_chain_bonus": 1.0,
+    "cwe_high_impact_bonus": 1.5,
+    "exposure_bonus": 1.5
   }
 }
 ```

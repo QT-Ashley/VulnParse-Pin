@@ -13,6 +13,11 @@ from vulnparse_pin.core.classes.pass_classes import DerivedPassResult, Pass, Pas
 from vulnparse_pin.core.config_projector import ConfigProjector, RuntimeConfigBundle
 from vulnparse_pin.core.passes.ACI.aci_pass import ACIV2Pass, AttackCapabilityInferencePass
 from vulnparse_pin.core.passes.Nmap.nmap_adapter_pass import NmapAdapterPass
+from vulnparse_pin.core.passes.Remediation import (
+    RemediationAction,
+    RemediationPass,
+    simulate_remediation,
+)
 from vulnparse_pin.core.passes.Scoring.scoringPass import ScoringPass, ScoringV3Pass
 from vulnparse_pin.core.passes.Summary.summary_pass import SummaryConfig, SummaryPass, SummaryV2Pass
 from vulnparse_pin.core.passes.TopN.topn_pass import TopNPass, TopNV2Pass
@@ -32,26 +37,37 @@ def run_v2_duckdb_pipeline(
     decisions_registry: Optional["DecisionsRegistry"] = None,
     now_utc: Optional[Any] = None,
     scan: Optional[ScanResult] = None,
+    ml_mode: Optional[str] = None,
 ) -> Dict[str, DerivedPassResult]:
     """
     Execute the canonical v2 DuckDB pass DAG via PassRunner:
-      [NmapAdapter@1.0] -> ACI@2.0 -> Scoring@3.0 -> Triage@2.0 -> TopN@2.0 -> Summary@2.0
+      [NmapAdapter@1.0] -> ACI@2.0 -> Scoring@3.0 -> Triage@2.0 -> Remediation@1.0 -> TopN@2.0 -> Summary@2.0
     """
+    from dataclasses import replace as _dc_replace
     from pathlib import Path
     cfg_bundle = bundle or ConfigProjector.load_packaged_default_bundle()
+    eff_ml_pol = getattr(cfg_bundle, "ml_policy", None)
+    if ml_mode is not None:
+        norm_mode = str(ml_mode).strip().lower()
+        if eff_ml_pol is not None:
+            eff_ml_pol = _dc_replace(eff_ml_pol, mode=norm_mode)
+        else:
+            from vulnparse_pin.ml import resolve_ml_policy
+            eff_ml_pol = resolve_ml_policy(cfg_bundle, ctx=ctx, cli_mode=norm_mode)
     passes: List[Pass] = []
     if nmap_path:
         passes.append(NmapAdapterPass(nmap_source=Path(nmap_path)))
     passes.extend(
         [
-            ACIV2Pass(cfg_bundle.topn_config),
-            ScoringV3Pass(cfg_bundle.scoring_policy),
+            ACIV2Pass(cfg_bundle.topn_config, ml_policy=eff_ml_pol),
+            ScoringV3Pass(cfg_bundle.scoring_policy, ml_policy=eff_ml_pol),
             TriageDecisionPass(
                 cfg_bundle.triage_policy,
                 profile=profile,
                 decisions_registry=decisions_registry,
                 now_utc=now_utc,
             ),
+            RemediationPass(),
             TopNV2Pass(k=int(cfg_bundle.v2_config.summary_top_n)),
             SummaryV2Pass(SummaryConfig(include_top_risks=int(cfg_bundle.v2_config.summary_top_n))),
         ]
@@ -75,6 +91,8 @@ __all__ = [
     "ACIV2Pass",
     "AttackCapabilityInferencePass",
     "NmapAdapterPass",
+    "RemediationAction",
+    "RemediationPass",
     "ScoringPass",
     "ScoringV3Pass",
     "TriageDecisionPass",
@@ -85,4 +103,5 @@ __all__ = [
     "SummaryV2Pass",
     "SummaryConfig",
     "run_v2_duckdb_pipeline",
+    "simulate_remediation",
 ]

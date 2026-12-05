@@ -120,6 +120,12 @@ CREATE TABLE IF NOT EXISTS enrichment_snapshots (
     osv_ids_json VARCHAR,
     enrichment_confidence DOUBLE,
     sources_json VARCHAR,
+    epss_delta_7d DOUBLE,
+    epss_delta_30d DOUBLE,
+    epss_slope DOUBLE,
+    pre_kev_score DOUBLE,
+    pre_kev_flag BOOLEAN DEFAULT FALSE,
+    pre_kev_reasons_json VARCHAR DEFAULT '[]',
     PRIMARY KEY (run_id, cve_id)
 );
 
@@ -132,6 +138,10 @@ CREATE TABLE IF NOT EXISTS aci_signals (
     matched_tokens_json VARCHAR,
     confidence DOUBLE,
     uplift_score DOUBLE,
+    ml_capabilities_json VARCHAR DEFAULT '{}',
+    ml_attributions_json VARCHAR DEFAULT '[]',
+    ml_confidence DOUBLE,
+    ml_model_id VARCHAR,
     PRIMARY KEY (run_id, finding_id)
 );
 
@@ -187,4 +197,32 @@ CREATE TABLE IF NOT EXISTS ledger_events (
     prev_hash VARCHAR,
     entry_hash VARCHAR,
     PRIMARY KEY (run_id, seq)
+);
+
+CREATE TABLE IF NOT EXISTS remediation_actions (
+    run_id VARCHAR NOT NULL,
+    action_id VARCHAR NOT NULL,
+    rank INTEGER NOT NULL,
+    action_type VARCHAR NOT NULL,
+    target_key VARCHAR NOT NULL,
+    title VARCHAR NOT NULL,
+    summary VARCHAR,
+    finding_count INTEGER NOT NULL DEFAULT 0,
+    asset_count INTEGER NOT NULL DEFAULT 0,
+    kev_count INTEGER NOT NULL DEFAULT 0,
+    p1_count INTEGER NOT NULL DEFAULT 0,
+    p2_count INTEGER NOT NULL DEFAULT 0,
+    pre_kev_count INTEGER NOT NULL DEFAULT 0,
+    operational_risk_reduced DOUBLE NOT NULL DEFAULT 0.0,
+    cumulative_risk_share DOUBLE NOT NULL DEFAULT 0.0,
+    metadata_json VARCHAR DEFAULT '{}',
+    PRIMARY KEY (run_id, action_id)
+);
+
+CREATE TABLE IF NOT EXISTS remediation_action_findings (
+    run_id VARCHAR NOT NULL,
+    action_id VARCHAR NOT NULL,
+    finding_id VARCHAR NOT NULL,
+    is_primary_action BOOLEAN NOT NULL DEFAULT TRUE,
+    PRIMARY KEY (run_id, action_id, finding_id)
 );

@@ -71,7 +71,7 @@ pytest tests/test_iter2_cross_component.py -v
 When modifying finding-text inference rules, conflict tokens, `ACI@2.0` rules, or source-weight knobs, run both benchmark guard suites before opening a PR:
 
 ```bash
-pytest tests/test_topn_inference_reliability_benchmark.py tests/test_aci_phrase_benchmark.py -v
+pytest tests/test_topn_exposure_inference.py tests/test_aci_v2.py tests/test_ml_aci_v3.py -v
 ```
 
 These suites assert positive/negative phrase separation and capability confidence bounds for `aci_pass.py`, `topn_pass.py`, and packaged `tn_triage.json` defaults.
@@ -80,7 +80,7 @@ These suites assert positive/negative phrase separation and capability confidenc
 
 ### Documentation changes
 
-- Keep command examples aligned with the v2.0 subcommand CLI (`vpp scan`, `vpp demo`, `vpp diff`, `vpp ui`, `vpp export`, `vpp verify`, `vpp defer`, `vpp intel`) and `src/vulnparse_pin/cli/args.py`.
+- Keep command examples aligned with the v2.1 subcommand CLI (`vpp scan`, `vpp demo`, `vpp diff`, `vpp ui`, `vpp gui`, `vpp export`, `vpp verify`, `vpp defer`, `vpp intel`, `vpp ml`, `vpp mcp`, `vpp assets`, `vpp simulate`) and `src/vulnparse_pin/cli/args.py`.
 - Link related docs when introducing new concepts.
 - If behavior changes, update docs and `CHANGELOG.md` in the same PR.
 
@@ -93,8 +93,8 @@ These suites assert positive/negative phrase separation and capability confidenc
 
 ### DuckDB storage & pass pipeline changes
 
-- Preserve the 12-table DuckDB schema contract (`src/vulnparse_pin/storage/schema.sql`), canonical v2 identity (`aid_v2_` / `fid_v2_`), and deterministic ordering.
-- Keep `Scoring@3.0`, `ACI@2.0`, `Triage@2.0` (`default` and `bod-26-04`), `TopN@2.0`, and `Summary@2.0` pass contracts and `derived` output structure intact.
+- Preserve the 14-table DuckDB schema contract (`src/vulnparse_pin/storage/schema.sql`), canonical v2 identity (`aid_v2_` / `fid_v2_`), and deterministic ordering.
+- Keep `ACI@2.0` / `ACI@3.0`, `Scoring@3.0`, `Triage@2.0` (`default` and `bod-26-04`), `Remediation@1.0`, `TopN@2.0`, and `Summary@2.0` pass contracts and `derived` output structure intact.
 - Add or update pass and storage contract tests.
 
 ### Enrichment and feed handling changes

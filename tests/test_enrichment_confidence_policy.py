@@ -1,17 +1,28 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2025-2026 Quashawn Ashley
 
+from __future__ import annotations
+
 from datetime import datetime
 from pathlib import Path
 
+from vulnparse_pin.app.enrichment_handoff import EnrichmentHandoffBuilder
 from vulnparse_pin.utils.enricher import (
     enrich_scan_results,
     _ghsa_high_severity_exploit_signal,
     _normalize_confidence_policy,
     _score_confidence_from_sources,
 )
+from vulnparse_pin.utils.exploit_enrichment_service import enrich_exploit_availability
 from vulnparse_pin.core.apppaths import AppPaths
-from vulnparse_pin.core.classes.dataclass import Asset, Finding, RunContext, ScanMetaData, ScanResult
+from vulnparse_pin.core.classes.dataclass import (
+    Asset,
+    Finding,
+    RunContext,
+    ScanMetaData,
+    ScanResult,
+    Services,
+)
 from vulnparse_pin.io.pfhandler import PermFileHandler
 from vulnparse_pin.utils.logger import LoggerWrapper
 
@@ -174,3 +185,98 @@ def test_enrich_scan_results_promotes_exploit_available_on_high_severity_ghsa_si
     assert out.exploit_available is True
     assert "ghsa" in out.enrichment_sources
     assert out.confidence_evidence.get("ghsa_exploit_signal", 0) > 0
+
+
+def _make_handoff_ctx(tmp_path: Path) -> RunContext:
+    logger = LoggerWrapper(log_file=str(tmp_path / "handoff.log"))
+    pfh = PermFileHandler(
+        logger,
+        root_dir=tmp_path,
+        allowed_roots=[tmp_path],
+        enforce_roots_on_read=False,
+        enforce_roots_on_write=False,
+    )
+    paths = AppPaths.resolve(portable=True)
+    return RunContext(paths=paths, pfh=pfh, logger=logger, services=Services())
+
+
+def _make_handoff_scan() -> ScanResult:
+    meta = ScanMetaData(
+        source="unit-test",
+        scan_date=datetime.now(),
+        asset_count=1,
+        vulnerability_count=1,
+    )
+    finding = Finding(
+        finding_id="F-1",
+        vuln_id="V-1",
+        title="Demo Finding",
+        description="demo",
+        severity="High",
+        cves=["CVE-2026-0001"],
+        asset_id="A-1",
+    )
+    asset = Asset(hostname="asset1", ip_address="10.0.0.1", asset_id="A-1", findings=[finding])
+    return ScanResult(scan_metadata=meta, assets=[asset])
+
+
+def test_handoff_builder_sets_post_enrichment_index(tmp_path: Path) -> None:
+    ctx = _make_handoff_ctx(tmp_path)
+    scan = _make_handoff_scan()
+
+    out = EnrichmentHandoffBuilder.build(ctx, scan)
+
+    assert out.ctx.services is not None
+    assert out.ctx.services.post_enrichment_index is not None
+    assert out.scan_result is scan
+    idx = out.ctx.services.post_enrichment_index
+    assert idx.get_finding("F-1") is not None
+    assert idx.get_asset_observation("A-1") is not None
+
+
+class _ExploitStubLogger:
+    def print_info(self, *_args, **_kwargs):
+        return None
+
+    def exception(self, *_args, **_kwargs):
+        return None
+
+
+class _ExploitStubCtx:
+    def __init__(self):
+        self.logger = _ExploitStubLogger()
+
+
+def _make_exploit_finding() -> Finding:
+    return Finding(
+        finding_id="F-1",
+        vuln_id="V-1",
+        title="title",
+        description="desc",
+        severity="High",
+        cves=["CVE-2024-0001"],
+        asset_id="A-1",
+    )
+
+
+def test_enrich_exploit_availability_emits_list_of_dicts():
+    ctx = _ExploitStubCtx()
+    finding = _make_exploit_finding()
+
+    exploit_data = {
+        "CVE-2024-0001": [
+            {
+                "exploit_id": "12345",
+                "title": "PoC Title",
+                "url": "https://www.exploit-db.com/exploits/12345",
+                "source": "Exploit-DB",
+            }
+        ]
+    }
+
+    enriched, _stats = enrich_exploit_availability(ctx, [finding], exploit_data, asset_id="A-1")
+
+    assert isinstance(enriched[0].exploit_references, list)
+    assert len(enriched[0].exploit_references) == 1
+    assert isinstance(enriched[0].exploit_references[0], dict)
+    assert enriched[0].exploit_references[0].get("cve") == "CVE-2024-0001"

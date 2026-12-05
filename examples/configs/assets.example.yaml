@@ -1,4 +1,4 @@
-# Example Asset Inventory & Pattern Context Rules for VulnParse-Pin v2.0.0
+# Example Asset Inventory & Pattern Context Rules for VulnParse-Pin v2.1.0
 # Validated against src/vulnparse_pin/core/schemas/assets.schema.json
 # Usage: vpp scan scan.nessus trivy.sarif --assets examples/configs/assets.example.yaml
 version: v2

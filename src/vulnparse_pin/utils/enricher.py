@@ -21,6 +21,12 @@ from vulnparse_pin.utils.logger import SEVERITY_COLOR, EnrichmentMissLogger, col
 from vulnparse_pin.utils.enrichment_stats import stats
 from vulnparse_pin.utils.cve_selector import select_authoritative_cve
 from vulnparse_pin.utils.feed_cache import BoundedDecompressStream, stream_https_get_bytes
+from vulnparse_pin.utils.sqlite_hardening import (
+    assert_sqlite_regular_non_symlink,
+    harden_sqlite_permissions,
+    inspect_sqlite_sig_safe,
+    open_sqlite_connection,
+)
 from vulnparse_pin.utils.cvss_utils import (
     compute_cvss_base_score,
     detect_cvss_exact_version,
@@ -156,22 +162,13 @@ class _SignedSQLiteFeedCache:
     def _harden_permissions(self) -> None:
         if not self._sqlite_path:
             return
-        if os.name == "nt":
-            self.ctx.pfh.ensure_readable_file(self._sqlite_path, label=self._label)
-            if not os.access(self._sqlite_path, os.W_OK):
-                raise PermissionError(f"{self._label} is not writable on Windows.")
-            return
-        try:
-            os.chmod(self._sqlite_path, 0o600)
-        except OSError:
-            pass
-        try:
-            self.ctx.pfh.ensure_readable_file(self._sqlite_path, label=self._label)
-            st = os.stat(self._sqlite_path)
-            if bool(st.st_mode & stat.S_IWOTH):
-                raise PermissionError(f"{self._label} is world-writable; refusing to continue.")
-        except OSError as exc:
-            raise PermissionError(f"{self._label} permission check failed: {exc}") from exc
+        harden_sqlite_permissions(
+            self.ctx.pfh,
+            self._sqlite_path,
+            label=self._label,
+            file_mode=0o600,
+            check_writable=True,
+        )
 
     def _compute_digest(self) -> Optional[str]:
         if not self._sqlite_path:
@@ -224,13 +221,9 @@ class _SignedSQLiteFeedCache:
     def _verify_signature(self) -> bool:
         if not self._sqlite_enabled or not self._sqlite_path:
             return False
-        if not self._sqlite_sig_path or not os.path.exists(self._sqlite_sig_path):
+        if not inspect_sqlite_sig_safe(self._sqlite_sig_path, label=f"{self._label} Signature"):
             return False
         try:
-            if os.name != "nt":
-                st = os.stat(self._sqlite_sig_path)
-                if bool(st.st_mode & stat.S_IWOTH):
-                    return False
             with self.ctx.pfh.open_for_read(
                 self._sqlite_sig_path,
                 mode="r",
@@ -259,21 +252,25 @@ class _SignedSQLiteFeedCache:
             else:
                 return False
             return hmac.compare_digest(expected_sig, current_sig)
-        except (OSError, ValueError, TypeError, json.JSONDecodeError, PermissionError):
+        except PermissionError as exc:
+            if "symlink" in str(exc).lower() or "non-regular" in str(exc).lower():
+                raise
+            return False
+        except (OSError, ValueError, TypeError, json.JSONDecodeError):
             return False
 
     def _quarantine_and_reset(self) -> None:
         ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         try:
-            if self._sqlite_path and os.path.exists(self._sqlite_path):
+            if self._sqlite_path and os.path.lexists(self._sqlite_path):
                 os.replace(self._sqlite_path, f"{self._sqlite_path}.tampered.{ts}")
-            if self._sqlite_sig_path and os.path.exists(self._sqlite_sig_path):
+            if self._sqlite_sig_path and os.path.lexists(self._sqlite_sig_path):
                 os.replace(self._sqlite_sig_path, f"{self._sqlite_sig_path}.tampered.{ts}")
         except OSError:
             pass
         if not self._sqlite_path:
             return
-        with contextlib.closing(sqlite3.connect(self._sqlite_path)) as conn:
+        with open_sqlite_connection(self._sqlite_path, secure_create=True) as conn:
             with conn:
                 self._create_schema(conn)
         self._harden_permissions()
@@ -287,7 +284,9 @@ class _SignedSQLiteFeedCache:
                 return
             db_path = Path(cache_dir) / db_filename
             sig_path = f"{db_path}.sig.json"
-            db_existed = db_path.exists()
+            assert_sqlite_regular_non_symlink(db_path, label=self._label)
+            assert_sqlite_regular_non_symlink(sig_path, label=f"{self._label} Signature")
+            db_existed = os.path.lexists(str(db_path))
 
             if not db_existed:
                 db_path = Path(
@@ -299,7 +298,7 @@ class _SignedSQLiteFeedCache:
                     )
                 )
             else:
-                self.ctx.pfh.ensure_readable_file(db_path, label=self._label)
+                assert_sqlite_regular_non_symlink(db_path, label=self._label)
                 if not os.access(db_path, os.W_OK):
                     raise PermissionError(f"{self._label} is not writable: {db_path}")
 
@@ -314,12 +313,12 @@ class _SignedSQLiteFeedCache:
                         self.ctx.logger.warning(f"{self._label} signature failed; quarantining and rebuilding.")
                     self._quarantine_and_reset()
                 else:
-                    with contextlib.closing(sqlite3.connect(str(db_path))) as conn:
+                    with open_sqlite_connection(db_path, secure_create=False) as conn:
                         with conn:
                             self._create_schema(conn)
                             conn.execute("PRAGMA integrity_check")
             else:
-                with contextlib.closing(sqlite3.connect(str(db_path))) as conn:
+                with open_sqlite_connection(db_path, secure_create=True) as conn:
                     with conn:
                         self._create_schema(conn)
                         conn.execute("PRAGMA integrity_check")
@@ -380,6 +379,13 @@ class EPSSFeedCache(_SignedSQLiteFeedCache):
     def __init__(self, ctx: Optional[RunContext]) -> None:
         super().__init__(ctx, db_filename="epss_cache.sqlite3", label="EPSS SQLite Index")
 
+    @staticmethod
+    def _normalize_score_date(score_date: Optional[str]) -> str:
+        raw = str(score_date or "").strip()
+        if len(raw) >= 10 and raw[4] == "-" and raw[7] == "-":
+            return raw[:10]
+        return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
     def _create_schema(self, conn: sqlite3.Connection) -> None:
         conn.execute(
             """
@@ -398,6 +404,18 @@ class EPSSFeedCache(_SignedSQLiteFeedCache):
             )
             """
         )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS epss_history (
+                cve_id TEXT NOT NULL,
+                score_date TEXT NOT NULL,
+                epss_score REAL NOT NULL,
+                epss_percentile REAL,
+                PRIMARY KEY (cve_id, score_date)
+            )
+            """
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_epss_history_date ON epss_history(score_date)")
 
     def get_meta(self) -> Dict[str, str]:
         if not self._sqlite_enabled or not self._sqlite_path:
@@ -430,6 +448,97 @@ class EPSSFeedCache(_SignedSQLiteFeedCache):
         except (OSError, sqlite3.DatabaseError):
             return False
 
+    def _record_history_tx(
+        self,
+        conn: sqlite3.Connection,
+        rows: List[Tuple[str, float, Optional[float]]],
+        *,
+        score_date: Optional[str],
+        max_days: int = 90,
+    ) -> None:
+        if not rows:
+            return
+        day_key = self._normalize_score_date(score_date)
+        hist_rows = [(cve_id, day_key, float(score), pct) for cve_id, score, pct in rows]
+        conn.executemany(
+            "INSERT OR REPLACE INTO epss_history (cve_id, score_date, epss_score, epss_percentile) VALUES (?, ?, ?, ?)",
+            hist_rows,
+        )
+        keep_days = max(1, int(max_days))
+        conn.execute(
+            """
+            DELETE FROM epss_history
+            WHERE score_date NOT IN (
+                SELECT DISTINCT score_date FROM epss_history ORDER BY score_date DESC LIMIT ?
+            )
+            """,
+            (keep_days,),
+        )
+
+    def record_snapshot(
+        self,
+        rows: List[Tuple[str, float, Optional[float]]],
+        *,
+        score_date: Optional[str],
+        max_days: int = 90,
+    ) -> None:
+        """Append or update an EPSS history snapshot for `score_date` and re-sign SQLite cache."""
+        if not self._sqlite_enabled or not self._sqlite_path:
+            return
+        if not self._verify_signature():
+            self._quarantine_and_reset()
+        try:
+            with contextlib.closing(sqlite3.connect(self._sqlite_path)) as conn:
+                with conn:
+                    self._create_schema(conn)
+                    self._record_history_tx(conn, rows, score_date=score_date, max_days=max_days)
+            self._harden_permissions()
+            self._write_signature()
+        except (OSError, sqlite3.DatabaseError) as exc:
+            if getattr(self.ctx, "logger", None) is not None:
+                self.ctx.logger.warning(f"EPSS history snapshot write failed: {exc}")
+
+    def query_history(
+        self,
+        target_cves: Optional[Set[str]] = None,
+    ) -> Dict[str, List[Tuple[str, float, Optional[float]]]]:
+        """Return chronological (score_date, epss_score, epss_percentile) history per CVE."""
+        if not self._sqlite_enabled or not self._sqlite_path:
+            return {}
+        if not self._verify_signature():
+            self._quarantine_and_reset()
+            return {}
+        history: Dict[str, List[Tuple[str, float, Optional[float]]]] = {}
+        try:
+            with contextlib.closing(sqlite3.connect(self._sqlite_path)) as conn:
+                with conn:
+                    if target_cves is None:
+                        fetched = conn.execute(
+                            "SELECT cve_id, score_date, epss_score, epss_percentile FROM epss_history ORDER BY cve_id ASC, score_date ASC"
+                        ).fetchall()
+                    else:
+                        valid_targets = sorted(_filter_valid_cves(target_cves) or set())
+                        fetched = []
+                        for i in range(0, len(valid_targets), _SQLITE_CHUNK_SIZE):
+                            chunk = valid_targets[i:i + _SQLITE_CHUNK_SIZE]
+                            placeholders = ",".join("?" for _ in chunk)
+                            fetched.extend(
+                                conn.execute(
+                                    f"SELECT cve_id, score_date, epss_score, epss_percentile FROM epss_history WHERE cve_id IN ({placeholders}) ORDER BY score_date ASC",
+                                    tuple(chunk),
+                                ).fetchall()
+                            )
+            for cve_id, score_date, epss_score, epss_percentile in fetched:
+                score_val = _parse_bounded_prob(epss_score, allow_percent=False)
+                if score_val is None or not score_date:
+                    continue
+                pct_val = _parse_bounded_prob(epss_percentile, allow_percent=True)
+                history.setdefault(str(cve_id).upper(), []).append((str(score_date), score_val, pct_val))
+        except (OSError, sqlite3.DatabaseError) as exc:
+            if getattr(self.ctx, "logger", None) is not None:
+                self.ctx.logger.warning(f"EPSS history query failed: {exc}")
+        return history
+
     def rebuild_from_rows(
         self,
         rows: List[Tuple[str, float, Optional[float]]],
@@ -459,6 +568,7 @@ class EPSSFeedCache(_SignedSQLiteFeedCache):
                             "INSERT OR REPLACE INTO epss_records (cve_id, epss_score, epss_percentile) VALUES (?, ?, ?)",
                             rows,
                         )
+                        self._record_history_tx(conn, rows, score_date=score_date)
                     conn.executemany(
                         "INSERT OR REPLACE INTO epss_meta (key, value) VALUES (?, ?)",
                         meta_rows,

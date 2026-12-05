@@ -26,8 +26,15 @@ import stat
 import threading
 
 from vulnparse_pin.core.classes.dataclass import RunContext, ScanResult
+from vulnparse_pin.io.pfhandler import FilePathError
 from vulnparse_pin.utils.cvss_utils import compute_cvss_base_score, detect_cvss_exact_version, is_valid_cvss_vector
 from vulnparse_pin.utils.logger import colorize
+from vulnparse_pin.utils.sqlite_hardening import (
+    assert_sqlite_regular_non_symlink,
+    harden_sqlite_permissions,
+    inspect_sqlite_sig_safe,
+    open_sqlite_connection,
+)
 from vulnparse_pin import UA
 
 _SQLITE_CHUNK_SIZE = 900
@@ -211,7 +218,9 @@ class GHSAEnrichmentSource:
 
             db_path = Path(cache_dir) / "ghsa_cache.sqlite3"
             sig_path = f"{db_path}.sig.json"
-            db_existed = db_path.exists()
+            assert_sqlite_regular_non_symlink(db_path, label="GHSA SQLite Index")
+            assert_sqlite_regular_non_symlink(sig_path, label="GHSA SQLite Signature")
+            db_existed = os.path.lexists(str(db_path))
 
             if not db_existed:
                 db_path = Path(
@@ -223,7 +232,7 @@ class GHSAEnrichmentSource:
                     )
                 )
             else:
-                self.ctx.pfh.ensure_readable_file(db_path, label="GHSA SQLite Index")
+                assert_sqlite_regular_non_symlink(db_path, label="GHSA SQLite Index")
                 if not os.access(db_path, os.W_OK):
                     raise PermissionError(
                         f"GHSA SQLite index is not writable: {self.ctx.pfh.format_for_log(db_path)}"
@@ -241,12 +250,12 @@ class GHSAEnrichmentSource:
                     )
                     self._sqlite_quarantine_and_reset()
                 else:
-                    with contextlib.closing(sqlite3.connect(str(db_path))) as conn:
+                    with open_sqlite_connection(db_path, secure_create=False) as conn:
                         with conn:
                             self._ensure_ghsa_schema(conn)
                             conn.execute("PRAGMA integrity_check")
             else:
-                with contextlib.closing(sqlite3.connect(str(db_path))) as conn:
+                with open_sqlite_connection(db_path, secure_create=True) as conn:
                     with conn:
                         self._ensure_ghsa_schema(conn)
                         conn.execute("PRAGMA integrity_check")
@@ -440,21 +449,13 @@ class GHSAEnrichmentSource:
     def _sqlite_harden_permissions(self) -> None:
         if not self._sqlite_path:
             return
-        if os.name == "nt":
-            # Windows: just verify PFH readability; ACLs handled by OS policy.
-            self.ctx.pfh.ensure_readable_file(self._sqlite_path, label="GHSA SQLite Index")
-            return
-        try:
-            os.chmod(self._sqlite_path, 0o600)
-        except OSError:
-            pass
-        try:
-            self.ctx.pfh.ensure_readable_file(self._sqlite_path, label="GHSA SQLite Index")
-            st = os.stat(self._sqlite_path)
-            if bool(st.st_mode & stat.S_IWOTH):
-                raise PermissionError("GHSA SQLite index is world-writable; refusing to continue.")
-        except OSError as exc:
-            raise PermissionError(f"GHSA SQLite permission check failed: {exc}") from exc
+        harden_sqlite_permissions(
+            self.ctx.pfh,
+            self._sqlite_path,
+            label="GHSA SQLite Index",
+            file_mode=0o600,
+            check_writable=True,
+        )
 
     def _sqlite_compute_digest(self) -> Optional[str]:
         if not self._sqlite_path:
@@ -502,13 +503,9 @@ class GHSAEnrichmentSource:
         """Return False when signature is missing, downgraded, tampered, or corrupt."""
         if not self._sqlite_enabled or not self._sqlite_path:
             return False
-        if not self._sqlite_sig_path or not os.path.exists(self._sqlite_sig_path):
+        if not inspect_sqlite_sig_safe(self._sqlite_sig_path, label="GHSA SQLite Signature"):
             return False
         try:
-            if os.name != "nt":
-                st = os.stat(self._sqlite_sig_path)
-                if bool(st.st_mode & stat.S_IWOTH):
-                    return False
             with self.ctx.pfh.open_for_read(self._sqlite_sig_path, mode="r", encoding="utf-8", label="GHSA SQLite Signature", log=False) as f:
                 payload = json.load(f)
             if not isinstance(payload, dict):
@@ -533,22 +530,26 @@ class GHSAEnrichmentSource:
             else:
                 return False
             return hmac.compare_digest(expected_sig, current_sig)
-        except (OSError, ValueError, TypeError, json.JSONDecodeError, PermissionError):
+        except PermissionError as exc:
+            if "symlink" in str(exc).lower() or "non-regular" in str(exc).lower():
+                raise
+            return False
+        except (OSError, ValueError, TypeError, json.JSONDecodeError):
             return False
 
     def _sqlite_quarantine_and_reset(self) -> None:
         """Rename tampered files and rebuild a clean empty index."""
         ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         try:
-            if self._sqlite_path and os.path.exists(self._sqlite_path):
+            if self._sqlite_path and os.path.lexists(self._sqlite_path):
                 os.replace(self._sqlite_path, f"{self._sqlite_path}.tampered.{ts}")
-            if self._sqlite_sig_path and os.path.exists(self._sqlite_sig_path):
+            if self._sqlite_sig_path and os.path.lexists(self._sqlite_sig_path):
                 os.replace(self._sqlite_sig_path, f"{self._sqlite_sig_path}.tampered.{ts}")
         except OSError:
             pass
         if not self._sqlite_path:
             return
-        with contextlib.closing(sqlite3.connect(self._sqlite_path)) as conn:
+        with open_sqlite_connection(self._sqlite_path, secure_create=True) as conn:
             with conn:
                 self._ensure_ghsa_schema(conn)
         self._sqlite_harden_permissions()
@@ -1203,6 +1204,7 @@ class GHSAEnrichmentSource:
             has_pkg_targets = bool(target_purls or target_packages)
 
             if source_path.is_file():
+                source_path = self.ctx.pfh.ensure_readable_file(source_path, label="ghsa advisory source")
                 advisories = self._load_json_file(source_path, label="ghsa advisory source")
                 if advisories is None:
                     return False
@@ -1230,12 +1232,15 @@ class GHSAEnrichmentSource:
                 if sqlite_rows or pkg_rows:
                     self._sqlite_upsert_rows(sqlite_rows, package_rows=pkg_rows)
             elif source_path.is_dir():
+                source_path = self.ctx.pfh.ensure_readable_dir(source_path, label="ghsa advisory directory")
                 reviewed_root = source_path / "advisories" / "github-reviewed"
                 if not reviewed_root.exists():
                     reviewed_root = source_path
 
                 try:
                     reviewed_root = self.ctx.pfh.ensure_readable_dir(reviewed_root, label="ghsa advisory directory")
+                except FilePathError:
+                    raise
                 except Exception as e:
                     self.ctx.logger.warning(f"GHSA source directory not readable under PFH policy: {e}")
                     return False

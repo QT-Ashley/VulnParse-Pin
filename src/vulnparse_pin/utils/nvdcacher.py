@@ -18,6 +18,12 @@ import stat
 from typing import Any, Dict, List, TYPE_CHECKING, Optional, Set, Tuple
 from vulnparse_pin.utils.cvss_utils import compute_cvss_base_score, detect_cvss_exact_version
 from vulnparse_pin.utils.feed_cache import BoundedDecompressStream, MAX_DECOMPRESSED_FEED_BYTES
+from vulnparse_pin.utils.sqlite_hardening import (
+    assert_sqlite_regular_non_symlink,
+    harden_sqlite_permissions,
+    inspect_sqlite_sig_safe,
+    open_sqlite_connection,
+)
 
 try:
     import ijson
@@ -85,32 +91,17 @@ class NVDFeedCache:
     def _sqlite_harden_permissions(self) -> None:
         if not self._sqlite_path:
             return
+        assert_sqlite_regular_non_symlink(self._sqlite_path, label="NVD SQLite Index")
         pol = self._sqlite_security_policy()
         if not pol["enforce_permissions"]:
             return
-
-        sqlite_path = self._sqlite_path
-
-        if os.name == "nt":
-            self.ctx.pfh.ensure_readable_file(sqlite_path, label="NVD SQLite Index")
-            if not os.access(sqlite_path, os.W_OK):
-                raise PermissionError("NVD SQLite index is not writable on Windows.")
-            return
-
-        # Best-effort mode enforcement; Windows ACLs are handled by OS policy.
-        try:
-            mode_value = int(pol["file_mode"], 8)
-            os.chmod(sqlite_path, mode_value)
-        except (OSError, ValueError):
-            pass
-
-        try:
-            self.ctx.pfh.ensure_readable_file(sqlite_path, label="NVD SQLite Index")
-            st = os.stat(sqlite_path)
-            if bool(st.st_mode & stat.S_IWOTH):
-                raise PermissionError("NVD SQLite index is world-writable; refusing to continue.")
-        except OSError as exc:
-            raise PermissionError(f"NVD SQLite permission check failed: {exc}") from exc
+        harden_sqlite_permissions(
+            self.ctx.pfh,
+            self._sqlite_path,
+            label="NVD SQLite Index",
+            file_mode=pol["file_mode"],
+            check_writable=True,
+        )
 
     def _sqlite_prune(self) -> None:
         if not self._sqlite_enabled or not self._sqlite_path:
@@ -202,14 +193,10 @@ class NVDFeedCache:
         if not self._sqlite_enabled or not self._sqlite_path:
             return False
 
-        if not self._sqlite_sig_path or not os.path.exists(self._sqlite_sig_path):
+        if not inspect_sqlite_sig_safe(self._sqlite_sig_path, label="NVD SQLite Signature"):
             return False
 
         try:
-            if os.name != "nt":
-                st = os.stat(self._sqlite_sig_path)
-                if bool(st.st_mode & stat.S_IWOTH):
-                    return False
             with self.ctx.pfh.open_for_read(self._sqlite_sig_path, mode="r", encoding="utf-8", label="NVD SQLite Signature", log=False) as f:
                 payload = json.load(f)
             if not isinstance(payload, dict):
@@ -239,7 +226,11 @@ class NVDFeedCache:
                 return False
 
             return hmac.compare_digest(expected_sig, current_sig)
-        except (OSError, ValueError, TypeError, json.JSONDecodeError, PermissionError):
+        except PermissionError as exc:
+            if "symlink" in str(exc).lower() or "non-regular" in str(exc).lower():
+                raise
+            return False
+        except (OSError, ValueError, TypeError, json.JSONDecodeError):
             return False
 
     @staticmethod
@@ -278,9 +269,9 @@ class NVDFeedCache:
         """Quarantine tampered files and reinitialize a clean SQLite index."""
         ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         try:
-            if self._sqlite_path and os.path.exists(self._sqlite_path):
+            if self._sqlite_path and os.path.lexists(self._sqlite_path):
                 os.replace(self._sqlite_path, f"{self._sqlite_path}.tampered.{ts}")
-            if self._sqlite_sig_path and os.path.exists(self._sqlite_sig_path):
+            if self._sqlite_sig_path and os.path.lexists(self._sqlite_sig_path):
                 os.replace(self._sqlite_sig_path, f"{self._sqlite_sig_path}.tampered.{ts}")
         except OSError:
             pass
@@ -288,7 +279,7 @@ class NVDFeedCache:
         if not self._sqlite_path:
             return
 
-        with contextlib.closing(sqlite3.connect(self._sqlite_path)) as conn:
+        with open_sqlite_connection(self._sqlite_path, secure_create=True) as conn:
             with conn:
                 self._ensure_nvd_schema(conn)
 
@@ -323,7 +314,9 @@ class NVDFeedCache:
             from pathlib import Path
             db_path = Path(cache_dir) / "nvd_cache.sqlite3"
             sig_path = f"{db_path}.sig.json"
-            db_existed = db_path.exists()
+            assert_sqlite_regular_non_symlink(db_path, label="NVD SQLite Index")
+            assert_sqlite_regular_non_symlink(sig_path, label="NVD SQLite Signature")
+            db_existed = os.path.lexists(str(db_path))
 
             if not db_existed:
                 db_path = Path(
@@ -335,7 +328,7 @@ class NVDFeedCache:
                     )
                 )
             else:
-                self.ctx.pfh.ensure_readable_file(db_path, label="NVD SQLite Index")
+                assert_sqlite_regular_non_symlink(db_path, label="NVD SQLite Index")
                 if not os.access(db_path, os.W_OK):
                     raise PermissionError(
                         f"NVD SQLite index is not writable: {self.ctx.pfh.format_for_log(db_path)}"
@@ -354,12 +347,12 @@ class NVDFeedCache:
                     )
                     self._sqlite_quarantine_and_reset()
                 else:
-                    with contextlib.closing(sqlite3.connect(str(db_path))) as conn:
+                    with open_sqlite_connection(db_path, secure_create=False) as conn:
                         with conn:
                             self._ensure_nvd_schema(conn)
                             conn.execute("PRAGMA integrity_check")
             else:
-                with contextlib.closing(sqlite3.connect(str(db_path))) as conn:
+                with open_sqlite_connection(db_path, secure_create=True) as conn:
                     with conn:
                         self._ensure_nvd_schema(conn)
                         conn.execute("PRAGMA integrity_check")

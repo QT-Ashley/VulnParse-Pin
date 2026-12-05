@@ -6,11 +6,11 @@ This policy defines how VulnParse-Pin (`vpp`) introduces, warns on, deprecates, 
 
 Applies to:
 
-1. CLI subcommands, flags, and exit code semantics
+1. CLI subcommands (13 total in `v2.1.0`), flags, and exit code semantics
 2. Parser selection behavior and parser lifecycle states (`PARSER_SPECS`)
-3. Pass output contracts under `derived` (`Scoring@3.0`, `ACI@2.0`, `Triage@2.0`, `TopN@2.0`, `Summary@2.0`)
-4. DuckDB workspace schema (`.vpp.db`), JSON/CSV/Dossier/Roadmap artifacts, and `RunManifest` v2 contracts
-5. Runtime security and filesystem defaults (`PermFileHandler`, cache integrity, CSV sanitization)
+3. Pass output contracts under `derived` (`ACI@2.0`, `ACI@3.0`, `Scoring@3.0`, `Triage@2.0`, `Remediation@1.0`, `TopN@2.0`, `Summary@2.0`) and `MLPolicyV2` governance
+4. DuckDB workspace schema (`.vpp.db`), JSON/CSV/Dossier/Roadmap/Remediation/Simulator artifacts, and `RunManifest` v2 contracts
+5. Runtime security and filesystem defaults (`PermFileHandler`, cache/model integrity, HTTP loopback & `--allow-write` controls, CSV sanitization)
 
 ## Versioning & Licensing Model
 
@@ -46,7 +46,7 @@ Deprecated compatibility paths must:
 2. State the exact replacement command, flag, or schema version.
 3. Surface at normal operator log levels (or `stderr` for CLI compatibility shims).
 
-## Current Lifecycle Matrix (`v2.0.0`)
+## Current Lifecycle Matrix (`v2.1.0`)
 
 ### Parser Lifecycle (`PARSER_SPECS`)
 
@@ -60,25 +60,31 @@ Deprecated compatibility paths must:
 | `nuclei-jsonl` | `.jsonl`, `.json` | `stable` | Streaming Nuclei JSONL (`active_dast`) |
 | `nessus-csv` | `.csv` | `stable` | Single-pass header-indexed CSV |
 | `qualys-csv` | `.csv` | `stable` | Single-pass header-indexed CSV |
-| `openvas-json` | `.json` | `experimental` / `deprecated` | Retained for compatibility; earliest removal target `v2.1.0+` / `v3.0.0` |
-| `nessus-json` | `.json`, `.nessus` | `experimental` / `deprecated` | Retained for compatibility; earliest removal target `v2.1.0+` / `v3.0.0` |
+| `openvas-json` | `.json` | `experimental` / `deprecated` | Retained across `v2.1.0`; earliest removal target `v3.0.0` |
+| `nessus-json` | `.json`, `.nessus` | `experimental` / `deprecated` | Retained across `v2.1.0`; earliest removal target `v3.0.0` |
 
-### Legacy CLI Compatibility Shim (`v2.0.x`)
+### Legacy CLI Compatibility Shim (`v2.1.0`)
 
-In `v2.0.0`, top-level legacy v1 invocations are transparently rewritten by `_preprocess_legacy_argv()` with a one-line `[DEPRECATED]` notice on `stderr`:
+In `v2.1.0`, top-level legacy v1 invocations continue to be rewritten by `_preprocess_legacy_argv()` with a one-line `[DEPRECATED]` notice on `stderr`:
 
 - `vpp -f <file>` / `vpp --file <file>` → `vpp scan ...`
 - `vpp --demo` → `vpp demo --no-ui ...` (legacy OpenVAS + Nmap demo compatibility mode)
 - `vpp --verify-runmanifest <path>` → `vpp verify <path>`
 - `vpp --debug-path-policy` → `vpp scan --debug-path-policy`
 
-**Deprecation window**: These top-level legacy shims remain supported throughout `v2.0.x` and will not be removed earlier than `v2.1.0` (targeted for `v3.0.0` removal unless otherwise announced in `CHANGELOG.md`). Note that `--file` / `-f` and `--nmap-ctx` also remain accepted inside `vpp scan` as compatibility aliases.
+**Deprecation window**: These top-level legacy shims remain retained in `v2.1.0` and will not be removed earlier than `v3.0.0` unless otherwise announced in `CHANGELOG.md`. Note that `--file` / `-f` and `--nmap-ctx` also remain accepted inside `vpp scan` as compatibility aliases.
+
+### v2.1.0 CLI, Pass & Policy Guarantees
+
+- **Subcommand surface (`vpp gui`, `vpp ml`, `vpp mcp`, `vpp assets`, `vpp simulate`):** All five new subcommands introduced in `v2.1.0` follow `v2.x` minor-release stability guarantees. `vpp gui` and `vpp mcp` remain strictly read-only by default (write operations require explicit `--allow-write`), and non-loopback HTTP binds fail closed unless `--auth-token-env` is configured.
+- **`Remediation@1.0`:** Minimum-patch-set clustering and read-only simulation (`vpp simulate`, `vpp export --format remediation-json|remediation-md|simulator-html`) persist additive `remediation_actions` and `remediation_action_findings` tables and preserve compatibility on older `v2.0.x` `.vpp.db` workspaces.
+- **`ACI@3.0` & `MLPolicyV2`:** `ml.mode` defaults to `shadow` so `Scoring@3.0` numerical scores remain identical to `v2.0.x` unless `active` is explicitly enabled. Signed ML model digests (`ml_governance`) are additive in `RunManifest` v2.
 
 ### Legacy Configs & Pass Contracts
 
-- **`config.yaml` / `scoring.json` `version: v1`**: Loaded with structured migration warnings during `v2.0.x`; `version: v2` is standard for new deployments.
+- **`config.yaml` / `scoring.json` `version: v1`**: Loaded with structured migration warnings during `v2.x`; `version: v2` is standard for new deployments.
 - **Canonical v1 IDs (`aid_v1_` / `fid_v1_`)**: Preserved for in-memory `ScanResult` compatibility; DuckDB `.vpp.db` and v2 passes emit `aid_v2_` / `fid_v2_`.
-- **Pass Identifiers**: v2.0 DuckDB runs emit `Scoring@3.0`, `ACI@2.0`, `Triage@2.0`, `TopN@2.0`, and `Summary@2.0`. Legacy in-memory `ScanResult` pass paths retain `Scoring@2.0`, `ACI@1.0`, `TopN@1.0`, and `Summary@1.0` compatibility.
+- **Pass Identifiers**: v2.1 DuckDB runs emit `ACI@2.0`, `Scoring@3.0`, `Triage@2.0`, `Remediation@1.0`, `TopN@2.0`, and `Summary@2.0` (with `ACI@3.0` available for distilled ML capability inference). Legacy in-memory `ScanResult` pass paths retain `Scoring@2.0`, `ACI@1.0`, `TopN@1.0`, and `Summary@1.0` compatibility.
 
 ## Compatibility Contract Rules
 

@@ -1,13 +1,15 @@
 # Scoring and Prioritization Deep Dive
 
-This page details how VulnParse-Pin v2.0 (`Apache-2.0`) computes dual-track risk scores, evaluates CISA BOD 26-04 / SSVC triage decisions, ranks assets and findings in DuckDB, and detects cross-run priority drift.
+This page details how VulnParse-Pin v2.1.0 (`Apache-2.0`) computes dual-track risk scores, evaluates CISA BOD 26-04 / SSVC triage decisions, computes `Remediation@1.0` minimum patch sets, ranks assets and findings in DuckDB, and detects cross-run priority drift.
 
 ## Scope and Primary Implementation Files
 
 - `src/vulnparse_pin/core/passes/__init__.py` (`run_v2_duckdb_pipeline`)
+- `src/vulnparse_pin/app/enrichment.py` (`populate_enrichment_snapshots`, EPSS velocity & `PreKEVModel` hydration)
 - `src/vulnparse_pin/core/passes/Scoring/scoringPass.py` (`ScoringV3Pass` / `Scoring@3.0`, plus legacy `ScoringPass` / `Scoring@2.0`)
 - `src/vulnparse_pin/utils/cvss_utils.py` (clean-room Apache-2.0 CVSS v2.0 / v3.0 / v3.1 / v4.0 calculator & `resolve_effective_cvss_fields`)
 - `src/vulnparse_pin/core/passes/Triage/triage_pass.py` (`TriageDecisionPass` / `Triage@2.0`)
+- `src/vulnparse_pin/core/passes/Remediation/remediation_pass.py` (`RemediationPass` / `Remediation@1.0`)
 - `src/vulnparse_pin/core/passes/TopN/topn_pass.py` (`TopNV2Pass` / `TopN@2.0`, plus legacy `TopNPass` / `TopN@1.0`)
 - `src/vulnparse_pin/core/passes/Summary/summary_pass.py` (`SummaryV2Pass` / `Summary@2.0`, plus legacy `SummaryPass` / `Summary@1.0`)
 - `src/vulnparse_pin/core/diff_engine.py` (`DiffEngine`, `evaluate_fail_gate`)
@@ -23,19 +25,24 @@ VulnParse-Pin applies a real-world exploitation and exposure-first triage model:
 - Weight Track B risk and triage eligibility by scanner `detection_mode` (`signal_reliability`) and enforce fail-closed guardrails on uncorroborated static SAST findings.
 - Support both the `default` operational triage profile and the federal `bod-26-04` SSVC decision profile.
 
-## v2.0 DuckDB Pass Pipeline
+## v2.1.0 DuckDB Pass Pipeline
 
 `run_v2_duckdb_pipeline()` executes the canonical DuckDB-first pass DAG via `PassRunner`:
 
 1. `NmapAdapter@1.0` *(optional, when `--nmap` / `--nmap-ctx` is provided)*
-2. `ACI@2.0` (`ACIV2Pass`) → persists `aci_signals`
+2. `ACI@2.0` (`ACIV2Pass`) → persists `aci_signals` (including `ACIModel` ML predictions when `ml.mode != "off"`)
 3. `Scoring@3.0` (`ScoringV3Pass`) → persists `scores`, updates `findings.signal_reliability` and `assets.derived_criticality`
 4. `Triage@2.0` (`TriageDecisionPass`) → persists `triage_decisions`
-5. `TopN@2.0` (`TopNV2Pass`) → unified SQL CTE asset & finding ranking
-6. `Summary@2.0` (`SummaryV2Pass`) → unified SQL summary aggregation
+5. `Remediation@1.0` (`RemediationPass`) → persists `remediation_actions` and `remediation_action_findings` via greedy weighted set-cover
+6. `TopN@2.0` (`TopNV2Pass`) → unified SQL CTE asset & finding ranking
+7. `Summary@2.0` (`SummaryV2Pass`) → unified SQL summary aggregation
 
 > [!NOTE]
-> Legacy in-memory `ScanResult` passes (`Scoring@2.0`, `ACI@1.0`, `TopN@1.0`, `Summary@1.0`) remain available only for backward-compatible Python API callers; all v2.0 CLI subcommands (`vpp scan`, `vpp demo`, `vpp diff`, `vpp export`, `vpp ui`) execute the DuckDB v2 pipeline.
+> Legacy in-memory `ScanResult` passes (`Scoring@2.0`, `ACI@1.0`, `TopN@1.0`, `Summary@1.0`) remain available only for backward-compatible Python API callers; the v2.1.0 CLI exposes 13 subcommands (`scan`, `demo`, `diff`, `ui`, `gui`, `export`, `verify`, `defer`, `intel`, `ml`, `mcp`, `assets`, `simulate`) operating over `.vpp.db` and `run_v2_duckdb_pipeline()` rather than the legacy in-memory pipeline.
+
+### Pre-KEV & EPSS Velocity Hydration (`populate_enrichment_snapshots`)
+
+Before `run_v2_duckdb_pipeline()` runs, `populate_enrichment_snapshots()` (`src/vulnparse_pin/app/enrichment.py`) computes trailing EPSS trajectory metrics (`epss_delta_7d`, `epss_delta_30d`, `epss_slope`) via `compute_epss_velocity()` from `epss_cache.sqlite3` (`epss_history`) and prior DuckDB `enrichment_snapshots`. When `ml_pol.mode != "off"` (default `"shadow"`) and `epss_score` is present, `PreKEVModel` (`pre_kev_v1_core`) evaluates velocity, CVSS, exploit, advisory, CWE, and text features to hydrate `pre_kev_score`, `pre_kev_flag`, and `pre_kev_reasons_json` into `enrichment_snapshots`.
 
 ## Clean-Room Apache-2.0 CVSS Engine & Provenance
 
@@ -76,10 +83,11 @@ For each associated CVE on the finding:
    - `heuristic_exploit_mention == True`: `+0.0` (`heuristic_exploit_points`; preserved as trace metadata only so unverified advisory mentions do not inflate scores)
 4. **Multi-CVE Stacked Decay:**
    Per-CVE raw scores (`cve_raw = cvss + epss_points + kev_points + exp_points`) are sorted descending by `(cve_raw, cve_id)` and summed with exponential decay `decay ** idx` (`finding_cve_decay = 0.35`, `finding_cve_max_contributors = 8`).
-5. **Asset Context Modifiers & Normalization:**
+5. **Asset Context Modifiers, `ml_uplift`, & Normalization:**
    - `exposure_bonus`: `+1.25` when `internet_facing` is `true`
    - `criticality_bonuses`: `critical: +1.0`, `high: +0.5`, `medium: 0.0`, `low: -0.25`
-   - Clamped to `max_raw_risk = 16.0` and scaled to `operational_score = (raw_score / 16.0) * 10.0` (`0.0–10.0`).
+   - `ml_uplift`: evaluated by `_evaluate_ml_aci_overlay()`; returns `0.0` in `off` or default `shadow` mode, and when `--ml-mode active` with `ml_capabilities` present, `negated_false_positive < 0.50`, and `max_off_prob >= 0.60`, adds `round(min(max_aci_uplift, max(0.0, ((max_off_prob - 0.50) / 0.50) * max_aci_uplift)), 4)` (default `max_aci_uplift = 1.25`).
+   - `pre_clamp_raw = stacked_cve_raw + exposure_pts + crit_pts + ml_uplift`, clamped to `max_raw_risk = 16.0` and scaled to `operational_score = (raw_score / 16.0) * 10.0` (`0.0–10.0`).
 
 ### Track B: `exposure_weakness` (Non-CVE Findings)
 
@@ -91,8 +99,8 @@ Selected when a finding has no CVEs (e.g., Nuclei misconfigurations/default logi
    - ACI chain bonus: `+1.0` (`aci_chain_bonus`) when `aci_chains` is non-empty.
    - High-impact CWE bonus: `+1.5` (`cwe_high_impact_bonus`) for high-impact CWEs (`CWE-22`, `CWE-77`, `CWE-78`, `CWE-79`, `CWE-89`, `CWE-94`, `CWE-250`, `CWE-269`, `CWE-287`, `CWE-306`, `CWE-434`, `CWE-502`, `CWE-798`, `CWE-918`).
    - Exposure bonus: `+1.5` (`exposure_bonus`) when `internet_facing` is `true`.
-3. **Signal Reliability Weighting:**
-   `weighted_raw = unweighted_raw * signal_reliability`, clamped to `16.0` and normalized to `0.0–10.0`.
+3. **Signal Reliability Weighting & `ml_uplift`:**
+   `weighted_raw = (unweighted_raw * signal_reliability) + ml_uplift` (where `ml_uplift` is `0.0` in `off`/`shadow` mode and up to `max_aci_uplift = 1.25` when `--ml-mode active`), clamped to `16.0` and normalized to `0.0–10.0`.
 
 ### Signal Reliability (`detection_mode`)
 
@@ -184,12 +192,13 @@ When `decisions.yaml` (or inline `assets.yaml` `decisions:`) matches a finding, 
    - **Implicit baseline drift (`_detect_implicit_baseline_drift`):** A persisting finding that was previously in a baseline/deferred posture (`P3`, `P4`, `Fix on Upgrade`, or `60-day`) and escalated to `P1`/`P2` (`14-day` or `3-day + Forensic Triage`) driven by KEV flip, EPSS increase, CVSS increase, exposure flip, or verified exploit addition.
 5. `shadow_assets_delta`: newly observed, resolved, or became-shadow unmatched assets.
 
-`evaluate_fail_gate(report, fail_on)` returns exit code `2` on policy breach:
+`evaluate_fail_gate(report, fail_on)` (`VALID_FAIL_ON_VALUES = {"none", "p1", "p2", "kev", "stale-assumption", "pre-kev"}`) returns exit code `2` on policy breach:
 
 - `--fail-on stale-assumption`: fails closed (`exit 2`) whenever `invalidated_assumptions > 0` (covering both explicit `decisions.yaml` invalidations and `60-day -> 14-day/3-day` implicit baseline drift).
 - `--fail-on p1`: fails on active new `P1`, escalation to `P1`, or invalidated assumption escalating to `P1`.
 - `--fail-on p2`: fails on active new `P1`/`P2`, escalation into `P1`/`P2`, or invalidated assumption escalating into `P1`/`P2`.
 - `--fail-on kev`: fails on active new KEV findings or persisting findings newly entering KEV.
+- `--fail-on pre-kev`: fails when newly introduced or persisting active findings carry `pre_kev_flag = true`.
 
 ## Related Pages
 

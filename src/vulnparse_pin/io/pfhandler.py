@@ -76,6 +76,14 @@ class PermFileHandler:
         self.enforce_roots_on_write = enforce_roots_on_write
 
         # For POSIX System only
+        if file_mode is not None and (
+            isinstance(file_mode, bool) or not isinstance(file_mode, int) or file_mode < 0 or file_mode > 0o777
+        ):
+            raise ValueError(f"Invalid POSIX file_mode {file_mode!r}; expected 0o000..0o777.")
+        if dir_mode is not None and (
+            isinstance(dir_mode, bool) or not isinstance(dir_mode, int) or dir_mode < 0 or dir_mode > 0o777
+        ):
+            raise ValueError(f"Invalid POSIX dir_mode {dir_mode!r}; expected 0o000..0o777.")
         self.file_mode = file_mode
         self.dir_mode = dir_mode
 

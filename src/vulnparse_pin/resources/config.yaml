@@ -98,3 +98,12 @@ webhook:
   allow_spool: true
   spool_subdir: webhook_spool
   endpoints: []
+
+ml:
+  mode: shadow
+  max_aci_uplift: 1.25
+  pre_kev_threshold: 0.65
+  top_k_attributions: 5
+  aci_model_path: null
+  pre_kev_model_path: null
+  provider: auto

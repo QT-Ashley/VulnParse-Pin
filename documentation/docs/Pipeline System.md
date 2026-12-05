@@ -1,24 +1,25 @@
 # Pipeline System
 
-VulnParse-Pin v2.0.0 executes a streaming-to-DuckDB pipeline (`run_v2_duckdb_pipeline` in `src/vulnparse_pin/core/passes/__init__.py`) backed by `.vpp.db` persistence, run-scoped threat-intel snapshots, and versioned pass stages.
+VulnParse-Pin v2.1.0 executes a streaming-to-DuckDB pipeline (`run_v2_duckdb_pipeline` in `src/vulnparse_pin/core/passes/__init__.py`) backed by `.vpp.db` persistence, run-scoped threat-intel snapshots, and versioned pass stages.
 
-## v2.0 End-to-end flow
+## v2.1.0 End-to-end flow
 
 ```mermaid
 flowchart LR
     A[Scanner Inputs: XML / SARIF / JSONL / CSV] --> B[FileInputValidator + SchemaDetector]
     B --> C["Streaming Parsers (iter_batches)"]
     C --> D["enforce_batch_ingestion_gates -> ingest_normalized_batches (.vpp.db)"]
-    D --> E["populate_enrichment_snapshots (KEV / EPSS v5 / NVD / GHSA / OSV / Exploit-DB)"]
+    D --> E["populate_enrichment_snapshots (KEV / EPSS v5 + Velocity / Pre-KEV / NVD / GHSA / OSV / Exploit-DB)"]
     E --> F[run_v2_duckdb_pipeline]
     F --> G[NmapAdapter@1.0]
     G --> H[ACI@2.0]
     H --> I[Scoring@3.0]
     I --> J[Triage@2.0]
-    J --> K[TopN@2.0]
-    K --> L[Summary@2.0]
-    L --> M["DiffEngine (vpp diff) & Ledger"]
-    M --> N[Dossiers / Roadmaps / CSV / JSON / RunManifest / TUI]
+    J --> K[Remediation@1.0]
+    K --> L[TopN@2.0]
+    L --> M[Summary@2.0]
+    M --> N["DiffEngine (vpp diff) & Ledger"]
+    N --> O[Dossiers / Roadmaps / Simulator / CSV / JSON / RunManifest / TUI / GUI]
 ```
 
 ## Runtime sequence (`vpp scan`)
@@ -38,20 +39,21 @@ sequenceDiagram
     Val-->>CLI: matched ParserSpec
     CLI->>Parser: iter_batches(batch_size)
     Parser-->>DB: ingest_normalized_batches (assets, findings, finding_evidence, finding_cves)
-    CLI->>Enrich: hydrate matched CVEs & PURLs
+    CLI->>Enrich: hydrate matched CVEs & PURLs + EPSS velocity + PreKEVModel (pre_kev_v1_core)
     Enrich-->>DB: bulk insert enrichment_snapshots + runs.intel_metadata_json
     CLI->>Runner: execute PassRunner DAG
     Runner->>DB: NmapAdapter@1.0 (reconcile open ports & NSE CVEs)
-    Runner->>DB: ACI@2.0 -> aci_signals
+    Runner->>DB: ACI@2.0 -> aci_signals (rules + ACIModel when ml.mode != off)
     Runner->>DB: Scoring@3.0 -> scores + assets.derived_criticality
     Runner->>DB: Triage@2.0 (default / bod-26-04) -> triage_decisions
+    Runner->>DB: Remediation@1.0 -> remediation_actions + remediation_action_findings
     Runner->>DB: TopN@2.0 -> ranked assets & global top findings
     Runner->>DB: Summary@2.0 -> aggregated metrics
     CLI->>Diff: optional baseline diff (--baseline-run-id) -> diff_events
-    CLI->>Out: Jinja2 Dossier/Roadmap, CSV, JSON, RunManifest, Webhooks
+    CLI->>Out: Jinja2 Dossier/Roadmap, Remediation/Simulator, CSV, JSON, RunManifest, Webhooks
 ```
 
-## Pass contract and canonical v2.0 pass order
+## Pass contract and canonical v2.1.0 pass order
 
 Pass abstractions live in `src/vulnparse_pin/core/classes/pass_classes.py`:
 
@@ -65,10 +67,11 @@ Canonical `run_v2_duckdb_pipeline()` order:
 2. `ACI@2.0` (`ACIV2Pass`)
 3. `Scoring@3.0` (`ScoringV3Pass`)
 4. `Triage@2.0` (`TriageDecisionPass`, supporting `default` and `bod-26-04` profiles)
-5. `TopN@2.0` (`TopNV2Pass`)
-6. `Summary@2.0` (`SummaryV2Pass`)
+5. `Remediation@1.0` (`RemediationPass`, computing minimum patch sets into `remediation_actions` and `remediation_action_findings`)
+6. `TopN@2.0` (`TopNV2Pass`)
+7. `Summary@2.0` (`SummaryV2Pass`)
 
-Each pass reads its upstream tables from `.vpp.db` via `ctx.services.db` and `ctx.services.run_id`, writes its normalized outputs to `.vpp.db`, and emits a `DerivedPassResult` summary for downstream reporting and `RunManifest` ledger sealing.
+Each pass reads its upstream tables from `.vpp.db` via `ctx.services.db` and `ctx.services.run_id`, writes its normalized outputs to `.vpp.db`, and emits a `DerivedPassResult` summary for downstream reporting and `RunManifest` ledger sealing. During enrichment hydration ahead of `run_v2_duckdb_pipeline()`, `populate_enrichment_snapshots()` (`src/vulnparse_pin/app/enrichment.py`) also computes EPSS trailing velocity (`epss_delta_7d`, `epss_delta_30d`, `epss_slope`) and `PreKEVModel` (`pre_kev_v1_core`) breakout signals (`pre_kev_score`, `pre_kev_flag`, `pre_kev_reasons_json`) whenever `ml_pol.mode != "off"` and `epss_score` is available.
 
 ## Streaming ingestion and memory bounds
 
@@ -86,7 +89,7 @@ For legacy callers using `ScanResult` directly in memory (`src/vulnparse_pin/app
 4. `TopN@1.0` (`TopNPass`)
 5. `Summary@1.0` (`SummaryPass`)
 
-New v2.0 CLI commands (`vpp scan`, `vpp demo`, `vpp diff`, `vpp export`, `vpp defer`, `vpp ui`) all operate on `.vpp.db` and `run_v2_duckdb_pipeline()`.
+All 13 v2.1.0 CLI subcommands (`scan`, `demo`, `diff`, `ui`, `gui`, `export`, `verify`, `defer`, `intel`, `ml`, `mcp`, `assets`, `simulate`) operate over `.vpp.db` and `run_v2_duckdb_pipeline()` rather than the legacy in-memory `ScanResult` chain.
 
 ## Data flow guarantees
 

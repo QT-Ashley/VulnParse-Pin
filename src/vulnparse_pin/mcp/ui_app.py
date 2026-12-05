@@ -1,0 +1,3037 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2025-2026 Quashawn Ashley
+
+"""Unified 3-mode zero-CDN 7-tab HTML workbench renderer for VulnParse-Pin.
+
+Supports:
+  - ``mode="mcp"``: SEP-1865 MCP App iframe workbench (``connect-src 'none'``).
+  - ``mode="loopback"``: ``vpp gui`` localhost workbench (``connect-src 'self'`` + CSRF).
+  - ``mode="static-simulator"``: Offline self-contained What-If simulator HTML export
+    (``connect-src 'none'`` + embedded JSON snapshot).
+"""
+
+from __future__ import annotations
+
+import html
+from typing import Optional
+
+from vulnparse_pin import __version__
+
+WORKBENCH_RESOURCE_URI = "ui://vpp/workbench.html"
+WORKBENCH_MIME_TYPE = "text/html;profile=mcp-app"
+WORKBENCH_RESOURCE_META = {
+    "ui": {
+        "prefersBorder": False,
+        "csp": {
+            "connectDomains": [],
+            "resourceDomains": [],
+        },
+    }
+}
+
+_ALLOWED_MODES = frozenset({"mcp", "loopback", "static-simulator"})
+_CSP_STRICT_OFFLINE = (
+    "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+    "img-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'"
+)
+_CSP_LOOPBACK = (
+    "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+    "img-src data:; connect-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'"
+)
+
+WORKBENCH_BRAND_SVG = (
+    '<svg class="vpp-emblem" viewBox="0 0 128 128" width="34" height="34" fill="none" aria-hidden="true">'
+    "<defs>"
+    '<clipPath id="vpp-wb-cl"><path d="M64 23.5 L25 36.5 C27 72 40 94 64 108.5 Z"/></clipPath>'
+    '<clipPath id="vpp-wb-cr"><path d="M64 23.5 L103 36.5 C101 72 88 94 64 108.5 Z"/></clipPath>'
+    '<mask id="vpp-wb-mk"><rect width="128" height="128" fill="#FFFFFF"/>'
+    '<path d="M49 2.5 H79 L75.5 11.5 L74 24.5 L82.5 33 V37.5 H70.5 L69 81 L66.5 125 H61.5 L59 81 L57.5 37.5 H45.5 V33 L54 24.5 L52.5 11.5 Z" fill="#000000"/>'
+    '<circle cx="64" cy="74" r="13.5" fill="#000000"/></mask>'
+    "</defs>"
+    '<g mask="url(#vpp-wb-mk)">'
+    '<path class="vpp-emb-l-rim" d="M64 17 L18 32 C20 74 35 100 64 116 Z"/>'
+    '<path class="vpp-emb-l-in" d="M64 23.5 L25 36.5 C27 72 40 94 64 108.5 Z"/>'
+    '<g class="vpp-emb-l-tr" clip-path="url(#vpp-wb-cl)" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">'
+    '<path d="M40 28 V43 L47 50 V56"/><path d="M23 55 H35 L42 62 V74"/><path d="M27 69 L36 78 L46 88 V102"/>'
+    '<circle class="vpp-emb-l-nd" cx="47" cy="56" r="2.6" stroke="none"/><circle class="vpp-emb-l-nd" cx="42" cy="74" r="2.6" stroke="none"/>'
+    "</g>"
+    '<path class="vpp-emb-r-rim" d="M64 17 L110 32 C108 74 93 100 64 116 Z"/>'
+    '<path class="vpp-emb-r-in" d="M64 23.5 L103 36.5 C101 72 88 94 64 108.5 Z"/>'
+    '<g class="vpp-emb-r-tr" clip-path="url(#vpp-wb-cr)" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">'
+    '<path d="M88 28 V43 L81 50 V56"/><path d="M105 55 H93 L86 62 V74"/><path d="M101 69 L92 78 L82 88 V102"/>'
+    '<circle class="vpp-emb-r-nd" cx="81" cy="56" r="2.6" stroke="none"/><circle class="vpp-emb-r-nd" cx="86" cy="74" r="2.6" stroke="none"/>'
+    "</g>"
+    "</g>"
+    "<g>"
+    '<path class="vpp-emb-pin" d="M53 6 H75 L72 11 L70 26 L78 34 H67.5 L66.2 80 L64 123 L61.8 80 L60.5 34 H50 L58 26 L56 11 Z"/>'
+    '<circle class="vpp-emb-pin" cx="64" cy="74" r="9"/>'
+    '<path class="vpp-emb-sh" d="M64 6 H75 L72 11 L70 26 L78 34 H67.5 L66.2 80 L64 123 Z"/>'
+    '<path class="vpp-emb-sh" d="M64 65 A9 9 0 0 1 64 83 Z"/>'
+    "</g>"
+    "</svg>"
+)
+
+_WORKBENCH_CSS = """
+:root {
+  color-scheme: light dark;
+  --vpp-bg: var(--color-background-primary, #0d0e12);
+  --vpp-bg-card: var(--color-background-secondary, #181a1f);
+  --vpp-bg-elevated: #20232b;
+  --vpp-bg-muted: var(--color-background-tertiary, #262a34);
+  --vpp-chip-bg: #20232b;
+  --vpp-fg: var(--color-text-primary, #f1f5f9);
+  --vpp-fg-secondary: #cbd5e1;
+  --vpp-fg-muted: var(--color-text-secondary, #949ba6);
+  --vpp-border: var(--color-border-primary, #2a2f3a);
+  --vpp-accent: #d91e2a;
+  --vpp-accent-soft: rgba(217, 30, 42, 0.16);
+  --vpp-danger: var(--color-text-danger, #f87171);
+  --vpp-danger-soft: rgba(248, 113, 113, 0.16);
+  --vpp-warn: var(--color-text-warning, #f59e0b);
+  --vpp-warn-soft: rgba(245, 158, 11, 0.16);
+  --vpp-ok: var(--color-text-success, #10b981);
+  --vpp-ok-soft: rgba(16, 185, 129, 0.16);
+  --vpp-font: var(--font-sans, "Inter", "Segoe UI", system-ui, -apple-system, BlinkMacSystemFont, sans-serif);
+}
+html[data-theme="light"] {
+  --vpp-bg: var(--color-background-primary, #f8fafc);
+  --vpp-bg-card: var(--color-background-secondary, #ffffff);
+  --vpp-bg-elevated: #f1f5f9;
+  --vpp-bg-muted: var(--color-background-tertiary, #e2e8f0);
+  --vpp-chip-bg: #eef2f7;
+  --vpp-fg: var(--color-text-primary, #111318);
+  --vpp-fg-secondary: #1e2128;
+  --vpp-fg-muted: var(--color-text-secondary, #4b5563);
+  --vpp-border: var(--color-border-primary, #d8dee8);
+  --vpp-accent: #b91622;
+  --vpp-accent-soft: rgba(185, 22, 34, 0.10);
+  --vpp-danger: var(--color-text-danger, #b91622);
+  --vpp-danger-soft: rgba(185, 22, 34, 0.11);
+  --vpp-warn: var(--color-text-warning, #b45309);
+  --vpp-warn-soft: rgba(180, 83, 9, 0.11);
+  --vpp-ok: var(--color-text-success, #047857);
+  --vpp-ok-soft: rgba(4, 120, 87, 0.10);
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  padding: 14px;
+  background: var(--vpp-bg);
+  color: var(--vpp-fg);
+  font-family: var(--vpp-font);
+  font-size: 13.5px;
+  line-height: 1.5;
+}
+.vpp-shell {
+  max-width: 1280px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.vpp-header {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 16px;
+  background: var(--vpp-bg-card);
+  border: 1px solid var(--vpp-border);
+  border-top: 3px solid var(--vpp-accent);
+  border-radius: 10px;
+}
+.vpp-brand { display: flex; align-items: center; gap: 10px; }
+.vpp-emblem { flex-shrink: 0; display: block; }
+.vpp-emb-l-rim { fill: #cbd5e1; }
+.vpp-emb-l-in  { fill: #181a1f; }
+.vpp-emb-l-tr  { stroke: #949ba6; }
+.vpp-emb-l-nd  { fill: #949ba6; }
+.vpp-emb-r-rim { fill: #d91e2a; }
+.vpp-emb-r-in  { fill: #111215; }
+.vpp-emb-r-tr  { stroke: #d91e2a; }
+.vpp-emb-r-nd  { fill: #d91e2a; }
+.vpp-emb-pin   { fill: #d91e2a; }
+.vpp-emb-sh    { fill: #b21620; }
+html[data-theme="light"] .vpp-emb-l-rim { fill: #111318; }
+html[data-theme="light"] .vpp-emb-l-in  { fill: #1e2128; }
+html[data-theme="light"] .vpp-emb-l-tr  { stroke: #8b93a1; }
+html[data-theme="light"] .vpp-emb-l-nd  { fill: #8b93a1; }
+html[data-theme="light"] .vpp-emb-r-rim { fill: #b91622; }
+html[data-theme="light"] .vpp-emb-r-in  { fill: #ffffff; }
+html[data-theme="light"] .vpp-emb-r-tr  { stroke: #b91622; }
+html[data-theme="light"] .vpp-emb-r-nd  { fill: #b91622; }
+html[data-theme="light"] .vpp-emb-pin   { fill: #b91622; }
+html[data-theme="light"] .vpp-emb-sh    { fill: #8f101a; }
+.vpp-title { font-size: 16px; font-weight: 700; letter-spacing: -0.01em; color: var(--vpp-fg); }
+.vpp-sub { font-size: 12px; color: var(--vpp-fg-muted); }
+.vpp-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.vpp-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 6px;
+  background: var(--vpp-bg-card);
+  border: 1px solid var(--vpp-border);
+  border-radius: 10px;
+}
+.vpp-tab {
+  background: transparent;
+  color: var(--vpp-fg-muted);
+  border: 1px solid transparent;
+  border-radius: 7px;
+  padding: 6px 12px;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.vpp-tab:hover { color: var(--vpp-fg); background: var(--vpp-bg-muted); }
+.vpp-tab[aria-selected="true"] {
+  color: var(--vpp-fg);
+  background: var(--vpp-accent-soft);
+  border-color: var(--vpp-accent);
+}
+.vpp-panel { display: none; flex-direction: column; gap: 12px; }
+.vpp-panel.is-active { display: flex; }
+.vpp-kpis {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+  gap: 8px;
+}
+.vpp-kpi {
+  background: var(--vpp-bg-card);
+  border: 1px solid var(--vpp-border);
+  border-radius: 8px;
+  padding: 10px 12px;
+}
+.vpp-kpi-label {
+  font-size: 10.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--vpp-fg-muted);
+}
+.vpp-kpi-val { font-size: 20px; font-weight: 700; margin-top: 2px; color: var(--vpp-fg); }
+.vpp-kpi-sub { font-size: 11.5px; color: var(--vpp-fg-muted); margin-top: 2px; }
+.vpp-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
+  gap: 12px;
+}
+.vpp-split {
+  display: grid;
+  grid-template-columns: minmax(340px, 1.15fr) minmax(340px, 1fr);
+  gap: 12px;
+}
+@media (max-width: 900px) { .vpp-split { grid-template-columns: 1fr; } }
+.vpp-card {
+  background: var(--vpp-bg-card);
+  border: 1px solid var(--vpp-border);
+  border-radius: 9px;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.vpp-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  font-weight: 700;
+  font-size: 13.5px;
+  color: var(--vpp-fg);
+}
+.vpp-btn {
+  background: var(--vpp-bg-muted);
+  color: var(--vpp-fg);
+  border: 1px solid var(--vpp-border);
+  border-radius: 6px;
+  padding: 5px 10px;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.vpp-btn:hover { border-color: var(--vpp-accent); }
+.vpp-btn-primary {
+  background: var(--vpp-accent-soft);
+  border-color: var(--vpp-accent);
+  color: var(--vpp-fg);
+  font-weight: 600;
+}
+.vpp-btn-active {
+  background: var(--vpp-accent-soft);
+  border-color: var(--vpp-accent);
+  font-weight: 600;
+}
+.vpp-input, .vpp-select, .vpp-textarea {
+  background: var(--vpp-bg);
+  color: var(--vpp-fg);
+  border: 1px solid var(--vpp-border);
+  border-radius: 6px;
+  padding: 6px 8px;
+  font-size: 12.5px;
+  font-family: var(--vpp-font);
+}
+.vpp-input:focus, .vpp-select:focus, .vpp-textarea:focus { outline: none; border-color: var(--vpp-accent); }
+.vpp-textarea { width: 100%; min-height: 54px; resize: vertical; }
+.vpp-list { display: flex; flex-direction: column; gap: 8px; }
+.vpp-scroll { max-height: 600px; overflow-y: auto; padding-right: 2px; }
+.vpp-row {
+  background: var(--vpp-bg-elevated);
+  border: 1px solid var(--vpp-border);
+  border-radius: 8px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.vpp-row-click { cursor: pointer; }
+.vpp-row-click:hover { border-color: var(--vpp-accent); background: var(--vpp-bg-muted); }
+.vpp-row-selected {
+  border-color: var(--vpp-accent);
+  background: var(--vpp-accent-soft);
+  box-shadow: inset 0 0 0 1px var(--vpp-accent);
+}
+.vpp-row-waived { border-left: 3px solid var(--vpp-ok); }
+.vpp-row-invalidated { border-left: 3px solid var(--vpp-danger); }
+.vpp-kpi-click { cursor: pointer; }
+.vpp-kpi-click:hover { border-color: var(--vpp-accent); }
+.vpp-row-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.vpp-row-label {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-weight: 600;
+  color: var(--vpp-fg);
+  cursor: pointer;
+}
+.vpp-badge {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  background: var(--vpp-bg-muted);
+  color: var(--vpp-fg);
+}
+.vpp-badge-danger { background: var(--vpp-danger-soft); color: var(--vpp-danger); }
+.vpp-badge-warn { background: var(--vpp-warn-soft); color: var(--vpp-warn); }
+.vpp-badge-ok { background: var(--vpp-ok-soft); color: var(--vpp-ok); }
+.vpp-badge-accent { background: var(--vpp-accent-soft); color: var(--vpp-accent); }
+.vpp-meta-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+}
+.vpp-kv-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+}
+.vpp-kv-key {
+  font-weight: 700;
+  color: var(--vpp-fg-secondary);
+}
+.vpp-kv-val {
+  display: inline-block;
+  font-weight: 600;
+  color: var(--vpp-fg);
+  background: var(--vpp-chip-bg);
+  border: 1px solid var(--vpp-border);
+  border-radius: 5px;
+  padding: 1px 7px;
+  font-size: 12px;
+  word-break: break-word;
+}
+.vpp-kv-val-accent { background: var(--vpp-accent-soft); border-color: var(--vpp-accent); color: var(--vpp-accent); }
+.vpp-kv-val-danger { background: var(--vpp-danger-soft); border-color: var(--vpp-danger); color: var(--vpp-danger); }
+.vpp-kv-val-warn { background: var(--vpp-warn-soft); border-color: var(--vpp-warn); color: var(--vpp-warn); }
+.vpp-kv-val-ok { background: var(--vpp-ok-soft); border-color: var(--vpp-ok); color: var(--vpp-ok); }
+.vpp-cve-pill {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 5px;
+  background: var(--vpp-accent-soft);
+  color: var(--vpp-accent);
+  border: 1px solid var(--vpp-accent);
+}
+.vpp-finding-title { font-weight: 600; font-size: 13px; color: var(--vpp-fg); }
+.vpp-inspector-title { font-weight: 700; font-size: 14px; color: var(--vpp-fg); line-height: 1.4; }
+.vpp-kv-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+  gap: 7px;
+}
+.vpp-kv-cell {
+  background: var(--vpp-bg-elevated);
+  border: 1px solid var(--vpp-border);
+  border-radius: 7px;
+  padding: 7px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.vpp-kv-cell-label {
+  font-size: 10.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--vpp-fg-muted);
+}
+.vpp-kv-cell-val {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--vpp-fg);
+  word-break: break-word;
+}
+.vpp-detail-block {
+  background: var(--vpp-bg-elevated);
+  border: 1px solid var(--vpp-border);
+  border-left: 3px solid var(--vpp-accent);
+  border-radius: 7px;
+  padding: 8px 11px;
+  color: var(--vpp-fg-secondary);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+.vpp-detail-item {
+  background: var(--vpp-bg-elevated);
+  border: 1px solid var(--vpp-border);
+  border-radius: 7px;
+  padding: 8px 10px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  color: var(--vpp-fg-secondary);
+  font-size: 12px;
+}
+.vpp-section-head {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--vpp-fg);
+  padding-top: 6px;
+  border-top: 1px solid var(--vpp-border);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.vpp-summary-toggle {
+  cursor: pointer;
+  font-weight: 700;
+  font-size: 12px;
+  color: var(--vpp-fg-secondary);
+  padding: 4px 0;
+}
+.vpp-sim-box {
+  border: 1px dashed var(--vpp-accent);
+  border-radius: 7px;
+  padding: 10px 12px;
+  background: var(--vpp-accent-soft);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.vpp-callout {
+  border-radius: 7px;
+  padding: 9px 12px;
+  font-size: 12.5px;
+  font-weight: 600;
+  border: 1px solid var(--vpp-border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.vpp-callout-warn { background: var(--vpp-danger-soft); border-color: var(--vpp-danger); color: var(--vpp-danger); }
+.vpp-callout-ok { background: var(--vpp-ok-soft); border-color: var(--vpp-ok); color: var(--vpp-ok); }
+.vpp-bar-wrap { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--vpp-fg); }
+.vpp-bar-label { min-width: 145px; max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; color: var(--vpp-fg); }
+.vpp-bar-track {
+  flex: 1;
+  height: 8px;
+  background: var(--vpp-bg-muted);
+  border-radius: 4px;
+  overflow: hidden;
+}
+.vpp-bar-fill { height: 100%; background: var(--vpp-accent); border-radius: 4px; }
+.vpp-bar-danger { background: var(--vpp-danger); }
+.vpp-bar-warn { background: var(--vpp-warn); }
+.vpp-bar-ok { background: var(--vpp-ok); }
+.vpp-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11.5px; }
+.vpp-pre {
+  background: var(--vpp-bg);
+  color: var(--vpp-fg);
+  border: 1px solid var(--vpp-border);
+  border-radius: 6px;
+  padding: 8px;
+  overflow-x: auto;
+  max-height: 220px;
+  font-size: 11.5px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.vpp-table-wrap { overflow-x: auto; }
+.vpp-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+.vpp-table th, .vpp-table td {
+  text-align: left;
+  padding: 7px 8px;
+  border-bottom: 1px solid var(--vpp-border);
+  vertical-align: top;
+}
+.vpp-table th { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: var(--vpp-fg-muted); }
+.vpp-form-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+  gap: 8px;
+}
+.vpp-field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; font-weight: 600; color: var(--vpp-fg-secondary); }
+.vpp-empty { color: var(--vpp-fg-muted); font-size: 12.5px; padding: 6px 0; }
+.vpp-hidden { display: none !important; }
+"""
+
+_WORKBENCH_JS = """
+(function () {
+  var FALLBACK_TARGET_ORIGIN = String.fromCharCode(42);
+  var RPC_TIMEOUT_MS = 30000;
+  var hostOrigin = null;
+  var initRpcId = null;
+  var nextRpcId = 1;
+  var pendingCalls = Object.create(null);
+
+  function readMeta(name, fallbackVal) {
+    var tag = document.querySelector('meta[name="' + name + '"]');
+    return tag && tag.getAttribute("content") !== null ? String(tag.getAttribute("content")) : fallbackVal;
+  }
+
+  var GUI_MODE = readMeta("vpp-gui-mode", "mcp");
+  var CSRF_TOKEN = readMeta("vpp-csrf", "");
+  var ALLOW_WRITE = readMeta("vpp-allow-write", "false") === "true";
+  var INITIAL_RUN_ID = readMeta("vpp-initial-run", "") || null;
+
+  var state = {
+    mode: GUI_MODE,
+    allowWrite: ALLOW_WRITE,
+    activeTab: GUI_MODE === "static-simulator" ? "simulator" : "overview",
+    runId: INITIAL_RUN_ID,
+    runs: [],
+    hasAssetsPath: false,
+    hasDecisionsPath: false,
+    overview: null,
+    actions: [],
+    actionTypeFilter: "all",
+    selectedActionIds: Object.create(null),
+    simResult: null,
+    snapshot: null,
+    preKevFindings: [],
+    findings: [],
+    findingsTotal: 0,
+    findingsFilter: "all",
+    findingsSearch: "",
+    selectedFindingId: null,
+    lastPrefilledFindingId: null,
+    findingDetail: null,
+    assetsOverview: null,
+    assetsFilter: "all",
+    deferralsOverview: null,
+    deferralsFilter: "all",
+    diffReport: null,
+    manifestVerify: null,
+    exportMsg: "",
+    formMsg: "",
+    promoteMsg: "",
+    statusText: "Initializing..."
+  };
+
+  function hasOwn(obj, key) {
+    return Object.prototype.hasOwnProperty.call(obj, key);
+  }
+
+  function el(tag, className, textValue) {
+    var node = document.createElement(tag);
+    if (className) {
+      node.className = className;
+    }
+    if (textValue !== undefined && textValue !== null) {
+      node.textContent = String(textValue);
+    }
+    return node;
+  }
+
+  function clearNode(node) {
+    if (!node) { return; }
+    while (node.firstChild) {
+      node.removeChild(node.firstChild);
+    }
+  }
+
+  function safeNum(v, dflt) {
+    var n = Number(v);
+    return Number.isFinite(n) ? n : (dflt !== undefined ? dflt : 0);
+  }
+
+  function isThreeDaySla(bucket) {
+    return String(bucket || "").trim().toLowerCase().indexOf("3-day") === 0;
+  }
+
+  function isP1Tier(tier) {
+    var t = String(tier || "").trim().toUpperCase();
+    return t === "P1" || t === "P1B" || t === "OAL-1" || t === "ACT";
+  }
+
+  function isP2Tier(tier) {
+    var t = String(tier || "").trim().toUpperCase();
+    return t === "P2" || t === "OAL-2" || t === "ATTEND";
+  }
+
+  function slaToneCls(bucket) {
+    var b = String(bucket || "").trim().toLowerCase();
+    if (b.indexOf("3-day") === 0) { return "vpp-kv-val-danger"; }
+    if (b.indexOf("14-day") === 0) { return "vpp-kv-val-warn"; }
+    return "";
+  }
+
+  function tierToneCls(tier) {
+    if (isP1Tier(tier)) { return "vpp-kv-val-danger"; }
+    if (isP2Tier(tier)) { return "vpp-kv-val-warn"; }
+    return "vpp-kv-val-accent";
+  }
+
+  function scoreToneCls(score, band) {
+    var b = String(band || "").trim().toLowerCase();
+    var s = safeNum(score, 0);
+    if (b === "critical" || s >= 8.0) { return "vpp-kv-val-danger"; }
+    if (b === "high" || s >= 5.0) { return "vpp-kv-val-warn"; }
+    return "vpp-kv-val-accent";
+  }
+
+  function kvInline(label, value, toneCls, isMono) {
+    var wrap = el("span", "vpp-kv-inline");
+    wrap.appendChild(el("strong", "vpp-kv-key", String(label) + ":"));
+    var valCls = "vpp-kv-val" + (toneCls ? (" " + toneCls) : "") + (isMono ? " vpp-mono" : "");
+    var valText = value !== undefined && value !== null && String(value) !== "" ? String(value) : "n/a";
+    wrap.appendChild(el("span", valCls, valText));
+    return wrap;
+  }
+
+  function kvCell(label, value, toneCls, isMono) {
+    var cell = el("div", "vpp-kv-cell");
+    cell.appendChild(el("div", "vpp-kv-cell-label", String(label)));
+    var valText = value !== undefined && value !== null && String(value) !== "" ? String(value) : "n/a";
+    if (toneCls) {
+      var valWrap = el("div", "vpp-kv-cell-val");
+      valWrap.appendChild(el("span", "vpp-kv-val " + toneCls + (isMono ? " vpp-mono" : ""), valText));
+      cell.appendChild(valWrap);
+    } else {
+      cell.appendChild(el("div", "vpp-kv-cell-val" + (isMono ? " vpp-mono" : ""), valText));
+    }
+    return cell;
+  }
+
+  function normDecisionStatus(status) {
+    return String(status || "active").trim().toLowerCase() || "active";
+  }
+
+  function isWaivedStatus(status) {
+    var st = normDecisionStatus(status);
+    return st === "deferred_valid" || st === "accepted_valid" || st === "mitigated" || st === "deferred" || st === "accepted";
+  }
+
+  function isInvalidatedStatus(status) {
+    var st = normDecisionStatus(status);
+    return st === "deferred_invalidated" || st === "accepted_invalidated" || st === "mitigated_invalidated";
+  }
+
+  function decisionBadgeSpec(status) {
+    var st = normDecisionStatus(status);
+    if (st === "deferred_valid" || st === "deferred") {
+      return { label: "DEFERRED", cls: "vpp-badge vpp-badge-ok", kind: "deferred" };
+    }
+    if (st === "accepted_valid" || st === "accepted") {
+      return { label: "ACCEPTED", cls: "vpp-badge vpp-badge-ok", kind: "accepted" };
+    }
+    if (st === "mitigated") {
+      return { label: "MITIGATED", cls: "vpp-badge vpp-badge-ok", kind: "mitigated" };
+    }
+    if (st === "deferred_invalidated" || st === "accepted_invalidated" || st === "mitigated_invalidated") {
+      return { label: "INVALIDATED WAIVER", cls: "vpp-badge vpp-badge-danger", kind: "invalidated" };
+    }
+    return null;
+  }
+
+  function formatAssumptionsText(assumptions) {
+    if (!assumptions || typeof assumptions !== "object") { return "—"; }
+    var parts = [];
+    Object.keys(assumptions).forEach(function (k) {
+      var v = assumptions[k];
+      if (v !== undefined && v !== null && v !== "") {
+        parts.push(String(k) + "=" + String(v));
+      }
+    });
+    return parts.length ? parts.join(", ") : "none";
+  }
+
+  function getPostTargetOrigin() {
+    return hostOrigin && hostOrigin !== "null" ? hostOrigin : FALLBACK_TARGET_ORIGIN;
+  }
+
+  function hasVerifiedHostOrigin() {
+    return Boolean(hostOrigin && hostOrigin !== "null");
+  }
+
+  function postRpcNotification(method, params) {
+    if (state.mode !== "mcp") { return; }
+    if (!window.parent || window.parent === window) { return; }
+    if (!hasVerifiedHostOrigin()) { return; }
+    window.parent.postMessage({
+      jsonrpc: "2.0",
+      method: method,
+      params: params || {}
+    }, getPostTargetOrigin());
+  }
+
+  function sendRpcRequest(method, params) {
+    return new Promise(function (resolve, reject) {
+      if (!window.parent || window.parent === window) {
+        reject(new Error("No MCP App host parent window"));
+        return;
+      }
+      if (method !== "ui/initialize" && !hasVerifiedHostOrigin()) {
+        reject(new Error("Unverified MCP host origin"));
+        return;
+      }
+      var id = nextRpcId;
+      nextRpcId += 1;
+      if (method === "ui/initialize") {
+        initRpcId = id;
+      }
+      var timer = window.setTimeout(function () {
+        if (hasOwn(pendingCalls, id)) {
+          delete pendingCalls[id];
+          reject(new Error("MCP RPC timeout after " + String(RPC_TIMEOUT_MS) + "ms"));
+        }
+      }, RPC_TIMEOUT_MS);
+      pendingCalls[id] = {
+        resolve: function (val) {
+          window.clearTimeout(timer);
+          resolve(val);
+        },
+        reject: function (err) {
+          window.clearTimeout(timer);
+          reject(err);
+        }
+      };
+      var targetOrigin = method === "ui/initialize" ? getPostTargetOrigin() : hostOrigin;
+      window.parent.postMessage({
+        jsonrpc: "2.0",
+        id: id,
+        method: method,
+        params: params || {}
+      }, targetOrigin);
+    });
+  }
+
+  function applyHostContext(ctx) {
+    if (!ctx || typeof ctx !== "object") { return; }
+    if (ctx.theme === "light" || ctx.theme === "dark") {
+      document.documentElement.setAttribute("data-theme", ctx.theme);
+    }
+    if (ctx.styles && ctx.styles.variables && typeof ctx.styles.variables === "object") {
+      var vars = ctx.styles.variables;
+      Object.keys(vars).forEach(function (k) {
+        if (k.indexOf("--") === 0 && typeof vars[k] === "string") {
+          var vLow = vars[k].toLowerCase();
+          if (vLow.indexOf("url(") !== -1 || vLow.indexOf("expression(") !== -1 || vLow.indexOf("@import") !== -1) {
+            return;
+          }
+          document.documentElement.style.setProperty(k, vars[k]);
+        }
+      });
+    }
+  }
+
+  function extractToolErrorText(res) {
+    if (res && res.structuredContent && res.structuredContent.error) {
+      return String(res.structuredContent.error);
+    }
+    if (res && Array.isArray(res.content) && res.content[0] && res.content[0].text) {
+      return String(res.content[0].text);
+    }
+    if (res && res.error) {
+      return String(res.error);
+    }
+    return "Tool returned an error.";
+  }
+
+  function cleanParams(args) {
+    var out = {};
+    if (!args || typeof args !== "object") { return out; }
+    Object.keys(args).forEach(function (k) {
+      if (args[k] !== undefined && args[k] !== null) {
+        out[k] = args[k];
+      }
+    });
+    return out;
+  }
+
+  function callLoopbackRpc(method, params) {
+    return window.fetch("./api/rpc", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-VPP-CSRF": CSRF_TOKEN
+      },
+      body: JSON.stringify({
+        method: method,
+        params: cleanParams(params)
+      })
+    }).then(function (resp) {
+      return resp.json().catch(function () {
+        return { ok: false, error: "HTTP " + String(resp.status) };
+      }).then(function (body) {
+        if (!resp.ok || !body || body.ok === false) {
+          var errMsg = (body && body.error) ? String(body.error) : ("HTTP " + String(resp.status));
+          throw new Error(errMsg);
+        }
+        return body.result;
+      });
+    });
+  }
+
+  function callServerTool(name, args) {
+    if (state.mode === "static-simulator") {
+      if (name === "vpp_simulate_remediation") {
+        state.simResult = computeStaticSimulation(args && args.action_ids ? args.action_ids : []);
+        state.statusText = "Offline simulation updated";
+        renderAll();
+      }
+      return Promise.resolve(null);
+    }
+    state.statusText = "Running " + name + "...";
+    renderStatus();
+    if (state.mode === "loopback") {
+      return callLoopbackRpc(name, args).then(function (result) {
+        applyToolStructuredData(result, name);
+        state.statusText = "Ready";
+        renderAll();
+        return result;
+      }).catch(function (err) {
+        state.statusText = "Error (" + name + "): " + (err && err.message ? err.message : String(err));
+        renderStatus();
+        return null;
+      });
+    }
+    return sendRpcRequest("tools/call", {
+      name: name,
+      arguments: cleanParams(args)
+    }).then(function (res) {
+      if (res && res.isError === true) {
+        state.statusText = "Error (" + name + "): " + extractToolErrorText(res);
+        renderStatus();
+        return res;
+      }
+      if (res && res.structuredContent) {
+        applyToolStructuredData(res.structuredContent, name);
+      }
+      state.statusText = "Ready";
+      renderAll();
+      return res;
+    }).catch(function (err) {
+      state.statusText = "Error calling " + name + ": " + (err && err.message ? err.message : String(err));
+      renderStatus();
+      return null;
+    });
+  }
+
+  function applyToolStructuredData(data, hintName) {
+    if (!data || typeof data !== "object") { return; }
+    if (hintName === "gui_list_runs") {
+      if (Array.isArray(data.runs)) { state.runs = data.runs; }
+      if (typeof data.allow_write === "boolean") { state.allowWrite = data.allow_write; }
+      state.hasAssetsPath = Boolean(data.has_assets_path);
+      state.hasDecisionsPath = Boolean(data.has_decisions_path);
+      if (!state.runId && data.default_run_id) { state.runId = data.default_run_id; }
+      return;
+    }
+    if (hintName === "gui_assets_overview") {
+      state.assetsOverview = data;
+      return;
+    }
+    if (hintName === "gui_deferrals_overview") {
+      state.deferralsOverview = data;
+      return;
+    }
+    if (hintName === "vpp_query_findings_deferrals") {
+      var dList = Array.isArray(data.findings) ? data.findings : [];
+      var dValid = 0, aValid = 0, mCnt = 0, invCnt = 0;
+      for (var di = 0; di < dList.length; di += 1) {
+        var ds = normDecisionStatus(dList[di] && dList[di].decision_status);
+        if (ds === "deferred_valid" || ds === "deferred") { dValid += 1; }
+        else if (ds === "accepted_valid" || ds === "accepted") { aValid += 1; }
+        else if (ds === "mitigated") { mCnt += 1; }
+        else if (isInvalidatedStatus(ds)) { invCnt += 1; }
+      }
+      state.deferralsOverview = {
+        run_id: data.run_id || state.runId,
+        summary: {
+          deferred_valid_count: dValid,
+          accepted_valid_count: aValid,
+          mitigated_count: mCnt,
+          waived_total: dValid + aValid + mCnt,
+          invalidated_count: invCnt,
+          total_tagged_findings: dList.length,
+          registry_rule_count: 0,
+          unmatched_rule_count: 0
+        },
+        findings: dList,
+        rules: []
+      };
+      return;
+    }
+    if (hintName === "vpp_verify_manifest") {
+      state.manifestVerify = data;
+      return;
+    }
+    if (data.run_id && hintName !== "vpp_diff_and_drift") {
+      state.runId = data.run_id;
+    }
+    if (data.summary && typeof data.summary === "object" && !data.base_run_id) {
+      state.overview = data;
+      if (Array.isArray(data.available_runs) && state.runs.length === 0) {
+        state.runs = data.available_runs;
+      }
+      if (Array.isArray(data.top_remediation_actions) && state.actions.length === 0) {
+        state.actions = data.top_remediation_actions;
+      }
+      if (Array.isArray(data.pre_kev_findings)) {
+        state.preKevFindings = data.pre_kev_findings;
+      }
+    }
+    if (Array.isArray(data.actions)) {
+      state.actions = data.actions;
+    }
+    if (Array.isArray(data.findings)) {
+      state.findings = data.findings;
+      state.findingsTotal = safeNum(data.total, data.findings.length);
+      if (hintName === "vpp_query_findings") {
+        var pre = [];
+        for (var i = 0; i < data.findings.length; i += 1) {
+          if (data.findings[i] && data.findings[i].pre_kev_flag) {
+            pre.push(data.findings[i]);
+          }
+        }
+        if (pre.length > 0 && state.preKevFindings.length === 0) {
+          state.preKevFindings = pre;
+        }
+      }
+    }
+    if (data.finding && data.score_trace) {
+      state.findingDetail = data;
+      state.selectedFindingId = data.finding.finding_id || state.selectedFindingId;
+    }
+    if (hasOwn(data, "risk_reduced") || hasOwn(data, "simulated_risk_after") || (data.delta && data.before && data.after)) {
+      state.simResult = data;
+      if (hintName === "vpp_simulate_remediation" && Array.isArray(data.matched_action_ids)) {
+        state.selectedActionIds = Object.create(null);
+        for (var sIdx = 0; sIdx < data.matched_action_ids.length; sIdx += 1) {
+          state.selectedActionIds[data.matched_action_ids[sIdx]] = true;
+        }
+      }
+    }
+    if (data.base_run_id && data.target_run_id && data.summary) {
+      state.diffReport = data;
+    }
+  }
+
+  function handleMessage(event) {
+    if (!event || !window.parent || event.source !== window.parent) { return; }
+    if (hostOrigin !== null && event.origin !== hostOrigin) { return; }
+    var msg = event.data;
+    if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0") { return; }
+    var validId = hasOwn(msg, "id") && (typeof msg.id === "number" || typeof msg.id === "string");
+    if (hostOrigin === null && validId && msg.id === initRpcId && event.origin && event.origin !== "null") {
+      hostOrigin = event.origin;
+    }
+    if (validId && hasOwn(pendingCalls, msg.id)) {
+      var cb = pendingCalls[msg.id];
+      delete pendingCalls[msg.id];
+      if (msg.error) {
+        cb.reject(new Error(msg.error.message || "RPC error"));
+      } else {
+        cb.resolve(msg.result);
+      }
+      return;
+    }
+    if (msg.method === "ui/notifications/host-context-changed") {
+      applyHostContext(msg.params);
+      return;
+    }
+    if (msg.method === "ui/notifications/tool-input") {
+      state.statusText = "Receiving tool input...";
+      renderStatus();
+      return;
+    }
+    if (msg.method === "ui/notifications/tool-result") {
+      var payload = msg.params || {};
+      var innerRes = payload.result || payload;
+      if (innerRes && innerRes.isError === true) {
+        state.statusText = "Tool error: " + extractToolErrorText(innerRes);
+        renderStatus();
+        return;
+      }
+      if (payload.structuredContent) {
+        applyToolStructuredData(payload.structuredContent, "");
+      } else if (payload.result && payload.result.structuredContent) {
+        applyToolStructuredData(payload.result.structuredContent, "");
+      }
+      state.statusText = "Updated from tool result";
+      renderAll();
+      return;
+    }
+    if (msg.method === "ui/notifications/tool-cancelled") {
+      state.statusText = "Tool execution cancelled";
+      renderStatus();
+    }
+  }
+
+  /* ---- Offline Static-Simulator Set-Cover Engine ---- */
+  function normalizeSnapshot(raw) {
+    if (!raw || typeof raw !== "object") { return null; }
+    var rawFindings = Array.isArray(raw.findings) ? raw.findings : [];
+    var normFindings = [];
+    var fidToIdx = Object.create(null);
+    for (var i = 0; i < rawFindings.length; i += 1) {
+      var f = rawFindings[i] || {};
+      var fid = String(f.finding_id || f.id || ("f_" + i));
+      var sc = safeNum(f.operational_score !== undefined ? f.operational_score : (f.score !== undefined ? f.score : f.op_score), 0);
+      if (sc < 0) { sc = 0; }
+      var nf = {
+        idx: i,
+        finding_id: fid,
+        primary_cve: f.primary_cve || f.cve || "",
+        title: f.title || fid,
+        hostname: f.hostname || f.asset || "",
+        ip_address: f.ip_address || "",
+        operational_score: sc,
+        in_kev: Boolean(f.in_kev !== undefined ? f.in_kev : f.kev),
+        pre_kev_flag: Boolean(f.pre_kev_flag !== undefined ? f.pre_kev_flag : f.pre_kev),
+        priority_tier: String(f.priority_tier || f.tier || "").toUpperCase(),
+        sla_bucket: String(f.sla_bucket || f.sla || "Unclassified"),
+        scoring_track: String(f.scoring_track || f.track || "cve_threat"),
+        inventory_status: String(f.inventory_status || (f.shadow ? "unmatched_shadow" : "matched")),
+        decision_status: normDecisionStatus(f.decision_status),
+        decision_id: f.decision_id || null
+      };
+      fidToIdx[fid] = i;
+      normFindings.push(nf);
+    }
+    var rawActions = Array.isArray(raw.actions) ? raw.actions : [];
+    var normActions = [];
+    for (var j = 0; j < rawActions.length; j += 1) {
+      var a = rawActions[j] || {};
+      var idxList = [];
+      var seenIdx = Object.create(null);
+      var rawIdx = Array.isArray(a.finding_indices) ? a.finding_indices : (Array.isArray(a.f_idx) ? a.f_idx : (Array.isArray(a.indices) ? a.indices : null));
+      if (rawIdx) {
+        for (var k = 0; k < rawIdx.length; k += 1) {
+          var ii = Number(rawIdx[k]);
+          if (Number.isInteger(ii) && ii >= 0 && ii < normFindings.length && !hasOwn(seenIdx, ii)) {
+            seenIdx[ii] = true;
+            idxList.push(ii);
+          }
+        }
+      } else {
+        var rawFids = Array.isArray(a.finding_ids) ? a.finding_ids : (Array.isArray(a.fids) ? a.fids : []);
+        for (var m = 0; m < rawFids.length; m += 1) {
+          var fk = String(rawFids[m]);
+          if (hasOwn(fidToIdx, fk)) {
+            var mi = fidToIdx[fk];
+            if (!hasOwn(seenIdx, mi)) {
+              seenIdx[mi] = true;
+              idxList.push(mi);
+            }
+          }
+        }
+      }
+      var sla3Count = 0;
+      for (var sIdx = 0; sIdx < idxList.length; sIdx += 1) {
+        if (isThreeDaySla(normFindings[idxList[sIdx]].sla_bucket)) { sla3Count += 1; }
+      }
+      var na = Object.assign({}, a);
+      na.action_id = String(a.action_id || a.id || ("act_" + j));
+      na.rank = safeNum(a.rank, j + 1);
+      na.action_type = String(a.action_type || a.type || "remediate_service");
+      na.title = String(a.title || a.target_key || na.action_id);
+      na.operational_risk_reduced = safeNum(a.operational_risk_reduced !== undefined ? a.operational_risk_reduced : a.risk_reduced, 0);
+      na.cumulative_risk_share = safeNum(a.cumulative_risk_share !== undefined ? a.cumulative_risk_share : a.cum_share, 0);
+      na._finding_indices = idxList;
+      na.sla_3d_count = a.sla_3d_count !== undefined ? safeNum(a.sla_3d_count, sla3Count) : sla3Count;
+      normActions.push(na);
+    }
+    var rawAssets = Array.isArray(raw.assets) ? raw.assets : [];
+    var rawShadows = Array.isArray(raw.shadow_assets)
+      ? raw.shadow_assets
+      : rawAssets.filter(function (a) { return a && a.inventory_status === "unmatched_shadow"; });
+    return {
+      run_id: raw.run_id || INITIAL_RUN_ID || "offline-snapshot",
+      profile: raw.profile || (raw.run_meta && raw.run_meta.profile) || "default",
+      run_meta: raw.run_meta || { run_id: raw.run_id || "offline-snapshot", profile: raw.profile || "default" },
+      summary: raw.summary || null,
+      findings: normFindings,
+      actions: normActions,
+      assets: rawAssets,
+      shadow_assets: rawShadows,
+      deferred_findings: Array.isArray(raw.deferred_findings) ? raw.deferred_findings : normFindings.filter(function (x) { return normDecisionStatus(x.decision_status) !== "active"; }),
+      pre_kev_findings: Array.isArray(raw.pre_kev_findings) ? raw.pre_kev_findings : normFindings.filter(function (x) { return x.pre_kev_flag; }),
+      diff: raw.diff || null
+    };
+  }
+
+  function metricsForFindingSubset(findings, excludeSet) {
+    var findingCount = 0;
+    var kevCount = 0;
+    var p1Count = 0;
+    var p2Count = 0;
+    var preKevCount = 0;
+    var sla3Count = 0;
+    var riskSum = 0;
+    var bySla = Object.create(null);
+    for (var i = 0; i < findings.length; i += 1) {
+      if (excludeSet && hasOwn(excludeSet, i)) { continue; }
+      var f = findings[i];
+      findingCount += 1;
+      if (f.in_kev) { kevCount += 1; }
+      if (isP1Tier(f.priority_tier)) { p1Count += 1; }
+      if (isP2Tier(f.priority_tier)) { p2Count += 1; }
+      if (f.pre_kev_flag) { preKevCount += 1; }
+      if (isThreeDaySla(f.sla_bucket)) { sla3Count += 1; }
+      bySla[f.sla_bucket] = (bySla[f.sla_bucket] || 0) + 1;
+      riskSum += safeNum(f.operational_score, 0);
+    }
+    return {
+      finding_count: findingCount,
+      kev_count: kevCount,
+      p1_count: p1Count,
+      p2_count: p2Count,
+      pre_kev_count: preKevCount,
+      sla_3d_count: sla3Count,
+      by_sla_bucket: bySla,
+      total_operational_risk: Math.round(riskSum * 10000) / 10000
+    };
+  }
+
+  function computeStaticSimulation(actionIds) {
+    if (!state.snapshot) { return null; }
+    var findings = state.snapshot.findings;
+    var actionsById = Object.create(null);
+    for (var i = 0; i < state.actions.length; i += 1) {
+      actionsById[state.actions[i].action_id] = state.actions[i];
+    }
+    var covered = Object.create(null);
+    var matched = [];
+    for (var j = 0; j < actionIds.length; j += 1) {
+      var aid = String(actionIds[j]);
+      if (!hasOwn(actionsById, aid)) { continue; }
+      matched.push(aid);
+      var idxs = actionsById[aid]._finding_indices || [];
+      for (var k = 0; k < idxs.length; k += 1) {
+        covered[idxs[k]] = true;
+      }
+    }
+    var before = metricsForFindingSubset(findings, null);
+    var after = metricsForFindingSubset(findings, covered);
+    var riskRed = Math.max(0, Math.round((before.total_operational_risk - after.total_operational_risk) * 10000) / 10000);
+    var pct = before.total_operational_risk > 0 ? Math.round((riskRed / before.total_operational_risk) * 10000) / 100 : 0;
+    var bySla = Object.create(null);
+    Object.keys(before.by_sla_bucket).forEach(function (bk) {
+      var bv = safeNum(before.by_sla_bucket[bk], 0);
+      var av = safeNum(after.by_sla_bucket[bk], 0);
+      bySla[bk] = { before: bv, after: av, resolved: Math.max(0, bv - av) };
+    });
+    var unresolvedKevs = [];
+    for (var u = 0; u < findings.length; u += 1) {
+      if (!hasOwn(covered, u) && findings[u].in_kev) {
+        unresolvedKevs.push(String(findings[u].primary_cve || findings[u].finding_id));
+      }
+    }
+    return {
+      run_id: state.runId,
+      before: before,
+      after: after,
+      by_sla: bySla,
+      unresolved_kevs: unresolvedKevs,
+      delta: {
+        finding_count: before.finding_count - after.finding_count,
+        kev_count: before.kev_count - after.kev_count,
+        p1_count: before.p1_count - after.p1_count,
+        p2_count: before.p2_count - after.p2_count,
+        pre_kev_count: before.pre_kev_count - after.pre_kev_count,
+        sla_3d_count: before.sla_3d_count - after.sla_3d_count,
+        total_operational_risk: riskRed
+      },
+      matched_action_ids: matched,
+      action_ids: matched,
+      total_risk_before: before.total_operational_risk,
+      simulated_risk_after: after.total_operational_risk,
+      risk_reduced: riskRed,
+      risk_reduction_pct: pct,
+      findings_resolved: before.finding_count - after.finding_count,
+      kev_resolved: before.kev_count - after.kev_count,
+      pre_kev_resolved: before.pre_kev_count - after.pre_kev_count,
+      p1_resolved: before.p1_count - after.p1_count
+    };
+  }
+
+  function loadStaticSnapshot() {
+    var tag = document.getElementById("vpp-sim-snapshot");
+    if (!tag || !tag.textContent) {
+      state.statusText = "No embedded simulator snapshot found";
+      renderAll();
+      return;
+    }
+    try {
+      var parsed = JSON.parse(tag.textContent);
+      var snap = normalizeSnapshot(parsed);
+      state.snapshot = snap;
+      state.runId = snap.run_id;
+      state.actions = snap.actions;
+      state.findings = snap.findings;
+      state.findingsTotal = snap.findings.length;
+      state.preKevFindings = snap.pre_kev_findings;
+      state.diffReport = snap.diff;
+      var snapDefList = Array.isArray(snap.deferred_findings) ? snap.deferred_findings : [];
+      var sdDef = 0, sdAcc = 0, sdMit = 0, sdInv = 0;
+      for (var sdi = 0; sdi < snapDefList.length; sdi += 1) {
+        var sdSt = normDecisionStatus(snapDefList[sdi] && snapDefList[sdi].decision_status);
+        if (sdSt === "deferred_valid" || sdSt === "deferred") { sdDef += 1; }
+        else if (sdSt === "accepted_valid" || sdSt === "accepted") { sdAcc += 1; }
+        else if (sdSt === "mitigated") { sdMit += 1; }
+        else if (isInvalidatedStatus(sdSt)) { sdInv += 1; }
+      }
+      state.deferralsOverview = {
+        run_id: snap.run_id,
+        summary: {
+          deferred_valid_count: sdDef,
+          accepted_valid_count: sdAcc,
+          mitigated_count: sdMit,
+          waived_total: sdDef + sdAcc + sdMit,
+          invalidated_count: sdInv,
+          total_tagged_findings: snapDefList.length,
+          registry_rule_count: 0,
+          unmatched_rule_count: 0
+        },
+        findings: snapDefList,
+        rules: []
+      };
+      if (snap.assets && snap.assets.length > 0) {
+        var matchedCnt = snap.assets.length - snap.shadow_assets.length;
+        state.assetsOverview = {
+          run_id: snap.run_id,
+          total_assets: snap.assets.length,
+          matched_assets: matchedCnt,
+          shadow_assets_count: snap.shadow_assets.length,
+          coverage_pct: Math.round((matchedCnt / snap.assets.length) * 1000) / 10,
+          assets: snap.assets,
+          shadow_assets: snap.shadow_assets,
+          stale_rules: []
+        };
+      }
+      var byTier = Object.create(null);
+      var bySla = Object.create(null);
+      var kevCnt = 0;
+      var pkCnt = 0;
+      for (var i = 0; i < snap.findings.length; i += 1) {
+        var f = snap.findings[i];
+        if (f.priority_tier) { byTier[f.priority_tier] = (byTier[f.priority_tier] || 0) + 1; }
+        bySla[f.sla_bucket] = (bySla[f.sla_bucket] || 0) + 1;
+        if (f.in_kev) { kevCnt += 1; }
+        if (f.pre_kev_flag) { pkCnt += 1; }
+      }
+      state.overview = {
+        run_id: snap.run_id,
+        run_meta: snap.run_meta,
+        summary: snap.summary || {
+          run_id: snap.run_id,
+          total_findings: snap.findings.length,
+          total_assets: 0,
+          shadow_assets: snap.shadow_assets.length,
+          kev_findings: kevCnt,
+          pre_kev_findings: pkCnt,
+          remediation_action_count: snap.actions.length,
+          by_priority_tier: byTier,
+          by_sla_bucket: bySla,
+          by_decision_status: {}
+        },
+        top_remediation_actions: snap.actions,
+        pre_kev_findings: snap.pre_kev_findings,
+        shadow_assets: snap.shadow_assets
+      };
+      state.simResult = computeStaticSimulation([]);
+      state.statusText = "Offline What-If Simulator ready (0 network calls)";
+    } catch (err) {
+      state.statusText = "Failed to parse embedded snapshot: " + String(err.message || err);
+    }
+    renderAll();
+  }
+
+  /* ---- UI Actions & Presets ---- */
+  function switchTab(tabId) {
+    state.activeTab = tabId;
+    var tabs = document.querySelectorAll(".vpp-tab");
+    for (var i = 0; i < tabs.length; i += 1) {
+      var isSel = tabs[i].getAttribute("data-tab") === tabId;
+      tabs[i].setAttribute("aria-selected", isSel ? "true" : "false");
+    }
+    var panels = document.querySelectorAll(".vpp-panel");
+    for (var j = 0; j < panels.length; j += 1) {
+      var pMatch = panels[j].getAttribute("data-panel") === tabId;
+      if (pMatch) { panels[j].classList.add("is-active"); }
+      else { panels[j].classList.remove("is-active"); }
+    }
+    if (state.mode === "loopback") {
+      if (tabId === "findings" && state.findings.length === 0) { loadFindings(); }
+      if (tabId === "assets" && !state.assetsOverview) {
+        callServerTool("gui_assets_overview", { run_id: state.runId || undefined });
+      }
+      if (tabId === "deferrals" && !state.deferralsOverview) {
+        callServerTool("gui_deferrals_overview", { run_id: state.runId || undefined });
+      }
+      if (tabId === "diff" && !state.diffReport && state.runs.length >= 2) {
+        callServerTool("vpp_diff_and_drift", { target_run_id: state.runId || undefined });
+      }
+    } else if (state.mode === "mcp" && tabId === "deferrals" && !state.deferralsOverview) {
+      sendRpcRequest("tools/call", {
+        name: "vpp_query_findings",
+        arguments: cleanParams({ run_id: state.runId || undefined, decision_status: "non_active", limit: 200 })
+      }).then(function (res) {
+        if (res && res.structuredContent) {
+          applyToolStructuredData(res.structuredContent, "vpp_query_findings_deferrals");
+          renderAll();
+        }
+      }).catch(function () {});
+    }
+    postRpcNotification("ui/notifications/size-changed", {
+      height: document.documentElement.scrollHeight || 640
+    });
+  }
+
+  function triggerRemediationSimulation() {
+    var chosen = [];
+    Object.keys(state.selectedActionIds).forEach(function (aid) {
+      if (state.selectedActionIds[aid]) { chosen.push(aid); }
+    });
+    if (state.mode === "static-simulator") {
+      state.simResult = computeStaticSimulation(chosen);
+      renderRemediation();
+      return;
+    }
+    if (chosen.length === 0) {
+      state.simResult = null;
+      renderRemediation();
+      return;
+    }
+    callServerTool("vpp_simulate_remediation", {
+      action_ids: chosen,
+      run_id: state.runId || undefined
+    });
+  }
+
+  function applySimPreset(preset) {
+    state.selectedActionIds = Object.create(null);
+    var acts = state.actions || [];
+    if (preset === "reset") {
+      triggerRemediationSimulation();
+      return;
+    }
+    if (state.mode !== "static-simulator") {
+      var req = { run_id: state.runId || undefined };
+      if (state.actionTypeFilter && state.actionTypeFilter !== "all") {
+        req.action_types = [state.actionTypeFilter];
+      }
+      if (preset === "top3") { req.top_n = 3; }
+      else if (preset === "clear_kev") { req.goal = "clear-kev"; }
+      else if (preset === "clear_3d") { req.goal = "clear-3day"; }
+      else if (preset === "cut80") { req.goal = "risk-pct"; req.target_risk_pct = 80; }
+      callServerTool("vpp_simulate_remediation", req);
+      return;
+    }
+    var filteredActs = acts;
+    if (state.actionTypeFilter && state.actionTypeFilter !== "all") {
+      filteredActs = [];
+      for (var fa = 0; fa < acts.length; fa += 1) {
+        if (String(acts[fa].action_type || "") === state.actionTypeFilter) {
+          filteredActs.push(acts[fa]);
+        }
+      }
+    }
+    if (preset === "top3") {
+      for (var i = 0; i < Math.min(3, filteredActs.length); i += 1) {
+        state.selectedActionIds[filteredActs[i].action_id] = true;
+      }
+    } else if (preset === "clear_kev") {
+      for (var j = 0; j < filteredActs.length; j += 1) {
+        if (safeNum(filteredActs[j].kev_count, 0) > 0) {
+          state.selectedActionIds[filteredActs[j].action_id] = true;
+        }
+      }
+    } else if (preset === "clear_3d") {
+      for (var k = 0; k < filteredActs.length; k += 1) {
+        var a = filteredActs[k];
+        var s3 = a.sla_3d_count !== undefined ? safeNum(a.sla_3d_count, 0) : (a.metadata && a.metadata.sla_3d_count !== undefined ? safeNum(a.metadata.sla_3d_count, 0) : -1);
+        if (s3 > 0 || (s3 < 0 && (safeNum(a.kev_count, 0) > 0 || safeNum(a.p1_count, 0) > 0))) {
+          state.selectedActionIds[a.action_id] = true;
+        }
+      }
+    } else if (preset === "cut80") {
+      var totalRisk = 0;
+      for (var r = 0; r < filteredActs.length; r += 1) {
+        totalRisk += safeNum(filteredActs[r].operational_risk_reduced, 0);
+      }
+      var accum = 0;
+      for (var m = 0; m < filteredActs.length; m += 1) {
+        state.selectedActionIds[filteredActs[m].action_id] = true;
+        accum += safeNum(filteredActs[m].operational_risk_reduced, 0);
+        var share = safeNum(filteredActs[m].cumulative_risk_share, 0);
+        if ((state.actionTypeFilter === "all" && share >= 0.80) || (totalRisk > 0 && (accum / totalRisk) >= 0.80)) {
+          break;
+        }
+      }
+    }
+    triggerRemediationSimulation();
+  }
+
+  function loadFindings() {
+    if (state.mode === "static-simulator") {
+      renderFindings();
+      return;
+    }
+    var params = { run_id: state.runId || undefined, limit: 100, offset: 0 };
+    if (state.findingsFilter === "p1") { params.priority = "P1"; }
+    else if (state.findingsFilter === "active") { params.decision_status = "active"; }
+    else if (state.findingsFilter === "deferred") { params.decision_status = "waived"; }
+    else if (state.findingsFilter === "invalidated") { params.decision_status = "invalidated"; }
+    else if (state.findingsFilter === "kev") { params.in_kev = true; }
+    else if (state.findingsFilter === "prekev") { params.pre_kev = true; }
+    else if (state.findingsFilter === "shadow") { params.unmatched_shadow = true; }
+    else if (state.findingsFilter === "track_a") { params.track = "cve_threat"; }
+    else if (state.findingsFilter === "track_b") { params.track = "exposure_weakness"; }
+    if (state.findingsSearch && state.findingsSearch.trim()) {
+      params.search = state.findingsSearch.trim();
+    }
+    callServerTool("vpp_query_findings", params);
+  }
+
+  function loadLoopbackRunData(runId) {
+    state.runId = runId || state.runId;
+    state.selectedActionIds = Object.create(null);
+    state.simResult = null;
+    state.findingDetail = null;
+    state.selectedFindingId = null;
+    state.lastPrefilledFindingId = null;
+    state.assetsOverview = null;
+    state.deferralsOverview = null;
+    state.diffReport = null;
+    var rArg = state.runId ? { run_id: state.runId } : {};
+    return callServerTool("vpp_run_overview", rArg).then(function () {
+      return callServerTool("vpp_remediation_plan", { run_id: state.runId || undefined, limit: 100 });
+    }).then(function () {
+      return loadFindings();
+    }).then(function () {
+      return callServerTool("gui_assets_overview", { run_id: state.runId || undefined });
+    }).then(function () {
+      return callServerTool("gui_deferrals_overview", { run_id: state.runId || undefined });
+    });
+  }
+
+  /* ---- Renderers (100% DOM API, zero unsafe string HTML) ---- */
+  function renderStatus() {
+    var node = document.getElementById("vpp-status");
+    if (node) { node.textContent = state.statusText; }
+  }
+
+  function renderRunSwitcher() {
+    var sel = document.getElementById("vpp-run-select");
+    var baseSel = document.getElementById("vpp-diff-base");
+    var tgtSel = document.getElementById("vpp-diff-target");
+    if (!sel) { return; }
+    if (state.mode !== "loopback" || !state.runs.length) {
+      sel.classList.add("vpp-hidden");
+      return;
+    }
+    sel.classList.remove("vpp-hidden");
+    clearNode(sel);
+    if (baseSel) { clearNode(baseSel); }
+    if (tgtSel) { clearNode(tgtSel); }
+    for (var i = 0; i < state.runs.length; i += 1) {
+      var r = state.runs[i];
+      var lbl = String(r.run_id) + " (" + String(r.profile || "default") + ", " + String(r.finding_count || 0) + " findings)";
+      var opt = el("option", null, lbl);
+      opt.value = r.run_id;
+      if (r.run_id === state.runId) { opt.selected = true; }
+      sel.appendChild(opt);
+      if (baseSel) {
+        var bOpt = el("option", null, r.run_id);
+        bOpt.value = r.run_id;
+        if (i === 1) { bOpt.selected = true; }
+        baseSel.appendChild(bOpt);
+      }
+      if (tgtSel) {
+        var tOpt = el("option", null, r.run_id);
+        tOpt.value = r.run_id;
+        if (r.run_id === state.runId || (i === 0 && !state.runId)) { tOpt.selected = true; }
+        tgtSel.appendChild(tOpt);
+      }
+    }
+  }
+
+  function renderOverview() {
+    var metaNode = document.getElementById("vpp-run-meta");
+    var kpiGrid = document.getElementById("vpp-kpis");
+    var slaBox = document.getElementById("vpp-sla-bars");
+    var burnBox = document.getElementById("vpp-overview-burndown");
+    clearNode(kpiGrid);
+    clearNode(slaBox);
+    clearNode(burnBox);
+    var ov = state.overview;
+    if (!ov || !ov.summary) {
+      metaNode.textContent = state.runId ? ("Run: " + state.runId) : "Waiting for run overview...";
+      slaBox.appendChild(el("div", "vpp-empty", "No SLA distribution loaded yet."));
+      burnBox.appendChild(el("div", "vpp-empty", "No remediation burn-down loaded yet."));
+      return;
+    }
+    var s = ov.summary;
+    var tiers = s.by_priority_tier || s.by_priority || {};
+    var slas = s.by_sla_bucket || s.by_sla || {};
+    var statuses = s.by_decision_status || {};
+    var profile = (ov.run_meta && ov.run_meta.profile) ? ov.run_meta.profile : "default";
+    metaNode.textContent = "Run: " + String(ov.run_id || s.run_id || "n/a") +
+      " | Profile: " + String(profile) +
+      " | Mode: " + String(state.mode) +
+      (state.mode === "loopback" ? (" | Write: " + (state.allowWrite ? "ENABLED" : "READ-ONLY")) : "");
+
+    var p1Total = safeNum(tiers.P1, 0) + safeNum(tiers.P1B, 0);
+    var sla3Total = 0;
+    Object.keys(slas).forEach(function (k) {
+      if (isThreeDaySla(k)) { sla3Total += safeNum(slas[k], 0); }
+    });
+    var waivedTotal = safeNum(statuses.deferred_valid, 0) + safeNum(statuses.accepted_valid, 0) + safeNum(statuses.mitigated, 0) + safeNum(statuses.deferred, 0) + safeNum(statuses.accepted, 0);
+    var invTotal = safeNum(statuses.deferred_invalidated, 0) + safeNum(statuses.accepted_invalidated, 0) + safeNum(statuses.mitigated_invalidated, 0);
+
+    var cards = [
+      ["Findings", s.total_findings || 0, "Track A: " + String(s.cve_findings || 0) + " / B: " + String(s.exposure_findings || 0), null],
+      ["P1 Priority", p1Total, "P2: " + String(tiers.P2 || 0) + " | P3: " + String(tiers.P3 || 0), null],
+      ["3-Day SLA", sla3Total, "Urgent remediation", null],
+      ["CISA KEV", s.kev_findings || 0, "Known exploited", null],
+      ["Pre-KEV", s.pre_kev_findings || state.preKevFindings.length || 0, "Velocity breakouts", null],
+      ["Shadow IT", s.shadow_assets || 0, "of " + String(s.total_assets || 0) + " assets", "assets"],
+      ["Active Waivers", waivedTotal, "Deferred / Accepted / Mitigated", "deferrals:all"],
+      ["Invalidated Waivers", invTotal, "Assumptions drifted", "deferrals:invalidated"]
+    ];
+    for (var i = 0; i < cards.length; i += 1) {
+      (function (cd) {
+        var clickAction = cd[3];
+        var card = el("div", clickAction ? "vpp-kpi vpp-kpi-click" : "vpp-kpi");
+        card.appendChild(el("div", "vpp-kpi-label", cd[0]));
+        card.appendChild(el("div", "vpp-kpi-val", cd[1]));
+        card.appendChild(el("div", "vpp-kpi-sub", cd[2]));
+        if (clickAction) {
+          card.addEventListener("click", function () {
+            if (clickAction === "assets") {
+              switchTab("assets");
+            } else if (clickAction.indexOf("deferrals:") === 0) {
+              var wantF = clickAction.split(":")[1] || "all";
+              setDeferralsFilter(wantF);
+              switchTab("deferrals");
+            }
+          });
+        }
+        kpiGrid.appendChild(card);
+      })(cards[i]);
+    }
+
+    var slaKeys = Object.keys(slas);
+    var totalF = Math.max(1, safeNum(s.total_findings, 0));
+    if (slaKeys.length === 0) {
+      slaBox.appendChild(el("div", "vpp-empty", "No SLA buckets recorded."));
+    } else {
+      slaKeys.forEach(function (bucket) {
+        var cnt = safeNum(slas[bucket], 0);
+        var pct = Math.max(3, Math.min(100, Math.round((cnt / totalF) * 100)));
+        var row = el("div", "vpp-bar-wrap");
+        row.appendChild(el("span", "vpp-bar-label", bucket));
+        var track = el("div", "vpp-bar-track");
+        var fill = el("div", "vpp-bar-fill" + (isThreeDaySla(bucket) ? " vpp-bar-danger" : ""));
+        fill.style.width = String(pct) + "%";
+        track.appendChild(fill);
+        row.appendChild(track);
+        row.appendChild(el("span", "vpp-mono", String(cnt)));
+        slaBox.appendChild(row);
+      });
+    }
+
+    var topActs = (state.actions || []).slice(0, 5);
+    if (topActs.length === 0) {
+      burnBox.appendChild(el("div", "vpp-empty", "No Remediation@1.0 actions available."));
+    } else {
+      for (var j = 0; j < topActs.length; j += 1) {
+        var a = topActs[j];
+        var cumPct = Math.max(4, Math.min(100, Math.round(safeNum(a.cumulative_risk_share, 0) * 100)));
+        var bRow = el("div", "vpp-bar-wrap");
+        bRow.appendChild(el("span", "vpp-bar-label", "#" + String(a.rank || (j + 1)) + " " + String(a.title || a.action_id)));
+        var bTrack = el("div", "vpp-bar-track");
+        var bFill = el("div", "vpp-bar-fill vpp-bar-ok");
+        bFill.style.width = String(cumPct) + "%";
+        bTrack.appendChild(bFill);
+        bRow.appendChild(bTrack);
+        bRow.appendChild(el("span", "vpp-mono", String(cumPct) + "%"));
+        burnBox.appendChild(bRow);
+      }
+    }
+  }
+
+  function renderPreKev() {
+    var listNode = document.getElementById("vpp-prekev-list");
+    clearNode(listNode);
+    var items = state.preKevFindings || [];
+    if (items.length === 0) {
+      listNode.appendChild(el("div", "vpp-empty", "No Pre-KEV emerging threat signals detected."));
+      return;
+    }
+    for (var i = 0; i < Math.min(10, items.length); i += 1) {
+      (function (item) {
+        var row = el("div", "vpp-row");
+        var top = el("div", "vpp-row-top");
+        var headLeft = el("div", "vpp-toolbar");
+        headLeft.appendChild(el("span", "vpp-cve-pill", String(item.primary_cve || item.finding_id)));
+        if (item.title) {
+          headLeft.appendChild(el("span", "vpp-finding-title", String(item.title)));
+        }
+        top.appendChild(headLeft);
+        var pkScore = item.pre_kev_score !== undefined && item.pre_kev_score !== null ? safeNum(item.pre_kev_score, 0).toFixed(3) : "n/a";
+        top.appendChild(el("span", "vpp-badge vpp-badge-warn", "Pre-KEV " + pkScore));
+        row.appendChild(top);
+        var slopeVal = item.epss_slope !== undefined && item.epss_slope !== null ? safeNum(item.epss_slope, 0).toFixed(4) : "n/a";
+        var reasons = Array.isArray(item.pre_kev_reasons) && item.pre_kev_reasons.length > 0 ? item.pre_kev_reasons.join(", ") : "velocity signal";
+        var pkMeta = el("div", "vpp-meta-strip");
+        pkMeta.appendChild(kvInline("Asset", item.hostname || item.ip_address || item.asset_id || "n/a", "vpp-kv-val-accent", true));
+        pkMeta.appendChild(kvInline("EPSS Slope", slopeVal, "vpp-kv-val-warn", true));
+        pkMeta.appendChild(kvInline("Signal", reasons, "", false));
+        row.appendChild(pkMeta);
+        if (state.mode !== "static-simulator") {
+          var btn = el("button", "vpp-btn", "Inspect Trace");
+          btn.type = "button";
+          btn.addEventListener("click", function () {
+            switchTab("findings");
+            callServerTool("vpp_explain_finding", { finding_id: item.finding_id, run_id: state.runId || undefined });
+          });
+          row.appendChild(btn);
+        }
+        listNode.appendChild(row);
+      })(items[i]);
+    }
+  }
+
+  function renderRemediation() {
+    var listNode = document.getElementById("vpp-remediation-list");
+    var simNode = document.getElementById("vpp-sim-summary");
+    var kevWarn = document.getElementById("vpp-sim-kev-warn");
+    var burnNode = document.getElementById("vpp-sim-burndown");
+    clearNode(listNode);
+    clearNode(simNode);
+    clearNode(kevWarn);
+    clearNode(burnNode);
+
+    var sr = state.simResult;
+    if (sr) {
+      simNode.style.display = "flex";
+      var b = sr.before || {};
+      var a = sr.after || {};
+      var d = sr.delta || {};
+      var actList = sr.matched_action_ids || sr.action_ids || [];
+      var rBefore = sr.total_risk_before !== undefined ? safeNum(sr.total_risk_before, 0) : safeNum(b.total_operational_risk, 0);
+      var rAfter = sr.simulated_risk_after !== undefined ? safeNum(sr.simulated_risk_after, 0) : safeNum(a.total_operational_risk, 0);
+      var rRed = sr.risk_reduced !== undefined ? safeNum(sr.risk_reduced, 0) : safeNum(d.total_operational_risk, 0);
+      var pct = safeNum(sr.risk_reduction_pct, rBefore > 0 ? (rRed / rBefore * 100) : 0);
+      var fBefore = safeNum(b.finding_count, 0);
+      var fAfter = safeNum(a.finding_count, Math.max(0, fBefore - safeNum(sr.findings_resolved, safeNum(d.finding_count, 0))));
+      var kBefore = safeNum(b.kev_count, 0);
+      var kAfter = safeNum(a.kev_count, Math.max(0, kBefore - safeNum(sr.kev_resolved, safeNum(d.kev_count, 0))));
+      var p1Before = safeNum(b.p1_count, 0);
+      var p1After = safeNum(a.p1_count, Math.max(0, p1Before - safeNum(sr.p1_resolved, safeNum(d.p1_count, 0))));
+      var pkBefore = safeNum(b.pre_kev_count, 0);
+      var pkAfter = safeNum(a.pre_kev_count, Math.max(0, pkBefore - safeNum(sr.pre_kev_resolved, safeNum(d.pre_kev_count, 0))));
+
+      simNode.appendChild(el("strong", null, "Counterfactual What-If Simulation (" + String(actList.length) + " action(s) selected)"));
+      var kpiRow = el("div", "vpp-kpis");
+      var simCards = [
+        ["Operational Risk", rBefore.toFixed(1) + " -> " + rAfter.toFixed(1), "-" + rRed.toFixed(2) + " (" + pct.toFixed(1) + "% cut)"],
+        ["Active Findings", String(fBefore) + " -> " + String(fAfter), "-" + String(Math.max(0, fBefore - fAfter)) + " resolved"],
+        ["P1 Priority", String(p1Before) + " -> " + String(p1After), "-" + String(Math.max(0, p1Before - p1After)) + " cleared"],
+        ["CISA KEV", String(kBefore) + " -> " + String(kAfter), "-" + String(Math.max(0, kBefore - kAfter)) + " cleared"],
+        ["Pre-KEV Signals", String(pkBefore) + " -> " + String(pkAfter), "-" + String(Math.max(0, pkBefore - pkAfter)) + " cleared"]
+      ];
+      if (b.sla_3d_count !== undefined && a.sla_3d_count !== undefined) {
+        simCards.push(["3-Day SLA", String(b.sla_3d_count) + " -> " + String(a.sla_3d_count), "-" + String(Math.max(0, safeNum(b.sla_3d_count, 0) - safeNum(a.sla_3d_count, 0))) + " cleared"]);
+      }
+      for (var scIdx = 0; scIdx < simCards.length; scIdx += 1) {
+        var c = el("div", "vpp-kpi");
+        c.appendChild(el("div", "vpp-kpi-label", simCards[scIdx][0]));
+        c.appendChild(el("div", "vpp-kpi-val", simCards[scIdx][1]));
+        c.appendChild(el("div", "vpp-kpi-sub", simCards[scIdx][2]));
+        kpiRow.appendChild(c);
+      }
+      simNode.appendChild(kpiRow);
+
+      if (sr.by_sla && typeof sr.by_sla === "object") {
+        var slaShift = el("div", "vpp-toolbar");
+        Object.keys(sr.by_sla).forEach(function (bk) {
+          var row = sr.by_sla[bk] || {};
+          var bv = safeNum(row.before, 0);
+          var av = safeNum(row.after, 0);
+          if (bv === 0 && av === 0) { return; }
+          slaShift.appendChild(el("span", "vpp-badge " + (isThreeDaySla(bk) && av > 0 ? "vpp-badge-danger" : "vpp-badge-accent"), bk + ": " + String(bv) + " -> " + String(av)));
+        });
+        if (slaShift.childNodes.length > 0) { simNode.appendChild(slaShift); }
+      } else {
+        var bSla = b.by_sla_bucket || b.sla_counts || null;
+        var aSla = a.by_sla_bucket || a.sla_counts || null;
+        if (bSla && aSla) {
+          var slaShift2 = el("div", "vpp-toolbar");
+          Object.keys(bSla).forEach(function (bk) {
+            var bv = safeNum(bSla[bk], 0);
+            var av = safeNum(aSla[bk], 0);
+            slaShift2.appendChild(el("span", "vpp-badge " + (isThreeDaySla(bk) && av > 0 ? "vpp-badge-danger" : "vpp-badge-accent"), bk + ": " + String(bv) + " -> " + String(av)));
+          });
+          simNode.appendChild(slaShift2);
+        }
+      }
+
+      if (kAfter > 0) {
+        kevWarn.className = "vpp-callout vpp-callout-warn";
+        var unres = Array.isArray(sr.unresolved_kevs) && sr.unresolved_kevs.length > 0 ? (" [" + sr.unresolved_kevs.slice(0, 8).join(", ") + "]") : "";
+        kevWarn.textContent = "Residual KEV Warning: " + String(kAfter) + " CISA KEV finding(s) remain unresolved in this simulated plan" + unres + ". Use 'Clear KEVs' to isolate mandatory patches.";
+      } else if (kBefore > 0 && kAfter === 0) {
+        kevWarn.className = "vpp-callout vpp-callout-ok";
+        kevWarn.textContent = "All " + String(kBefore) + " CISA KEV finding(s) are eliminated under this simulated plan.";
+      } else {
+        kevWarn.className = "vpp-hidden";
+      }
+
+      var barRow = el("div", "vpp-bar-wrap");
+      barRow.appendChild(el("span", "vpp-bar-label", "Risk Burn-Down"));
+      var trk = el("div", "vpp-bar-track");
+      var fl = el("div", "vpp-bar-fill vpp-bar-ok");
+      fl.style.width = String(Math.max(0, Math.min(100, pct))) + "%";
+      trk.appendChild(fl);
+      barRow.appendChild(trk);
+      barRow.appendChild(el("span", "vpp-mono", pct.toFixed(1) + "%"));
+      burnNode.appendChild(barRow);
+    } else {
+      simNode.style.display = "none";
+      kevWarn.className = "vpp-hidden";
+    }
+
+    var filtered = (state.actions || []).filter(function (act) {
+      return state.actionTypeFilter === "all" || act.action_type === state.actionTypeFilter;
+    });
+    if (filtered.length === 0) {
+      listNode.appendChild(el("div", "vpp-empty", "No Remediation@1.0 actions match the active filter."));
+      return;
+    }
+
+    for (var i = 0; i < filtered.length; i += 1) {
+      (function (act) {
+        var row = el("div", "vpp-row");
+        var top = el("div", "vpp-row-top");
+        var lbl = el("label", "vpp-row-label");
+        var cb = el("input");
+        cb.type = "checkbox";
+        cb.checked = Boolean(state.selectedActionIds[act.action_id]);
+        cb.addEventListener("change", function () {
+          state.selectedActionIds[act.action_id] = cb.checked;
+          triggerRemediationSimulation();
+        });
+        lbl.appendChild(cb);
+        lbl.appendChild(el("span", null, "#" + String(act.rank || (i + 1)) + " " + String(act.title || act.target_key || act.action_id)));
+        top.appendChild(lbl);
+        var badges = el("div", "vpp-toolbar");
+        badges.appendChild(el("span", "vpp-badge", String(act.action_type || "patch")));
+        if (safeNum(act.kev_count, 0) > 0) {
+          badges.appendChild(el("span", "vpp-badge vpp-badge-danger", "KEV " + String(act.kev_count)));
+        }
+        badges.appendChild(el("span", "vpp-badge vpp-badge-ok", "-" + safeNum(act.operational_risk_reduced, 0).toFixed(2) + " risk"));
+        top.appendChild(badges);
+        row.appendChild(top);
+        var metaStrip = el("div", "vpp-meta-strip");
+        metaStrip.appendChild(kvInline("Findings", String(act.finding_count || 0), "", true));
+        metaStrip.appendChild(kvInline("Assets", String(act.asset_count || 0), "", true));
+        metaStrip.appendChild(kvInline("P1", String(act.p1_count || 0), safeNum(act.p1_count, 0) > 0 ? "vpp-kv-val-danger" : "", true));
+        metaStrip.appendChild(kvInline("Pre-KEV", String(act.pre_kev_count || 0), safeNum(act.pre_kev_count, 0) > 0 ? "vpp-kv-val-warn" : "", true));
+        metaStrip.appendChild(kvInline("Cum. Share", (safeNum(act.cumulative_risk_share, 0) * 100).toFixed(1) + "%", "vpp-kv-val-accent", true));
+        row.appendChild(metaStrip);
+        listNode.appendChild(row);
+      })(filtered[i]);
+    }
+  }
+
+  function renderFindings() {
+    var listNode = document.getElementById("vpp-findings-list");
+    var countNode = document.getElementById("vpp-findings-count");
+    clearNode(listNode);
+    var items = state.findings || [];
+    if (state.mode === "static-simulator") {
+      if (state.findingsFilter === "deferred" && state.snapshot && Array.isArray(state.snapshot.deferred_findings)) {
+        items = state.snapshot.deferred_findings.filter(function (f) { return isWaivedStatus(f.decision_status); });
+      } else if (state.findingsFilter === "invalidated" && state.snapshot && Array.isArray(state.snapshot.deferred_findings)) {
+        items = state.snapshot.deferred_findings.filter(function (f) { return isInvalidatedStatus(f.decision_status); });
+      }
+      var q = (state.findingsSearch || "").trim().toLowerCase();
+      items = items.filter(function (f) {
+        if (state.findingsFilter === "active" && normDecisionStatus(f.decision_status) !== "active") { return false; }
+        if (state.findingsFilter === "deferred" && !isWaivedStatus(f.decision_status)) { return false; }
+        if (state.findingsFilter === "invalidated" && !isInvalidatedStatus(f.decision_status)) { return false; }
+        if (state.findingsFilter === "p1" && !isP1Tier(f.priority_tier)) { return false; }
+        if (state.findingsFilter === "kev" && !f.in_kev) { return false; }
+        if (state.findingsFilter === "prekev" && !f.pre_kev_flag) { return false; }
+        if (state.findingsFilter === "shadow" && f.inventory_status !== "unmatched_shadow") { return false; }
+        if (state.findingsFilter === "track_a" && f.scoring_track !== "cve_threat") { return false; }
+        if (state.findingsFilter === "track_b" && f.scoring_track !== "exposure_weakness") { return false; }
+        if (q) {
+          var hay = (String(f.primary_cve || "") + " " + String(f.title || "") + " " + String(f.hostname || "") + " " + String(f.finding_id || "") + " " + String(f.decision_id || "")).toLowerCase();
+          if (hay.indexOf(q) === -1) { return false; }
+        }
+        return true;
+      });
+    }
+    if (countNode) {
+      countNode.textContent = "Showing " + String(items.length) + " of " + String(state.findingsTotal || items.length);
+    }
+    if (items.length === 0) {
+      listNode.appendChild(el("div", "vpp-empty", "No findings match the current filter."));
+      return;
+    }
+    for (var i = 0; i < items.length; i += 1) {
+      (function (item) {
+        var isSel = state.selectedFindingId && state.selectedFindingId === item.finding_id;
+        var badgeSpec = decisionBadgeSpec(item.decision_status);
+        var rowCls = "vpp-row vpp-row-click" + (isSel ? " vpp-row-selected" : "");
+        if (badgeSpec) {
+          rowCls += badgeSpec.kind === "invalidated" ? " vpp-row-invalidated" : " vpp-row-waived";
+        }
+        var row = el("div", rowCls);
+        var top = el("div", "vpp-row-top");
+        var headLeft = el("div", "vpp-toolbar");
+        headLeft.appendChild(el("span", "vpp-cve-pill", String(item.primary_cve || item.finding_id)));
+        if (item.title) {
+          headLeft.appendChild(el("span", "vpp-finding-title", String(item.title)));
+        }
+        top.appendChild(headLeft);
+        var badges = el("div", "vpp-toolbar");
+        if (badgeSpec) {
+          badges.appendChild(el("span", badgeSpec.cls, badgeSpec.label));
+        }
+        if (item.priority_tier) {
+          badges.appendChild(el("span", "vpp-badge " + (isP1Tier(item.priority_tier) ? "vpp-badge-danger" : "vpp-badge-accent"), item.priority_tier));
+        }
+        if (item.in_kev) { badges.appendChild(el("span", "vpp-badge vpp-badge-danger", "KEV")); }
+        if (item.pre_kev_flag) { badges.appendChild(el("span", "vpp-badge vpp-badge-warn", "Pre-KEV")); }
+        badges.appendChild(el("span", "vpp-badge", "Score " + safeNum(item.operational_score, 0).toFixed(2)));
+        top.appendChild(badges);
+        row.appendChild(top);
+        var meta = el("div", "vpp-meta-strip");
+        meta.appendChild(kvInline("Asset", item.hostname || item.ip_address || item.asset_id || "n/a", "vpp-kv-val-accent", true));
+        meta.appendChild(kvInline("SLA", item.sla_bucket || "n/a", slaToneCls(item.sla_bucket), false));
+        meta.appendChild(kvInline("Track", item.scoring_track || "n/a", "", true));
+        if (item.inventory_status === "unmatched_shadow") {
+          meta.appendChild(el("span", "vpp-badge vpp-badge-warn", "SHADOW IT"));
+        }
+        if (badgeSpec || item.decision_id) {
+          var decLabel = String(item.decision_id || normDecisionStatus(item.decision_status));
+          if (item.decision_id && badgeSpec) {
+            decLabel += " (" + String(normDecisionStatus(item.decision_status)) + ")";
+          }
+          meta.appendChild(kvInline("Decision", decLabel, badgeSpec && badgeSpec.kind === "invalidated" ? "vpp-kv-val-danger" : "vpp-kv-val-ok", true));
+        }
+        row.appendChild(meta);
+        row.addEventListener("click", function () {
+          state.selectedFindingId = item.finding_id;
+          if (state.mode === "static-simulator") {
+            state.findingDetail = { finding: item, score_trace: {}, ssvc: { priority_tier: item.priority_tier, sla_bucket: item.sla_bucket, decision_status: item.decision_status || "active", decision_id: item.decision_id || null, rationale_summary: item.rationale_summary || "" }, ml_aci: {}, pre_kev: { flag: item.pre_kev_flag }, evidence: [], remediation_actions: [] };
+            renderFindings();
+            renderFindingDetail();
+          } else {
+            callServerTool("vpp_explain_finding", { finding_id: item.finding_id, run_id: state.runId || undefined });
+          }
+        });
+        listNode.appendChild(row);
+      })(items[i]);
+    }
+  }
+
+  function renderFindingDetail() {
+    var box = document.getElementById("vpp-finding-detail");
+    var defBox = document.getElementById("vpp-deferral-box");
+    clearNode(box);
+    if (defBox) {
+      if (state.mode === "loopback" && state.allowWrite) { defBox.classList.remove("vpp-hidden"); }
+      else { defBox.classList.add("vpp-hidden"); }
+    }
+    var d = state.findingDetail;
+    if (!d || !d.finding) {
+      box.appendChild(el("div", "vpp-empty", "Click a finding row or call vpp_explain_finding to inspect SSVC path, CVSS provenance, ACI@3.0 ML attributions, Pre-KEV velocity, and evidence."));
+      return;
+    }
+    var f = d.finding;
+    var st = d.score_trace || {};
+    var ssvc = d.ssvc || {};
+    var detBadge = decisionBadgeSpec(ssvc.decision_status);
+    if (detBadge) {
+      var govCallout = el("div", detBadge.kind === "invalidated" ? "vpp-callout vpp-callout-warn" : "vpp-callout vpp-callout-ok");
+      var govTop = el("div", "vpp-row-top");
+      var govText = "Governance Tag: " + detBadge.label +
+        (ssvc.decision_id ? (" (" + String(ssvc.decision_id) + ")") : "") +
+        " — status: " + String(ssvc.decision_status || "active");
+      govTop.appendChild(el("span", null, govText));
+      var goDefBtn = el("button", "vpp-btn", "View in Deferrals & Waivers");
+      goDefBtn.type = "button";
+      goDefBtn.addEventListener("click", function () { switchTab("deferrals"); });
+      govTop.appendChild(goDefBtn);
+      govCallout.appendChild(govTop);
+      var assumedState = ssvc.assumed_state && typeof ssvc.assumed_state === "object" ? ssvc.assumed_state : {};
+      var vPreds = Array.isArray(assumedState.violated_predicates) ? assumedState.violated_predicates : [];
+      if (vPreds.length > 0) {
+        var violStrip = el("div", "vpp-meta-strip");
+        violStrip.appendChild(kvInline("Violated Assumptions", vPreds.join(", "), "vpp-kv-val-danger", true));
+        govCallout.appendChild(violStrip);
+      }
+      box.appendChild(govCallout);
+    }
+    var detHead = el("div", "vpp-toolbar");
+    detHead.appendChild(el("span", "vpp-cve-pill", String(f.primary_cve || f.finding_id)));
+    if (f.title) {
+      detHead.appendChild(el("span", "vpp-inspector-title", String(f.title)));
+    }
+    box.appendChild(detHead);
+
+    var coreGrid = el("div", "vpp-kv-grid");
+    coreGrid.appendChild(kvCell("Asset", f.hostname || f.ip_address || f.asset_id || "n/a", "vpp-kv-val-accent", true));
+    coreGrid.appendChild(kvCell(
+      "Operational Score",
+      safeNum(f.operational_score, 0).toFixed(2) + " (" + String(f.risk_band || "n/a") + ")",
+      scoreToneCls(f.operational_score, f.risk_band),
+      false
+    ));
+    coreGrid.appendChild(kvCell(
+      "Priority Tier",
+      String(ssvc.priority_tier || "n/a") + (ssvc.oal_compat ? (" (" + String(ssvc.oal_compat) + ")") : ""),
+      tierToneCls(ssvc.priority_tier),
+      false
+    ));
+    coreGrid.appendChild(kvCell("SSVC Action", ssvc.ssvc_action || "n/a", "", false));
+    coreGrid.appendChild(kvCell("SLA Bucket", ssvc.sla_bucket || "n/a", slaToneCls(ssvc.sla_bucket), false));
+    var decTone = detBadge ? (detBadge.kind === "invalidated" ? "vpp-kv-val-danger" : "vpp-kv-val-ok") : "";
+    coreGrid.appendChild(kvCell("Decision Status", ssvc.decision_status || "active", decTone, true));
+    coreGrid.appendChild(kvCell("Scoring Track", f.scoring_track || "n/a", "", true));
+    var cvssVal = String(st.cvss_score !== undefined && st.cvss_score !== null ? st.cvss_score : "n/a");
+    if (st.cvss_provenance) { cvssVal += " (" + String(st.cvss_provenance) + ")"; }
+    coreGrid.appendChild(kvCell("CVSS / Provenance", cvssVal, "", true));
+    coreGrid.appendChild(kvCell("EPSS Probability", st.epss_score !== undefined && st.epss_score !== null ? String(st.epss_score) : "n/a", "", true));
+    box.appendChild(coreGrid);
+
+    if (ssvc.ssvc_path || ssvc.rationale_summary) {
+      var ratBlock = el("div", "vpp-detail-block");
+      ratBlock.appendChild(el("strong", "vpp-kv-key", "SSVC Path / Rationale: "));
+      ratBlock.appendChild(el("span", null, String(ssvc.ssvc_path || ssvc.rationale_summary)));
+      box.appendChild(ratBlock);
+    }
+
+    var ml = d.ml_aci || {};
+    var attrs = Array.isArray(ml.attributions) ? ml.attributions : [];
+    var mlHead = el("div", "vpp-section-head");
+    mlHead.appendChild(el("span", null, "ACI@3.0 ML Attributions"));
+    var mlMeta = el("div", "vpp-meta-strip");
+    mlMeta.appendChild(kvInline("Model", String(ml.model_id || "heuristic/off"), "", true));
+    mlMeta.appendChild(kvInline("Confidence", ml.confidence !== null && ml.confidence !== undefined ? safeNum(ml.confidence, 0).toFixed(3) : "n/a", "vpp-kv-val-accent", true));
+    mlHead.appendChild(mlMeta);
+    box.appendChild(mlHead);
+    if (attrs.length === 0) {
+      box.appendChild(el("div", "vpp-empty", "No ML feature attributions attached."));
+    } else {
+      for (var i = 0; i < attrs.length; i += 1) {
+        var a = attrs[i] || {};
+        var barRow = el("div", "vpp-bar-wrap");
+        barRow.appendChild(el("span", "vpp-mono vpp-bar-label", String(a.feature || a.token || ("feature_" + i))));
+        var track = el("div", "vpp-bar-track");
+        var fill = el("div", "vpp-bar-fill");
+        var rawContrib = Number(a.contribution !== undefined ? a.contribution : (a.weight || 0));
+        var safeContrib = Number.isFinite(rawContrib) ? rawContrib : 0;
+        var contrib = Math.abs(safeContrib);
+        var pct = Math.max(4, Math.min(100, contrib * 100));
+        fill.style.width = String(pct) + "%";
+        track.appendChild(fill);
+        barRow.appendChild(track);
+        barRow.appendChild(el("span", "vpp-kv-val vpp-mono", safeContrib.toFixed(4)));
+        box.appendChild(barRow);
+      }
+    }
+
+    var pk = d.pre_kev || {};
+    var pkHead = el("div", "vpp-section-head");
+    pkHead.appendChild(el("span", null, "Pre-KEV Velocity"));
+    box.appendChild(pkHead);
+    var pkGrid = el("div", "vpp-kv-grid");
+    pkGrid.appendChild(kvCell("Pre-KEV Flag", String(Boolean(pk.flag)), Boolean(pk.flag) ? "vpp-kv-val-warn" : "", true));
+    pkGrid.appendChild(kvCell("Velocity Score", pk.score !== null && pk.score !== undefined ? safeNum(pk.score, 0).toFixed(3) : "n/a", Boolean(pk.flag) ? "vpp-kv-val-warn" : "", true));
+    pkGrid.appendChild(kvCell("7d Delta", pk.epss_delta_7d !== null && pk.epss_delta_7d !== undefined ? safeNum(pk.epss_delta_7d, 0).toFixed(4) : "n/a", "", true));
+    pkGrid.appendChild(kvCell("30d Delta", pk.epss_delta_30d !== null && pk.epss_delta_30d !== undefined ? safeNum(pk.epss_delta_30d, 0).toFixed(4) : "n/a", "", true));
+    pkGrid.appendChild(kvCell("EPSS Slope", pk.epss_slope !== null && pk.epss_slope !== undefined ? safeNum(pk.epss_slope, 0).toFixed(4) : "n/a", "", true));
+    box.appendChild(pkGrid);
+
+    var evs = Array.isArray(d.evidence) ? d.evidence : [];
+    var evHead = el("div", "vpp-section-head");
+    evHead.appendChild(el("span", null, "Evidence (" + String(evs.length) + ")"));
+    box.appendChild(evHead);
+    if (evs.length === 0) {
+      box.appendChild(el("div", "vpp-empty", "No raw scanner evidence records attached."));
+    } else {
+      for (var eIdx = 0; eIdx < Math.min(5, evs.length); eIdx += 1) {
+        var ev = evs[eIdx] || {};
+        var evRow = el("div", "vpp-detail-item");
+        var evTop = el("div", "vpp-toolbar");
+        evTop.appendChild(el("span", "vpp-badge vpp-badge-accent", String(ev.source_format || "scan")));
+        var sigLoc = String(ev.scanner_sig || ev.raw_location || "");
+        if (sigLoc) {
+          evTop.appendChild(el("strong", "vpp-kv-key vpp-mono", sigLoc));
+        }
+        evRow.appendChild(evTop);
+        var excerpt = String(ev.evidence_excerpt || "").slice(0, 180);
+        if (excerpt) {
+          evRow.appendChild(el("div", "vpp-mono", excerpt));
+        }
+        box.appendChild(evRow);
+      }
+    }
+
+    var rems = Array.isArray(d.remediation_actions) ? d.remediation_actions : [];
+    var remHead = el("div", "vpp-section-head");
+    remHead.appendChild(el("span", null, "Linked Remediation Actions (" + String(rems.length) + ")"));
+    box.appendChild(remHead);
+    if (rems.length === 0) {
+      box.appendChild(el("div", "vpp-empty", "No linked remediation actions for this finding."));
+    } else {
+      for (var j = 0; j < rems.length; j += 1) {
+        var ra = rems[j];
+        var remRow = el("div", "vpp-detail-item");
+        remRow.appendChild(el("strong", "vpp-kv-key", "#" + String(ra.rank || (j + 1)) + " " + String(ra.title || ra.target_key || ra.action_id)));
+        remRow.appendChild(el("span", "vpp-badge vpp-badge-ok", "risk -" + safeNum(ra.operational_risk_reduced, 0).toFixed(2)));
+        box.appendChild(remRow);
+      }
+    }
+
+    var det = el("details");
+    det.appendChild(el("summary", "vpp-summary-toggle", "Raw score_trace JSON"));
+    det.appendChild(el("pre", "vpp-pre vpp-mono", JSON.stringify(st, null, 2)));
+    box.appendChild(det);
+
+    if (state.mode === "loopback" && state.allowWrite && state.lastPrefilledFindingId !== f.finding_id) {
+      state.lastPrefilledFindingId = f.finding_id;
+      var apIn = document.getElementById("vpp-def-asset");
+      var cvIn = document.getElementById("vpp-def-cve");
+      var noKevCb = document.getElementById("vpp-def-asm-nokev");
+      var kevHint = document.getElementById("vpp-def-kev-hint");
+      if (apIn) { apIn.value = f.hostname || f.ip_address || f.asset_id || ""; }
+      if (cvIn) {
+        var firstSig = evs.length > 0 && evs[0] && evs[0].scanner_sig ? evs[0].scanner_sig : "";
+        cvIn.value = f.primary_cve || firstSig || f.finding_id || "";
+      }
+      if (noKevCb) {
+        if (Boolean(f.in_kev)) {
+          noKevCb.checked = false;
+          if (kevHint) {
+            kevHint.textContent = "Already in CISA KEV (in_kev=true). Left unchecked to avoid immediate kev_flipped invalidation — set at least one falsifiable guardrail (e.g. Max EPSS or Internet Facing) before saving.";
+          }
+        } else {
+          noKevCb.checked = true;
+          if (kevHint) {
+            kevHint.textContent = "Auto-checked: if this CVE later enters CISA KEV, VulnParse-Pin automatically invalidates the deferral.";
+          }
+        }
+      }
+    }
+  }
+
+  function renderAssets() {
+    var kpiNode = document.getElementById("vpp-assets-kpis");
+    var listNode = document.getElementById("vpp-assets-list");
+    var staleNode = document.getElementById("vpp-stale-rules-list");
+    var promoBox = document.getElementById("vpp-promote-box");
+    clearNode(kpiNode);
+    clearNode(listNode);
+    clearNode(staleNode);
+    if (promoBox) {
+      if (state.mode === "loopback" && state.allowWrite) { promoBox.classList.remove("vpp-hidden"); }
+      else { promoBox.classList.add("vpp-hidden"); }
+    }
+    var ao = state.assetsOverview;
+    var assets = ao && Array.isArray(ao.assets) ? ao.assets : ((state.overview && Array.isArray(state.overview.shadow_assets)) ? state.overview.shadow_assets : []);
+    var stale = ao && Array.isArray(ao.stale_rules) ? ao.stale_rules : [];
+    var totalA = ao ? safeNum(ao.total_assets, assets.length) : (state.overview && state.overview.summary ? safeNum(state.overview.summary.total_assets, assets.length) : assets.length);
+    var matchedA = ao ? safeNum(ao.matched_assets, 0) : (state.overview && state.overview.summary ? safeNum(state.overview.summary.matched_assets, 0) : 0);
+    var shadowA = ao ? safeNum(ao.shadow_assets_count, 0) : (state.overview && state.overview.summary ? safeNum(state.overview.summary.shadow_assets, 0) : 0);
+    var covPct = ao ? safeNum(ao.coverage_pct, 0) : (totalA > 0 ? Math.round((matchedA / totalA) * 1000) / 10 : 100);
+
+    var aCards = [
+      ["Total Assets", totalA],
+      ["Matched Inventory", matchedA],
+      ["Unmatched Shadow IT", shadowA],
+      ["Inventory Coverage", covPct.toFixed(1) + "%"],
+      ["Stale assets.yaml Rules", stale.length]
+    ];
+    for (var k = 0; k < aCards.length; k += 1) {
+      var kc = el("div", "vpp-kpi");
+      kc.appendChild(el("div", "vpp-kpi-label", aCards[k][0]));
+      kc.appendChild(el("div", "vpp-kpi-val", aCards[k][1]));
+      kpiNode.appendChild(kc);
+    }
+
+    var filtered = assets.filter(function (a) {
+      if (state.assetsFilter === "shadow") { return a.inventory_status === "unmatched_shadow"; }
+      if (state.assetsFilter === "matched") { return a.inventory_status === "matched"; }
+      return true;
+    });
+    if (filtered.length === 0) {
+      listNode.appendChild(el("div", "vpp-empty", "No assets to display."));
+    } else {
+      var tbl = el("table", "vpp-table");
+      var thead = el("thead");
+      var htr = el("tr");
+      ["Asset", "Status", "Rule", "Criticality", "Open Ports", "Findings", "Action"].forEach(function (h) {
+        htr.appendChild(el("th", null, h));
+      });
+      thead.appendChild(htr);
+      tbl.appendChild(thead);
+      var tbody = el("tbody");
+      for (var i = 0; i < filtered.length; i += 1) {
+        (function (a) {
+          var tr = el("tr");
+          var label = String(a.hostname || a.label || a.ip_address || a.target_uri || a.image_or_repo || a.asset_id || "n/a");
+          var sub = a.ip_address && a.hostname ? (" (" + a.ip_address + ")") : "";
+          tr.appendChild(el("td", "vpp-mono", label + sub));
+          var stTd = el("td");
+          var isShadow = a.inventory_status === "unmatched_shadow";
+          stTd.appendChild(el("span", "vpp-badge " + (isShadow ? "vpp-badge-warn" : "vpp-badge-ok"), isShadow ? "unmatched_shadow" : "matched"));
+          tr.appendChild(stTd);
+          tr.appendChild(el("td", "vpp-mono", String(a.matched_rule_id || "—")));
+          tr.appendChild(el("td", null, String(a.declared_criticality || a.derived_criticality || "n/a") + (a.internet_facing ? " (internet)" : "")));
+          var ports = Array.isArray(a.open_ports) ? a.open_ports.join(", ") : "";
+          tr.appendChild(el("td", "vpp-mono", ports || "—"));
+          tr.appendChild(el("td", "vpp-mono", String(a.finding_count || 0) + (safeNum(a.kev_count, 0) > 0 ? (" / " + String(a.kev_count) + " KEV") : "")));
+          var actTd = el("td");
+          if (isShadow && state.mode === "loopback" && state.allowWrite) {
+            var pBtn = el("button", "vpp-btn", "Prefill Promote");
+            pBtn.type = "button";
+            pBtn.addEventListener("click", function () {
+              var idEl = document.getElementById("vpp-promo-id");
+              var ipEl = document.getElementById("vpp-promo-cidr");
+              var hostEl = document.getElementById("vpp-promo-host");
+              var aidEl = document.getElementById("vpp-promo-asset-id");
+              if (idEl) { idEl.value = "promoted-" + String(a.hostname || a.ip_address || a.asset_id || "shadow").replace(/[^a-zA-Z0-9]+/g, "-").toLowerCase().slice(0, 40); }
+              if (ipEl) { ipEl.value = a.ip_address || ""; }
+              if (hostEl) { hostEl.value = a.hostname || ""; }
+              if (aidEl) { aidEl.value = a.asset_id || ""; }
+            });
+            actTd.appendChild(pBtn);
+          } else {
+            actTd.textContent = "—";
+          }
+          tr.appendChild(actTd);
+          tbody.appendChild(tr);
+        })(filtered[i]);
+      }
+      tbl.appendChild(tbody);
+      listNode.appendChild(tbl);
+    }
+
+    if (stale.length === 0) {
+      staleNode.appendChild(el("div", "vpp-empty", "No stale assets.yaml rules detected (or no assets.yaml configured)."));
+    } else {
+      for (var s = 0; s < stale.length; s += 1) {
+        var sr = stale[s];
+        var txt = typeof sr === "string" ? sr : (String(sr.rule_id || sr.id || "rule") + (sr.owner ? (" — owner: " + sr.owner) : ""));
+        staleNode.appendChild(el("div", "vpp-row vpp-mono", txt));
+      }
+    }
+  }
+
+  function setDeferralsFilter(filterKey) {
+    state.deferralsFilter = filterKey || "all";
+    var dBtns = document.querySelectorAll("[data-dfilter]");
+    for (var i = 0; i < dBtns.length; i += 1) {
+      dBtns[i].classList.toggle("vpp-btn-active", dBtns[i].getAttribute("data-dfilter") === state.deferralsFilter);
+    }
+    renderDeferrals();
+  }
+
+  function renderDeferrals() {
+    var tabBtn = document.getElementById("vpp-tab-deferrals");
+    var kpiNode = document.getElementById("vpp-deferrals-kpis");
+    var findingsNode = document.getElementById("vpp-deferrals-findings-list");
+    var rulesNode = document.getElementById("vpp-deferrals-rules-list");
+    var newBtn = document.getElementById("vpp-deferrals-new-btn");
+    clearNode(kpiNode);
+    clearNode(findingsNode);
+    clearNode(rulesNode);
+    if (newBtn) {
+      if (state.mode === "loopback" && state.allowWrite) { newBtn.classList.remove("vpp-hidden"); }
+      else { newBtn.classList.add("vpp-hidden"); }
+    }
+
+    var ov = state.deferralsOverview;
+    var tagged = ov && Array.isArray(ov.findings) ? ov.findings : [];
+    var rules = ov && Array.isArray(ov.rules) ? ov.rules : [];
+    var sum = (ov && ov.summary) ? ov.summary : null;
+    var statuses = (state.overview && state.overview.summary && state.overview.summary.by_decision_status) ? state.overview.summary.by_decision_status : {};
+
+    var defCnt = sum ? safeNum(sum.deferred_valid_count, 0) : (safeNum(statuses.deferred_valid, 0) + safeNum(statuses.deferred, 0));
+    var accCnt = sum ? safeNum(sum.accepted_valid_count, 0) : (safeNum(statuses.accepted_valid, 0) + safeNum(statuses.accepted, 0));
+    var mitCnt = sum ? safeNum(sum.mitigated_count, 0) : safeNum(statuses.mitigated, 0);
+    var invCnt = sum ? safeNum(sum.invalidated_count, 0) : (safeNum(statuses.deferred_invalidated, 0) + safeNum(statuses.accepted_invalidated, 0) + safeNum(statuses.mitigated_invalidated, 0));
+    var regCnt = sum ? safeNum(sum.registry_rule_count, rules.length) : rules.length;
+    var badgeTotal = Math.max(defCnt + accCnt + mitCnt + invCnt, tagged.length);
+    if (tabBtn) {
+      tabBtn.textContent = badgeTotal > 0 ? ("5. Deferrals & Waivers (" + String(badgeTotal) + ")") : "5. Deferrals & Waivers";
+    }
+
+    var dCards = [
+      ["Active Deferrals", defCnt, "deferred_valid"],
+      ["Risk Accepted", accCnt, "accepted_valid"],
+      ["Mitigated", mitCnt, "mitigated"],
+      ["Invalidated Waivers", invCnt, "Assumptions violated"],
+      ["Registry Rules", regCnt, (ov && ov.decisions_path) ? "decisions.yaml / assets.yaml" : "Configured rules"]
+    ];
+    for (var k = 0; k < dCards.length; k += 1) {
+      var kc = el("div", "vpp-kpi");
+      kc.appendChild(el("div", "vpp-kpi-label", dCards[k][0]));
+      kc.appendChild(el("div", "vpp-kpi-val", dCards[k][1]));
+      kc.appendChild(el("div", "vpp-kpi-sub", dCards[k][2]));
+      kpiNode.appendChild(kc);
+    }
+
+    var filtered = tagged.filter(function (item) {
+      var sp = decisionBadgeSpec(item && item.decision_status);
+      if (state.deferralsFilter === "all") { return true; }
+      return Boolean(sp && sp.kind === state.deferralsFilter);
+    });
+
+    if (filtered.length === 0) {
+      findingsNode.appendChild(el("div", "vpp-empty",
+        tagged.length === 0
+          ? "No findings are currently deferred, risk-accepted, mitigated, or invalidated in this run."
+          : "No tagged findings match the selected filter."
+      ));
+    } else {
+      var tbl = el("table", "vpp-table");
+      var thead = el("thead");
+      var htr = el("tr");
+      ["Finding / CVE", "Asset", "Tag", "Tier / SLA", "Decision ID", "Owner", "Expires", "Rationale / Drift", "Action"].forEach(function (h) {
+        htr.appendChild(el("th", null, h));
+      });
+      thead.appendChild(htr);
+      tbl.appendChild(thead);
+      var tbody = el("tbody");
+      for (var i = 0; i < filtered.length; i += 1) {
+        (function (item) {
+          var tr = el("tr");
+          tr.appendChild(el("td", "vpp-mono", String(item.primary_cve || item.finding_id) + (item.title ? (" — " + String(item.title).slice(0, 64)) : "")));
+          tr.appendChild(el("td", "vpp-mono", String(item.hostname || item.ip_address || item.asset_id || "n/a")));
+          var tagTd = el("td");
+          var bSpec = decisionBadgeSpec(item.decision_status);
+          tagTd.appendChild(el("span", bSpec ? bSpec.cls : "vpp-badge", bSpec ? bSpec.label : String(item.decision_status || "active")));
+          tr.appendChild(tagTd);
+          tr.appendChild(el("td", "vpp-mono", String(item.priority_tier || "n/a") + " / " + String(item.sla_bucket || "n/a")));
+          tr.appendChild(el("td", "vpp-mono", String(item.decision_id || "—")));
+          tr.appendChild(el("td", null, String(item.owner || "—")));
+          tr.appendChild(el("td", "vpp-mono", String(item.expires_at || "—")));
+          var vPreds = Array.isArray(item.violated_predicates) && item.violated_predicates.length > 0 ? ("Violated: " + item.violated_predicates.join(", ") + " | ") : "";
+          tr.appendChild(el("td", null, vPreds + String(item.rationale || item.rationale_summary || "—").slice(0, 140)));
+          var actTd = el("td");
+          var insBtn = el("button", "vpp-btn", "Inspect");
+          insBtn.type = "button";
+          insBtn.addEventListener("click", function () {
+            state.selectedFindingId = item.finding_id;
+            state.lastPrefilledFindingId = null;
+            switchTab("findings");
+            if (state.mode === "static-simulator") {
+              state.findingDetail = {
+                finding: item,
+                score_trace: {},
+                ssvc: {
+                  priority_tier: item.priority_tier,
+                  sla_bucket: item.sla_bucket,
+                  decision_status: item.decision_status || "active",
+                  decision_id: item.decision_id || null,
+                  rationale_summary: item.rationale_summary || "",
+                  assumed_state: { violated_predicates: item.violated_predicates || [] }
+                },
+                ml_aci: {},
+                pre_kev: { flag: Boolean(item.pre_kev_flag) },
+                evidence: [],
+                remediation_actions: []
+              };
+              renderFindings();
+              renderFindingDetail();
+            } else {
+              callServerTool("vpp_explain_finding", { finding_id: item.finding_id, run_id: state.runId || undefined });
+            }
+          });
+          actTd.appendChild(insBtn);
+          tr.appendChild(actTd);
+          tbody.appendChild(tr);
+        })(filtered[i]);
+      }
+      tbl.appendChild(tbody);
+      findingsNode.appendChild(tbl);
+    }
+
+    if (rules.length === 0) {
+      rulesNode.appendChild(el("div", "vpp-empty",
+        state.mode === "loopback"
+          ? "No rules loaded from decisions.yaml or inline assets.yaml decisions."
+          : "Registry rule table is displayed in local vpp gui mode when decisions.yaml is attached."
+      ));
+    } else {
+      var rTbl = el("table", "vpp-table");
+      var rHead = el("thead");
+      var rHtr = el("tr");
+      ["Decision ID", "Source", "Declared", "CVE / Rule", "Asset Pattern", "Owner", "Expires", "Assumptions", "Matched in Run"].forEach(function (h) {
+        rHtr.appendChild(el("th", null, h));
+      });
+      rHead.appendChild(rHtr);
+      rTbl.appendChild(rHead);
+      var rBody = el("tbody");
+      for (var rIdx = 0; rIdx < rules.length; rIdx += 1) {
+        var r = rules[rIdx] || {};
+        var rTr = el("tr");
+        rTr.appendChild(el("td", "vpp-mono", String(r.id || "—")));
+        rTr.appendChild(el("td", "vpp-mono", String(r.source || "decisions.yaml")));
+        var decTd = el("td");
+        var rBadge = decisionBadgeSpec(r.status);
+        decTd.appendChild(el("span", rBadge ? rBadge.cls : "vpp-badge", rBadge ? rBadge.label : String(r.status || "deferred")));
+        rTr.appendChild(decTd);
+        rTr.appendChild(el("td", "vpp-mono", String(r.cve_or_rule_id || "—")));
+        rTr.appendChild(el("td", "vpp-mono", String(r.asset_pattern || r.asset_id || "(all assets)")));
+        rTr.appendChild(el("td", null, String(r.owner || "—")));
+        rTr.appendChild(el("td", "vpp-mono", String(r.expires_at || "—")));
+        rTr.appendChild(el("td", "vpp-mono", formatAssumptionsText(r.assumptions)));
+        var mTd = el("td");
+        var mCnt = safeNum(r.matched_findings_count, 0);
+        var effMap = r.effective_statuses && typeof r.effective_statuses === "object" ? r.effective_statuses : {};
+        var hasInv = Boolean(effMap.deferred_invalidated || effMap.accepted_invalidated || effMap.mitigated_invalidated);
+        if (mCnt === 0) {
+          mTd.appendChild(el("span", "vpp-badge vpp-badge-warn", "0 matched"));
+        } else if (hasInv) {
+          mTd.appendChild(el("span", "vpp-badge vpp-badge-danger", String(mCnt) + " invalidated"));
+        } else {
+          mTd.appendChild(el("span", "vpp-badge vpp-badge-ok", String(mCnt) + " active match"));
+        }
+        rTr.appendChild(mTd);
+        rBody.appendChild(rTr);
+      }
+      rTbl.appendChild(rBody);
+      rulesNode.appendChild(rTbl);
+    }
+  }
+
+  function renderDiffSectionTable(parent, title, rows, columns) {
+    parent.appendChild(el("div", "vpp-card-head", title + " (" + String(rows.length) + ")"));
+    if (!rows.length) {
+      parent.appendChild(el("div", "vpp-empty", "None recorded."));
+      return;
+    }
+    var wrap = el("div", "vpp-table-wrap");
+    var tbl = el("table", "vpp-table");
+    var thead = el("thead");
+    var htr = el("tr");
+    columns.forEach(function (c) { htr.appendChild(el("th", null, c[0])); });
+    thead.appendChild(htr);
+    tbl.appendChild(thead);
+    var tbody = el("tbody");
+    for (var i = 0; i < Math.min(50, rows.length); i += 1) {
+      var r = rows[i] || {};
+      var tr = el("tr");
+      columns.forEach(function (c) {
+        var val = typeof c[1] === "function" ? c[1](r) : r[c[1]];
+        tr.appendChild(el("td", "vpp-mono", val !== undefined && val !== null ? String(val) : "—"));
+      });
+      tbody.appendChild(tr);
+    }
+    tbl.appendChild(tbody);
+    wrap.appendChild(tbl);
+    parent.appendChild(wrap);
+  }
+
+  function renderDiff() {
+    var kpiNode = document.getElementById("vpp-diff-kpis");
+    var bodyNode = document.getElementById("vpp-diff-tables");
+    clearNode(kpiNode);
+    clearNode(bodyNode);
+    var dr = state.diffReport;
+    if (!dr || !dr.summary) {
+      bodyNode.appendChild(el("div", "vpp-empty", "Select base and target runs and click 'Run Diff' (or call vpp_diff_and_drift) to view scan drift and waiver invalidations."));
+      return;
+    }
+    var sm = dr.summary;
+    var cards = [
+      ["New High-Risk", sm.newly_introduced_high_risk || 0],
+      ["Intel Escalations", sm.threat_intel_escalated || 0],
+      ["Verified Remediated", sm.verified_remediated || 0],
+      ["Invalidated Waivers", sm.invalidated_assumptions || 0],
+      ["New Shadow Assets", sm.shadow_assets_new || 0]
+    ];
+    for (var i = 0; i < cards.length; i += 1) {
+      var kc = el("div", "vpp-kpi");
+      kc.appendChild(el("div", "vpp-kpi-label", cards[i][0]));
+      kc.appendChild(el("div", "vpp-kpi-val", cards[i][1]));
+      kpiNode.appendChild(kc);
+    }
+    renderDiffSectionTable(bodyNode, "Newly Introduced High-Risk Findings", dr.newly_introduced_high_risk || [], [
+      ["Finding / CVE", function (r) { return r.primary_cve || r.finding_id; }],
+      ["Title", "title"],
+      ["Tier", "priority_tier"],
+      ["Score", "operational_score"]
+    ]);
+    renderDiffSectionTable(bodyNode, "Threat Intel Escalations", dr.threat_intel_escalated || [], [
+      ["Finding / CVE", function (r) { return r.primary_cve || r.finding_id; }],
+      ["Reasons", function (r) { return Array.isArray(r.reasons) ? r.reasons.join(", ") : (r.reason || ""); }],
+      ["Delta", function (r) { return String(r.base_priority_tier || "?") + " -> " + String(r.target_priority_tier || "?"); }]
+    ]);
+    renderDiffSectionTable(bodyNode, "Verified Remediations", dr.verified_remediated || [], [
+      ["Finding / CVE", function (r) { return r.primary_cve || r.finding_id; }],
+      ["Title", "title"],
+      ["Asset Present", "asset_still_present"]
+    ]);
+    renderDiffSectionTable(bodyNode, "Invalidated Waiver Assumptions", dr.invalidated_assumptions || [], [
+      ["Decision ID", "decision_id"],
+      ["Finding / CVE", function (r) { return r.primary_cve || r.finding_id; }],
+      ["Violated", function (r) { return Array.isArray(r.violated_predicates) ? r.violated_predicates.join(", ") : (r.reason || ""); }]
+    ]);
+  }
+
+  function renderExports() {
+    var btnsWrap = document.getElementById("vpp-export-actions");
+    var proofNode = document.getElementById("vpp-manifest-proof");
+    var msgNode = document.getElementById("vpp-export-msg");
+    clearNode(proofNode);
+    if (btnsWrap) {
+      if (state.mode === "loopback") { btnsWrap.classList.remove("vpp-hidden"); }
+      else { btnsWrap.classList.add("vpp-hidden"); }
+    }
+    if (msgNode) { msgNode.textContent = state.exportMsg || ""; }
+    var rm = state.overview && state.overview.run_meta ? state.overview.run_meta : null;
+    if (!rm) {
+      proofNode.appendChild(el("div", "vpp-empty", "No run metadata loaded yet."));
+    } else {
+      var fields = [
+        ["Run ID", rm.run_id || state.runId || "n/a"],
+        ["VPP Version", rm.vpp_version || "__VPP_VERSION__"],
+        ["Profile", rm.profile || "default"],
+        ["Created (UTC)", rm.created_at_utc || "n/a"],
+        ["Manifest Digest", rm.manifest_digest || "(not signed / modified since manifest)"],
+        ["Config SHA-256", rm.config_sha256 || "n/a"],
+        ["Assets SHA-256", rm.assets_sha256 || "n/a"],
+        ["Decisions SHA-256", rm.decisions_sha256 || "n/a"]
+      ];
+      for (var i = 0; i < fields.length; i += 1) {
+        var r = el("div", "vpp-detail-item");
+        r.appendChild(el("strong", "vpp-kv-key", fields[i][0]));
+        r.appendChild(el("span", "vpp-kv-val vpp-mono", String(fields[i][1])));
+        proofNode.appendChild(r);
+      }
+    }
+    if (state.manifestVerify) {
+      var mv = state.manifestVerify;
+      proofNode.appendChild(el("div", "vpp-callout vpp-callout-ok",
+        "Verified RunManifest: run=" + String(mv.run_id || "n/a") +
+        " | ledger_entries=" + String(mv.ledger_entry_count || 0) +
+        " | digest=" + String(mv.manifest_digest || "n/a")
+      ));
+    }
+  }
+
+  function renderAll() {
+    renderStatus();
+    renderRunSwitcher();
+    renderOverview();
+    renderPreKev();
+    renderRemediation();
+    renderFindings();
+    renderFindingDetail();
+    renderAssets();
+    renderDeferrals();
+    renderDiff();
+    renderExports();
+    postRpcNotification("ui/notifications/size-changed", {
+      height: document.documentElement.scrollHeight || 640
+    });
+  }
+
+  function triggerClientDownload(filename, mimeType, content) {
+    var blob = new Blob([content], { type: mimeType || "application/octet-stream" });
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement("a");
+    a.href = url;
+    a.download = filename || "vpp_export.txt";
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    window.setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+  }
+
+  function wireEvents() {
+    var tabs = document.querySelectorAll(".vpp-tab");
+    for (var i = 0; i < tabs.length; i += 1) {
+      (function (btn) {
+        btn.addEventListener("click", function () {
+          switchTab(btn.getAttribute("data-tab"));
+        });
+      })(tabs[i]);
+    }
+    var themeBtn = document.getElementById("vpp-theme-btn");
+    if (themeBtn) {
+      themeBtn.addEventListener("click", function () {
+        var cur = document.documentElement.getAttribute("data-theme");
+        document.documentElement.setAttribute("data-theme", cur === "light" ? "dark" : "light");
+      });
+    }
+    var refreshBtn = document.getElementById("vpp-refresh-btn");
+    if (refreshBtn) {
+      refreshBtn.addEventListener("click", function () {
+        if (state.mode === "loopback") { loadLoopbackRunData(state.runId); }
+        else if (state.mode === "mcp") { callServerTool("vpp_run_overview", state.runId ? { run_id: state.runId } : {}); }
+      });
+    }
+    var runSel = document.getElementById("vpp-run-select");
+    if (runSel) {
+      runSel.addEventListener("change", function () {
+        loadLoopbackRunData(runSel.value);
+      });
+    }
+    var openSimBtn = document.getElementById("vpp-open-sim-btn");
+    if (openSimBtn) {
+      openSimBtn.addEventListener("click", function () { switchTab("simulator"); });
+    }
+    var presetBtns = document.querySelectorAll("[data-preset]");
+    for (var p = 0; p < presetBtns.length; p += 1) {
+      (function (btn) {
+        btn.addEventListener("click", function () {
+          applySimPreset(btn.getAttribute("data-preset"));
+        });
+      })(presetBtns[p]);
+    }
+    var actTypeSel = document.getElementById("vpp-action-type-filter");
+    if (actTypeSel) {
+      actTypeSel.addEventListener("change", function () {
+        state.actionTypeFilter = actTypeSel.value || "all";
+        renderRemediation();
+      });
+    }
+    var fFilterBtns = document.querySelectorAll("[data-ffilter]");
+    for (var f = 0; f < fFilterBtns.length; f += 1) {
+      (function (btn) {
+        btn.addEventListener("click", function () {
+          state.findingsFilter = btn.getAttribute("data-ffilter");
+          for (var z = 0; z < fFilterBtns.length; z += 1) {
+            fFilterBtns[z].classList.toggle("vpp-btn-active", fFilterBtns[z] === btn);
+          }
+          loadFindings();
+        });
+      })(fFilterBtns[f]);
+    }
+    var fSearchBtn = document.getElementById("vpp-findings-search-btn");
+    var fSearchIn = document.getElementById("vpp-findings-search");
+    if (fSearchBtn && fSearchIn) {
+      var runSearch = function () {
+        state.findingsSearch = fSearchIn.value || "";
+        loadFindings();
+      };
+      fSearchBtn.addEventListener("click", runSearch);
+      fSearchIn.addEventListener("keydown", function (ev) {
+        if (ev.key === "Enter") { ev.preventDefault(); runSearch(); }
+      });
+    }
+    var aFilterBtns = document.querySelectorAll("[data-afilter]");
+    for (var a = 0; a < aFilterBtns.length; a += 1) {
+      (function (btn) {
+        btn.addEventListener("click", function () {
+          state.assetsFilter = btn.getAttribute("data-afilter");
+          for (var z = 0; z < aFilterBtns.length; z += 1) {
+            aFilterBtns[z].classList.toggle("vpp-btn-active", aFilterBtns[z] === btn);
+          }
+          renderAssets();
+        });
+      })(aFilterBtns[a]);
+    }
+    var dFilterBtns = document.querySelectorAll("[data-dfilter]");
+    for (var df = 0; df < dFilterBtns.length; df += 1) {
+      (function (btn) {
+        btn.addEventListener("click", function () {
+          setDeferralsFilter(btn.getAttribute("data-dfilter"));
+        });
+      })(dFilterBtns[df]);
+    }
+    var defNewBtn = document.getElementById("vpp-deferrals-new-btn");
+    if (defNewBtn) {
+      defNewBtn.addEventListener("click", function () { switchTab("findings"); });
+    }
+    var defGotoBtn = document.getElementById("vpp-def-goto-tab");
+    if (defGotoBtn) {
+      defGotoBtn.addEventListener("click", function () { switchTab("deferrals"); });
+    }
+    var diffBtn = document.getElementById("vpp-run-diff-btn");
+    if (diffBtn) {
+      diffBtn.addEventListener("click", function () {
+        var bSel = document.getElementById("vpp-diff-base");
+        var tSel = document.getElementById("vpp-diff-target");
+        callServerTool("vpp_diff_and_drift", {
+          base_run_id: bSel && bSel.value ? bSel.value : undefined,
+          target_run_id: tSel && tSel.value ? tSel.value : (state.runId || undefined)
+        });
+      });
+    }
+    var expBtns = document.querySelectorAll("[data-export-fmt]");
+    for (var e = 0; e < expBtns.length; e += 1) {
+      (function (btn) {
+        btn.addEventListener("click", function () {
+          var fmt = btn.getAttribute("data-export-fmt");
+          state.exportMsg = "Rendering " + fmt + "...";
+          renderExports();
+          callLoopbackRpc("gui_render_export", { format: fmt, run_id: state.runId || undefined }).then(function (res) {
+            triggerClientDownload(res.filename, res.mime_type, res.content);
+            state.exportMsg = "Downloaded " + String(res.filename) + " (" + String((res.content || "").length) + " chars)";
+            renderExports();
+          }).catch(function (err) {
+            state.exportMsg = "Export failed: " + String(err.message || err);
+            renderExports();
+          });
+        });
+      })(expBtns[e]);
+    }
+    var verifyBtn = document.getElementById("vpp-verify-manifest-btn");
+    if (verifyBtn) {
+      verifyBtn.addEventListener("click", function () {
+        var inp = document.getElementById("vpp-manifest-path-in");
+        if (inp && inp.value.trim()) {
+          callServerTool("vpp_verify_manifest", { manifest_path: inp.value.trim(), verify_outputs: false });
+        }
+      });
+    }
+    var defSubmit = document.getElementById("vpp-def-submit");
+    if (defSubmit) {
+      defSubmit.addEventListener("click", function () {
+        var msgEl = document.getElementById("vpp-def-msg");
+        var assumptions = {};
+        if (document.getElementById("vpp-def-asm-nokev").checked) { assumptions.in_kev = false; }
+        var ifVal = document.getElementById("vpp-def-asm-facing").value;
+        if (ifVal === "false") { assumptions.internet_facing = false; }
+        else if (ifVal === "true") { assumptions.internet_facing = true; }
+        var epssVal = document.getElementById("vpp-def-asm-epss").value.trim();
+        if (epssVal) { assumptions.max_epss = Number(epssVal); }
+        if (Object.keys(assumptions).length === 0) {
+          if (msgEl) {
+            msgEl.textContent = "Set at least one falsifiable assumption (Assume in_kev=false, Max EPSS, or Internet Facing).";
+          }
+          return;
+        }
+        var payload = {
+          run_id: state.runId || undefined,
+          asset_pattern: document.getElementById("vpp-def-asset").value.trim(),
+          cve_or_rule_id: document.getElementById("vpp-def-cve").value.trim(),
+          status: document.getElementById("vpp-def-status").value,
+          owner: document.getElementById("vpp-def-owner").value.trim(),
+          expires_at: document.getElementById("vpp-def-expires").value.trim(),
+          rationale: document.getElementById("vpp-def-rationale").value.trim(),
+          assumptions: assumptions
+        };
+        if (msgEl) { msgEl.textContent = "Saving deferral..."; }
+        var gotoBtn = document.getElementById("vpp-def-goto-tab");
+        if (gotoBtn) { gotoBtn.classList.add("vpp-hidden"); }
+        var prevSelectedFid = state.selectedFindingId;
+        callLoopbackRpc("gui_propose_deferral", payload).then(function (res) {
+          var decId = res && res.decision && res.decision.id ? String(res.decision.id) : "deferral";
+          var mCnt = safeNum(res && res.matched_findings_count, 0);
+          var eff = (res && res.effective_statuses && typeof res.effective_statuses === "object") ? res.effective_statuses : {};
+          var effKeys = Object.keys(eff);
+          var statusSummary = effKeys.length > 0 ? (" [" + effKeys.map(function (k) { return k + "=" + String(eff[k]); }).join(", ") + "]") : "";
+          if (msgEl) {
+            msgEl.textContent = "Recorded " + decId + " — " + String(mCnt) + " matching finding(s)" + statusSummary + " (ledger chained).";
+          }
+          if (gotoBtn) { gotoBtn.classList.remove("vpp-hidden"); }
+          loadLoopbackRunData(state.runId).then(function () {
+            if (prevSelectedFid) {
+              state.selectedFindingId = prevSelectedFid;
+              callServerTool("vpp_explain_finding", { finding_id: prevSelectedFid, run_id: state.runId || undefined });
+            }
+          });
+        }).catch(function (err) {
+          if (msgEl) { msgEl.textContent = "Error: " + String(err.message || err); }
+        });
+      });
+    }
+    var promoSubmit = document.getElementById("vpp-promo-submit");
+    if (promoSubmit) {
+      promoSubmit.addEventListener("click", function () {
+        var msgEl = document.getElementById("vpp-promo-msg");
+        var envRaw = document.getElementById("vpp-promo-env").value.trim();
+        var envList = envRaw ? envRaw.split(",").map(function (s) { return s.trim(); }).filter(Boolean) : [];
+        var payload = {
+          run_id: state.runId || undefined,
+          rule_id: document.getElementById("vpp-promo-id").value.trim() || undefined,
+          asset_id: document.getElementById("vpp-promo-asset-id").value.trim() || undefined,
+          ip_address: document.getElementById("vpp-promo-cidr").value.trim() || undefined,
+          hostname: document.getElementById("vpp-promo-host").value.trim() || undefined,
+          criticality: document.getElementById("vpp-promo-crit").value,
+          internet_facing: document.getElementById("vpp-promo-facing").value === "true",
+          owner: document.getElementById("vpp-promo-owner").value.trim() || undefined,
+          env: envList.length ? envList : undefined
+        };
+        if (msgEl) { msgEl.textContent = "Promoting shadow asset rule..."; }
+        callLoopbackRpc("gui_promote_shadow_asset", payload).then(function (res) {
+          if (msgEl) { msgEl.textContent = "Promoted rule '" + String(res.rule_id || payload.rule_id || "auto") + "' to assets.yaml (ledger chained)."; }
+          loadLoopbackRunData(state.runId);
+        }).catch(function (err) {
+          if (msgEl) { msgEl.textContent = "Error: " + String(err.message || err); }
+        });
+      });
+    }
+  }
+
+  document.addEventListener("DOMContentLoaded", function () {
+    wireEvents();
+    switchTab(state.activeTab);
+    if (state.mode === "static-simulator") {
+      loadStaticSnapshot();
+      return;
+    }
+    if (state.mode === "loopback") {
+      state.statusText = "Connecting to local vpp gui server...";
+      renderStatus();
+      callServerTool("gui_list_runs", {}).then(function () {
+        return loadLoopbackRunData(state.runId);
+      });
+      return;
+    }
+    window.addEventListener("message", handleMessage);
+    sendRpcRequest("ui/initialize", {
+      protocolVersion: "2026-01-26",
+      appInfo: { name: "VulnParse-Pin", version: "__VPP_VERSION__" },
+      appCapabilities: {}
+    }).then(function (initResult) {
+      if (initResult && initResult.hostContext) {
+        applyHostContext(initResult.hostContext);
+      }
+      postRpcNotification("ui/notifications/initialized", {});
+      state.statusText = "Connected to MCP App host";
+      renderAll();
+    }).catch(function () {
+      state.statusText = "Standalone preview (no MCP host bridge)";
+      renderAll();
+    });
+  });
+})();
+"""
+
+
+def _escape_json_for_script_tag(raw_json: str) -> str:
+    """Defensively escape characters that could break out of a <script type='application/json'> block."""
+    return (
+        str(raw_json)
+        .replace("&", "\\u0026")
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
+
+
+def render_workbench_html(
+    *,
+    mode: str = "mcp",
+    csrf_token: Optional[str] = None,
+    embedded_snapshot_json: Optional[str] = None,
+    allow_write: bool = False,
+    initial_run_id: Optional[str] = None,
+) -> str:
+    """Return self-contained zero-CDN 7-tab HTML workbench document (< 200 KB in default MCP mode)."""
+    norm_mode = str(mode or "mcp").strip().lower()
+    if norm_mode not in _ALLOWED_MODES:
+        raise ValueError(f"Unsupported workbench mode {mode!r}; expected one of: {', '.join(sorted(_ALLOWED_MODES))}.")
+
+    safe_ver = html.escape(__version__, quote=True)
+    csp_policy = _CSP_LOOPBACK if norm_mode == "loopback" else _CSP_STRICT_OFFLINE
+
+    meta_lines = [
+        '<meta charset="utf-8">',
+        '<meta name="viewport" content="width=device-width, initial-scale=1">',
+        f'<meta http-equiv="Content-Security-Policy" content="{csp_policy}">',
+    ]
+    if norm_mode == "loopback":
+        safe_csrf = html.escape(str(csrf_token or ""), quote=True)
+        meta_lines.append('<meta name="vpp-gui-mode" content="loopback">')
+        meta_lines.append(f'<meta name="vpp-csrf" content="{safe_csrf}">')
+        meta_lines.append(f'<meta name="vpp-allow-write" content="{"true" if allow_write else "false"}">')
+        if initial_run_id is not None and str(initial_run_id).strip():
+            meta_lines.append(
+                f'<meta name="vpp-initial-run" content="{html.escape(str(initial_run_id).strip(), quote=True)}">'
+            )
+    elif norm_mode == "static-simulator":
+        meta_lines.append('<meta name="vpp-gui-mode" content="static-simulator">')
+        if initial_run_id is not None and str(initial_run_id).strip():
+            meta_lines.append(
+                f'<meta name="vpp-initial-run" content="{html.escape(str(initial_run_id).strip(), quote=True)}">'
+            )
+
+    snapshot_block = ""
+    if norm_mode == "static-simulator":
+        raw_snap = embedded_snapshot_json if embedded_snapshot_json is not None else "{}"
+        safe_snap = _escape_json_for_script_tag(raw_snap)
+        snapshot_block = f'<script id="vpp-sim-snapshot" type="application/json">{safe_snap}</script>\n'
+
+    script_body = _WORKBENCH_JS.replace("__VPP_VERSION__", safe_ver)
+    meta_html = "\n".join(meta_lines)
+
+    return (
+        "<!DOCTYPE html>\n"
+        '<html lang="en">\n'
+        "<head>\n"
+        f"{meta_html}\n"
+        f"<title>VulnParse-Pin v{safe_ver} Workbench</title>\n"
+        f"<style>{_WORKBENCH_CSS}</style>\n"
+        "</head>\n"
+        "<body>\n"
+        '<main class="vpp-shell">\n'
+        '  <header class="vpp-header">\n'
+        '    <div class="vpp-brand">\n'
+        f"      {WORKBENCH_BRAND_SVG}\n"
+        "      <div>\n"
+        f'        <div class="vpp-title">VulnParse-Pin v{safe_ver} Triage &amp; Remediation Workbench</div>\n'
+        '        <div id="vpp-run-meta" class="vpp-sub">Loading run context...</div>\n'
+        "      </div>\n"
+        "    </div>\n"
+        '    <div class="vpp-toolbar">\n'
+        '      <select id="vpp-run-select" class="vpp-select vpp-hidden" aria-label="Select run"></select>\n'
+        '      <span id="vpp-status" class="vpp-sub">Booting...</span>\n'
+        '      <button id="vpp-theme-btn" class="vpp-btn" type="button">Theme</button>\n'
+        '      <button id="vpp-refresh-btn" class="vpp-btn" type="button">Refresh</button>\n'
+        "    </div>\n"
+        "  </header>\n"
+        '  <nav class="vpp-tabs" role="tablist" aria-label="Workbench sections">\n'
+        '    <button class="vpp-tab" role="tab" type="button" data-tab="overview" aria-selected="true">1. Overview</button>\n'
+        '    <button class="vpp-tab" role="tab" type="button" data-tab="simulator" aria-selected="false">2. What-If Simulator</button>\n'
+        '    <button class="vpp-tab" role="tab" type="button" data-tab="findings" aria-selected="false">3. Findings &amp; Trace</button>\n'
+        '    <button class="vpp-tab" role="tab" type="button" data-tab="assets" aria-selected="false">4. Assets &amp; Shadow IT</button>\n'
+        '    <button id="vpp-tab-deferrals" class="vpp-tab" role="tab" type="button" data-tab="deferrals" aria-selected="false">5. Deferrals &amp; Waivers</button>\n'
+        '    <button class="vpp-tab" role="tab" type="button" data-tab="diff" aria-selected="false">6. Diff &amp; Drift</button>\n'
+        '    <button class="vpp-tab" role="tab" type="button" data-tab="exports" aria-selected="false">7. Exports &amp; Proof</button>\n'
+        "  </nav>\n"
+        '  <section class="vpp-panel is-active" data-panel="overview">\n'
+        '    <div id="vpp-kpis" class="vpp-kpis"></div>\n'
+        '    <div class="vpp-grid">\n'
+        '      <div class="vpp-card">\n'
+        '        <div class="vpp-card-head"><span>SLA Distribution</span></div>\n'
+        '        <div id="vpp-sla-bars" class="vpp-list"></div>\n'
+        "      </div>\n"
+        '      <div class="vpp-card">\n'
+        '        <div class="vpp-card-head"><span>Top Risk Burn-Down Preview</span><button id="vpp-open-sim-btn" class="vpp-btn vpp-btn-primary" type="button">Open Simulator</button></div>\n'
+        '        <div id="vpp-overview-burndown" class="vpp-list"></div>\n'
+        "      </div>\n"
+        "    </div>\n"
+        '    <div class="vpp-card">\n'
+        '      <div class="vpp-card-head"><span>Pre-KEV Emerging Threat Breakouts</span></div>\n'
+        '      <div id="vpp-prekev-list" class="vpp-list"></div>\n'
+        "    </div>\n"
+        "  </section>\n"
+        '  <section class="vpp-panel" data-panel="simulator">\n'
+        '    <div class="vpp-card">\n'
+        '      <div class="vpp-card-head">\n'
+        "        <span>Counterfactual What-If Remediation Simulator</span>\n"
+        '        <div class="vpp-toolbar">\n'
+        '          <button class="vpp-btn vpp-btn-primary" type="button" data-preset="top3">Top 3</button>\n'
+        '          <button class="vpp-btn" type="button" data-preset="clear_kev">Clear KEVs</button>\n'
+        '          <button class="vpp-btn" type="button" data-preset="clear_3d">Clear 3-Day</button>\n'
+        '          <button class="vpp-btn" type="button" data-preset="cut80">80% Risk Cut</button>\n'
+        '          <button class="vpp-btn" type="button" data-preset="reset">Reset</button>\n'
+        '          <select id="vpp-action-type-filter" class="vpp-select" aria-label="Action type filter">\n'
+        '            <option value="all">All Types</option>\n'
+        '            <option value="upgrade_package">upgrade_package</option>\n'
+        '            <option value="rebuild_image">rebuild_image</option>\n'
+        '            <option value="remediate_service">remediate_service</option>\n'
+        '            <option value="fix_code_location">fix_code_location</option>\n'
+        "          </select>\n"
+        "        </div>\n"
+        "      </div>\n"
+        '      <div id="vpp-sim-kev-warn" class="vpp-hidden"></div>\n'
+        '      <div id="vpp-sim-summary" class="vpp-sim-box" style="display:none"></div>\n'
+        '      <div id="vpp-sim-burndown" class="vpp-list"></div>\n'
+        '      <div id="vpp-remediation-list" class="vpp-list"></div>\n'
+        "    </div>\n"
+        "  </section>\n"
+        '  <section class="vpp-panel" data-panel="findings">\n'
+        '    <div class="vpp-card">\n'
+        '      <div class="vpp-toolbar">\n'
+        '        <input id="vpp-findings-search" class="vpp-input" type="text" placeholder="Search CVE, title, asset...">\n'
+        '        <button id="vpp-findings-search-btn" class="vpp-btn" type="button">Search</button>\n'
+        '        <button class="vpp-btn vpp-btn-active" type="button" data-ffilter="all">All</button>\n'
+        '        <button class="vpp-btn" type="button" data-ffilter="active">Active Only</button>\n'
+        '        <button class="vpp-btn" type="button" data-ffilter="deferred">Deferred / Waived</button>\n'
+        '        <button class="vpp-btn" type="button" data-ffilter="invalidated">Invalidated</button>\n'
+        '        <button class="vpp-btn" type="button" data-ffilter="p1">P1</button>\n'
+        '        <button class="vpp-btn" type="button" data-ffilter="kev">KEV</button>\n'
+        '        <button class="vpp-btn" type="button" data-ffilter="prekev">Pre-KEV</button>\n'
+        '        <button class="vpp-btn" type="button" data-ffilter="shadow">Shadow IT</button>\n'
+        '        <button class="vpp-btn" type="button" data-ffilter="track_a">Track A</button>\n'
+        '        <button class="vpp-btn" type="button" data-ffilter="track_b">Track B</button>\n'
+        '        <span id="vpp-findings-count" class="vpp-sub"></span>\n'
+        "      </div>\n"
+        "    </div>\n"
+        '    <div class="vpp-split">\n'
+        '      <div class="vpp-card">\n'
+        '        <div class="vpp-card-head"><span>Findings Queue</span></div>\n'
+        '        <div id="vpp-findings-list" class="vpp-list vpp-scroll"></div>\n'
+        "      </div>\n"
+        '      <div class="vpp-card">\n'
+        '        <div class="vpp-card-head"><span>Finding Inspector &amp; Score Trace</span></div>\n'
+        '        <div id="vpp-finding-detail" class="vpp-list"></div>\n'
+        '        <div id="vpp-deferral-box" class="vpp-card vpp-hidden">\n'
+        '          <div class="vpp-card-head"><span>Propose Deferral / Waiver (Write-Gated)</span></div>\n'
+        '          <div class="vpp-form-grid">\n'
+        '            <label class="vpp-field">Asset Pattern<input id="vpp-def-asset" class="vpp-input" type="text" placeholder="edge-api.acme.test"></label>\n'
+        '            <label class="vpp-field">CVE or Rule ID<input id="vpp-def-cve" class="vpp-input" type="text" placeholder="CVE-2024-0001"></label>\n'
+        '            <label class="vpp-field">Status<select id="vpp-def-status" class="vpp-select"><option value="deferred">deferred</option><option value="accepted">accepted</option><option value="mitigated">mitigated</option></select></label>\n'
+        '            <label class="vpp-field">Owner<input id="vpp-def-owner" class="vpp-input" type="text" placeholder="secops@acme.test"></label>\n'
+        '            <label class="vpp-field">Expires At (UTC YYYY-MM-DD)<input id="vpp-def-expires" class="vpp-input" type="text" placeholder="2027-06-01"></label>\n'
+        '            <label class="vpp-field">Max EPSS (0..1)<input id="vpp-def-asm-epss" class="vpp-input" type="text" placeholder="0.25"></label>\n'
+        '            <label class="vpp-field">Internet Facing<select id="vpp-def-asm-facing" class="vpp-select"><option value="">(unset)</option><option value="false">false</option><option value="true">true</option></select></label>\n'
+        '            <label class="vpp-row-label"><input id="vpp-def-asm-nokev" type="checkbox" checked><span>Assume in_kev=false</span></label>\n'
+        "          </div>\n"
+        '          <div id="vpp-def-kev-hint" class="vpp-sub"></div>\n'
+        '          <label class="vpp-field">Rationale<textarea id="vpp-def-rationale" class="vpp-textarea" placeholder="Document compensating controls and review plan..."></textarea></label>\n'
+        '          <div class="vpp-toolbar">\n'
+        '            <button id="vpp-def-submit" class="vpp-btn vpp-btn-primary" type="button">Record Deferral</button>\n'
+        '            <button id="vpp-def-goto-tab" class="vpp-btn vpp-hidden" type="button">View in Deferrals &amp; Waivers</button>\n'
+        '            <span id="vpp-def-msg" class="vpp-sub"></span>\n'
+        "          </div>\n"
+        "        </div>\n"
+        "      </div>\n"
+        "    </div>\n"
+        "  </section>\n"
+        '  <section class="vpp-panel" data-panel="assets">\n'
+        '    <div id="vpp-assets-kpis" class="vpp-kpis"></div>\n'
+        '    <div class="vpp-card">\n'
+        '      <div class="vpp-card-head">\n'
+        "        <span>Asset Inventory &amp; Shadow IT Discovery</span>\n"
+        '        <div class="vpp-toolbar">\n'
+        '          <button class="vpp-btn vpp-btn-active" type="button" data-afilter="all">All</button>\n'
+        '          <button class="vpp-btn" type="button" data-afilter="shadow">Shadow IT</button>\n'
+        '          <button class="vpp-btn" type="button" data-afilter="matched">Matched</button>\n'
+        "        </div>\n"
+        "      </div>\n"
+        '      <div id="vpp-assets-list" class="vpp-table-wrap"></div>\n'
+        "    </div>\n"
+        '    <div id="vpp-promote-box" class="vpp-card vpp-hidden">\n'
+        '      <div class="vpp-card-head"><span>Promote Shadow Asset to assets.yaml (Write-Gated)</span></div>\n'
+        '      <div class="vpp-form-grid">\n'
+        '        <label class="vpp-field">Rule ID<input id="vpp-promo-id" class="vpp-input" type="text" placeholder="shadow-host-1"></label>\n'
+        '        <label class="vpp-field">Asset ID (optional)<input id="vpp-promo-asset-id" class="vpp-input" type="text" placeholder="ast_..."></label>\n'
+        '        <label class="vpp-field">IP or CIDR<input id="vpp-promo-cidr" class="vpp-input" type="text" placeholder="10.20.0.15/32"></label>\n'
+        '        <label class="vpp-field">Hostname<input id="vpp-promo-host" class="vpp-input" type="text" placeholder="svc.internal.test"></label>\n'
+        '        <label class="vpp-field">Criticality<select id="vpp-promo-crit" class="vpp-select"><option value="critical">critical</option><option value="high">high</option><option value="medium" selected>medium</option><option value="low">low</option></select></label>\n'
+        '        <label class="vpp-field">Internet Facing<select id="vpp-promo-facing" class="vpp-select"><option value="false" selected>false</option><option value="true">true</option></select></label>\n'
+        '        <label class="vpp-field">Owner<input id="vpp-promo-owner" class="vpp-input" type="text" placeholder="infra@acme.test"></label>\n'
+        '        <label class="vpp-field">Env Tags (comma-sep)<input id="vpp-promo-env" class="vpp-input" type="text" placeholder="prod, dmz"></label>\n'
+        "      </div>\n"
+        '      <div class="vpp-toolbar">\n'
+        '        <button id="vpp-promo-submit" class="vpp-btn vpp-btn-primary" type="button">Promote Shadow Asset</button>\n'
+        '        <span id="vpp-promo-msg" class="vpp-sub"></span>\n'
+        "      </div>\n"
+        "    </div>\n"
+        '    <div class="vpp-card">\n'
+        '      <div class="vpp-card-head"><span>Stale assets.yaml Rules (0 Matches in Run)</span></div>\n'
+        '      <div id="vpp-stale-rules-list" class="vpp-list"></div>\n'
+        "    </div>\n"
+        "  </section>\n"
+        '  <section class="vpp-panel" data-panel="deferrals">\n'
+        '    <div id="vpp-deferrals-kpis" class="vpp-kpis"></div>\n'
+        '    <div class="vpp-card">\n'
+        '      <div class="vpp-card-head">\n'
+        "        <span>Deferred, Accepted, Mitigated &amp; Invalidated Findings in Run</span>\n"
+        '        <div class="vpp-toolbar">\n'
+        '          <button class="vpp-btn vpp-btn-active" type="button" data-dfilter="all">All Tagged</button>\n'
+        '          <button class="vpp-btn" type="button" data-dfilter="deferred">Deferred</button>\n'
+        '          <button class="vpp-btn" type="button" data-dfilter="accepted">Accepted</button>\n'
+        '          <button class="vpp-btn" type="button" data-dfilter="mitigated">Mitigated</button>\n'
+        '          <button class="vpp-btn" type="button" data-dfilter="invalidated">Invalidated</button>\n'
+        '          <button id="vpp-deferrals-new-btn" class="vpp-btn vpp-btn-primary vpp-hidden" type="button">Propose Deferral</button>\n'
+        "        </div>\n"
+        "      </div>\n"
+        '      <div id="vpp-deferrals-findings-list" class="vpp-table-wrap"></div>\n'
+        "    </div>\n"
+        '    <div class="vpp-card">\n'
+        '      <div class="vpp-card-head"><span>Governance Decision Registry (decisions.yaml &amp; inline assets.yaml)</span></div>\n'
+        '      <div id="vpp-deferrals-rules-list" class="vpp-table-wrap"></div>\n'
+        "    </div>\n"
+        "  </section>\n"
+        '  <section class="vpp-panel" data-panel="diff">\n'
+        '    <div class="vpp-card">\n'
+        '      <div class="vpp-card-head">\n'
+        "        <span>Scan-over-Scan Diff &amp; Waiver Drift</span>\n"
+        '        <div class="vpp-toolbar">\n'
+        '          <select id="vpp-diff-base" class="vpp-select" aria-label="Base run"></select>\n'
+        '          <select id="vpp-diff-target" class="vpp-select" aria-label="Target run"></select>\n'
+        '          <button id="vpp-run-diff-btn" class="vpp-btn vpp-btn-primary" type="button">Run Diff</button>\n'
+        "        </div>\n"
+        "      </div>\n"
+        '      <div id="vpp-diff-kpis" class="vpp-kpis"></div>\n'
+        '      <div id="vpp-diff-tables" class="vpp-list"></div>\n'
+        "    </div>\n"
+        "  </section>\n"
+        '  <section class="vpp-panel" data-panel="exports">\n'
+        '    <div id="vpp-export-actions" class="vpp-card vpp-hidden">\n'
+        '      <div class="vpp-card-head"><span>Client-Side In-Memory Exports (Zero Server Disk Writes)</span></div>\n'
+        '      <div class="vpp-toolbar">\n'
+        '        <button class="vpp-btn vpp-btn-primary" type="button" data-export-fmt="dossier-html">Dossier HTML</button>\n'
+        '        <button class="vpp-btn" type="button" data-export-fmt="dossier-md">Dossier Markdown</button>\n'
+        '        <button class="vpp-btn" type="button" data-export-fmt="roadmap-html">Roadmap HTML</button>\n'
+        '        <button class="vpp-btn" type="button" data-export-fmt="remediation-md">Remediation MD</button>\n'
+        '        <button class="vpp-btn vpp-btn-primary" type="button" data-export-fmt="simulator-html">What-If Simulator HTML</button>\n'
+        "      </div>\n"
+        '      <div id="vpp-export-msg" class="vpp-sub"></div>\n'
+        "    </div>\n"
+        '    <div class="vpp-card">\n'
+        '      <div class="vpp-card-head"><span>RunManifest &amp; Cryptographic Provenance</span></div>\n'
+        '      <div id="vpp-manifest-proof" class="vpp-list"></div>\n'
+        '      <div class="vpp-toolbar">\n'
+        '        <input id="vpp-manifest-path-in" class="vpp-input" type="text" placeholder="Path to runmanifest.json">\n'
+        '        <button id="vpp-verify-manifest-btn" class="vpp-btn" type="button">Verify Manifest</button>\n'
+        "      </div>\n"
+        "    </div>\n"
+        "  </section>\n"
+        "</main>\n"
+        f"{snapshot_block}"
+        f"<script>{script_body}</script>\n"
+        "</body>\n"
+        "</html>\n"
+    )

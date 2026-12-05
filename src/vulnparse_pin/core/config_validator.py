@@ -8,9 +8,10 @@ from dataclasses import dataclass
 from importlib import resources
 import ipaddress
 import json
+import math
 import os
 import socket
-from typing import Any, Dict, TYPE_CHECKING
+from typing import Any, Dict, List, TYPE_CHECKING
 from urllib.parse import urlsplit
 
 from jsonschema import validators
@@ -99,6 +100,28 @@ def _project_global_v1_to_v2(global_cfg: dict) -> dict:
         if isinstance(feeds, dict) and "osv" not in feeds:
             feeds["osv"] = {"enabled": True, "ttl_hours": 24}
 
+    ml_raw = out.get("ml")
+    if not isinstance(ml_raw, dict):
+        out["ml"] = {
+            "mode": "shadow",
+            "max_aci_uplift": 1.25,
+            "pre_kev_threshold": 0.65,
+            "top_k_attributions": 5,
+            "aci_model_path": None,
+            "pre_kev_model_path": None,
+            "provider": "auto",
+        }
+    else:
+        out["ml"] = {
+            "mode": str(ml_raw.get("mode") or "shadow"),
+            "max_aci_uplift": float(ml_raw.get("max_aci_uplift", 1.25)),
+            "pre_kev_threshold": float(ml_raw.get("pre_kev_threshold", 0.65)),
+            "top_k_attributions": int(ml_raw.get("top_k_attributions", 5)),
+            "aci_model_path": ml_raw.get("aci_model_path"),
+            "pre_kev_model_path": ml_raw.get("pre_kev_model_path"),
+            "provider": str(ml_raw.get("provider") or "auto"),
+        }
+
     return out
 
 
@@ -164,7 +187,11 @@ class ConfigValidator:
         ConfigValidator._validate_schema(payloads.global_config, "config.schema.json", label="Global config")
         ConfigValidator._validate_schema(payloads.scoring_config, "scoring.schema.json", label="Scoring config")
         ConfigValidator._validate_schema(payloads.topn_config, "topN.schema.json", label="TopN config")
+        ConfigValidator._validate_finite_numbers(payloads.global_config, path="global_config")
+        ConfigValidator._validate_finite_numbers(payloads.scoring_config, path="scoring_config")
+        ConfigValidator._validate_finite_numbers(payloads.topn_config, path="topn_config")
         ConfigValidator._validate_webhook_config(payloads.global_config)
+        ConfigValidator._validate_ml_config(payloads.global_config)
         ConfigValidator._validate_scoring_semantics(payloads.scoring_config)
 
         warnings: list[str] = []
@@ -222,9 +249,55 @@ class ConfigValidator:
         )
 
     @staticmethod
+    def _coerce_finite_float(value: Any, *, field_path: str) -> float:
+        """Convert a config value to float, rejecting booleans and NaN/Inf values."""
+        if isinstance(value, bool):
+            raise RuntimeError(f"Scoring config {field_path} must be numeric, got bool ({value!r}).")
+        try:
+            num = float(value)
+        except (TypeError, ValueError) as exc:
+            raise RuntimeError(f"Scoring config {field_path} must be a finite number (got {value!r}).") from exc
+        if not math.isfinite(num):
+            raise RuntimeError(f"Scoring config {field_path} must be a finite number (got {value!r}).")
+        return num
+
+    @staticmethod
+    def _validate_finite_numbers(value: Any, *, path: str = "config") -> None:
+        """Recursively verify every float anywhere in a config structure is finite."""
+        if isinstance(value, float) and not math.isfinite(value):
+            raise RuntimeError(f"Configuration value at {path} must be a finite number (got {value!r}).")
+        if isinstance(value, dict):
+            for k, v in value.items():
+                ConfigValidator._validate_finite_numbers(v, path=f"{path}.{k}")
+        elif isinstance(value, (list, tuple)):
+            for idx, item in enumerate(value):
+                ConfigValidator._validate_finite_numbers(item, path=f"{path}[{idx}]")
+
+    @staticmethod
     def _validate_scoring_semantics(scoring_config: dict) -> None:
+        if not isinstance(scoring_config, dict):
+            raise RuntimeError("Scoring config must be a JSON object.")
+        ConfigValidator._validate_finite_numbers(scoring_config, path="scoring")
+
         epss = scoring_config.get("epss") or {}
         if isinstance(epss, dict):
+            for key in (
+                "scale",
+                "min",
+                "max",
+                "high_cutoff",
+                "medium_cutoff",
+                "percentile_high_cutoff",
+                "percentile_medium_cutoff",
+            ):
+                if key in epss and epss[key] is not None:
+                    ConfigValidator._coerce_finite_float(epss[key], field_path=f"epss.{key}")
+            if "min" in epss and "max" in epss and epss["min"] is not None and epss["max"] is not None:
+                e_min = ConfigValidator._coerce_finite_float(epss["min"], field_path="epss.min")
+                e_max = ConfigValidator._coerce_finite_float(epss["max"], field_path="epss.max")
+                if e_min > e_max:
+                    raise RuntimeError("Scoring config epss.min must be <= epss.max.")
+
             breakpoints = epss.get("breakpoints")
             if breakpoints is not None:
                 if not isinstance(breakpoints, list) or len(breakpoints) < 2:
@@ -234,8 +307,8 @@ class ConfigValidator:
                 for idx, pair in enumerate(breakpoints):
                     if not isinstance(pair, (list, tuple)) or len(pair) != 2:
                         raise RuntimeError(f"Scoring config epss.breakpoints[{idx}] must be [probability, points].")
-                    x = float(pair[0])
-                    y = float(pair[1])
+                    x = ConfigValidator._coerce_finite_float(pair[0], field_path=f"epss.breakpoints[{idx}][0]")
+                    y = ConfigValidator._coerce_finite_float(pair[1], field_path=f"epss.breakpoints[{idx}][1]")
                     if x < 0.0 or x > 1.0:
                         raise RuntimeError(f"Scoring config epss.breakpoints[{idx}] probability must be in [0, 1].")
                     if x < prev_x:
@@ -245,20 +318,69 @@ class ConfigValidator:
                     prev_x, prev_y = x, y
 
         bands = scoring_config.get("bands") or {}
-        if isinstance(bands, dict) and all(k in bands for k in ("critical", "high", "medium", "low")):
-            c = float(bands["critical"])
-            h = float(bands["high"])
-            m = float(bands["medium"])
-            low = float(bands["low"])
-            if not (c > h > m > low >= 0.0):
-                raise RuntimeError("Scoring config bands must satisfy critical > high > medium > low >= 0.")
+        if isinstance(bands, dict):
+            for k, val in bands.items():
+                if val is not None:
+                    bval = ConfigValidator._coerce_finite_float(val, field_path=f"bands.{k}")
+                    if bval < 0.0:
+                        raise RuntimeError(f"Scoring config bands.{k} must be >= 0.")
+            if all(k in bands for k in ("critical", "high", "medium", "low")):
+                c = ConfigValidator._coerce_finite_float(bands["critical"], field_path="bands.critical")
+                h = ConfigValidator._coerce_finite_float(bands["high"], field_path="bands.high")
+                m = ConfigValidator._coerce_finite_float(bands["medium"], field_path="bands.medium")
+                low = ConfigValidator._coerce_finite_float(bands["low"], field_path="bands.low")
+                if not (c > h > m > low >= 0.0):
+                    raise RuntimeError("Scoring config bands must satisfy critical > high > medium > low >= 0.")
 
         ceiling = scoring_config.get("risk_ceiling") or {}
         if isinstance(ceiling, dict):
-            max_raw = float(ceiling.get("max_raw_risk", 16.0))
-            max_op = float(ceiling.get("max_operational_risk", 10.0))
+            max_raw = ConfigValidator._coerce_finite_float(
+                ceiling.get("max_raw_risk", 16.0), field_path="risk_ceiling.max_raw_risk"
+            )
+            max_op = ConfigValidator._coerce_finite_float(
+                ceiling.get("max_operational_risk", 10.0), field_path="risk_ceiling.max_operational_risk"
+            )
             if max_raw <= 0.0 or max_op <= 0.0:
                 raise RuntimeError("Scoring config risk_ceiling values must be > 0.")
+
+        for section_name in (
+            "evidence_points",
+            "weights",
+            "aggregation",
+            "signal_reliability",
+            "exposure_track",
+            "cvss_provenance_weights",
+        ):
+            section = scoring_config.get(section_name)
+            if isinstance(section, dict):
+                ConfigValidator._validate_numeric_mapping(section, field_prefix=section_name)
+
+    @staticmethod
+    def _validate_numeric_mapping(mapping: dict, *, field_prefix: str) -> None:
+        for k, val in mapping.items():
+            full_key = f"{field_prefix}.{k}"
+            if isinstance(val, dict):
+                ConfigValidator._validate_numeric_mapping(val, field_prefix=full_key)
+            elif isinstance(val, list):
+                for idx, item in enumerate(val):
+                    if isinstance(item, float) and not math.isfinite(item):
+                        raise RuntimeError(f"Scoring config {full_key}[{idx}] must be finite (got {item!r}).")
+                    elif isinstance(item, dict):
+                        ConfigValidator._validate_numeric_mapping(item, field_prefix=f"{full_key}[{idx}]")
+            elif isinstance(val, float) and not math.isfinite(val):
+                raise RuntimeError(f"Scoring config {full_key} must be finite (got {val!r}).")
+            elif isinstance(val, bool) and (
+                full_key in {
+                    "aggregation.finding_cve_decay",
+                    "evidence_points.kev",
+                    "evidence_points.exploit",
+                    "evidence_points.verified_exploit",
+                    "evidence_points.verified_exploit_with_kev",
+                    "evidence_points.heuristic_exploit",
+                }
+                or full_key.startswith(("weights.", "signal_reliability.weights.", "cvss_provenance_weights."))
+            ):
+                raise RuntimeError(f"Scoring config {full_key} must be numeric, got bool ({val!r}).")
 
     @staticmethod
     def _load_schema(schema_filename: str) -> dict:
@@ -317,6 +439,39 @@ class ConfigValidator:
             except ValueError as exc:
                 raise RuntimeError(f"Invalid webhook endpoint URL '{url}': {exc}") from exc
 
+    @staticmethod
+    def _validate_ml_config(global_config: dict) -> None:
+        ml_cfg = global_config.get("ml")
+        if ml_cfg is None:
+            return
+        if not isinstance(ml_cfg, dict):
+            raise RuntimeError("Global config ml section must be an object.")
+        if "mode" in ml_cfg and str(ml_cfg["mode"]) not in {"off", "shadow", "active"}:
+            raise RuntimeError("ML config mode must be one of: off, shadow, active.")
+        if "provider" in ml_cfg and str(ml_cfg["provider"]) not in {"auto", "core", "onnx"}:
+            raise RuntimeError("ML config provider must be one of: auto, core, onnx.")
+        if "max_aci_uplift" in ml_cfg:
+            uplift = ConfigValidator._coerce_finite_float(
+                ml_cfg["max_aci_uplift"], field_path="ml.max_aci_uplift"
+            )
+            if uplift < 0.0 or uplift > 2.5:
+                raise RuntimeError("ML config max_aci_uplift must be in [0.0, 2.5].")
+        if "pre_kev_threshold" in ml_cfg:
+            thresh = ConfigValidator._coerce_finite_float(
+                ml_cfg["pre_kev_threshold"], field_path="ml.pre_kev_threshold"
+            )
+            if thresh < 0.05 or thresh > 0.99:
+                raise RuntimeError("ML config pre_kev_threshold must be in [0.05, 0.99].")
+        if "top_k_attributions" in ml_cfg:
+            raw_k = ml_cfg["top_k_attributions"]
+            if isinstance(raw_k, bool) or not isinstance(raw_k, int) or raw_k < 1 or raw_k > 20:
+                raise RuntimeError("ML config top_k_attributions must be an integer in [1, 20].")
+        for key in ("aci_model_path", "pre_kev_model_path"):
+            path_val = ml_cfg.get(key)
+            if path_val is not None:
+                if not isinstance(path_val, str) or not path_val.strip() or "\x00" in path_val:
+                    raise RuntimeError(f"ML config {key} must be a non-empty valid path without NUL bytes.")
+
 
 _BLOCKED_WEBHOOK_HOST_SUFFIXES = (".local", ".localhost")
 _BLOCKED_WEBHOOK_EXACT_HOSTS = frozenset(
@@ -332,11 +487,17 @@ _BLOCKED_WEBHOOK_EXACT_HOSTS = frozenset(
 )
 
 
+_CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
+_NAT64_NETWORK = ipaddress.ip_network("64:ff9b::/96")
+_NAT64_LOCAL_NETWORK = ipaddress.ip_network("64:ff9b:1::/48")
+
+
 def _allow_private_webhooks() -> bool:
     return os.getenv("VP_WEBHOOK_ALLOW_PRIVATE", "").strip().lower() in {"1", "true", "yes", "y", "on"}
 
 
-def _is_disallowed_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+def is_disallowed_webhook_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Return True if IP is loopback, private, link-local, CGNAT, NAT64, 6to4/Teredo-private, or non-global."""
     if (
         ip_obj.is_loopback
         or ip_obj.is_private
@@ -347,9 +508,22 @@ def _is_disallowed_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> 
         or not ip_obj.is_global
     ):
         return True
-    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
-        return _is_disallowed_ip(ip_obj.ipv4_mapped)
+    if isinstance(ip_obj, ipaddress.IPv4Address):
+        return ip_obj in _CGNAT_NETWORK
+    if ip_obj.ipv4_mapped is not None and is_disallowed_webhook_ip(ip_obj.ipv4_mapped):
+        return True
+    if ip_obj.sixtofour is not None and is_disallowed_webhook_ip(ip_obj.sixtofour):
+        return True
+    if ip_obj.teredo is not None:
+        for t_ip in ip_obj.teredo:
+            if is_disallowed_webhook_ip(t_ip):
+                return True
+    if ip_obj in _NAT64_NETWORK or ip_obj in _NAT64_LOCAL_NETWORK:
+        return True
     return False
+
+
+_is_disallowed_ip = is_disallowed_webhook_ip
 
 
 def validate_webhook_https_url(value: str) -> str:
@@ -377,24 +551,39 @@ def validate_webhook_https_url(value: str) -> str:
                 ip_obj = ipaddress.IPv4Address(socket.inet_aton(bare_host))
             except OSError:
                 ip_obj = None
-        if ip_obj is not None and _is_disallowed_ip(ip_obj):
+        if ip_obj is not None and is_disallowed_webhook_ip(ip_obj):
             raise ValueError(f"Webhook endpoint IP '{ip_obj}' is not a routable public address.")
     return url
 
 
-def validate_webhook_resolved_dns(url: str) -> None:
-    """Resolve webhook hostname and reject loopback, private, link-local, or non-routable IPs."""
+def validate_webhook_resolved_dns(url: str, *, fail_on_dns_error: bool = True) -> List[str]:
+    """Resolve webhook hostname once and reject loopback, private, link-local, or non-routable IPs."""
     if _allow_private_webhooks():
-        return
+        return []
     parts = urlsplit(str(url or "").strip())
     host = (parts.hostname or "").strip().rstrip(".").lower()
     if not host:
         raise ValueError("Webhook endpoint must include a host.")
+    bare_host = host.split("%", 1)[0]
+    for parser in (ipaddress.ip_address, lambda h: ipaddress.IPv4Address(socket.inet_aton(h))):
+        try:
+            ip_lit = parser(bare_host)
+        except (ValueError, OSError):
+            ip_lit = None
+        if ip_lit is not None:
+            if is_disallowed_webhook_ip(ip_lit):
+                raise ValueError(f"Webhook endpoint IP '{ip_lit}' is not a routable public address.")
+            return [ip_lit.compressed]
+
     port = parts.port or 443
     try:
         infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-    except socket.gaierror:
-        return
+    except socket.gaierror as exc:
+        if fail_on_dns_error:
+            raise RuntimeError(f"Webhook DNS resolution failed for '{host}': {exc}") from exc
+        return []
+
+    validated_ips: List[str] = []
     for info in infos:
         sockaddr = info[4] if len(info) > 4 else None
         if not sockaddr:
@@ -404,5 +593,10 @@ def validate_webhook_resolved_dns(url: str) -> None:
             ip_obj = ipaddress.ip_address(raw_ip)
         except ValueError:
             continue
-        if _is_disallowed_ip(ip_obj):
+        if is_disallowed_webhook_ip(ip_obj):
             raise ValueError(f"Webhook endpoint host '{host}' resolved to non-routable IP '{ip_obj}'.")
+        validated_ips.append(ip_obj.compressed)
+
+    if not validated_ips and fail_on_dns_error:
+        raise RuntimeError(f"Webhook DNS resolution returned no usable addresses for '{host}'.")
+    return validated_ips

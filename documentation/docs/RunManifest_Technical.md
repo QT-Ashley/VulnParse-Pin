@@ -35,15 +35,32 @@ In `export_v2_outputs()`, `outputs_meta` populates all six exported artifact key
 
 `_collect_output_hashes()` streams each non-null regular file in `1 MiB` chunks (`_HASH_CHUNK_BYTES`), skipping symlinks, and records `"sha256:<hex>"` under `manifest["output_hashes"]`. Input scan files are similarly hashed into `inputs.input_files_sha256` and combined into `inputs.target_sha256`.
 
-## Multi-CVE `kev_findings` Parity in `pass_summaries`
+## Multi-CVE `kev_findings` Parity and `pass_summaries`
 
-In `_build_db_pass_summaries()`, `Summary@2.0` computes `kev_findings` with full multi-CVE parity across:
+In `_build_db_pass_summaries()` (`src/vulnparse_pin/utils/runmanifest.py`), DuckDB-backed manifests emit **four** pass summaries when populated:
+
+1. `ACI@2.0` (`aci_signals`)
+2. `Scoring@3.0` (`scores`)
+3. `Triage@2.0` (`triage_decisions`)
+4. `Summary@2.0` (`assets`, `findings`, `enrichment_snapshots`)
+
+`NmapAdapter`, `Remediation@1.0`, and `TopN@2.0` are not emitted in `_build_db_pass_summaries()` (though `Remediation@1.0` actions persist in DuckDB `remediation_actions` / `remediation_action_findings` and emit `ledger_events`).
+
+For `Summary@2.0`, `_build_db_pass_summaries()` computes `kev_findings` with full multi-CVE parity across:
 
 1. `enrichment_snapshots` matched on the effective primary CVE (`COALESCE(score_trace.$.primary_cve, f.primary_cve)`),
 2. `finding_cves` joined to `enrichment_snapshots` (`BOOL_OR(COALESCE(es.in_kev, FALSE))`), so findings whose *secondary* CVE is in CISA KEV are still counted, and
 3. `TRY_CAST(json_extract(s.score_trace_json, '$.in_kev') AS BOOLEAN)`.
 
 This guarantees `pass_summaries[*].metrics.kev_findings` matches `repositories.get_run_summary_counts()`, `SummaryV2Pass`, and Decision Defense Dossiers.
+
+## ML Governance (`ml_governance`) Emission & Verification
+
+`build_runmanifest_from_db()` emits `manifest["ml_governance"]` via `_resolve_ml_governance_from_db(conn, rid, intel_meta, ml_governance)` (`src/vulnparse_pin/utils/runmanifest.py`, schema in `runManifest.schema.json` `$defs`/properties `ml_governance`):
+
+- **Resolution sources:** Uses an explicit `ml_governance` argument or `intel_meta["ml_governance"]` if provided; otherwise reconstructs `ml_mode`, `provider`, `model_ids`, and `model_hashes` from `runs.intel_metadata_json` (`pre_kev_model_id`/`sha256`, `aci_model_id`/`sha256`), `aci_signals.ml_model_id`, `scores.score_trace_json` (`$.ml_aci`), and `load_signed_model()` / `get_ml_status()` (returning empty `model_ids: []` and `model_hashes: {}` when `ml_mode == "off"`, and failing closed if an observed model ID lacks a valid `sha256:<64-hex>` digest).
+- **Digest inclusion:** `ml_governance` is **not** in `VOLATILE_PATHS`, so `_compute_manifest_digest()` includes `ml_governance` in `verification.manifest_digest`.
+- **Integrity checks (`_verify_ml_governance_block()`):** Validates `ml_mode` in `{"off", "shadow", "active"}`, `provider` in `{"auto", "core", "onnx"}`, `model_ids` as a duplicate-free list of non-empty strings, `model_hashes` values matching `^sha256:[0-9a-f]{64}$`, exact key-set equality `set(model_ids) == set(model_hashes.keys())`, and empty `model_ids` whenever `ml_mode == "off"`. `verify_runmanifest_integrity()` calls `_verify_ml_governance_block()` whenever `"ml_governance"` is present.
 
 ## `ledger_events` SHA-256 Hash Chain
 

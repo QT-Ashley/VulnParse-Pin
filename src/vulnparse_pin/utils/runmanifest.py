@@ -11,6 +11,8 @@ import json
 import os
 import platform
 from pathlib import Path
+import re
+import stat
 from typing import Any, Dict, List, Optional, Union
 
 import duckdb
@@ -46,14 +48,36 @@ def _utc_now_z() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
-def _file_sha256(path: Optional[Union[Path, str]]) -> Optional[str]:
+def _open_regular_readonly_fd(path: Path, *, allow_symlinks: bool = False, label: str = "file") -> int:
+    """Open an existing regular file read-only, rejecting symlinks (when forbidden), FIFOs, dirs, and devices."""
+    flags = os.O_RDONLY
+    if not allow_symlinks and hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
+    fd = os.open(str(path), flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Refusing non-regular {label}: {path}")
+    except Exception:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _file_sha256(path: Optional[Union[Path, str]], *, allow_symlinks: bool = False) -> Optional[str]:
     if path is None:
         return None
     p = Path(path)
-    if not p.exists() or not p.is_file():
+    try:
+        fd = _open_regular_readonly_fd(p, allow_symlinks=allow_symlinks, label="artifact")
+    except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
+        return None
+    except OSError:
         return None
     digest = sha256()
-    with p.open("rb") as fh:
+    with os.fdopen(fd, "rb") as fh:
         while True:
             chunk = fh.read(_HASH_CHUNK_BYTES)
             if not chunk:
@@ -269,20 +293,48 @@ def _build_pass_summaries(scan_result) -> list[dict[str, Any]]:
 
 def _remove_volatile_fields(payload: Any) -> Any:
     """Return copy suitable for deterministic digesting by removing volatile timestamps."""
-    data = json.loads(json.dumps(payload))
+    if not isinstance(payload, dict):
+        raise ValueError("RunManifest integrity failed: manifest must be an object.")
+    try:
+        data = json.loads(json.dumps(payload, allow_nan=False))
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"RunManifest integrity failed: non-JSON value in manifest ({exc}).") from exc
+    if not isinstance(data, dict):
+        raise ValueError("RunManifest integrity failed: manifest must be an object.")
 
     data.pop("generated_at_utc", None)
-    for ps in data.get("pass_summaries", []):
-        ps.pop("started_at_utc", None)
-        ps.pop("ended_at_utc", None)
-    for entry in data.get("decision_ledger", {}).get("entries", []):
-        entry.pop("ts", None)
+    pass_summaries = data.get("pass_summaries")
+    if pass_summaries is not None:
+        if not isinstance(pass_summaries, list):
+            raise ValueError("RunManifest integrity failed: pass_summaries must be a list.")
+        for idx, ps in enumerate(pass_summaries):
+            if not isinstance(ps, dict):
+                raise ValueError(f"RunManifest integrity failed: pass_summaries[{idx}] must be an object.")
+            ps.pop("started_at_utc", None)
+            ps.pop("ended_at_utc", None)
+
+    ledger = data.get("decision_ledger")
+    if isinstance(ledger, dict):
+        entries = ledger.get("entries")
+        if isinstance(entries, list):
+            for entry in entries:
+                if isinstance(entry, dict):
+                    entry.pop("ts", None)
     return data
 
 
 def _compute_manifest_digest(payload: Dict[str, Any]) -> str:
-    working = json.loads(json.dumps(payload))
-    verification = working.get("verification", {})
+    if not isinstance(payload, dict):
+        raise ValueError("RunManifest integrity failed: manifest must be an object.")
+    try:
+        working = json.loads(json.dumps(payload, allow_nan=False))
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"RunManifest integrity failed: non-JSON value in manifest ({exc}).") from exc
+    if not isinstance(working, dict):
+        raise ValueError("RunManifest integrity failed: manifest must be an object.")
+    verification = working.get("verification")
+    if verification is not None and not isinstance(verification, dict):
+        raise ValueError("RunManifest integrity failed: verification must be an object.")
     if isinstance(verification, dict):
         verification["manifest_digest"] = None
     non_volatile = _remove_volatile_fields(working)
@@ -290,10 +342,22 @@ def _compute_manifest_digest(payload: Dict[str, Any]) -> str:
 
 
 def _is_safe_relpath(raw_rel: str) -> bool:
-    p = Path(raw_rel)
-    if p.is_absolute():
+    s = str(raw_rel or "").strip()
+    if not s or s in (".", "..") or "\\" in s or "\x00" in s:
         return False
-    return ".." not in p.parts
+    p = Path(s)
+    if p.drive or p.root or p.is_absolute():
+        return False
+    return ".." not in p.parts and "." not in p.parts
+
+
+def _assert_inside_base_dir(candidate: Path, base_resolved: Path, *, raw_label: str) -> None:
+    try:
+        resolved = candidate.resolve()
+    except OSError as exc:
+        raise ValueError(f"Unable to resolve output path '{raw_label}': {exc}") from exc
+    if not resolved.is_relative_to(base_resolved):
+        raise ValueError(f"Listed output artifact escapes manifest base directory: {raw_label}")
 
 
 def _build_relative_outputs(
@@ -327,23 +391,50 @@ def _resolve_output_artifact_path(
     rel_path: Optional[str] = None,
     base_dir: Optional[Path] = None,
     allow_relocated: bool = True,
+    allow_external: bool = False,
 ) -> Path:
-    if base_dir is not None and rel_path:
+    if base_dir is None:
+        if not allow_external:
+            raise ValueError(
+                "RunManifest output verification requires base_dir for path confinement unless allow_external=True."
+            )
+        if rel_path:
+            if not _is_safe_relpath(rel_path):
+                raise ValueError(f"Unsafe relative output path in RunManifest: {rel_path}")
+            return Path(rel_path)
+        return Path(str(raw_path))
+
+    base_resolved = base_dir.resolve()
+    if rel_path:
         if not _is_safe_relpath(rel_path):
             raise ValueError(f"Unsafe relative output path in RunManifest: {rel_path}")
-        return base_dir / rel_path
+        joined = base_dir / rel_path
+        _assert_inside_base_dir(joined, base_resolved, raw_label=rel_path)
+        return joined
 
     candidate = Path(str(raw_path))
     if not candidate.is_absolute():
         if not _is_safe_relpath(str(raw_path)):
             raise ValueError(f"Unsafe relative output path in RunManifest: {raw_path}")
-        return (base_dir / candidate) if base_dir is not None else candidate
+        joined = base_dir / candidate
+        _assert_inside_base_dir(joined, base_resolved, raw_label=str(raw_path))
+        return joined
 
-    if base_dir is not None and allow_relocated and not os.path.lexists(str(candidate)):
+    try:
+        if candidate.resolve().is_relative_to(base_resolved):
+            return candidate
+    except OSError:
+        pass
+
+    if allow_relocated and candidate.name and candidate.name not in (".", ".."):
         relocated = base_dir / candidate.name
         if os.path.lexists(str(relocated)):
+            _assert_inside_base_dir(relocated, base_resolved, raw_label=str(raw_path))
             return relocated
-    return candidate
+
+    if allow_external:
+        return candidate
+    raise ValueError(f"Listed output artifact escapes manifest base directory: {raw_path}")
 
 
 def _collect_output_hashes(
@@ -377,11 +468,228 @@ def _collect_input_file_hashes(input_files: List[str]) -> Dict[str, Optional[str
     return hashes
 
 
+_SHA256_PREF_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+
+
+def _verify_ml_governance_block(ml_gov: Any) -> None:
+    if not isinstance(ml_gov, dict):
+        raise ValueError("RunManifest integrity failed: ml_governance must be an object.")
+    ml_mode = ml_gov.get("ml_mode")
+    if ml_mode not in {"off", "shadow", "active"}:
+        raise ValueError(f"RunManifest integrity failed: invalid ml_governance.ml_mode '{ml_mode}'.")
+    provider = ml_gov.get("provider")
+    if provider not in {"auto", "core", "onnx"}:
+        raise ValueError(f"RunManifest integrity failed: invalid ml_governance.provider '{provider}'.")
+    model_ids = ml_gov.get("model_ids")
+    if not isinstance(model_ids, list) or not all(isinstance(m, str) and m.strip() for m in model_ids):
+        raise ValueError("RunManifest integrity failed: ml_governance.model_ids must be a list of non-empty strings.")
+    if len(set(model_ids)) != len(model_ids):
+        raise ValueError("RunManifest integrity failed: ml_governance.model_ids contains duplicates.")
+    model_hashes = ml_gov.get("model_hashes")
+    if not isinstance(model_hashes, dict):
+        raise ValueError("RunManifest integrity failed: ml_governance.model_hashes must be an object.")
+    for k, v in model_hashes.items():
+        if not isinstance(k, str) or not k.strip():
+            raise ValueError("RunManifest integrity failed: ml_governance.model_hashes keys must be non-empty strings.")
+        if not isinstance(v, str) or not _SHA256_PREF_RE.match(v):
+            raise ValueError(f"RunManifest integrity failed: invalid SHA-256 digest in ml_governance.model_hashes['{k}'].")
+    if set(model_ids) != set(model_hashes.keys()):
+        raise ValueError(
+            "RunManifest integrity failed: ml_governance.model_ids and ml_governance.model_hashes keys mismatch."
+        )
+    if ml_mode == "off" and model_ids:
+        raise ValueError("RunManifest integrity failed: ml_governance.model_ids must be empty when ml_mode='off'.")
+
+
+def _build_ml_governance_block(*, ctx: Any = None, sources: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    if sources and isinstance(sources.get("ml_governance"), dict):
+        gov = dict(sources["ml_governance"])
+        _verify_ml_governance_block(gov)
+        return gov
+
+    from vulnparse_pin.ml import get_ml_status, resolve_ml_policy
+
+    pol = resolve_ml_policy(ctx=ctx)
+    if pol.mode == "off":
+        return {
+            "ml_mode": "off",
+            "provider": pol.provider,
+            "model_ids": [],
+            "model_hashes": {},
+        }
+
+    status = get_ml_status(config_or_policy=pol, strict=True)
+    model_ids: List[str] = []
+    model_hashes: Dict[str, str] = {}
+    for key in ("aci", "pre_kev"):
+        info = (status.get("models") or {}).get(key) or {}
+        mid = info.get("model_id")
+        mhash = info.get("sha256")
+        if mid and mhash:
+            if mid not in model_hashes:
+                model_ids.append(str(mid))
+            model_hashes[str(mid)] = str(mhash)
+    return {
+        "ml_mode": pol.mode,
+        "provider": pol.provider,
+        "model_ids": model_ids,
+        "model_hashes": model_hashes,
+    }
+
+
+def _resolve_ml_governance_from_db(
+    conn: duckdb.DuckDBPyConnection,
+    run_id: str,
+    intel_meta: Dict[str, Any],
+    explicit_ml_governance: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    if explicit_ml_governance is not None:
+        gov = dict(explicit_ml_governance)
+        _verify_ml_governance_block(gov)
+        return gov
+
+    if isinstance(intel_meta.get("ml_governance"), dict):
+        gov = dict(intel_meta["ml_governance"])
+        _verify_ml_governance_block(gov)
+        return gov
+
+    from vulnparse_pin.ml import get_ml_status, load_signed_model, resolve_ml_policy
+
+    pol = resolve_ml_policy()
+    ml_mode = str(intel_meta.get("ml_mode") or "").strip().lower()
+    provider = str(intel_meta.get("ml_provider") or pol.provider or "auto").strip().lower()
+    if provider not in {"auto", "core", "onnx"}:
+        provider = "auto"
+
+    observed_ids: List[str] = []
+    observed_hashes: Dict[str, str] = {}
+
+    if intel_meta.get("pre_kev_model_id") and intel_meta.get("pre_kev_model_sha256"):
+        pk_id = str(intel_meta["pre_kev_model_id"])
+        pk_sha = str(intel_meta["pre_kev_model_sha256"])
+        if pk_id not in observed_ids:
+            observed_ids.append(pk_id)
+        observed_hashes[pk_id] = pk_sha
+
+    if intel_meta.get("aci_model_id") and intel_meta.get("aci_model_sha256"):
+        aci_id = str(intel_meta["aci_model_id"])
+        aci_sha = str(intel_meta["aci_model_sha256"])
+        if aci_id not in observed_ids:
+            observed_ids.append(aci_id)
+        observed_hashes[aci_id] = aci_sha
+
+    try:
+        aci_cols = {
+            str(r[1]) for r in conn.execute("PRAGMA table_info('aci_signals')").fetchall() if r and len(r) > 1
+        }
+        if "ml_model_id" in aci_cols:
+            for (mid,) in conn.execute(
+                "SELECT DISTINCT ml_model_id FROM aci_signals WHERE run_id = ? AND ml_model_id IS NOT NULL",
+                [run_id],
+            ).fetchall():
+                if mid and str(mid) not in observed_ids:
+                    observed_ids.append(str(mid))
+    except Exception:
+        pass
+
+    try:
+        for sc_mode, sc_mid, sc_sha in conn.execute(
+            "SELECT DISTINCT json_extract_string(score_trace_json, '$.ml_aci.ml_mode'), "
+            "json_extract_string(score_trace_json, '$.ml_aci.model_id'), "
+            "json_extract_string(score_trace_json, '$.ml_aci.model_sha256') "
+            "FROM scores WHERE run_id = ? LIMIT 10",
+            [run_id],
+        ).fetchall():
+            if not ml_mode and sc_mode in {"off", "shadow", "active"}:
+                ml_mode = str(sc_mode)
+            if sc_mid:
+                mid_s = str(sc_mid)
+                if mid_s not in observed_ids:
+                    observed_ids.append(mid_s)
+                if sc_sha and mid_s not in observed_hashes and _SHA256_PREF_RE.match(str(sc_sha)):
+                    observed_hashes[mid_s] = str(sc_sha)
+    except Exception:
+        pass
+
+    observed_ids = list(dict.fromkeys(observed_ids))
+
+    if ml_mode not in {"off", "shadow", "active"}:
+        ml_mode = pol.mode
+
+    if ml_mode == "off":
+        return {
+            "ml_mode": "off",
+            "provider": provider,
+            "model_ids": [],
+            "model_hashes": {},
+        }
+
+    candidate_paths: List[str] = []
+    for raw_p in (
+        intel_meta.get("aci_model_path"),
+        intel_meta.get("pre_kev_model_path"),
+        pol.aci_model_path,
+        pol.pre_kev_model_path,
+    ):
+        if raw_p and str(raw_p).strip():
+            candidate_paths.append(str(raw_p).strip())
+
+    for mid in list(observed_ids):
+        if mid not in observed_hashes:
+            try:
+                loaded = load_signed_model(mid, provider=provider)
+                observed_hashes[mid] = loaded.sha256
+            except Exception:
+                for cpath in candidate_paths:
+                    try:
+                        loaded_custom = load_signed_model(cpath, provider=provider)
+                        if loaded_custom.model_id == mid:
+                            observed_hashes[mid] = loaded_custom.sha256
+                            break
+                    except Exception:
+                        continue
+
+    if not observed_ids:
+        try:
+            status = get_ml_status(config_or_policy=pol, strict=False)
+            for key in ("aci", "pre_kev"):
+                info = (status.get("models") or {}).get(key) or {}
+                if info.get("signature_valid") and info.get("model_id") and info.get("sha256"):
+                    mid = str(info["model_id"])
+                    if mid not in observed_hashes:
+                        observed_ids.append(mid)
+                    observed_hashes[mid] = str(info["sha256"])
+        except Exception:
+            pass
+
+    missing_or_invalid = [
+        mid
+        for mid in observed_ids
+        if mid not in observed_hashes or not _SHA256_PREF_RE.match(str(observed_hashes[mid]))
+    ]
+    if missing_or_invalid:
+        raise ValueError(
+            "RunManifest integrity failed: unable to resolve signed SHA-256 digest for observed ML model(s): "
+            + ", ".join(missing_or_invalid)
+        )
+
+    final_ids = list(observed_ids)
+    final_hashes = {mid: observed_hashes[mid] for mid in final_ids}
+    return {
+        "ml_mode": ml_mode,
+        "provider": provider,
+        "model_ids": final_ids,
+        "model_hashes": final_hashes,
+    }
+
+
 def verify_runmanifest_integrity(manifest: Dict[str, Any]) -> None:
-    ledger = manifest.get("decision_ledger", {})
+    if not isinstance(manifest, dict):
+        raise ValueError("RunManifest integrity failed: manifest must be an object.")
+    ledger = manifest.get("decision_ledger")
     if not isinstance(ledger, dict):
         raise ValueError("RunManifest integrity failed: decision_ledger must be an object.")
-    entries = ledger.get("entries", [])
+    entries = ledger.get("entries")
     if not isinstance(entries, list):
         raise ValueError("RunManifest integrity failed: decision_ledger.entries must be a list.")
     claimed_count = ledger.get("entry_count")
@@ -422,7 +730,15 @@ def verify_runmanifest_integrity(manifest: Dict[str, Any]) -> None:
     if chain_root != expected_prev:
         raise ValueError("RunManifest integrity failed: chain_root does not match final entry hash.")
 
-    claimed_digest = manifest.get("verification", {}).get("manifest_digest")
+    if "ml_governance" in manifest:
+        _verify_ml_governance_block(manifest.get("ml_governance"))
+
+    verification = manifest.get("verification")
+    if not isinstance(verification, dict):
+        raise ValueError("RunManifest integrity failed: verification must be an object.")
+    claimed_digest = verification.get("manifest_digest")
+    if not isinstance(claimed_digest, str) or not claimed_digest:
+        raise ValueError("RunManifest integrity failed: verification.manifest_digest must be a non-empty string.")
     expected_digest = _compute_manifest_digest(manifest)
     if claimed_digest != expected_digest:
         raise ValueError("RunManifest integrity failed: manifest_digest mismatch.")
@@ -434,16 +750,20 @@ def verify_runmanifest_outputs(
     base_dir: Optional[Union[Path, str]] = None,
     pfh: Optional[Any] = None,
     allow_relocated: bool = True,
+    allow_external: bool = False,
 ) -> Dict[str, Path]:
     """Verify listed manifest output files exist on disk and match recorded SHA-256 digests."""
-    outputs = manifest.get("outputs") or {}
+    if not isinstance(manifest, dict):
+        raise ValueError("RunManifest validation failed: manifest must be an object.")
+    raw_outputs = manifest.get("outputs")
+    if raw_outputs is not None and not isinstance(raw_outputs, dict):
+        raise ValueError("RunManifest validation failed: outputs must be an object.")
+    outputs = raw_outputs or {}
     raw_outputs_rel = manifest.get("outputs_rel")
     if raw_outputs_rel is not None and not isinstance(raw_outputs_rel, dict):
         raise ValueError("RunManifest validation failed: outputs_rel must be an object.")
     outputs_rel = raw_outputs_rel or {}
     output_hashes = manifest.get("output_hashes") or manifest.get("outputs_sha256") or {}
-    if not isinstance(outputs, dict):
-        return {}
     if not isinstance(output_hashes, dict):
         raise ValueError("RunManifest validation failed: output_hashes must be an object.")
 
@@ -460,18 +780,19 @@ def verify_runmanifest_outputs(
             rel_path=str(rel_val) if rel_val else None,
             base_dir=resolved_base,
             allow_relocated=allow_relocated,
+            allow_external=allow_external,
         )
         if check_symlinks:
             _check_no_symlinks_or_loops(out_path, label=f"output artifact '{key}'")
         if pfh is not None:
             out_path = Path(pfh.ensure_readable_file(out_path, label=f"output artifact '{key}'"))
-        if not out_path.is_file():
+        if not out_path.exists() or not out_path.is_file():
             raise ValueError(f"Listed output artifact '{key}' is missing: {out_path}")
 
         expected_hash = output_hashes.get(str(key))
         if not expected_hash:
             raise ValueError(f"Missing output SHA-256 digest for listed artifact '{key}'.")
-        actual_hash = _file_sha256(out_path)
+        actual_hash = _file_sha256(out_path, allow_symlinks=not check_symlinks)
         if not actual_hash or not hmac.compare_digest(str(expected_hash), str(actual_hash)):
             raise ValueError(
                 f"Output artifact '{key}' digest mismatch: expected {expected_hash}, got {actual_hash}"
@@ -494,12 +815,25 @@ def verify_runmanifest_file(
     verify_outputs: bool = False,
     pfh: Optional[Any] = None,
     allow_relocated: bool = True,
+    allow_external: bool = False,
 ) -> Dict[str, Any]:
     p = Path(path)
+    check_symlinks = True if pfh is None else bool(getattr(pfh, "forbid_symlinks_read", True))
+    if check_symlinks:
+        _check_no_symlinks_or_loops(p, label="RunManifest file")
     try:
-        payload = json.loads(p.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as e:
-        raise ValueError(f"RunManifest validation failed: invalid JSON ({e.msg}).") from e
+        fd = _open_regular_readonly_fd(p, allow_symlinks=not check_symlinks, label="RunManifest file")
+        with os.fdopen(fd, "r", encoding="utf-8") as handle:
+            raw_text = handle.read()
+    except OSError as e:
+        raise ValueError(f"RunManifest validation failed: unable to read '{p}': {e}") from e
+    except UnicodeDecodeError as e:
+        raise ValueError(f"RunManifest validation failed: invalid UTF-8 ({e}).") from e
+
+    try:
+        payload = json.loads(raw_text, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(f"Invalid constant {c}")))
+    except (json.JSONDecodeError, ValueError) as e:
+        raise ValueError(f"RunManifest validation failed: invalid JSON ({e}).") from e
 
     if not isinstance(payload, dict):
         raise ValueError("RunManifest validation failed: top-level JSON value must be an object.")
@@ -507,7 +841,13 @@ def verify_runmanifest_file(
     validate_runmanifest_schema(payload)
     verify_runmanifest_integrity(payload)
     if verify_outputs:
-        verify_runmanifest_outputs(payload, base_dir=p.parent, pfh=pfh, allow_relocated=allow_relocated)
+        verify_runmanifest_outputs(
+            payload,
+            base_dir=p.parent,
+            pfh=pfh,
+            allow_relocated=allow_relocated,
+            allow_external=allow_external,
+        )
     return payload
 
 
@@ -518,6 +858,7 @@ def verify_runmanifest(
     base_dir: Optional[Union[Path, str]] = None,
     pfh: Optional[Any] = None,
     allow_relocated: bool = True,
+    allow_external: bool = False,
 ) -> Dict[str, Any]:
     """Verify a RunManifest dict or JSON file against schema, integrity digests, and optional output files."""
     if isinstance(manifest_or_path, (Path, str)):
@@ -526,6 +867,7 @@ def verify_runmanifest(
             verify_outputs=verify_outputs,
             pfh=pfh,
             allow_relocated=allow_relocated,
+            allow_external=allow_external,
         )
     if not isinstance(manifest_or_path, dict):
         raise ValueError("RunManifest validation failed: expected dict or file path.")
@@ -537,6 +879,7 @@ def verify_runmanifest(
             base_dir=base_dir,
             pfh=pfh,
             allow_relocated=allow_relocated,
+            allow_external=allow_external,
         )
     return manifest_or_path
 
@@ -619,6 +962,7 @@ def build_runmanifest(
         },
         "pass_summaries": pass_summaries,
         "decision_ledger": ledger_block,
+        "ml_governance": _build_ml_governance_block(ctx=ctx, sources=sources),
         "verification": {
             "canonicalization": "json-c14n-v1",
             "volatile_fields_excluded": sorted(VOLATILE_PATHS),
@@ -853,6 +1197,7 @@ def build_runmanifest_from_db(
     outputs: Optional[Dict[str, Optional[str]]] = None,
     mode: str = "compact",
     manifest_dir: Optional[Union[Path, str]] = None,
+    ml_governance: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     Build a schema-validated, hash-chain-verifiable RunManifest v2 directly from
@@ -1035,6 +1380,7 @@ def build_runmanifest_from_db(
         },
         "pass_summaries": pass_summaries,
         "decision_ledger": ledger_block,
+        "ml_governance": _resolve_ml_governance_from_db(conn, rid, intel_meta, ml_governance),
         "verification": {
             "canonicalization": "json-c14n-v1",
             "volatile_fields_excluded": sorted(VOLATILE_PATHS),

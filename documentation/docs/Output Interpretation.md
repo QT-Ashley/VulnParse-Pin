@@ -1,18 +1,21 @@
 # Output Interpretation
 
-This guide explains how to generate, read, and interpret all VulnParse-Pin v2.0 (`Apache-2.0`) output artifacts across the subcommand CLI (`vpp scan`, `vpp demo`, `vpp diff`, `vpp ui`, `vpp export`, `vpp verify`).
+This guide explains how to generate, read, and interpret all VulnParse-Pin **v2.1.0** (`Apache-2.0`) output artifacts across the 13-subcommand CLI (`scan`, `demo`, `diff`, `ui`, `gui`, `export`, `verify`, `defer`, `intel`, `ml`, `mcp`, `assets`, `simulate`).
 
-## v2.0 Output Artifact Types
+## v2.1.0 Output Artifact Types
 
 | Artifact | CLI Flag / Command | Purpose |
 | --- | --- | --- |
-| **DuckDB Workspace** | `vpp scan --db workspace.vpp.db ...` *(default `.vpp.db`)* | Persistent 12-table columnar workspace backing `vpp ui`, `vpp export`, `vpp diff`, and `vpp defer --db` |
+| **DuckDB Workspace** | `vpp scan --db workspace.vpp.db ...` *(default `.vpp.db`)* | Persistent 14-table columnar workspace (`runs`, `assets`, `asset_aliases`, `findings`, `finding_evidence`, `finding_cves`, `enrichment_snapshots`, `aci_signals`, `scores`, `triage_decisions`, `diff_events`, `ledger_events`, `remediation_actions`, `remediation_action_findings`) |
 | **Decision Defense Dossier** | `--output-dossier PATH`, `--output-html PATH`, or `vpp export --format dossier-md\|dossier-html` | Audit-ready HTML & Markdown explanation of why findings were prioritized, deferred, invalidated, or deprioritized |
 | **Executive Client Roadmap** | `--output-md PATH` or `vpp export --format roadmap-md\|roadmap-html` | Leadership & engineering roadmap grouped by SLA bucket, asset owner, quick wins, and shadow assets |
-| **PR Diff Comment** | `vpp diff --output-pr-comment PATH` *(or `--output-md PATH`)* | Concise CI pull-request delta summary + stale-assumption alert |
-| **Normalized JSON** | `--output PATH` (`-o`, `--output-json`) or `vpp export --format json` | Streaming machine-readable output (`Scoring@3.0`, `ACI@2.0`, `Triage@2.0`, `TopN@2.0`, `Summary@2.0`, `score_trace`) |
+| **Remediation Plan (`Remediation@1.0`)** | `vpp export --format remediation-json\|remediation-md` | Ranked minimum-patch-set actions (`remediation.v1` JSON or Markdown) grouping findings into `upgrade_package`, `rebuild_image`, `remediate_service`, and `fix_code_location` |
+| **Counterfactual Simulation & Simulator HTML** | `vpp simulate --output-md\|--output-json\|--output-html` or `vpp export --format simulator-html` | What-if risk reduction memos (QBR/outbrief Markdown, JSON, or zero-CDN offline `vpp.simulator.v1` interactive HTML) |
+| **Asset Inventory Audit** | `vpp assets audit --output-md PATH` / `--json` | Coverage %, `shadow_assets`, `unknown_exposure_assets`, and `stale_rules` report |
+| **PR Diff Comment** | `vpp diff --output-pr-comment PATH` *(or `--output-md PATH`)* | Concise CI pull-request delta summary, Pre-KEV signal check, and stale-assumption alert |
+| **Normalized JSON** | `--output PATH` (`-o`, `--output-json`) or `vpp export --format json` | Streaming machine-readable output (`Scoring@3.0`, `ACI@2.0`, `Triage@2.0`, `score_trace` with `ml_aci`) |
 | **CSV** | `--output-csv PATH` (`-oC`) + `--csv-profile full\|analyst\|audit` or `vpp export --format csv` | Formula-sanitized spreadsheet export (`full`, `analyst`, or `audit`) |
-| **RunManifest v2** | `--output-runmanifest PATH` (`-oRM`) + `vpp verify <manifest>` | Tamper-evident provenance, output SHA-256 digests, and hash-chained `ledger_events` |
+| **RunManifest v2** | `--output-runmanifest PATH` (`-oRM`) + `vpp verify <manifest>` | Tamper-evident provenance, output SHA-256 digests, ML governance (`model_hashes`), and hash-chained `ledger_events` |
 | **6-Artifact Bundle** | `vpp scan ... --output-all <BASENAME>` (`-oA`) | Emits JSON, CSV, Executive Roadmap MD, Technical/Dossier MD, Dossier MD+HTML bundle, and RunManifest v2 in one command |
 | **Signed Webhooks** | `config.yaml` (`webhook.*`) / `--webhook-endpoint` / `--webhook-oal-filter` | HMAC-SHA256 signed HTTPS completion event with retry & local spooling |
 
@@ -85,6 +88,54 @@ Includes run KPIs, **SLA Bucket Roadmap** (`3-day + Forensic Triage`, `14-day`, 
 
 ---
 
+## Remediation Plans, Counterfactual Simulation & Simulator HTML
+
+### Minimum Patch Sets (`remediation-json` & `remediation-md`)
+
+`Remediation@1.0` groups active findings using a greedy weighted set-cover optimizer into ranked minimum-patch-set actions (`upgrade_package`, `rebuild_image`, `remediate_service`, `fix_code_location`):
+
+```bash
+vpp export --db workspace.vpp.db --format remediation-json --output out/remediation.json
+vpp export --db workspace.vpp.db --format remediation-md --output out/remediation.md
+```
+
+- **`remediation-json` (`schema_version: "remediation.v1"`):** Contains `run_id`, `profile`, `summary` (`action_count`, `total_findings_covered`, `total_kev_covered`, `total_p1_covered`, `total_p2_covered`, `total_pre_kev_covered`, `total_operational_risk_reduced`, `max_cumulative_risk_share`), and `actions[]` (each with `action_id`, `rank`, `action_type`, `target_key`, `title`, `summary`, `finding_count`, `asset_count`, `kev_count`, `p1_count`, `p2_count`, `pre_kev_count`, `operational_risk_reduced`, `cumulative_risk_share`, `finding_ids`, and `primary_finding_ids`).
+- **`remediation-md`:** Markdown summary table and per-action breakdown sorted by `rank`.
+
+### Counterfactual Simulation (`vpp simulate --output-md | --output-json`)
+
+`vpp simulate` evaluates what-if risk reduction without mutating `.vpp.db`:
+
+```bash
+vpp simulate --db workspace.vpp.db --goal clear-kev --output-md out/qbr_kev.md --output-json out/qbr_kev.json
+```
+
+- **`--output-md`:** Renders a QBR / pentest outbrief memo containing **Executive Delta** (`Active Findings`, `CISA KEV Findings`, `Priority P1/P2 Findings`, `Pre-KEV Breakout Signals`, `Total Operational Risk` before vs. after), **Selected Remediation Actions**, **SLA Bucket Shift**, **Priority Tier Shift**, **Top Asset Risk Reduction**, and the **Residual KEV & Pre-KEV Guardrail**.
+- **`--output-json` / `--json`:** Emits `before`, `after`, `delta`, `risk_reduction_pct`, `selected_actions`, `goal_summary` (when `--goal` is used), `by_sla`, `by_priority`, `by_asset`, `unresolved_kevs`, and `unresolved_pre_kevs`.
+
+### Offline Interactive Simulator HTML (`simulator-html`)
+
+```bash
+vpp export --db workspace.vpp.db --format simulator-html --output out/remediation_simulator.html
+# Or alongside a CLI simulation run:
+vpp simulate --db workspace.vpp.db --goal risk-pct --target-risk-pct 80 --output-html out/remediation_simulator.html
+```
+
+Generates a self-contained, zero-CDN HTML document embedding a sanitized JSON snapshot (`schema_version: "vpp.simulator.v1"` with `summary`, `actions[]`, `findings[]`, `assets[]`). Recipients can toggle remediation actions interactively in any offline browser to explore risk, KEV, P1, and SLA reductions. It is strictly a point-in-time read-only snapshot and never writes back to `.vpp.db`.
+
+---
+
+## Asset Inventory Audit (`vpp assets audit --output-md | --json`)
+
+```bash
+vpp assets audit --db workspace.vpp.db --assets assets.yaml --output-md out/assets_audit.md --json
+```
+
+- **JSON fields:** `run_id`, `total_assets`, `matched_assets`, `shadow_assets_count`, `coverage_pct`, `unknown_exposure_count`, `total_rules`, `stale_rules_count`, `stale_rules`, `stale_rule_ids`, `matched_rule_counts`, `shadow_assets`, `unknown_exposure_assets`, and `assets`.
+- **`--output-md`:** Renders **Coverage Summary**, **Shadow Assets (Unmatched)**, **Unknown Exposure Assets** (`internet_facing: null`), and **Stale Rules (0 Matched Assets)**.
+
+---
+
 ## PR Diff Comment (`diff_pr_comment.md`)
 
 Compare two runs in `.vpp.db` (or two scan files on the fly) and render a concise CI pull-request Markdown comment:
@@ -108,9 +159,10 @@ Under the default `namespace` overlay mode:
 
 - **Finding base fields:** `finding_id`, `asset_id`, `scoring_track` (`cve_threat` | `exposure_weakness`), `primary_cve`, `cves`, `cwes`, `ghsa_ids`, `detection_mode`, `signal_reliability`, `ingestion_confidence`, `fidelity_tier`, `source_format`, `is_deduplicated`, `source_count`, `evidence`.
 - **`enrichment`:** Effective `cvss_score`, `cvss_vector`, `cvss_version`, `cvss_provenance` (`NVD > CNA > GHSA > OSV > Scanner-Supplied > Missing`), `epss_score`, `epss_percentile`, `epss_model_version`, `epss_date`, `in_kev` (union across primary and secondary CVEs), `kev_date_added`, `kev_due_date`, `kev_ransomware`, `verified_exploit`, `heuristic_exploit_mention`, `exploit_refs`, `sources`.
-- **`derived["Scoring@3.0"]`:** `raw_risk_score`, `operational_score`, `risk_band`, and `score_trace` (per-component `breakdown`, `aci_capabilities`, `aci_chains`, and secondary-KEV metadata).
+- **`derived["Scoring@3.0"]`:** `raw_risk_score`, `operational_score`, `risk_band`, and `score_trace` (per-component `breakdown`, `aci_capabilities`, `aci_chains`, secondary-KEV metadata, and `score_trace["ml_aci"]` containing `ml_mode`, `enabled`, `model_id`, `ml_confidence`, `ml_capabilities`, `ml_attributions`, `applied_uplift`, `max_aci_uplift`, `negated_guarded`, and optional `model_sha256`; when `ml.mode: active` applies uplift, `breakdown["ml_aci_uplift"]` records the exact delta).
 - **`derived["Triage@2.0"]`:** `profile`, `priority_tier`, `oal_compat`, `ssvc_action`, `sla_bucket`, `sla_days`, `decision_status`, `decision_id`, `assumed_state`, `rationale_summary`.
 - **`derived["ACI@2.0"]`:** `capabilities`, `chains`, `matched_tokens`, `confidence`, `uplift_score`.
+- **Pre-KEV & EPSS Velocity Fields (in `enrichment_snapshots`, `vpp_explain_finding`, `vpp gui`, and `vpp ui`):** `epss_delta_7d`, `epss_delta_30d`, `epss_slope`, `pre_kev_score`, `pre_kev_flag` (boolean breakout indicator), and `pre_kev_reasons` (`pre_kev_reasons_json` in DuckDB).
 
 Use `--presentation --overlay-mode flatten` on `vpp scan` (or `--overlay-mode flatten` on `vpp export --format json`) to flatten derived fields directly onto each finding object. See [Presentation Overlays](Presentation%20Overlays.md).
 
@@ -160,15 +212,21 @@ When configured in `config.yaml` (`webhook.enabled: true`) or overridden via `--
 
 ---
 
-## Interactive Workbench (`vpp ui`)
+## Interactive Workbenches (`vpp gui` & `vpp ui`)
 
-For interactive exploration of `.vpp.db` at scale (paged SQL queries in `< 1.0s` even at 500k–700k findings), run:
+For browser-based exploration with zero optional dependencies (core install), launch the 7-tab local workbench (`Overview`, `What-If Simulator`, `Findings & Trace`, `Assets & Shadow IT`, `Deferrals & Waivers`, `Diff & Drift`, `Exports & Proof`):
+
+```bash
+vpp gui --db workspace.vpp.db --assets assets.yaml --decisions decisions.yaml
+```
+
+For terminal-based exploration of `.vpp.db` at scale (paged SQL queries in `< 1.0s` even at 500k–700k findings; requires `[ui]` extra), run:
 
 ```bash
 vpp ui --db workspace.vpp.db --decisions decisions.yaml --output-dir out/
 ```
 
-Inside the TUI, press `e` to export a single-finding Decision Defense Dossier or `E` to export a full-run dossier bundle.
+Inside `vpp ui`, press `a` to view `Remediation@1.0` actions, `b` to filter Pre-KEV breakout signals, `e` to export a single-finding Decision Defense Dossier, or `E` to export a full-run dossier bundle.
 
 ## Related Docs
 

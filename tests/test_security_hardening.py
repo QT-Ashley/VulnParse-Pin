@@ -24,8 +24,8 @@ class _PFH:
         p = Path(path)
         if create_parents:
             p.parent.mkdir(parents=True, exist_ok=True)
-        if not p.exists():
-            p.touch()
+        if p.exists() and not overwrite:
+            raise FileExistsError(str(path))
         return p
 
     def ensure_readable_file(self, path, label=None):
