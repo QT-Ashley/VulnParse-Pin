@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from email.utils import formatdate
 import gzip
 import hashlib
+import importlib
 import io
 import lzma
 import os
@@ -161,6 +162,14 @@ def _bounded_read(stream: io.BufferedIOBase, limit: int, label: str) -> bytes:
     return b"".join(chunks)
 
 
+def _load_stdlib_zstd() -> Any:
+    """Return Python 3.14+ stdlib compression.zstd module, or None if unavailable."""
+    try:
+        return importlib.import_module("compression.zstd")
+    except ImportError:
+        return None
+
+
 def _decompress_control_tar(member_name: str, payload: bytes) -> bytes:
     """Decompress control.tar[.gz|.xz|.zst] with strict bounded output limits."""
     if member_name == "control.tar":
@@ -189,10 +198,7 @@ def _decompress_control_tar(member_name: str, payload: bytes) -> bytes:
     if member_name == "control.tar.zst":
         if not payload:
             raise ValueError("Failed to decompress control.tar.zst: empty archive payload")
-        try:
-            from compression import zstd as stdlib_zstd  # Python 3.14+ stdlib
-        except ImportError:
-            stdlib_zstd = None
+        stdlib_zstd = _load_stdlib_zstd()
 
         if stdlib_zstd is not None:
             try:

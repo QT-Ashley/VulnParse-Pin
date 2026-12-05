@@ -22,6 +22,7 @@ import sys
 import tarfile
 import tempfile
 import threading
+import types
 import urllib.parse
 from typing import Any
 
@@ -912,7 +913,12 @@ def test_deb_zstd_streaming_bomb_duplicate_data_and_extended_ar_rejections(
     )
     os.chmod(over_by_one_script, 0o755)
 
+    if "compression" not in sys.modules:
+        fake_compression_pkg = types.ModuleType("compression")
+        setattr(fake_compression_pkg, "zstd", types.ModuleType("compression.zstd"))
+        monkeypatch.setitem(sys.modules, "compression", fake_compression_pkg)
     monkeypatch.setitem(sys.modules, "compression.zstd", None)
+    assert bpr._load_stdlib_zstd() is None
     orig_which = bpr.shutil.which
     monkeypatch.setattr(bpr.shutil, "which", lambda cmd, *a, **k: str(exact_limit_script) if cmd == "zstd" else orig_which(cmd, *a, **k))
     exact_out = bpr._decompress_control_tar("control.tar.zst", b"valid-nonempty-marker")
