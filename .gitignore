@@ -46,3 +46,19 @@ FINDINGS_BOARD.md
 !samples/operational_v21/**
 !examples/validation-reports/
 !examples/validation-reports/**
+!packaging/
+!packaging/**
+
+# Sensitive keys, signatures, env files & built package artifacts (ordered after !packaging/**)
+.env.*
+*.key
+*.pem
+*.asc
+*.gpg
+*.p12
+*.deb
+*.rpm
+*.tar.gz
+*.whl
+packaging/**/__pycache__/
+packaging/**/*.py[cod]

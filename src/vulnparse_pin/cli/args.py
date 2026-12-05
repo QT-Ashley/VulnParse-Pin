@@ -10,11 +10,11 @@ from datetime import date, datetime, timezone
 import math
 import os
 from pathlib import Path
+import stat
 import sys
 from typing import Optional, Sequence, Union
 
 from vulnparse_pin import __version__
-from vulnparse_pin.core.config_validator import validate_webhook_https_url
 
 PathLikeSimple = Union[str, Path]
 
@@ -148,23 +148,31 @@ def _resolve_demo_inputs() -> tuple[Optional[Path], Optional[Path]]:
     return openvas_path, nmap_path
 
 
+class _OctalAwareDefaultsHelpFormatter(argparse.ArgumentDefaultsHelpFormatter):
+    """Display integer file/dir permission mode defaults in octal (0o600/0o700) rather than decimal."""
+
+    def _get_help_string(self, action: argparse.Action) -> Optional[str]:
+        help_text = action.help
+        if help_text is None:
+            return None
+        if action.dest in ("file_mode", "dir_mode") and isinstance(action.default, int):
+            if "%(default)" not in help_text:
+                return f"{help_text} (default: 0o{action.default:03o})"
+        return super()._get_help_string(action)
+
+
 def parse_mode(value: str) -> int:
-    """Parse and validate a standard POSIX permission mode string within 0o000..0o777."""
+    """Parse and validate a standard POSIX permission mode string within 0o000..0o777 (octal only)."""
     s = str(value).strip()
-    if not s or s[0] in ("+", "-") or "_" in s:
+    if not s or s[0] in ("+", "-") or "_" in s or s.startswith(("0x", "0X")):
         raise argparse.ArgumentTypeError(
-            f"Invalid mode '{value}': expected an unsigned POSIX mode within 0o000-0o777."
+            f"Invalid mode '{value}': expected an unsigned octal POSIX mode within 0o000-0o777."
         )
     try:
-        if s.startswith(("0o", "0O")):
-            mode = int(s, 8)
-        elif s.startswith(("0x", "0X")):
-            mode = int(s, 16)
-        else:
-            mode = int(s, 8)
+        mode = int(s, 8)
     except ValueError as e:
         raise argparse.ArgumentTypeError(
-            f"Invalid mode '{value}' is not a valid POSIX mode (0o000-0o777). Trace: {e}"
+            f"Invalid mode '{value}' is not a valid octal POSIX mode (0o000-0o777). Trace: {e}"
         ) from e
     if mode < 0 or mode > 0o777:
         raise argparse.ArgumentTypeError(
@@ -174,7 +182,14 @@ def parse_mode(value: str) -> int:
 
 
 def valid_input_file(path: PathLikeSimple) -> Path:
-    if not os.path.isfile(path):
+    try:
+        st = os.lstat(path)
+    except OSError as exc:
+        raise argparse.ArgumentTypeError(f"File: '{path}' does not exist or is not a file.") from exc
+    if stat.S_ISLNK(st.st_mode):
+        # Defer symlink policy enforcement to PermFileHandler (--forbid-symlinks-read / --allow-symlinks-read).
+        return Path(path)
+    if not stat.S_ISREG(st.st_mode):
         raise argparse.ArgumentTypeError(f"File: '{path}' does not exist or is not a file.")
     if not os.access(path, os.R_OK):
         raise argparse.ArgumentTypeError(f"File: '{path}' is not readable.")
@@ -182,9 +197,14 @@ def valid_input_file(path: PathLikeSimple) -> Path:
 
 
 def valid_existing_path(path: PathLikeSimple) -> Path:
-    if not os.path.exists(path):
-        raise argparse.ArgumentTypeError(f"Path: '{path}' does not exist.")
-    if not (os.path.isfile(path) or os.path.isdir(path)):
+    try:
+        st = os.lstat(path)
+    except OSError as exc:
+        raise argparse.ArgumentTypeError(f"Path: '{path}' does not exist.") from exc
+    if stat.S_ISLNK(st.st_mode):
+        # Defer symlink policy enforcement to PermFileHandler (--forbid-symlinks-read / --allow-symlinks-read).
+        return Path(path)
+    if not (stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode)):
         raise argparse.ArgumentTypeError(f"Path: '{path}' must be a file or directory.")
     if not os.access(path, os.R_OK):
         raise argparse.ArgumentTypeError(f"Path: '{path}' is not readable.")
@@ -199,6 +219,8 @@ def valid_nmap_adapter_file(path: PathLikeSimple) -> Path:
 
 
 def valid_https_url(value: str) -> str:
+    from vulnparse_pin.core.config_validator import validate_webhook_https_url
+
     try:
         return validate_webhook_https_url(value)
     except ValueError as exc:
@@ -296,7 +318,9 @@ def _preprocess_legacy_argv(raw_argv: Sequence[str]) -> tuple[list[str], bool]:
         return tokens, False
 
     # Stop inspecting legacy shim flags at explicit `--` separator
-    pre_sep = tokens[: tokens.index("--")] if "--" in tokens else tokens
+    sep_idx = tokens.index("--") if "--" in tokens else None
+    pre_sep = tokens[:sep_idx] if sep_idx is not None else tokens
+    post_sep = tokens[sep_idx:] if sep_idx is not None else []
     has_verify_rm = any(t == "--verify-runmanifest" or t.startswith("--verify-runmanifest=") for t in pre_sep)
     has_demo = "--demo" in pre_sep
     has_file = any(t in ("-f", "--file") or t.startswith("--file=") for t in pre_sep)
@@ -318,7 +342,7 @@ def _preprocess_legacy_argv(raw_argv: Sequence[str]) -> tuple[list[str], bool]:
     if pos_tok in SUBCOMMANDS:
         if pos_tok == "verify" and has_verify_rm:
             rm_path, rest = _extract_flag_value(
-                [t for idx_t, t in enumerate(tokens) if idx_t != pos_idx],
+                [t for idx_t, t in enumerate(pre_sep) if idx_t != pos_idx],
                 ("--verify-runmanifest",),
             )
             if not rm_path or not str(rm_path).strip():
@@ -330,9 +354,9 @@ def _preprocess_legacy_argv(raw_argv: Sequence[str]) -> tuple[list[str], bool]:
                 "[DEPRECATED] '--verify-runmanifest' is deprecated; use 'vpp verify <runmanifest.json>'.",
                 file=sys.stderr,
             )
-            return ["verify", rm_path, *rest], False
+            return ["verify", rm_path, *rest, *post_sep], False
         if pos_idx is not None and pos_idx > 0:
-            reordered = [pos_tok, *tokens[:pos_idx], *tokens[pos_idx + 1 :]]
+            reordered = [pos_tok, *pre_sep[:pos_idx], *pre_sep[pos_idx + 1 :], *post_sep]
             return reordered, False
         return tokens, False
 
@@ -348,7 +372,7 @@ def _preprocess_legacy_argv(raw_argv: Sequence[str]) -> tuple[list[str], bool]:
         )
 
     if has_verify_rm:
-        rm_path, rest = _extract_flag_value(tokens, ("--verify-runmanifest",))
+        rm_path, rest = _extract_flag_value(pre_sep, ("--verify-runmanifest",))
         if not rm_path or not str(rm_path).strip():
             raise _LegacyArgError(
                 "--verify-runmanifest requires a runmanifest.json path "
@@ -358,15 +382,15 @@ def _preprocess_legacy_argv(raw_argv: Sequence[str]) -> tuple[list[str], bool]:
             "[DEPRECATED] '--verify-runmanifest' is deprecated; use 'vpp verify <runmanifest.json>'.",
             file=sys.stderr,
         )
-        return ["verify", rm_path, *rest], False
+        return ["verify", rm_path, *rest, *post_sep], False
 
     if has_demo:
         print(
             "[DEPRECATED] '--demo' is deprecated; use 'vpp demo --no-ui'.",
             file=sys.stderr,
         )
-        filtered = [tok for tok in tokens if tok != "--demo"]
-        return ["demo", "--no-ui", *filtered], True
+        filtered = [tok for tok in pre_sep if tok != "--demo"]
+        return ["demo", "--no-ui", *filtered, *post_sep], True
 
     if has_file or has_debug_policy:
         flag_desc = "-f/--file" if has_file else "--debug-path-policy"
@@ -568,13 +592,6 @@ def _validate_scan_args(parser: argparse.ArgumentParser, args: argparse.Namespac
     if args.webhook_oal_filter and not (args.webhook_endpoint or args.file):
         parser.error("--webhook-oal-filter requires a normal scan execution context.")
 
-    if args.output:
-        cand = Path(os.path.abspath(args.output)).parent
-        while not cand.exists() and cand.parent != cand:
-            cand = cand.parent
-        if cand.exists() and not os.access(cand, os.W_OK):
-            parser.error(f"Output directory '{cand}' is not writable.")
-
     if args.overlay_mode != "flatten" and (not args.presentation):
         parser.error("--overlay-mode requires --presentation (e.g. --presentation --overlay-mode namespace).")
 
@@ -629,11 +646,11 @@ def _validate_scan_args(parser: argparse.ArgumentParser, args: argparse.Namespac
         args.nmap_ctx = valid_nmap_adapter_file(args.nmap_ctx)
 
 
-def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.ArgumentParser]]:
+def build_parser(prog: str = "vpp") -> tuple[argparse.ArgumentParser, dict[str, argparse.ArgumentParser]]:
     parser = argparse.ArgumentParser(
-        prog="vpp",
+        prog=prog,
         description="VulnParse-Pin (vpp): Parse, enrich, prioritize, diff, and defend vulnerability triage decisions offline.",
-        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+        formatter_class=_OctalAwareDefaultsHelpFormatter,
         allow_abbrev=False,
     )
     parser.add_argument(
@@ -650,7 +667,7 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     scan_p = subparsers.add_parser(
         "scan",
         help="Ingest, enrich, score, triage, and export vulnerability scan results.",
-        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+        formatter_class=_OctalAwareDefaultsHelpFormatter,
         allow_abbrev=False,
     )
     _configure_scan_parser(scan_p)
@@ -659,7 +676,7 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     demo_p = subparsers.add_parser(
         "demo",
         help="Run 100%% offline end-to-end demo using bundled multi-scanner fixtures.",
-        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+        formatter_class=_OctalAwareDefaultsHelpFormatter,
         allow_abbrev=False,
     )
     _add_common_runtime_options(demo_p)
@@ -675,7 +692,7 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     diff_p = subparsers.add_parser(
         "diff",
         help="Compare two scan runs (or scan files) and evaluate stale-assumption / CI fail gates.",
-        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+        formatter_class=_OctalAwareDefaultsHelpFormatter,
         allow_abbrev=False,
     )
     _add_common_runtime_options(diff_p)
@@ -702,7 +719,7 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     ui_p = subparsers.add_parser(
         "ui",
         help="Launch interactive Textual TUI workbench over .vpp.db.",
-        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+        formatter_class=_OctalAwareDefaultsHelpFormatter,
         allow_abbrev=False,
     )
     _add_common_runtime_options(ui_p)
@@ -716,7 +733,7 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     export_p = subparsers.add_parser(
         "export",
         help="Export Decision Defense Dossiers, Executive Roadmaps, CSV, or JSON from .vpp.db.",
-        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+        formatter_class=_OctalAwareDefaultsHelpFormatter,
         allow_abbrev=False,
     )
     _add_common_runtime_options(export_p)
@@ -751,7 +768,7 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     verify_p = subparsers.add_parser(
         "verify",
         help="Verify RunManifest schema, digest, and hash-chained decision ledger.",
-        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+        formatter_class=_OctalAwareDefaultsHelpFormatter,
         allow_abbrev=False,
     )
     _add_common_runtime_options(verify_p)
@@ -761,7 +778,7 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     defer_p = subparsers.add_parser(
         "defer",
         help="Upsert a deferral, acceptance, or mitigation entry in decisions.yaml.",
-        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+        formatter_class=_OctalAwareDefaultsHelpFormatter,
         allow_abbrev=False,
     )
     _add_common_runtime_options(defer_p)
@@ -785,7 +802,7 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     intel_p = subparsers.add_parser(
         "intel",
         help="Inspect local threat-intel cache freshness/HMAC health or sync feeds.",
-        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+        formatter_class=_OctalAwareDefaultsHelpFormatter,
         allow_abbrev=False,
     )
     _add_common_runtime_options(intel_p)
@@ -811,7 +828,7 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     ml_p = subparsers.add_parser(
         "ml",
         help="Inspect, evaluate, calibrate, or train offline ACI@3.0 and Pre-KEV ML models.",
-        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+        formatter_class=_OctalAwareDefaultsHelpFormatter,
         allow_abbrev=False,
     )
     _add_common_runtime_options(ml_p)
@@ -830,7 +847,7 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     mcp_p = subparsers.add_parser(
         "mcp",
         help="Run the VulnParse-Pin MCP server (read-only by default) over stdio or streamable-http.",
-        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+        formatter_class=_OctalAwareDefaultsHelpFormatter,
         allow_abbrev=False,
     )
     _add_common_runtime_options(mcp_p)
@@ -848,7 +865,7 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     gui_p = subparsers.add_parser(
         "gui",
         help="Launch the zero-dependency local browser GUI workbench over .vpp.db (read-only by default).",
-        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+        formatter_class=_OctalAwareDefaultsHelpFormatter,
         allow_abbrev=False,
     )
     _add_common_runtime_options(gui_p)
@@ -868,7 +885,7 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     assets_p = subparsers.add_parser(
         "assets",
         help="Compile CMDB/cloud/Nmap exports to assets.yaml, audit drift against .vpp.db, or bootstrap Shadow-IT stubs.",
-        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+        formatter_class=_OctalAwareDefaultsHelpFormatter,
         allow_abbrev=False,
     )
     _add_common_runtime_options(assets_p)
@@ -898,7 +915,7 @@ def build_parser() -> tuple[argparse.ArgumentParser, dict[str, argparse.Argument
     sim_p = subparsers.add_parser(
         "simulate",
         help="Run read-only counterfactual Remediation@1.0 what-if simulations and QBR exports.",
-        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+        formatter_class=_OctalAwareDefaultsHelpFormatter,
         allow_abbrev=False,
     )
     _add_common_runtime_options(sim_p)
@@ -989,7 +1006,8 @@ def get_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     except _LegacyArgError as exc:
         parser.error(str(exc))
 
-    if "--debug-path-policy" in rewritten and not any(t in ("-h", "--help") for t in rewritten):
+    rewritten_pre_sep = rewritten[: rewritten.index("--")] if "--" in rewritten else rewritten
+    if "--debug-path-policy" in rewritten_pre_sep and not any(t in ("-h", "--help") for t in rewritten_pre_sep):
         for subparser in subparsers_map.values():
             for action in subparser._actions:
                 if getattr(action, "required", False):

@@ -1,10 +1,85 @@
 # Installation
 
-VulnParse-Pin (`vpp`) is a cross-platform Python CLI package (`Linux`, `macOS`, and `Windows`) distributed on PyPI under the **Apache License, Version 2.0** (`v2.0.0+`).
+VulnParse-Pin (`vpp`) is a cross-platform vulnerability intelligence CLI (`Linux`, `macOS`, and `Windows`) distributed under the **Apache License, Version 2.0** (`v2.0.0+`) via native Linux packages (APT/DNF), Homebrew, PyPI, GitHub Releases, and multi-arch OCI containers.
 
 See the [Usage Guide](Usage.md) for all subcommands and flags, [Workflow Examples](Workflow%20Examples.md) for runnable end-to-end workflows, and [Deployment Options](Deployment%20Options.md) for container, Kubernetes, and systemd deployments. For known constraints, refer to [Known Limitations](Known%20Limitations.md).
 
-## Requirements
+## Native Packages & Homebrew (Zero Python Setup Required)
+
+Native distro packages and Homebrew bottles include the interactive Textual TUI (`[ui]`), `vpp.1`/`vulnparse-pin.1` man pages, and `bash`/`zsh`/`fish` shell completions out of the box.
+
+### Homebrew (macOS & Linux)
+
+Install directly from the official [`QT-Ashley/homebrew-tap-vpp`](https://github.com/QT-Ashley/homebrew-tap-vpp):
+
+```bash
+brew install qt-ashley/tap-vpp/vulnparse-pin
+```
+
+- **Precompiled bottles:** CI-built bottles for `arm64_sequoia` (Apple Silicon macOS), `x86_64_linux`, and `arm64_linux` are hosted on [GitHub Releases](https://github.com/QT-Ashley/VulnParse-Pin/releases) for fast installation without compiling from source.
+- **What is included:** Depends on Homebrew `python@3.12`, bundles the `[ui]` (`textual`) extra, and installs `vpp`, `vulnparse-pin`, `vpp.1`/`vulnparse-pin.1` man pages, and `bash`, `zsh`, and `fish` completions.
+
+### Debian / Ubuntu / Kali (APT & `.deb`)
+
+Add the GPG-signed APT repository (`https://pkg.vulnparse-pin.com/apt`, suite `stable`, component `main`, architectures `amd64` and `arm64`):
+
+```bash
+sudo install -d -m 0755 /usr/share/keyrings
+curl -fsSL https://pkg.vulnparse-pin.com/gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/vulnparse-pin.gpg
+echo "deb [signed-by=/usr/share/keyrings/vulnparse-pin.gpg] https://pkg.vulnparse-pin.com/apt stable main" | sudo tee /etc/apt/sources.list.d/vulnparse-pin.list > /dev/null
+sudo apt-get update
+sudo apt-get install -y vulnparse-pin
+```
+
+- **Universal self-contained `.deb`:** Bundles a relocatable CPython `3.12.16` runtime and `[ui]` (`textual`) under `/opt/vulnparse-pin` so it works on any supported Debian, Ubuntu, or Kali release with zero system Python dependency conflicts.
+- **Installed system paths:**
+  - POSIX wrappers: `/usr/bin/vpp` and `/usr/bin/vulnparse-pin`
+  - Man pages: `/usr/share/man/man1/vpp.1.gz` and `/usr/share/man/man1/vulnparse-pin.1.gz`
+  - Shell completions: `/usr/share/bash-completion/completions/vpp`, `/usr/share/bash-completion/completions/vulnparse-pin`, `/usr/share/zsh/vendor-completions/_vpp`, and `/usr/share/fish/vendor_completions.d/vpp.fish`
+
+### RHEL / Rocky / Alma / Fedora (DNF & `.rpm`)
+
+Configure the GPG-signed RPM repository (`https://pkg.vulnparse-pin.com/rpm`) with both package and repository metadata signature checks enabled:
+
+```bash
+sudo tee /etc/yum.repos.d/vulnparse-pin.repo > /dev/null <<'EOF'
+[vulnparse-pin]
+name=VulnParse-Pin Repository
+baseurl=https://pkg.vulnparse-pin.com/rpm
+enabled=1
+gpgcheck=1
+repo_gpgcheck=1
+gpgkey=https://pkg.vulnparse-pin.com/gpg.key
+EOF
+sudo dnf install -y vulnparse-pin
+```
+
+- **Universal self-contained `.rpm` (`x86_64` / `aarch64`):** Ships the exact same self-contained `/opt/vulnparse-pin` CPython `3.12.16` + `[ui]` runtime, `/usr/bin/vpp` and `/usr/bin/vulnparse-pin` wrappers, man pages, and `bash`/`zsh`/`fish` completions.
+
+### Air-Gapped Package Download & Verification
+
+For offline or air-gapped hosts, download the `.deb` (`amd64` or `arm64`) or `.rpm` (`x86_64` or `aarch64`) package together with `SHA256SUMS` and `SHA256SUMS.asc` from [GitHub Releases](https://github.com/QT-Ashley/VulnParse-Pin/releases) (and the signing key from `https://pkg.vulnparse-pin.com/gpg.key`):
+
+```bash
+# 1. Import the release GPG key and verify the signed checksum manifest
+gpg --import gpg.key
+gpg --verify SHA256SUMS.asc SHA256SUMS
+sha256sum -c --ignore-missing SHA256SUMS
+
+# 2. (Optional, where GitHub CLI is available) Verify SLSA build provenance
+gh attestation verify vulnparse-pin_2.1.0-1_amd64.deb --repo QT-Ashley/VulnParse-Pin
+
+# 3. Install offline with zero system Python or internet access required
+sudo dpkg -i vulnparse-pin_2.1.0-1_amd64.deb
+# Or on RHEL / Rocky / Alma / Fedora:
+sudo rpm -Uvh vulnparse-pin-2.1.0-1.x86_64.rpm
+```
+
+## Python Installation (`pipx` / `uv` / `pip`)
+
+If you prefer installing into a Python environment instead of a native OS package:
+
+### Requirements
 
 - **Python 3.11 or later** (CI tests Python `3.11`, `3.12`, `3.13`, and `3.14`):
 
@@ -12,7 +87,7 @@ See the [Usage Guide](Usage.md) for all subcommands and flags, [Workflow Example
   python --version
   ```
 
-## Recommended: Isolated CLI Install with `pipx` or `uv`
+### Isolated CLI Install with `pipx` or `uv`
 
 Using [`pipx`](https://pipx.pypa.io/) or [`uv`](https://docs.astral.sh/uv/) installs `vpp` and `vulnparse-pin` in an isolated environment while placing the CLI directly on your `PATH`.
 
@@ -133,6 +208,6 @@ VulnParse-Pin supports the following environment variables across runtime storag
 
 ## Additional Notes
 
-- **Distribution format (`v2.0.0+`)**: Starting with `v2.0.0`, VulnParse-Pin ships as standard attested Python wheels and source distributions via PyPI and [GitHub Releases](https://github.com/QT-Ashley/VulnParse-Pin/releases), plus multi-arch OCI container images at `ghcr.io/qt-ashley/vulnparse-pin` and a root source [Dockerfile](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/Dockerfile) (PyInstaller `--onefile` binaries were retired after `v1.2.2`). For containerized or read-only deployments, see [Deployment Options](Deployment%20Options.md).
+- **Distribution format (`v2.0.0+`)**: Starting with `v2.1.0`, VulnParse-Pin ships as GPG-signed universal `.deb` and `.rpm` packages (via `https://pkg.vulnparse-pin.com/apt` and `https://pkg.vulnparse-pin.com/rpm`) and Homebrew bottles (`QT-Ashley/homebrew-tap-vpp`) with bundled CPython `3.12.16` and `[ui]`, alongside standard attested Python wheels and source distributions via PyPI and [GitHub Releases](https://github.com/QT-Ashley/VulnParse-Pin/releases) (`SHA256SUMS`, `SHA256SUMS.asc`, and SLSA provenance attestations), multi-arch OCI container images at `ghcr.io/qt-ashley/vulnparse-pin`, and a root source [Dockerfile](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/Dockerfile) (PyInstaller `--onefile` binaries were retired after `v1.2.2`). For containerized, systemd, Kubernetes, or air-gapped deployments, see [Deployment Options](Deployment%20Options.md).
 - **Support**: For questions or issues, visit [GitHub Issues](https://github.com/QT-Ashley/VulnParse-Pin/issues) or email [support@vulnparse-pin.com](mailto:support@vulnparse-pin.com).
 - **Upgrades**: Review [Upgrade and Migration](Upgrade%20and%20Migration.md) before upgrading from `v1.x` to `v2.0.0`.

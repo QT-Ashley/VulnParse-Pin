@@ -12,7 +12,7 @@
 #     vulnparse-pin:2.1.0 demo --no-ui --output-dir /work/vpp_demo_output --db /work/.vpp-demo.db
 
 # --- Stage 1: Build virtual environment and install VulnParse-Pin from source ---
-FROM python:3.12-slim AS builder
+FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS builder
 
 ARG EXTRAS="ui,mcp"
 ARG PIP_NO_INDEX="0"
@@ -28,19 +28,32 @@ COPY pyproject.toml README.md LICENSE NOTICE ./
 COPY src/ ./src/
 
 RUN python -m venv /opt/vpp-venv \
-    && if [ "$PIP_NO_INDEX" != "1" ]; then \
-         /opt/vpp-venv/bin/pip install --no-cache-dir --upgrade pip; \
-       fi \
     && target="/build" \
     && if [ -n "$EXTRAS" ]; then target="/build[${EXTRAS}]"; fi \
-    && if [ "$PIP_NO_INDEX" = "1" ] && [ -n "$PIP_FIND_LINKS" ]; then \
-         /opt/vpp-venv/bin/pip install --no-cache-dir --no-index --find-links="$PIP_FIND_LINKS" "$target"; \
-       else \
-         /opt/vpp-venv/bin/pip install --no-cache-dir "$target"; \
-       fi
+    && no_index="$(printf '%s' "$PIP_NO_INDEX" | tr '[:upper:]' '[:lower:]')" \
+    && case "$no_index" in \
+         1|true|yes|on) \
+           if [ -z "$PIP_FIND_LINKS" ]; then \
+             echo "ERROR: PIP_NO_INDEX=$PIP_NO_INDEX requires PIP_FIND_LINKS to be set (fail-closed offline build)." >&2; \
+             exit 1; \
+           fi; \
+           /opt/vpp-venv/bin/pip install --no-cache-dir --no-index --find-links="$PIP_FIND_LINKS" "$target"; \
+           ;; \
+         0|false|no|off|"") \
+           if [ -n "$PIP_FIND_LINKS" ]; then \
+             /opt/vpp-venv/bin/pip install --no-cache-dir --find-links="$PIP_FIND_LINKS" "$target"; \
+           else \
+             /opt/vpp-venv/bin/pip install --no-cache-dir "$target"; \
+           fi; \
+           ;; \
+         *) \
+           echo "ERROR: Unsupported PIP_NO_INDEX value '$PIP_NO_INDEX'." >&2; \
+           exit 1; \
+           ;; \
+       esac
 
 # --- Stage 2: Minimal non-root runtime compatible with --read-only rootfs ---
-FROM python:3.12-slim AS runtime
+FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS runtime
 
 ARG VPP_VERSION="2.1.0"
 

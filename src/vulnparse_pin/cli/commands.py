@@ -1312,8 +1312,8 @@ def run_demo_command(args: Any) -> int:
             forbid_symlinks_write=bool(getattr(args, "forbid_symlinks_write", True)),
             enforce_roots_on_read=bool(getattr(args, "enforce_root_read", False)),
             enforce_roots_on_write=bool(getattr(args, "enforce_root_write", True)),
-            file_mode=int(getattr(args, "file_mode", 0o600) or 0o600),
-            dir_mode=int(getattr(args, "dir_mode", 0o700) or 0o700),
+            file_mode=0o600 if getattr(args, "file_mode", None) is None else int(getattr(args, "file_mode")),
+            dir_mode=0o700 if getattr(args, "dir_mode", None) is None else int(getattr(args, "dir_mode")),
         )
         demo_ui_paths = AppPaths.resolve(portable=getattr(args, "portable", None))
         app = VppApp(
@@ -1572,8 +1572,20 @@ def run_diff_command(args: Any) -> int:
             raise VppError(f"Invalid decisions.yaml '{dec_file}': {exc}", exit_code=1) from exc
         decisions_sha = _stream_file_sha256(dec_file)
 
-    base_is_file = base_arg is not None and Path(base_arg).is_file()
-    target_is_file = target_arg is not None and Path(target_arg).is_file()
+    def _is_file_or_symlink(raw_val: Optional[str]) -> bool:
+        if not raw_val:
+            return False
+        try:
+            st = os.lstat(raw_val)
+        except OSError:
+            return False
+        if stat.S_ISLNK(st.st_mode):
+            pfh.ensure_readable_file(raw_val, label="Diff Input")
+            return True
+        return stat.S_ISREG(st.st_mode)
+
+    base_is_file = _is_file_or_symlink(base_arg)
+    target_is_file = _is_file_or_symlink(target_arg)
     if base_arg is not None and target_arg is not None and (base_is_file != target_is_file):
         raise VppError(
             f"Cannot diff a scan file with a missing path or run ID ('{base_arg}' vs '{target_arg}'). "
@@ -2909,8 +2921,8 @@ def run_mcp_command(args: Any) -> int:
         forbid_symlinks_write=bool(getattr(args, "forbid_symlinks_write", True)),
         enforce_roots_on_read=bool(getattr(args, "enforce_root_read", False)),
         enforce_roots_on_write=bool(getattr(args, "enforce_root_write", True)),
-        file_mode=int(getattr(args, "file_mode", 0o600) or 0o600),
-        dir_mode=int(getattr(args, "dir_mode", 0o700) or 0o700),
+        file_mode=0o600 if getattr(args, "file_mode", None) is None else int(getattr(args, "file_mode")),
+        dir_mode=0o700 if getattr(args, "dir_mode", None) is None else int(getattr(args, "dir_mode")),
     )
 
     cfg = McpServerConfig(
@@ -3049,8 +3061,8 @@ def run_gui_command(args: Any) -> int:
         forbid_symlinks_write=bool(getattr(args, "forbid_symlinks_write", True)),
         enforce_roots_on_read=bool(getattr(args, "enforce_root_read", False)),
         enforce_roots_on_write=bool(getattr(args, "enforce_root_write", True)),
-        file_mode=int(getattr(args, "file_mode", 0o600) or 0o600),
-        dir_mode=int(getattr(args, "dir_mode", 0o700) or 0o700),
+        file_mode=0o600 if getattr(args, "file_mode", None) is None else int(getattr(args, "file_mode")),
+        dir_mode=0o700 if getattr(args, "dir_mode", None) is None else int(getattr(args, "dir_mode")),
     )
 
     cfg = GuiServerConfig(

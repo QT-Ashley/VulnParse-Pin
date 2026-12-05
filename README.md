@@ -222,7 +222,43 @@ python benchmarks/bench_scale.py --findings 500000 --findings 700000 --json-out 
 
 ## Installation
 
-### Isolated CLI Install (`pipx`, Recommended)
+### Homebrew (macOS & Linux)
+
+```bash
+brew install qt-ashley/tap-vpp/vulnparse-pin
+```
+
+Installs from [`QT-Ashley/homebrew-tap-vpp`](https://github.com/QT-Ashley/homebrew-tap-vpp) using CI-built precompiled bottles (`arm64_sequoia`, `x86_64_linux`, `arm64_linux`) hosted on [GitHub Releases](https://github.com/QT-Ashley/VulnParse-Pin/releases). Depends on `python@3.12` and bundles the interactive Textual TUI (`[ui]`), `vpp.1`/`vulnparse-pin.1` man pages, and `bash`/`zsh`/`fish` shell completions.
+
+### Debian, Ubuntu & Kali (Signed APT Repo & `.deb`)
+
+```bash
+sudo install -d -m 0755 /usr/share/keyrings
+curl -fsSL https://pkg.vulnparse-pin.com/gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/vulnparse-pin.gpg
+echo "deb [signed-by=/usr/share/keyrings/vulnparse-pin.gpg] https://pkg.vulnparse-pin.com/apt stable main" | sudo tee /etc/apt/sources.list.d/vulnparse-pin.list > /dev/null
+sudo apt-get update && sudo apt-get install -y vulnparse-pin
+```
+
+Installs the universal `.deb` (`amd64` and `arm64`) with bundled relocatable CPython `3.12.16` and `[ui]` (`textual`) under `/opt/vulnparse-pin`, `/usr/bin/vpp` and `/usr/bin/vulnparse-pin` wrappers, man pages, and `bash`/`zsh`/`fish` completions—no system Python required.
+
+### RHEL, Rocky, AlmaLinux & Fedora (Signed DNF/RPM Repo & `.rpm`)
+
+```bash
+sudo tee /etc/yum.repos.d/vulnparse-pin.repo > /dev/null <<'EOF'
+[vulnparse-pin]
+name=VulnParse-Pin Repository
+baseurl=https://pkg.vulnparse-pin.com/rpm
+enabled=1
+gpgcheck=1
+repo_gpgcheck=1
+gpgkey=https://pkg.vulnparse-pin.com/gpg.key
+EOF
+sudo dnf install -y vulnparse-pin
+```
+
+Installs the matching self-contained universal `.rpm` (`x86_64` and `aarch64`) with bundled CPython `3.12.16` + `[ui]`, man pages, and shell completions. Direct `.deb` and `.rpm` packages (with `SHA256SUMS.asc` GPG signatures and GitHub SLSA attestations) are also attached to [GitHub Releases](https://github.com/QT-Ashley/VulnParse-Pin/releases) for air-gapped hosts.
+
+### Isolated CLI Install (`pipx`, Recommended for Python Environments)
 
 ```bash
 # Full CLI + interactive Textual TUI + MCP server
@@ -262,7 +298,7 @@ pip install -e ".[dev,ui,mcp,ml]"
 
 Both `vpp` and `vulnparse-pin` entrypoints (plus `python -m vulnparse_pin`) are installed. Legacy flags (`vpp -f scan.nessus`, `vpp --demo`, `vpp --verify-runmanifest ...`) remain supported via a transparent compatibility shim.
 
-See [`documentation/docs/Installation.md`](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Installation.md), [`documentation/docs/Deployment%20Options.md`](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Deployment%20Options.md), and [`documentation/docs/Getting%20Started%20In%205%20Minutes.md`](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Getting%20Started%20In%205%20Minutes.md) for full options (including `pipx`/`uv tool`, Docker/Compose, Kubernetes `CronJob`, `systemd`, and air-gapped wheelhouses).
+See [`documentation/docs/Installation.md`](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Installation.md), [`documentation/docs/Deployment%20Options.md`](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Deployment%20Options.md), and [`documentation/docs/Getting%20Started%20In%205%20Minutes.md`](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Getting%20Started%20In%205%20Minutes.md) for full options (including signed `.deb`/`.rpm` offline verification, Homebrew, `pipx`/`uv tool`, Docker/Compose, Kubernetes `CronJob`, `systemd`, and air-gapped wheelhouses).
 
 ---
 

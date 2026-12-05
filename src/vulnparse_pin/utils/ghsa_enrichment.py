@@ -26,6 +26,7 @@ import stat
 import threading
 
 from vulnparse_pin.core.classes.dataclass import RunContext, ScanResult
+from vulnparse_pin.io.pfhandler import FilePathError
 from vulnparse_pin.utils.cvss_utils import compute_cvss_base_score, detect_cvss_exact_version, is_valid_cvss_vector
 from vulnparse_pin.utils.logger import colorize
 from vulnparse_pin.utils.sqlite_hardening import (
@@ -1203,6 +1204,7 @@ class GHSAEnrichmentSource:
             has_pkg_targets = bool(target_purls or target_packages)
 
             if source_path.is_file():
+                source_path = self.ctx.pfh.ensure_readable_file(source_path, label="ghsa advisory source")
                 advisories = self._load_json_file(source_path, label="ghsa advisory source")
                 if advisories is None:
                     return False
@@ -1230,12 +1232,15 @@ class GHSAEnrichmentSource:
                 if sqlite_rows or pkg_rows:
                     self._sqlite_upsert_rows(sqlite_rows, package_rows=pkg_rows)
             elif source_path.is_dir():
+                source_path = self.ctx.pfh.ensure_readable_dir(source_path, label="ghsa advisory directory")
                 reviewed_root = source_path / "advisories" / "github-reviewed"
                 if not reviewed_root.exists():
                     reviewed_root = source_path
 
                 try:
                     reviewed_root = self.ctx.pfh.ensure_readable_dir(reviewed_root, label="ghsa advisory directory")
+                except FilePathError:
+                    raise
                 except Exception as e:
                     self.ctx.logger.warning(f"GHSA source directory not readable under PFH policy: {e}")
                     return False

@@ -21,18 +21,18 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v6.0.1
+        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
 
       - name: Setup Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v6.2.0
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
         with:
           python-version: ${{ matrix.python-version }}
 
-      - name: Install project and test/UI/SBOM dependencies in clean venv
+      - name: Install project and test/UI/MCP/SBOM dependencies in clean venv
         run: |
           python -m venv /tmp/ci-venv
           /tmp/ci-venv/bin/python -m pip install --upgrade pip
-          /tmp/ci-venv/bin/pip install ".[dev,ui,sbom]"
+          /tmp/ci-venv/bin/pip install ".[dev,ui,mcp,sbom]"
 
       - name: Run full test suite
         # Exclude 3 pre-existing missing untracked JSON fixtures in repo baseline
@@ -54,7 +54,7 @@ jobs:
             echo "Expected exactly 1 wheel in dist/, found: ${wheels[*]}"
             exit 1
           fi
-          /tmp/ci-runtime-venv/bin/pip install "${wheels[0]}[ui]"
+          /tmp/ci-runtime-venv/bin/pip install "${wheels[0]}[ui,mcp]"
           /tmp/ci-venv/bin/cyclonedx-py environment /tmp/ci-runtime-venv/bin/python --of JSON > /tmp/ci-sbom.json
 
       - name: Verify PEP 639 metadata and zero copyleft licenses
@@ -122,6 +122,7 @@ jobs:
               raise SystemExit("Generated SBOM contains zero components")
 
           saw_vpp = False
+          saw_mcp = False
           for comp in components:
               name = comp.get("name", "")
               licenses = comp.get("licenses", [])
@@ -136,9 +137,13 @@ jobs:
                       raise SystemExit(
                           f"Expected VulnParse-Pin SBOM component to declare Apache-2.0, got: {serialized}"
                       )
+              if name.lower() == "mcp":
+                  saw_mcp = True
 
           if not saw_vpp:
               raise SystemExit("VulnParse-Pin component missing from generated SBOM")
+          if not saw_mcp:
+              raise SystemExit("Optional extra [mcp] missing from generated SBOM")
 
           print("CI PEP 639, wheel, source, and SBOM license checks passed.")
           PY

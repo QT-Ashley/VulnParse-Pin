@@ -1,0 +1,285 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2025-2026 Quashawn Ashley
+
+"""Phase 1 adversarial gate tests for v2.1.0 distro packaging & release hardening (F-01..F-09, C-01..C-02)."""
+
+from __future__ import annotations
+
+import argparse
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+from types import SimpleNamespace
+
+import pytest
+from ruamel.yaml import YAML
+
+from vulnparse_pin.cli.args import build_parser, get_args, parse_mode, valid_https_url
+from vulnparse_pin.io.pfhandler import FilePathError, PermFileHandler
+from vulnparse_pin.main import main as cli_main
+from vulnparse_pin.utils.ghsa_enrichment import GHSAEnrichmentSource
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+_YAML = YAML(typ="safe", pure=True)
+_SHA_PIN_RE = re.compile(r"^[^@]+@[0-9a-f]{40}$")
+_DOCKER_SHA_RE = re.compile(r"^FROM\s+\S+@sha256:[0-9a-f]{64}\s+AS\s+\w+", re.IGNORECASE)
+
+
+def _load_workflow(name: str) -> dict:
+    return _YAML.load((REPO_ROOT / ".github" / "workflows" / name).read_text(encoding="utf-8"))
+
+
+def test_f01_f02_f03_f04_f05_c01_workflows_and_dockerfile_hardening() -> None:
+    """Verify GPG isolation, DAG publish gating, [mcp] SBOM parity, SHA pinning, and tag-TOCTOU guards."""
+    release = _load_workflow("release.yml")
+    ci = _load_workflow("ci.yml")
+    docs = _load_workflow("docs-pages.yml")
+
+    # F-04 / C-01: Every uses: across all workflows must be pinned to a 40-char immutable commit SHA
+    for wf_name, wf in (("release.yml", release), ("ci.yml", ci), ("docs-pages.yml", docs)):
+        for job_name, job in (wf.get("jobs") or {}).items():
+            for step in job.get("steps") or []:
+                uses = step.get("uses")
+                if uses:
+                    assert _SHA_PIN_RE.match(uses), f"{wf_name}:{job_name} uses unpinned action ref: {uses}"
+
+    # F-01: GPG secrets must NEVER exist at job-level env; must exist only on dedicated signing step
+    fin = release["jobs"]["finalize-release"]
+    assert "GPG_PRIVATE_KEY" not in (fin.get("env") or {})
+    assert "GPG_PASSPHRASE" not in (fin.get("env") or {})
+    gpg_steps = [
+        s for s in fin["steps"]
+        if "GPG_PRIVATE_KEY" in (s.get("env") or {}) or "GPG_PASSPHRASE" in (s.get("env") or {})
+    ]
+    assert len(gpg_steps) == 1, f"Expected exactly 1 GPG signing step in finalize-release, found {len(gpg_steps)}"
+    gpg_run = gpg_steps[0]["run"]
+    assert "mktemp -d" in gpg_run and "chmod 700" in gpg_run
+    assert "gpgconf --kill gpg-agent" in gpg_run
+    assert "--passphrase-fd 0" in gpg_run
+    assert "--passphrase " not in gpg_run
+    assert "printf '%s'" in gpg_run
+    assert "printf '%b'" not in gpg_run
+    assert "gpg --batch --verify SHA256SUMS.asc SHA256SUMS" in gpg_run
+
+    # F-02: publish-pypi and publish-ghcr MUST depend on finalize-release (SBOM + sign + attest)
+    pypi_needs = release["jobs"]["publish-pypi"]["needs"]
+    ghcr_needs = release["jobs"]["publish-ghcr"]["needs"]
+    assert "finalize-release" in (pypi_needs if isinstance(pypi_needs, list) else [pypi_needs])
+    assert "finalize-release" in (ghcr_needs if isinstance(ghcr_needs, list) else [ghcr_needs])
+
+    # F-02 / C-01: build job verifies METADATA headers only and checks forbidden copyleft regex
+    build_text = "\n".join(s.get("run", "") for s in release["jobs"]["build"]["steps"])
+    assert 're.split(r"\\r?\\n\\r?\\n"' in build_text
+    assert "forbidden_license_re" in build_text
+
+    # F-03 / C-01: [mcp] included in test matrices and SBOM checks in both release.yml and ci.yml
+    rel_test_text = "\n".join(s.get("run", "") for s in release["jobs"]["test-matrix"]["steps"])
+    rel_sbom_text = "\n".join(s.get("run", "") for s in fin["steps"])
+    ci_text = "\n".join(s.get("run", "") for s in ci["jobs"]["test-and-compliance"]["steps"])
+    assert "[dev,ui,mcp]" in rel_test_text
+    assert "[ui,mcp]" in rel_sbom_text and "saw_mcp" in rel_sbom_text
+    assert "[dev,ui,mcp,sbom]" in ci_text and "[ui,mcp]" in ci_text and "saw_mcp" in ci_text
+
+    # F-05: validation-gate validates semver regex BEFORE checkout, exports release_sha, and no inline ${{ }} in run:
+    vg = release["jobs"]["validation-gate"]
+    assert "release_sha" in (vg.get("outputs") or {})
+    first_step_run = vg["steps"][0].get("run", "")
+    assert "^v[0-9]+" in first_step_run
+    assert "uses" not in vg["steps"][0]
+    for downstream in ("test-matrix", "build", "publish-ghcr"):
+        co_steps = [s for s in release["jobs"][downstream]["steps"] if str(s.get("uses", "")).startswith("actions/checkout@")]
+        assert co_steps and co_steps[0]["with"]["ref"] == "${{ needs.validation-gate.outputs.release_sha }}"
+    for job_name, job in release["jobs"].items():
+        for step in job.get("steps") or []:
+            run_block = step.get("run") or ""
+            assert "${{ inputs." not in run_block, f"Unsafe inline inputs expression in {job_name}"
+            assert "${{ steps." not in run_block, f"Unsafe inline steps expression in {job_name}"
+
+    # F-04 / C-01: Dockerfile pins both FROM stages by multi-arch sha256 digest and fails closed on PIP_NO_INDEX
+    dockerfile_lines = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8").splitlines()
+    from_lines = [ln.strip() for ln in dockerfile_lines if ln.strip().upper().startswith("FROM ")]
+    assert len(from_lines) == 2
+    for fl in from_lines:
+        assert _DOCKER_SHA_RE.match(fl), f"Unpinned FROM in Dockerfile: {fl}"
+    dockerfile_text = "\n".join(dockerfile_lines)
+    assert "1|true|yes|on" in dockerfile_text
+    assert "requires PIP_FIND_LINKS" in dockerfile_text
+
+
+def test_f06_stdlib_only_args_import_and_prog_parameterization() -> None:
+    """build_parser(prog=...) must import cleanly in an isolated stdlib-only interpreter with 3rd-party blocked."""
+    probe = r"""
+import sys
+
+BLOCKED = ("jsonschema", "ruamel", "duckdb", "lxml", "textual", "mcp", "requests", "jinja2")
+
+class _BlockThirdParty:
+    def find_spec(self, fullname, path, target=None):
+        root = fullname.split(".", 1)[0]
+        if root in BLOCKED:
+            raise ModuleNotFoundError(f"Blocked third-party import during packaging build: {fullname}")
+        return None
+
+sys.meta_path.insert(0, _BlockThirdParty())
+sys.path.insert(0, sys.argv[1])
+
+from vulnparse_pin.cli.args import build_parser
+
+p_default, subs_default = build_parser()
+assert p_default.prog == "vpp"
+assert len(subs_default) == 13
+
+p_alt, subs_alt = build_parser(prog="vulnparse-pin")
+assert p_alt.prog == "vulnparse-pin"
+assert "usage: vulnparse-pin" in p_alt.format_help()
+assert len(subs_alt) == 13
+print("STDLIB_ONLY_BUILD_PARSER_OK")
+"""
+    proc = subprocess.run(
+        [sys.executable, "-I", "-c", probe, str(REPO_ROOT / "src")],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Isolated stdlib import failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert "STDLIB_ONLY_BUILD_PARSER_OK" in proc.stdout
+
+    # Runtime validation still fails closed when valid_https_url is invoked
+    with pytest.raises(argparse.ArgumentTypeError):
+        valid_https_url("http://127.0.0.1/hook")
+
+
+def test_f07_octal_mode_help_defaults_and_strict_parsing(tmp_path: Path) -> None:
+    """Help text must show octal 0o600/0o700 (never 384/448), keep int defaults, and reject hex/signed modes."""
+    parser, subs = build_parser()
+    for name, sub in subs.items():
+        help_txt = sub.format_help()
+        assert "(default: 384)" not in help_txt, f"Decimal 384 leaked in {name} --help"
+        assert "(default: 448)" not in help_txt, f"Decimal 448 leaked in {name} --help"
+        assert "(default: 0o600)" in help_txt, f"Missing octal default 0o600 in {name} --help"
+        assert "(default: 0o700)" in help_txt, f"Missing octal default 0o700 in {name} --help"
+        assert isinstance(sub.get_default("file_mode"), int)
+        assert sub.get_default("file_mode") == 0o600
+        assert isinstance(sub.get_default("dir_mode"), int)
+        assert sub.get_default("dir_mode") == 0o700
+
+    sample = tmp_path / "scan.sarif"
+    sample.write_text('{"version": "2.1.0", "runs": []}', encoding="utf-8")
+    parsed = get_args(["scan", str(sample), "--file-mode", "0o000", "--dir-mode", "0o750"])
+    assert parsed.file_mode == 0
+    assert parsed.dir_mode == 0o750
+
+    for bad in ("0x180", "0X1ff", "-1", "+600", "0o1000", "0o60_0", "384"):
+        with pytest.raises(argparse.ArgumentTypeError):
+            parse_mode(bad)
+
+
+def test_f08_c02_post_double_dash_literals_and_symlink_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Post-'--' tokens must stay literal, symlinked GHSA dirs fail closed, and symlinked scan inputs defer to PFH."""
+    # Post-'--' --debug-path-policy must NOT disable required args or trigger debug mode
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(SystemExit) as exc_missing:
+        get_args(["verify", "--", "--debug-path-policy"])
+    assert exc_missing.value.code == 2
+
+    lit_debug = tmp_path / "--debug-path-policy"
+    lit_debug.write_text("{}", encoding="utf-8")
+    args_verify = get_args(["verify", "--", "--debug-path-policy"])
+    assert args_verify.command == "verify"
+    assert args_verify.debug_path_policy is False
+    assert args_verify.runmanifest == Path("--debug-path-policy")
+
+    lit_rm = tmp_path / "--verify-runmanifest=literal.json"
+    lit_rm.write_text("{}", encoding="utf-8")
+    args_verify_rm = get_args(["verify", "--", "--verify-runmanifest=literal.json"])
+    assert args_verify_rm.command == "verify"
+    assert args_verify_rm.runmanifest == Path("--verify-runmanifest=literal.json")
+
+    # Symlinked input file must NOT fail at parse time with exit 2 (defers to PFHandler -> exit 1 or allowed with flag)
+    real_sarif = tmp_path / "real.sarif"
+    real_sarif.write_text('{"version": "2.1.0", "runs": []}', encoding="utf-8")
+    link_sarif = tmp_path / "link.sarif"
+    link_sarif.symlink_to(real_sarif)
+    parsed_link = get_args(["scan", str(link_sarif), "--allow-symlinks-read"])
+    assert parsed_link.files == [link_sarif]
+    assert parsed_link.file == link_sarif
+    assert parsed_link.forbid_symlinks_read is False
+
+    # C-02: Symlinked GHSA directory must raise FilePathError (fail-closed), NEVER silently return False
+    real_ghsa_dir = tmp_path / "ghsa_real"
+    real_ghsa_dir.mkdir()
+    link_ghsa_dir = tmp_path / "ghsa_link"
+    link_ghsa_dir.symlink_to(real_ghsa_dir, target_is_directory=True)
+    pfh = PermFileHandler(
+        logger=None,
+        root_dir=tmp_path,
+        allowed_roots=[tmp_path],
+        forbid_symlinks_read=True,
+        forbid_symlinks_write=True,
+        enforce_roots_on_read=False,
+        enforce_roots_on_write=True,
+    )
+    stub_logger = SimpleNamespace(
+        debug=lambda *a, **k: None,
+        info=lambda *a, **k: None,
+        warning=lambda *a, **k: None,
+        error=lambda *a, **k: None,
+    )
+    ctx = SimpleNamespace(pfh=pfh, logger=stub_logger, paths=None)
+    enricher = GHSAEnrichmentSource(ctx)
+    with pytest.raises(FilePathError):
+        enricher.load_offline(db_path=str(link_ghsa_dir))
+
+    # C-02: Symlinked diff base input under default forbid_symlinks_read fails closed with exit 1
+    rc_diff = cli_main(["diff", str(link_sarif), str(real_sarif), "--portable"])
+    assert rc_diff == 1
+
+
+def test_f09_gitignore_and_dockerignore_secret_and_packaging_hygiene(tmp_path: Path) -> None:
+    """Tracked packaging files must NOT be ignored, while secrets/packages/bytecode inside packaging/ MUST be ignored."""
+    repo_dir = tmp_path / "git_check"
+    repo_dir.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=repo_dir, check=True)
+    (repo_dir / ".gitignore").write_text((REPO_ROOT / ".gitignore").read_text(encoding="utf-8"), encoding="utf-8")
+
+    must_ignore = [
+        "packaging/private.key",
+        "packaging/signing.pem",
+        "packaging/SHA256SUMS.asc",
+        "packaging/release.gpg",
+        "packaging/cert.p12",
+        "packaging/vulnparse-pin_2.1.0_amd64.deb",
+        "packaging/vulnparse-pin-2.1.0.x86_64.rpm",
+        "packaging/vpp.whl",
+        "packaging/bottle.tar.gz",
+        "packaging/__pycache__/gen.pyc",
+        "packaging/.env.prod",
+    ]
+    for path_str in must_ignore:
+        proc = subprocess.run(
+            ["git", "check-ignore", "-q", path_str],
+            cwd=repo_dir,
+            check=False,
+        )
+        assert proc.returncode == 0, f"Sensitive/artifact path MUST be gitignored: {path_str}"
+
+    must_track = [
+        "packaging/generate_cli_assets.py",
+        "packaging/python_standalone.json",
+        "packaging/nfpm.yaml.tmpl",
+    ]
+    for path_str in must_track:
+        proc = subprocess.run(
+            ["git", "check-ignore", "-q", path_str],
+            cwd=repo_dir,
+            check=False,
+        )
+        assert proc.returncode == 1, f"Tracked packaging source MUST NOT be gitignored: {path_str}"
+
+    dockerignore_lines = {ln.strip() for ln in (REPO_ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()}
+    for required in ("*.gpg", "*.p12", "*.deb", "*.rpm", "*.whl", ".env*", ".lab_targets/", "FINDINGS_BOARD.md"):
+        assert required in dockerignore_lines, f".dockerignore missing {required}"

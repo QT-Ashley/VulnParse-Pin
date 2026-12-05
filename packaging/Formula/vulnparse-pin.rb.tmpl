@@ -1,0 +1,49 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2025-2026 Quashawn Ashley
+
+class VulnparsePin < Formula
+  desc "Vulnerability Intelligence and Decision Support Engine"
+  homepage "https://github.com/QT-Ashley/VulnParse-Pin"
+  url "__SDIST_URL__"
+  sha256 "__SDIST_SHA256__"
+  license "Apache-2.0"
+
+  bottle do
+    root_url "https://github.com/QT-Ashley/VulnParse-Pin/releases/download/v__VERSION__"
+__BOTTLE_SHA256_LINES__
+  end
+
+  depends_on "python@3.12"
+
+  def install
+    python3 = Formula["python@3.12"].opt_bin/"python3.12"
+    system python3, "-m", "venv", libexec
+    system libexec/"bin/python", "-m", "pip", "install", "--no-cache-dir", ".[ui]"
+
+    %w[vpp vulnparse-pin].each do |cmd|
+      (bin/cmd).write <<~SH
+        #!/bin/sh
+        set -eu
+        exec "#{libexec}/bin/python" -I "#{libexec}/bin/#{cmd}" "$@"
+      SH
+      chmod 0755, bin/cmd
+    end
+
+    if (buildpath/"packaging/generate_cli_assets.py").exist?
+      assets_dir = buildpath/"build-cli-assets"
+      system python3, buildpath/"packaging/generate_cli_assets.py", "--out-dir", assets_dir, "--version", version.to_s
+      man1.install assets_dir/"vpp.1", assets_dir/"vulnparse-pin.1"
+      cp assets_dir/"vpp.bash", assets_dir/"vulnparse-pin.bash"
+      bash_completion.install assets_dir/"vpp.bash" => "vpp"
+      bash_completion.install assets_dir/"vulnparse-pin.bash" => "vulnparse-pin"
+      zsh_completion.install assets_dir/"_vpp"
+      fish_completion.install assets_dir/"vpp.fish"
+    end
+  end
+
+  test do
+    assert_match version.to_s, shell_output("#{bin}/vpp --version")
+    system bin/"vpp", "demo", "--no-ui", "--output-dir", testpath/"demo_out", "--db", testpath/"demo.db"
+    system bin/"vpp", "verify", testpath/"demo_out/runmanifest.json"
+  end
+end

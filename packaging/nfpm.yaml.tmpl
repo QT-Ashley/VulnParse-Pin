@@ -1,0 +1,76 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2025-2026 Quashawn Ashley
+# nFPM v2 package definition template for VulnParse-Pin (.deb and .rpm)
+
+name: vulnparse-pin
+arch: ${ARCH}
+platform: linux
+version: ${VERSION}
+release: ${RELEASE}
+section: utils
+priority: optional
+maintainer: "Quashawn Ashley <qt.ashley@vulnparse-pin.com>"
+description: |
+  VulnParse-Pin (vpp) - Offline-first Vulnerability Intelligence and Decision Support Engine.
+  Parse, enrich, prioritize, diff, simulate, and defend vulnerability triage decisions
+  with deterministic scoring, hash-chained audit ledgers, and interactive TUI/GUI workbenches.
+homepage: "https://github.com/QT-Ashley/VulnParse-Pin"
+license: "Apache-2.0"
+
+provides:
+  - vpp
+
+contents:
+  - src: ${STAGE_OPT_DIR}
+    dst: /opt/vulnparse-pin
+    type: tree
+
+  - src: ${WRAPPER_VPP}
+    dst: /usr/bin/vpp
+    file_info:
+      mode: 0o755
+
+  - src: ${WRAPPER_VULNPARSE_PIN}
+    dst: /usr/bin/vulnparse-pin
+    file_info:
+      mode: 0o755
+
+  - src: ${MAN_VPP_GZ}
+    dst: /usr/share/man/man1/vpp.1.gz
+    file_info:
+      mode: 0o644
+
+  - src: ${MAN_VULNPARSE_PIN_GZ}
+    dst: /usr/share/man/man1/vulnparse-pin.1.gz
+    file_info:
+      mode: 0o644
+
+  - src: ${BASH_COMPLETION}
+    dst: /usr/share/bash-completion/completions/vpp
+    file_info:
+      mode: 0o644
+
+  - src: ${BASH_COMPLETION}
+    dst: /usr/share/bash-completion/completions/vulnparse-pin
+    file_info:
+      mode: 0o644
+
+  - src: ${ZSH_COMPLETION}
+    dst: /usr/share/zsh/vendor-completions/_vpp
+    file_info:
+      mode: 0o644
+
+  - src: ${FISH_COMPLETION}
+    dst: /usr/share/fish/vendor_completions.d/vpp.fish
+    file_info:
+      mode: 0o644
+
+  - src: ${LICENSE_PATH}
+    dst: /usr/share/doc/vulnparse-pin/LICENSE
+    file_info:
+      mode: 0o644
+
+  - src: ${NOTICE_PATH}
+    dst: /usr/share/doc/vulnparse-pin/NOTICE
+    file_info:
+      mode: 0o644
