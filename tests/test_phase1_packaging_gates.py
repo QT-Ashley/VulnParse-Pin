@@ -329,3 +329,125 @@ def test_f09_gitignore_and_dockerignore_secret_and_packaging_hygiene(tmp_path: P
     dockerignore_lines = {ln.strip() for ln in (REPO_ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()}
     for required in ("*.gpg", "*.p12", "*.deb", "*.rpm", "*.whl", ".env*", ".lab_targets/", "FINDINGS_BOARD.md"):
         assert required in dockerignore_lines, f".dockerignore missing {required}"
+
+
+def test_f10_darwin_ssv_root_symlinks_allowed_while_nested_and_linux_symlinks_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F-10: macOS root SSV symlinks (/var, /tmp, /etc -> /private/*) pass strictly for root-owned Darwin targets; nested & non-Darwin symlinks fail closed."""
+    import logging
+    import stat
+
+    import vulnparse_pin.io.pfhandler as pfh_mod
+    import vulnparse_pin.storage.db as db_mod
+
+    # Real sandbox mirror of /private/var/folders/{work, evil_link}
+    work_dir = tmp_path / "private" / "var" / "folders" / "work"
+    work_dir.mkdir(parents=True)
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+    evil_link = tmp_path / "private" / "var" / "folders" / "evil_link"
+    evil_link.symlink_to(outside_dir)
+    real_tmp_mirror = tmp_path / "private" / "tmp"
+    real_tmp_mirror.mkdir(parents=True)
+
+    root_lnk_st = SimpleNamespace(st_mode=stat.S_IFLNK | 0o777, st_uid=0)
+    user_lnk_st = SimpleNamespace(st_mode=stat.S_IFLNK | 0o777, st_uid=501)
+    root_dir_st = SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_uid=0)
+    user_dir_st = SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_uid=501)
+
+    orig_lstat = os.lstat
+    orig_readlink = os.readlink
+    state: dict[str, object] = {
+        "var_st": root_lnk_st,
+        "var_target": "private/var",
+        "private_var_st": root_dir_st,
+        "tmp_st": root_lnk_st,
+        "tmp_target": "private/tmp",
+        "private_tmp_st": root_dir_st,
+    }
+
+    def _fake_lstat(path_obj: object, *args: object, **kwargs: object) -> object:
+        p_str = Path(str(path_obj)).as_posix()
+        if p_str == "/var":
+            return state["var_st"]
+        if p_str == "/private/var":
+            return state["private_var_st"]
+        if p_str == "/tmp":
+            return state["tmp_st"]
+        if p_str == "/private/tmp":
+            return state["private_tmp_st"]
+        if p_str.startswith("/private/var/"):
+            rel = p_str[len("/private/var/") :]
+            return orig_lstat(tmp_path / "private" / "var" / rel)
+        return orig_lstat(str(path_obj))
+
+    def _fake_readlink(path_obj: object, *args: object, **kwargs: object) -> str:
+        p_str = Path(str(path_obj)).as_posix()
+        if p_str == "/var":
+            return str(state["var_target"])
+        if p_str == "/tmp":
+            return str(state["tmp_target"])
+        if p_str.startswith("/private/var/"):
+            rel = p_str[len("/private/var/") :]
+            return orig_readlink(tmp_path / "private" / "var" / rel)
+        return orig_readlink(str(path_obj))
+
+    monkeypatch.setattr(os, "lstat", _fake_lstat)
+    monkeypatch.setattr(os, "readlink", _fake_readlink)
+
+    pfh = PermFileHandler(logging.getLogger("test.darwin.ssv"), root_dir=tmp_path)
+
+    # 1. Non-Darwin (Linux) MUST NEVER allow /var or /tmp symlinks even when root-owned
+    monkeypatch.setattr(pfh_mod.sys, "platform", "linux")
+    assert pfh_mod._is_trusted_darwin_root_symlink(Path("/var"), root_lnk_st) is None
+    with pytest.raises(FilePathError, match="forbidden symlink"):
+        pfh._inspect_raw_symlinks(Path("/var/folders/work/demo.db"), label="Demo DB", op="write", raise_on_error=True)
+    with pytest.raises(ValueError, match="Refusing symlink"):
+        db_mod._check_no_symlinks_or_loops(Path("/var/folders/work/demo.db"), label="Demo DB")
+
+    # 2. Darwin: genuine root-owned /var -> private/var passes cleanly across PFH and db._check_no_symlinks_or_loops
+    monkeypatch.setattr(pfh_mod.sys, "platform", "darwin")
+    assert pfh_mod._is_trusted_darwin_root_symlink(Path("/var"), root_lnk_st) == Path("/private/var")
+    assert pfh_mod._is_trusted_darwin_root_symlink(Path("/tmp"), root_lnk_st) == Path("/private/tmp")
+    pfh._inspect_raw_symlinks(Path("/var/folders/work/demo.db"), label="Demo DB", op="write", raise_on_error=True)
+    db_mod._check_no_symlinks_or_loops(Path("/var/folders/work/demo.db"), label="Demo DB")
+
+    # 2b. Darwin allow_workspace_root canonicalizes root-owned /tmp -> /private/tmp
+    orig_resolve = Path.resolve
+
+    def _fake_resolve(self_path: Path, strict: bool = False) -> Path:
+        if self_path.as_posix() == "/private/tmp":
+            return real_tmp_mirror
+        return orig_resolve(self_path, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", _fake_resolve)
+    assert pfh.allow_workspace_root(Path("/tmp")) == real_tmp_mirror
+
+    # 3. Nested user symlink INSIDE /var/folders/evil_link MUST STILL fail closed on Darwin
+    with pytest.raises(FilePathError, match="forbidden symlink"):
+        pfh._inspect_raw_symlinks(
+            Path("/var/folders/evil_link/demo.db"), label="Demo DB", op="write", raise_on_error=True
+        )
+    with pytest.raises(ValueError, match="Refusing symlink"):
+        db_mod._check_no_symlinks_or_loops(Path("/var/folders/evil_link/demo.db"), label="Demo DB")
+
+    # 4. Depth-2 /var/tmp, non-root symlink uid, hijacked target, symlinked /private/var, or non-root /private/var ALL fail closed
+    assert pfh_mod._is_trusted_darwin_root_symlink(Path("/var/tmp"), root_lnk_st) is None
+    assert pfh_mod._is_trusted_darwin_root_symlink(Path("/var"), user_lnk_st) is None
+
+    state["var_st"] = user_lnk_st
+    with pytest.raises(FilePathError, match="forbidden symlink"):
+        pfh._inspect_raw_symlinks(Path("/var/folders/work/demo.db"), label="Demo DB", op="write", raise_on_error=True)
+    state["var_st"] = root_lnk_st
+
+    state["var_target"] = "/Users/attacker/var"
+    assert pfh_mod._is_trusted_darwin_root_symlink(Path("/var"), root_lnk_st) is None
+    with pytest.raises(ValueError, match="Refusing symlink"):
+        db_mod._check_no_symlinks_or_loops(Path("/var/folders/work/demo.db"), label="Demo DB")
+    state["var_target"] = "private/var"
+
+    state["private_var_st"] = root_lnk_st
+    assert pfh_mod._is_trusted_darwin_root_symlink(Path("/var"), root_lnk_st) is None
+    state["private_var_st"] = user_dir_st
+    assert pfh_mod._is_trusted_darwin_root_symlink(Path("/var"), root_lnk_st) is None

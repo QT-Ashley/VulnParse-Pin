@@ -14,7 +14,7 @@ from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tupl
 
 import duckdb
 
-from vulnparse_pin.io.pfhandler import _UMASK_LOCK
+from vulnparse_pin.io.pfhandler import _UMASK_LOCK, _is_trusted_darwin_root_symlink
 
 
 def _check_no_symlinks_or_loops(target: Path, *, label: str) -> None:
@@ -42,6 +42,10 @@ def _check_no_symlinks_or_loops(target: Path, *, label: str) -> None:
                 raise ValueError(f"Refusing symlink loop in {label}: {cur}") from exc
             raise ValueError(f"Could not inspect {label} for symlinks: {cur}") from exc
         if stat.S_ISLNK(st.st_mode):
+            darwin_target = _is_trusted_darwin_root_symlink(cur, st)
+            if darwin_target is not None:
+                cur = darwin_target
+                continue
             raise ValueError(f"Refusing symlink {label}: {cur}")
 
 

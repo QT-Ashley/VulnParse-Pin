@@ -6,12 +6,48 @@ from __future__ import annotations
 import errno
 import os
 import stat
+import sys
 import threading
 from pathlib import Path
 from typing import IO, Literal, Optional, Any, Union
 
 
 _UMASK_LOCK = threading.Lock()
+_DARWIN_ROOT_SYMLINK_TARGETS: dict[str, tuple[str, str]] = {
+    "/var": ("private/var", "/private/var"),
+    "/tmp": ("private/tmp", "/private/tmp"),
+    "/etc": ("private/etc", "/private/etc"),
+}
+
+
+def _is_trusted_darwin_root_symlink(cur: Path, st: os.stat_result) -> Optional[Path]:
+    """
+    Recognize macOS's three immutable Signed System Volume root symlinks
+    (`/var -> private/var`, `/tmp -> private/tmp`, `/etc -> private/etc`)
+    strictly when running on Darwin, owned by root (uid 0), and resolving
+    to a root-owned non-symlink directory under `/private`.
+    """
+    if sys.platform != "darwin" or not stat.S_ISLNK(st.st_mode):
+        return None
+    expected = _DARWIN_ROOT_SYMLINK_TARGETS.get(cur.as_posix())
+    if expected is None or getattr(st, "st_uid", -1) != 0:
+        return None
+    expected_rel, expected_abs = expected
+    try:
+        link_target = os.readlink(cur)
+        if link_target not in (expected_rel, expected_abs):
+            return None
+        target_path = Path(expected_abs)
+        target_st = os.lstat(target_path)
+    except OSError:
+        return None
+    if (
+        stat.S_ISLNK(target_st.st_mode)
+        or not stat.S_ISDIR(target_st.st_mode)
+        or getattr(target_st, "st_uid", -1) != 0
+    ):
+        return None
+    return target_path
 
 class FilePathError(RuntimeError):
     """Raised when a path is invalid, missing, or structurally unsafe."""
@@ -189,7 +225,14 @@ class PermFileHandler:
             raise FilePathError(f"Workspace root could not be inspected: {raw} ({exc})") from exc
 
         if stat.S_ISLNK(st.st_mode):
-            raise FilePathError(f"Workspace root is a forbidden symlink: {raw}")
+            darwin_target = _is_trusted_darwin_root_symlink(raw, st)
+            if darwin_target is None:
+                raise FilePathError(f"Workspace root is a forbidden symlink: {raw}")
+            raw = darwin_target
+            try:
+                st = os.lstat(raw)
+            except OSError as exc:
+                raise FilePathError(f"Workspace root could not be inspected: {raw} ({exc})") from exc
         if not stat.S_ISDIR(st.st_mode):
             raise FilePathError(f"Workspace root is not a directory: {raw}")
 
@@ -589,6 +632,10 @@ class PermFileHandler:
                 continue
 
             if stat.S_ISLNK(st.st_mode):
+                darwin_target = _is_trusted_darwin_root_symlink(cur, st)
+                if darwin_target is not None:
+                    cur = darwin_target
+                    continue
                 raise FilePathError(
                     f"{label} contains a forbidden symlink for {op}.\n"
                     f" Component           : {cur}\n"
