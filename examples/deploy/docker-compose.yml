@@ -1,6 +1,6 @@
-# Hardened Non-Root Docker Compose Stack for VulnParse-Pin v2.0.0
+# Hardened Non-Root Docker Compose Stack for VulnParse-Pin v2.1.1
 #
-# Build locally from the repository-root Dockerfile (or set image: ghcr.io/qt-ashley/vulnparse-pin:2.1.0):
+# Build locally from the repository-root Dockerfile (or set image: ghcr.io/qt-ashley/vulnparse-pin:2.1.1):
 #   docker compose -f examples/deploy/docker-compose.yml build
 #
 # Usage:

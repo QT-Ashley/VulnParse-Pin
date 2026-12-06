@@ -18,6 +18,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.1.1] - 2026-12-05 Supply-Chain Hash Locking, Parser Fuzzing, RPM 4.18+ Signing & Security Hardening
+
+### Added
+
+- **Coverage-Guided Parser Fuzzing Harness (`fuzz/`, `tests/test_fuzz_parsers.py`)**: Added an Atheris coverage-guided fuzzing harness (`fuzz/fuzz_parsers.py`), an Atheris-free offline target module (`fuzz/targets.py`), and a 4-pillar test suite (`tests/test_fuzz_parsers.py`) exercising XML prolog/entity guards, `SchemaDetector`, and all 5 primary streaming parsers over bounded 64 KiB payloads inside isolated temporary directories with zero network I/O and strict propagation of programming errors (`KeyError`, `IndexError`, `RecursionError`).
+- **Standalone Container Runtime Requirements (`examples/deploy/requirements-runtime.txt`)**: Shipped a standalone SHA-256 hash-locked runtime requirements file alongside `examples/deploy/Dockerfile` for PyPI and offline wheelhouse image builds without cloning the repository tree.
+- **Zero-Drift Gate & Non-Prod Release Rehearsal Pipeline (`scripts/check_release_drift.py`, `.github/workflows/release-rehearsal.yml`, `.github/workflows/release.yml`)**: Added a stdlib-only single-source drift gate (`scripts/check_release_drift.py`) verifying version, changelog, lockfile, `.dockerignore`, workflow, and documentation parity, plus an automatic zero-secret non-prod replica workflow (`.github/workflows/release-rehearsal.yml`) and pre-publish `-rcN` rehearsal steps in `release.yml` exercising ephemeral-GPG APT/RPM signing, Homebrew formula syntax checking (`ruby -c`), offline `examples/deploy/Dockerfile` smoke testing, and strict MkDocs builds before merging or cutting stable tags.
+
+### Fixed
+
+- **RPM 4.18+ Package Signing (`packaging/build_pkg_repos.py`)**: Replaced the legacy `%__gpg_sign_cmd` override (`%{__plaintext_filename}`) in `EphemeralGPGSigner.sign_rpm_package()` with RPM's native `_gpg_sign_cmd_extra_args`, `_gpg_path`, `_gpg_digest_algo`, and `gpg-agent.conf` `allow-loopback-pinentry` settings so `rpmsign --addsign` succeeds across RPM 4.18+ (`ubuntu-24.04` and Debian Bookworm) to publish signed RPM repositories to Cloudflare R2.
+- **Un-Mocked RPM Signing CI Gate (`.github/workflows/ci.yml`, `.github/workflows/release.yml`, `tests/test_packaging_repos_and_homebrew.py`, `tests/test_packaging_cli_and_linux.py`)**: Installed `rpm` and `createrepo-c` in the CI and release test-matrix environments, added end-to-end `rpmbuild` + `rpmsign` + `rpmkeys` + `createrepo_c` tests covering both padded and unpadded (`__gpg_reserved_space 0`) RPMs plus tampered-signature and foreign-key rejections, and replaced hardcoded `"2.1.0"` CLI version assertions with dynamic `__version__` parity checks.
+- **macOS Signed System Volume Root Symlinks (`src/vulnparse_pin/io/pfhandler.py`, `src/vulnparse_pin/storage/db.py`)**: Permitted Apple's three root-owned immutable SSV root symlinks (`/var -> private/var`, `/tmp -> private/tmp`, `/etc -> private/etc`) on macOS (`darwin`) while preserving strict symlink rejection for all other segments and child paths.
+
+### Security
+
+- **100% Hash-Locked Dependencies & Isolated Builds (`packaging/requirements-{build,ci,core,docs,runtime,sbom,ui}.txt`, `.github/workflows/{ci,release,docs-pages}.yml`, `packaging/build_linux_pkg.py`)**: Locked all CI, release, docs, SBOM, Linux packaging, and container installations to SHA-256 hash-verified binary wheels (`--require-hashes --only-binary=:all:`), enforced `--no-isolation` with local wheel SHA-256 verification on `python -m build`, pinned multi-arch `@sha256:` digests on `ubuntu:22.04` and `rockylinux:9` smoke-test containers, and passed `release-requirements` artifacts cleanly to `finalize-release`.
+- **Container Build Verification & Secret Exclusions (`Dockerfile`, `examples/deploy/Dockerfile`, `.dockerignore`)**: Hardened `examples/deploy/Dockerfile` to require `--build-arg VPP_PYPI_SHA256=<64-hex>` (failing closed if omitted or malformed), validate offline wheel PEP 440 versions against `VPP_PYPI_VERSION`, and run the Stage-1 `HeaderParser` zero-copyleft and `Apache-2.0` audit alongside the root `Dockerfile` (`/tmp/build-venv` with `--require-hashes` and `--no-isolation`). Excluded `fuzz/` and added trailing `.env*`, `.vpp*.db*`, and key/certificate re-exclusions after `!wheelhouse/` and `!examples/deploy/` in `.dockerignore`.
+- **Least-Privilege Checkouts & PyPI Prerelease Gate (`.github/workflows/{ci,release,docs-pages,codeql,scorecard}.yml`)**: Added `persist-credentials: false` to every `actions/checkout` step across all workflows, added explicit `permissions: contents: read` on `docs-pages.yml` `build`, and gated `publish-pypi` on `is_prerelease != 'true'` so prerelease tags never publish to PyPI.
+- **RPM Signing Environment & Macro Safety (`packaging/build_pkg_repos.py`)**: Updated `EphemeralGPGSigner` to cache `gpg`, `gpgconf`, `rpmsign`, `rpmkeys`, and `rpm` paths at `__enter__`, fall back to `/tmp` when `TMPDIR` exceeds 50 bytes or contains unsafe characters, set `TMPDIR` to the isolated `0o700` `GNUPGHOME`, and validate `GNUPGHOME` and temporary passphrase file paths against `^[A-Za-z0-9._/+-]+\Z` before RPM macro expansion.
+- **SARIF 512-Level JSON Nesting Guard (`src/vulnparse_pin/parsers/sarif_parser.py`)**: Added an iterative 512-level JSON nesting depth check (`_MAX_JSON_NESTING_DEPTH = 512`) and converted `RecursionError` to `ValueError` so deeply nested SARIF payloads fail closed deterministically across Python versions.
+
 ## [2.1.0] - 2026-12-05 Agentic MCP Server, Explainable Offline ML, Remediation@1.0, Inventory Compilers, Local Browser GUI & Distro Packaging
 
 ### Added
@@ -554,7 +576,8 @@ Incident Response, forensics, and compliance teams can now rely on the RunManife
 - Fixed downstream scoring/reporting usage of asset identity to avoid relying on finding-level IDs.
 - Resolved various unused import and unused variable issues in parser modules.
 
-[Unreleased]: https://github.com/QT-Ashley/VulnParse-Pin/compare/v2.1.0...HEAD
+[Unreleased]: https://github.com/QT-Ashley/VulnParse-Pin/compare/v2.1.1...HEAD
+[2.1.1]: https://github.com/QT-Ashley/VulnParse-Pin/compare/v2.1.0...v2.1.1
 [2.1.0]: https://github.com/QT-Ashley/VulnParse-Pin/compare/v2.0.1...v2.1.0
 [2.0.1]: https://github.com/QT-Ashley/VulnParse-Pin/compare/v2.0.0...v2.0.1
 [2.0.0]: https://github.com/QT-Ashley/VulnParse-Pin/compare/v1.2.2...v2.0.0

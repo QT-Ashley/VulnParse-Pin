@@ -1,6 +1,6 @@
 # Detection and Parsing
 
-This document explains how VulnParse-Pin v2.1.0 (`Apache-2.0`) validates input files, selects parsers safely in O(1) bounded memory, and streams normalized records into the DuckDB workspace (`.vpp.db`).
+This document explains how VulnParse-Pin v2.1.1 (`Apache-2.0`) validates input files, selects parsers safely in O(1) bounded memory, and streams normalized records into the DuckDB workspace (`.vpp.db`).
 
 > [!NOTE]
 > Looking for a quick operator reference of accepted scanner exports, exact CSV column aliases, XML tag variants, or unsupported format gaps? See [Input Scan Schemas](Input_Scan_Schemas.md).
@@ -50,7 +50,7 @@ Schema detection lives in `src/vulnparse_pin/core/schema_detector.py`, with regi
 
 ## Hardened streaming XML parsing (`_xml_security.py`)
 
-VulnParse-Pin v2.1.0 does **not** use `defusedxml`. All XML parsers (`nessus-xml`, `openvas-xml`, `qualys-xml`, `nmap-xml`, and `NmapAdapterPass`) use hardened streaming `lxml.etree.iterparse` and `lxml.etree.XMLPullParser` helpers in `src/vulnparse_pin/parsers/_xml_security.py`:
+VulnParse-Pin v2.1.1 does **not** use `defusedxml`. All XML parsers (`nessus-xml`, `openvas-xml`, `qualys-xml`, `nmap-xml`, and `NmapAdapterPass`) use hardened streaming `lxml.etree.iterparse` and `lxml.etree.XMLPullParser` helpers in `src/vulnparse_pin/parsers/_xml_security.py`:
 
 - **XML prolog inspection (`inspect_xml_prolog`, `_PrologGuardedStream`):**
   - Bounds prolog bytes before the root element to `MAX_XML_PROLOG_BYTES = 1 MiB`.
@@ -66,6 +66,7 @@ VulnParse-Pin v2.1.0 does **not** use `defusedxml`. All XML parsers (`nessus-xml
 - **SARIF 2.1.0 (`SarifParser`, `sarif_parser.py`):**
   - Supports Trivy, Grype, Semgrep, CodeQL, Snyk Container, Clair, Anchore, Syft, and Dockle.
   - Uses `_FastSarifStreamReader`, which decodes UTF-8 incrementally in **4 MiB chunks** (`chunk_bytes = 4 * 1024 * 1024`) via `json.JSONDecoder.raw_decode`, skips irrelevant top-level JSON values in O(1) memory (`_skip_json_value`), and streams `runs[].results[]` via `iter_batches()` without materializing giant arrays. Uses `ijson` for bounded sniffing/validation.
+  - Enforces an iterative **512-level JSON nesting depth limit** (`_MAX_JSON_NESTING_DEPTH = 512`, raising `ValueError` consistently across Python versions and converting any `RecursionError` to `ValueError`) so pathologically nested SARIF payloads fail closed.
   - Emits `detection_mode = "sca_container"` (for container/SCA tools) or `"static_sast"` (for SAST tools), along with `package_purl`, `location_uri`, and `line_number`.
 - **Nuclei JSONL (`NucleiJSONLParser`, `nuclei_jsonl_parser.py`):**
   - Streams line-by-line JSON objects (`.jsonl`, `.ndjson`, or JSONL-formatted `.json`), extracting `template-id`, `info.tags`, CVEs/CWEs, and `detection_mode = "active_dast"`.

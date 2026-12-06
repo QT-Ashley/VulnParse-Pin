@@ -62,7 +62,7 @@ See [Architecture](Architecture.md), [Pipeline System](Pipeline%20System.md), an
 
 ## Performance
 
-VulnParse-Pin v2.1.0 is built on the v2.0 high-volume DuckDB engine using streaming `lxml`, chunked `JSONDecoder.raw_decode` SARIF parsing, DuckDB `appender` bulk writes, vectorized scoring, and parameterized SQL queries. Reproducible 500k–700k scale measurements and historical `v1.x` baselines are documented in [Benchmarks](Benchmarks.md) and [Performance Optimizations](Performance%20Optimizations.md).
+VulnParse-Pin v2.1.1 is built on the v2.0 high-volume DuckDB engine using streaming `lxml`, chunked `JSONDecoder.raw_decode` SARIF parsing, DuckDB `appender` bulk writes, vectorized scoring, and parameterized SQL queries. Reproducible 500k–700k scale measurements and historical `v1.x` baselines are documented in [Benchmarks](Benchmarks.md) and [Performance Optimizations](Performance%20Optimizations.md).
 
 ## Getting started
 

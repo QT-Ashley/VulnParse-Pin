@@ -1,6 +1,6 @@
 # Getting Started In 5 Minutes
 
-This guide gets you from zero to a persisted `.vpp.db` workspace, an audit-ready Decision Defense Dossier, an Executive Client Roadmap, an interactive Remediation Simulator, a browser or terminal workbench, and a verified `RunManifest` in VulnParse-Pin **v2.1.0** (`Apache-2.0`).
+This guide gets you from zero to a persisted `.vpp.db` workspace, an audit-ready Decision Defense Dossier, an Executive Client Roadmap, an interactive Remediation Simulator, a browser or terminal workbench, and a verified `RunManifest` in VulnParse-Pin **v2.1.1** (`Apache-2.0`).
 
 ## 1) Install
 
@@ -35,7 +35,7 @@ See [Installation](Installation.md) for environment variables, virtual environme
 
 ## 2) Run the 2-Second Offline Demo (`vpp demo`)
 
-Experience the full v2.1.0 pipeline 100% offline using the bundled multi-scanner demo pack (Nessus XML + Trivy SARIF + Nuclei JSONL + Semgrep SARIF + Nmap XML + `assets.yaml` + `decisions.yaml` + miniature threat-intel snapshot):
+Experience the full v2.1.1 pipeline 100% offline using the bundled multi-scanner demo pack (Nessus XML + Trivy SARIF + Nuclei JSONL + Semgrep SARIF + Nmap XML + `assets.yaml` + `decisions.yaml` + miniature threat-intel snapshot):
 
 ```bash
 # Opens the Textual terminal UI (if [ui] is installed)
@@ -144,7 +144,7 @@ vpp verify out/runmanifest.json
 
 ## 6) Understand What Just Happened
 
-The v2.1.0 DuckDB pipeline runs end-to-end:
+The v2.1.1 DuckDB pipeline runs end-to-end:
 
 1. **Validate & Sniff**: Enforce path/symlink policy (`PermFileHandler`) and classify input formats via bounded 64 KB sniffing (`SchemaDetector`).
 2. **Stream & Normalize**: Stream findings in 10,000-row batches (`iter_batches`) into `.vpp.db` with canonical `aid_v2_` / `fid_v2_` identity and cross-scanner deduplication.

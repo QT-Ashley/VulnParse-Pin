@@ -1,4 +1,4 @@
-# VulnParse-Pin v2.1.0 Runnable Examples
+# VulnParse-Pin v2.1.1 Runnable Examples
 
 Ready-to-use configuration files, CI pipelines, workflow scripts, and deployment manifests for **VulnParse-Pin (`vpp`)**. See [`../plugins/vpp-mcp/README.md`](../plugins/vpp-mcp/README.md) for the MCP server plugin configuration (`vpp mcp`).
 
@@ -15,15 +15,15 @@ Ready-to-use configuration files, CI pipelines, workflow scripts, and deployment
 | [`workflows/airgapped-sync-and-scan.sh`](workflows/airgapped-sync-and-scan.sh) | Connected staging `vpp intel sync` + HMAC verification (`VP_FEED_CACHE_HMAC_KEY`, `VP_SQLITE_HMAC_KEY`) → bundle transfer → offline `--portable --enforce-root-read` scan & verify |
 | [`workflows/scheduled-kev-drift-check.sh`](workflows/scheduled-kev-drift-check.sh) | Scheduled `vpp intel sync` + `vpp diff --re-enrich --fail-on stale-assumption` (when `SCAN_FILES` is empty) handling exit codes `0`/`1`/`2` and optional signed `--webhook-endpoint` (`VP_WEBHOOK_HMAC_KEY`) |
 | Root [`../Dockerfile`](../Dockerfile) | Source-built multi-stage `python:3.12-slim` portable container (`uid=10001`, `--read-only` compatible; powers `ghcr.io/qt-ashley/vulnparse-pin`) |
-| [`deploy/Dockerfile`](deploy/Dockerfile) | Standalone PyPI / offline-wheelhouse `python:3.12-slim` container (`uid=10001`, `--read-only` rootfs compatible) |
+| [`deploy/Dockerfile`](deploy/Dockerfile) | Standalone PyPI / offline-wheelhouse `python:3.12-slim` container (`uid=10001`, `--read-only` rootfs compatible); uses hash-locked [`deploy/requirements-runtime.txt`](deploy/requirements-runtime.txt) and requires `--build-arg VPP_PYPI_SHA256=<64-hex>` for fail-closed wheel verification |
 | [`deploy/docker-compose.yml`](deploy/docker-compose.yml) | Non-root Compose stack (`vpp-scan`, `vpp-drift`, interactive `vpp-ui` profile) |
 | [`deploy/k8s-cronjob-vpp-drift.yaml`](deploy/k8s-cronjob-vpp-drift.yaml) | Hardened Kubernetes `CronJob` + `PVC` + `Secret` for daily KEV/EPSS drift checks |
 | [`deploy/systemd/vpp-drift.service`](deploy/systemd/vpp-drift.service) | Hardened `systemd` oneshot service (`NoNewPrivileges=yes`, `ProtectSystem=strict`, `UMask=0077`) |
 | [`deploy/systemd/vpp-drift.timer`](deploy/systemd/vpp-drift.timer) | Daily `systemd` timer for `vpp-drift.service` |
 
-## v2.1.0 Interactive & Automation Quick Recipes
+## v2.1.1 Interactive & Automation Quick Recipes
 
-In addition to the CI pipelines and workflow scripts above, v2.1.0 includes offline asset compilation, counterfactual remediation simulation, and a zero-dependency browser workbench:
+In addition to the CI pipelines and workflow scripts above, v2.1.1 includes offline asset compilation, counterfactual remediation simulation, and a zero-dependency browser workbench:
 
 - **Compile & audit asset inventory (`vpp assets`):** Turn cloud or CMDB exports into a validated `assets.yaml`, spot unmanaged Shadow IT hosts in `.vpp.db`, and bootstrap stubs for missing assets.
 

@@ -8,7 +8,7 @@
   </picture>
 </p>
 
-<h1 align="center">VulnParse‑Pin v2.1.0</h1>
+<h1 align="center">VulnParse‑Pin v2.1.1</h1>
 
 <p align="center"><strong>Turn 100,000 noisy Trivy, OpenVAS, Nuclei, and Nessus alerts into a defensible 20-item patch list—offline, in seconds.</strong></p>
 
@@ -32,7 +32,7 @@
 > ⭐ **If you find VulnParse-Pin (`vpp`) useful, consider starring it on [GitHub](https://github.com/QT-Ashley/VulnParse-Pin) or [sponsoring development on GitHub Sponsors](https://github.com/sponsors/QT-Ashley).** Starting with `v2.0.0`, VulnParse-Pin is licensed under **Apache-2.0** with zero copyleft Python runtime dependencies (`v1.0.0–v1.2.2` remain `AGPL-3.0-or-later`).
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/QT-Ashley/VulnParse-Pin/main/documentation/img/vpp-decision-dossier.png" alt="VulnParse-Pin v2.1.0 Decision Defense Dossier (dossier.html)" width="920">
+  <img src="https://raw.githubusercontent.com/QT-Ashley/VulnParse-Pin/main/documentation/img/vpp-decision-dossier.png" alt="VulnParse-Pin v2.1.1 Decision Defense Dossier (dossier.html)" width="920">
 </p>
 
 ## What is VulnParse-Pin?
@@ -59,7 +59,7 @@ pipx install "vulnparse-pin[ui]" && vpp demo
 *(Headless / CI mode without launching a UI: `pipx install vulnparse-pin && vpp demo --no-ui`.)*
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/QT-Ashley/VulnParse-Pin/main/documentation/img/vpp-demo.gif" alt="VulnParse-Pin v2.1.0 interactive offline demo" width="900">
+  <img src="https://raw.githubusercontent.com/QT-Ashley/VulnParse-Pin/main/documentation/img/vpp-demo.gif" alt="VulnParse-Pin v2.1.1 interactive offline demo" width="900">
 </p>
 
 `vpp demo` runs **100% offline in under 2 seconds** against a bundled multi-scanner sample pack (Nessus, Trivy, Nuclei, Semgrep, Nmap, asset rules, deferral waivers, and miniature threat-intel snapshots):
@@ -72,7 +72,7 @@ pipx install "vulnparse-pin[ui]" && vpp demo
 
 ## Why Teams Use VulnParse-Pin
 
-| Traditional Scanners & Spreadsheets | VulnParse-Pin v2.1.0 (`vpp`) |
+| Traditional Scanners & Spreadsheets | VulnParse-Pin v2.1.1 (`vpp`) |
 | --- | --- |
 | Flat CVSS sorting and alert overload | Real-world risk scoring combining CISA KEV, EPSS v5 + velocity, verified exploits, exposure, and scanner reliability |
 | Hundreds of per-CVE tickets | Compresses findings into a minimal ranked patch set with verifiable counterfactual risk reduction (`vpp simulate`) |
@@ -178,7 +178,7 @@ python -m venv .venv && source .venv/bin/activate && pip install "vulnparse-pin[
 # Non-root multi-arch OCI container (Linux amd64/arm64, --read-only compatible)
 docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges:true \
   --tmpfs /tmp:rw,noexec,nosuid -v "$PWD:/work" -v "vpp-cache:/cache" \
-  ghcr.io/qt-ashley/vulnparse-pin:2.1.0 demo --no-ui --output-dir /work/vpp_demo_output
+  ghcr.io/qt-ashley/vulnparse-pin:2.1.1 demo --no-ui --output-dir /work/vpp_demo_output
 
 # From source (development, test suite & benchmarks)
 git clone https://github.com/QT-Ashley/VulnParse-Pin.git && cd VulnParse-Pin && pip install -e ".[dev,ui,mcp,ml]" && pytest -q

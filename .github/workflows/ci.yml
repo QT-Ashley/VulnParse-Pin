@@ -22,6 +22,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Python ${{ matrix.python-version }}
         uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
@@ -31,12 +33,32 @@ jobs:
       - name: Install system test dependencies
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends groff-base gnupg zstd
+          sudo apt-get install -y --no-install-recommends groff-base gnupg zstd rpm createrepo-c
 
       - name: Install project and test/UI/MCP/SBOM dependencies in clean venv
         run: |
+          set -euo pipefail
+          # Hash-locked dependency closure for .[dev,ui,mcp,sbom] + isolated local wheel build
           python -m venv /tmp/ci-venv
-          /tmp/ci-venv/bin/pip install ".[dev,ui,mcp,sbom]"
+          /tmp/ci-venv/bin/pip install --no-cache-dir --require-hashes --only-binary=:all: -r packaging/requirements-ci.txt
+          rm -rf /tmp/ci-self-dist
+          /tmp/ci-venv/bin/python -m build --no-isolation --wheel --outdir /tmp/ci-self-dist
+          rm -rf build ./*.egg-info src/*.egg-info
+          /tmp/ci-venv/bin/python - <<'PY'
+          import hashlib
+          from pathlib import Path
+
+          wheels = sorted(Path("/tmp/ci-self-dist").glob("vulnparse_pin-*.whl"))
+          if len(wheels) != 1:
+              raise SystemExit(f"Expected 1 wheel in /tmp/ci-self-dist, found: {wheels}")
+          wheel = wheels[0].resolve()
+          digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
+          Path("/tmp/ci-self-wheel.txt").write_text(
+              f"{wheel} --hash=sha256:{digest}\n", encoding="utf-8"
+          )
+          PY
+          /tmp/ci-venv/bin/pip install --no-cache-dir --no-index --no-deps --require-hashes -r /tmp/ci-self-wheel.txt
+          /tmp/ci-venv/bin/pip check
 
       - name: Run full test suite
         run: |
@@ -45,10 +67,12 @@ jobs:
       - name: Build wheel
         run: |
           rm -rf dist build ./*.egg-info src/*.egg-info
-          /tmp/ci-venv/bin/python -m build --wheel
+          /tmp/ci-venv/bin/python -m build --no-isolation --wheel
 
       - name: Generate CycloneDX SBOM from isolated runtime wheel venv
         run: |
+          set -euo pipefail
+          # Hash-locked runtime [ui,mcp] closure + built wheel for CycloneDX SBOM
           python -m venv /tmp/ci-runtime-venv
           shopt -s nullglob
           wheels=(dist/*.whl)
@@ -56,7 +80,20 @@ jobs:
             echo "Expected exactly 1 wheel in dist/, found: ${wheels[*]}"
             exit 1
           fi
-          /tmp/ci-runtime-venv/bin/pip install "${wheels[0]}[ui,mcp]"
+          /tmp/ci-runtime-venv/bin/pip install --no-cache-dir --require-hashes --only-binary=:all: -r packaging/requirements-runtime.txt
+          /tmp/ci-venv/bin/python - "${wheels[0]}" <<'PY'
+          import hashlib
+          import sys
+          from pathlib import Path
+
+          wheel = Path(sys.argv[1]).resolve()
+          digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
+          Path("/tmp/ci-runtime-wheel.txt").write_text(
+              f"{wheel} --hash=sha256:{digest}\n", encoding="utf-8"
+          )
+          PY
+          /tmp/ci-runtime-venv/bin/pip install --no-cache-dir --no-index --no-deps --require-hashes -r /tmp/ci-runtime-wheel.txt
+          /tmp/ci-runtime-venv/bin/pip check
           /tmp/ci-venv/bin/cyclonedx-py environment /tmp/ci-runtime-venv/bin/python --of JSON > /tmp/ci-sbom.json
 
       - name: Verify PEP 639 metadata and zero copyleft licenses

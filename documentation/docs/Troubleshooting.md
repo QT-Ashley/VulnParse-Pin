@@ -1,6 +1,6 @@
 # Troubleshooting
 
-This guide helps diagnose and resolve common runtime, permission, cache, CLI, HTTP workbench, and TUI issues in VulnParse-Pin **v2.1.0**.
+This guide helps diagnose and resolve common runtime, permission, cache, CLI, HTTP workbench, and TUI issues in VulnParse-Pin **v2.1.1**.
 
 ## Fast Triage Flow
 
@@ -11,7 +11,7 @@ This guide helps diagnose and resolve common runtime, permission, cache, CLI, HT
 
 ---
 
-## v2.1.0 Common Issues & Fixes
+## v2.1.1 Common Issues & Fixes
 
 ### 1. DuckDB `.vpp.db` Symlink or Permission (`0o600` / `0o700`) Errors
 

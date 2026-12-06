@@ -1,14 +1,41 @@
 # Upgrade and Migration
 
-This guide explains how to upgrade to **v2.1.0** from **`v2.0.x`** (and covers migrating older **`v1.2.x`** or `v1.0.x` setups).
+This guide explains how to upgrade to **v2.1.1** from **`v2.1.0`** or **`v2.0.x`** (and covers migrating older **`v1.2.x`** or `v1.0.x` setups).
 
 ---
 
-## Upgrading from v2.0.x to v2.1.0
+## Upgrading from v2.1.0 to v2.1.1
 
-`v2.1.0` is an additive, backward-compatible release. Existing configurations, scan pipelines, and `.vpp.db` workspaces continue working without manual conversion.
+`v2.1.1` is a backward-compatible patch release focused on supply-chain hardening, RPM 4.18+ signing compatibility, parser resilience, and macOS path handling. Existing `.vpp.db` workspaces, `config.yaml`, `assets.yaml`, and `decisions.yaml` files require **no schema or configuration changes**.
 
-### What Is New in v2.1.0
+### Operational Changes to Note in v2.1.1
+
+- **Standalone container builds (`examples/deploy/Dockerfile`):** Now ships with its own hash-locked `examples/deploy/requirements-runtime.txt` and requires `--build-arg VPP_PYPI_SHA256=<64-hex>` so the `vulnparse-pin` binary wheel is verified by SHA-256 before installation (builds fail closed if omitted or malformed). See [Deployment Options](Deployment%20Options.md).
+- **SARIF 512-level JSON nesting guard (`src/vulnparse_pin/parsers/sarif_parser.py`):** Streaming SARIF parsing now enforces an iterative 512-level JSON nesting limit, failing closed cleanly on pathologically nested payloads.
+- **macOS `/tmp`, `/var`, `/etc` workspaces (`src/vulnparse_pin/io/pfhandler.py`, `src/vulnparse_pin/storage/db.py`):** Recognizes Apple's three root-owned Signed System Volume root symlinks (`/var`, `/tmp`, `/etc` -> `/private/*`) on macOS while continuing to block all other symlinks.
+- **RPM 4.18+ signing & hash-locked CI/packaging (`packaging/`):** Updates `EphemeralGPGSigner` for RPM 4.18+ compatibility and locks CI, release, docs, and Linux package builds to SHA-256 hash-pinned binary wheels (`--require-hashes --only-binary=:all:`).
+
+### Quick `v2.1.0 -> v2.1.1` Upgrade Steps
+
+```bash
+# PyPI / pipx / uv
+pip install --upgrade vulnparse-pin
+# or: pipx upgrade vulnparse-pin
+
+# Verify version and run the offline smoke test
+vpp --version
+vpp demo --no-ui
+```
+
+*(Native APT, DNF, and Homebrew users can run `sudo apt-get update && sudo apt-get install --only-upgrade vulnparse-pin`, `sudo dnf upgrade vulnparse-pin`, or `brew upgrade qt-ashley/tap-vpp/vulnparse-pin`.)*
+
+---
+
+## Upgrading from v2.0.x to v2.1.1
+
+`v2.1.1` (building on `v2.1.0`) is an additive, backward-compatible release. Existing configurations, scan pipelines, and `.vpp.db` workspaces continue working without manual conversion.
+
+### What Is New in v2.1.x (v2.1.0 / v2.1.1)
 
 1. **Five New CLI Subcommands (13 Total):** Alongside the original `v2.0.0` subcommands (`scan`, `demo`, `diff`, `ui`, `export`, `verify`, `defer`, `intel`), `v2.1.0` adds:
    - `vpp gui` — Launches the built-in browser workbench over `.vpp.db` (read-only by default).
@@ -22,7 +49,7 @@ This guide explains how to upgrade to **v2.1.0** from **`v2.0.x`** (and covers m
 5. **`Remediation@1.0` Minimum Patch Sets & New Exports:** `vpp scan` and `vpp demo` automatically group active findings into ranked remediation actions. `vpp export --format` adds `remediation-json`, `remediation-md`, and `simulator-html`, and `vpp simulate` supports `--output-html`, `--output-md`, and `--output-json`.
 6. **Pre-KEV CI Gate:** `vpp diff` now accepts `--fail-on pre-kev` to fail CI builds (exit code `2`) when newly detected or re-enriched CVEs trigger Pre-KEV breakout warnings.
 
-### Quick `v2.0.x -> v2.1.0` Upgrade Steps
+### Quick `v2.0.x -> v2.1.1` Upgrade Steps
 
 1. Upgrade your installation (`pip install --upgrade vulnparse-pin` or `pipx upgrade vulnparse-pin`; add optional extras like `[ui,ml]` if needed).
 2. Run a quick offline smoke test:

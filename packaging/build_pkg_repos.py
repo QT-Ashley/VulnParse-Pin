@@ -16,6 +16,7 @@ import lzma
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import stat
 import struct
@@ -42,6 +43,7 @@ CONTROL_FIELD_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]*\Z")
 RELEASE_HEADER_VAL_RE = re.compile(r"^[A-Za-z0-9._ -]+\Z")
 SUITE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*\Z")
 GPG_FINGERPRINT_RE = re.compile(r"^[0-9A-F]{40}\Z")
+SAFE_RPM_PATH_RE = re.compile(r"^[A-Za-z0-9._/+-]+\Z")
 
 MAX_CONTROL_ARCHIVE_BYTES = 4 * 1024 * 1024
 MAX_DECOMPRESSED_TAR_BYTES = 8 * 1024 * 1024
@@ -566,6 +568,11 @@ class EphemeralGPGSigner:
         self._private_key = private_key
         self._passphrase_bytes = passphrase.encode("utf-8")
         self._gnupghome: Path | None = None
+        self._gpg_bin: str = ""
+        self._gpgconf_bin: str | None = None
+        self._rpmsign_bin: str | None = None
+        self._rpmkeys_bin: str | None = None
+        self._rpm_bin: str | None = None
         self._env: dict[str, str] = {}
         self.fingerprint: str = ""
 
@@ -573,23 +580,41 @@ class EphemeralGPGSigner:
         gpg_bin = shutil.which("gpg")
         if not gpg_bin:
             raise RepoBuildError("gpg executable not found on PATH (fail-closed)")
-        # Unix domain sockets for gpg-agent (S.gpg-agent.extra) have a 108-byte SUN_LEN cap.
-        # Prefer a short ephemeral directory when TMPDIR would push GNUPGHOME near that limit.
+        self._gpg_bin = gpg_bin
+        self._gpgconf_bin = shutil.which("gpgconf")
+        self._rpmsign_bin = shutil.which("rpmsign")
+        self._rpmkeys_bin = shutil.which("rpmkeys")
+        self._rpm_bin = shutil.which("rpm")
+        # Unix domain sockets for gpg-agent (S.gpg-agent.extra) have a 108-byte SUN_LEN cap,
+        # and rpmsign evaluates _gpg_path / --passphrase-file via RPM macro expansion where
+        # '%', whitespace, quotes, or shell metacharacters are unsafe. Prefer /tmp whenever
+        # TMPDIR exceeds 50 bytes or contains characters outside SAFE_RPM_PATH_RE.
         default_tmp = tempfile.gettempdir()
-        base_dir = "/tmp" if (len(default_tmp) > 50 and os.path.isdir("/tmp") and os.access("/tmp", os.W_OK)) else None
+        needs_tmp_fallback = len(default_tmp) > 50 or not SAFE_RPM_PATH_RE.match(default_tmp)
+        base_dir = "/tmp" if (needs_tmp_fallback and os.path.isdir("/tmp") and os.access("/tmp", os.W_OK)) else None
         gnupghome = Path(tempfile.mkdtemp(prefix="vpp-g-", dir=base_dir))
         os.chmod(gnupghome, 0o700)
         self._gnupghome = gnupghome
 
-        env = dict(os.environ)
-        env["GNUPGHOME"] = str(gnupghome)
-        env.pop("GPG_AGENT_INFO", None)
-        env["LC_ALL"] = "C"
-        self._env = env
-
         try:
+            abs_gnupghome = str(gnupghome.resolve())
+            if not SAFE_RPM_PATH_RE.match(abs_gnupghome):
+                raise RepoBuildError(
+                    f"Refusing unsafe GNUPGHOME path for GPG/rpmsign macro safety: {abs_gnupghome!r}"
+                )
+            agent_conf = gnupghome / "gpg-agent.conf"
+            agent_conf.write_text("allow-loopback-pinentry\n", encoding="utf-8")
+            os.chmod(agent_conf, 0o600)
+
+            env = dict(os.environ)
+            env["GNUPGHOME"] = abs_gnupghome
+            env["TMPDIR"] = abs_gnupghome
+            env.pop("GPG_AGENT_INFO", None)
+            env["LC_ALL"] = "C"
+            self._env = env
+
             imp = subprocess.run(
-                [gpg_bin, "--batch", "--import"],
+                [self._gpg_bin, "--batch", "--import"],
                 input=self._private_key.encode("utf-8"),
                 capture_output=True,
                 env=self._env,
@@ -602,7 +627,7 @@ class EphemeralGPGSigner:
                 )
 
             listed = subprocess.run(
-                [gpg_bin, "--batch", "--with-colons", "--list-secret-keys"],
+                [self._gpg_bin, "--batch", "--with-colons", "--list-secret-keys"],
                 capture_output=True,
                 env=self._env,
                 check=False,
@@ -627,10 +652,9 @@ class EphemeralGPGSigner:
     def _cleanup(self) -> None:
         if self._gnupghome is None:
             return
-        gpgconf_bin = shutil.which("gpgconf")
-        if gpgconf_bin:
+        if self._gpgconf_bin and self._env.get("GNUPGHOME"):
             subprocess.run(
-                [gpgconf_bin, "--kill", "gpg-agent"],
+                [self._gpgconf_bin, "--kill", "gpg-agent"],
                 capture_output=True,
                 env=self._env,
                 check=False,
@@ -642,10 +666,10 @@ class EphemeralGPGSigner:
         self._cleanup()
 
     def _run_gpg(self, args: Sequence[str], *, stdin_bytes: bytes | None = None) -> subprocess.CompletedProcess[bytes]:
-        if self._gnupghome is None:
+        if self._gnupghome is None or not self._gpg_bin:
             raise RepoBuildError("EphemeralGPGSigner is not active")
         proc = subprocess.run(
-            ["gpg", *args],
+            [self._gpg_bin, *args],
             input=stdin_bytes,
             capture_output=True,
             env=self._env,
@@ -748,8 +772,8 @@ class EphemeralGPGSigner:
         if self._gnupghome is None:
             raise RepoBuildError("EphemeralGPGSigner is not active")
         _assert_regular_non_symlink(rpm_path, ".rpm package")
-        rpmkeys_bin = shutil.which("rpmkeys")
-        rpm_bin = shutil.which("rpm")
+        rpmkeys_bin = self._rpmkeys_bin
+        rpm_bin = self._rpm_bin
         if not rpmkeys_bin and not rpm_bin:
             raise RepoBuildError(
                 "RPM signature verification requires rpmkeys or rpm executable (fail-closed)"
@@ -829,31 +853,37 @@ class EphemeralGPGSigner:
         if self._gnupghome is None:
             raise RepoBuildError("EphemeralGPGSigner is not active")
         _assert_regular_non_symlink(rpm_path, ".rpm package")
-        rpmsign_bin = shutil.which("rpmsign")
+        rpmsign_bin = self._rpmsign_bin
         if not rpmsign_bin:
             raise RepoBuildError("--sign-rpms requested but rpmsign executable was not found")
-        rpmkeys_bin = shutil.which("rpmkeys")
-        rpm_bin = shutil.which("rpm")
+        rpmkeys_bin = self._rpmkeys_bin
+        rpm_bin = self._rpm_bin
         if not rpmkeys_bin and not rpm_bin:
             raise RepoBuildError(
                 "--sign-rpms requires rpmkeys or rpm executable for post-sign signature verification (fail-closed)"
             )
 
         abs_rpm = str(rpm_path.resolve())
+        abs_gnupghome = str(self._gnupghome.resolve())
+        if not SAFE_RPM_PATH_RE.match(abs_gnupghome):
+            raise RepoBuildError(
+                f"Refusing unsafe GNUPGHOME path in rpmsign macro: {abs_gnupghome!r}"
+            )
         pp_fd, pp_name = tempfile.mkstemp(prefix="pp-", dir=self._gnupghome)
         pp_path = Path(pp_name)
         abs_pp = str(pp_path.resolve())
         try:
             os.chmod(pp_path, 0o600)
+            if not SAFE_RPM_PATH_RE.match(abs_pp):
+                os.close(pp_fd)
+                raise RepoBuildError(
+                    f"Refusing unsafe passphrase file path in rpmsign macro: {abs_pp!r}"
+                )
             with os.fdopen(pp_fd, "wb") as fh:
                 fh.write(self._passphrase_bytes)
-            gpg_sign_cmd = (
-                "%{__gpg} --batch --no-verbose --no-armor "
-                "--pinentry-mode loopback "
-                f"--passphrase-file {abs_pp} "
-                "--digest-algo SHA256 "
-                "-u %{_gpg_name} "
-                "-sbo %{__signature_filename} -- %{__plaintext_filename}"
+            extra_args = (
+                "--batch --pinentry-mode loopback "
+                f"--passphrase-file {shlex.quote(abs_pp)}"
             )
             proc = subprocess.run(
                 [
@@ -862,9 +892,13 @@ class EphemeralGPGSigner:
                     "--define",
                     f"_gpg_name {self.fingerprint}",
                     "--define",
+                    f"_gpg_path {abs_gnupghome}",
+                    "--define",
+                    "_gpg_digest_algo sha256",
+                    "--define",
                     "__gpg_check_password_cmd /bin/true",
                     "--define",
-                    f"__gpg_sign_cmd {gpg_sign_cmd}",
+                    f"_gpg_sign_cmd_extra_args {extra_args}",
                     "--",
                     abs_rpm,
                 ],

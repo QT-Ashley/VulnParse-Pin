@@ -1,6 +1,6 @@
 # Runtime Policy Deep Dive
 
-This page explains runtime control-plane policy in VulnParse-Pin v2.1.0 (`Apache-2.0`): `PermFileHandler` (PFH), `_UMASK_LOCK` & non-PFH atomic writes, DuckDB workspace permissions, read-only `vpp verify` enforcement, signed ML artifact verification (`VP_MODEL_HMAC_KEY`), webhook HMAC signing (`VP_WEBHOOK_HMAC_KEY`), `vpp mcp`/`vpp gui` HTTP & `--allow-write` controls, logging policy, and `RunContext` / `Services` wiring.
+This page explains runtime control-plane policy in VulnParse-Pin v2.1.1 (`Apache-2.0`): `PermFileHandler` (PFH), `_UMASK_LOCK` & non-PFH atomic writes, DuckDB workspace permissions, read-only `vpp verify` enforcement, signed ML artifact verification (`VP_MODEL_HMAC_KEY`), webhook HMAC signing (`VP_WEBHOOK_HMAC_KEY`), `vpp mcp`/`vpp gui` HTTP & `--allow-write` controls, logging policy, and `RunContext` / `Services` wiring.
 
 ## Scope
 
@@ -9,8 +9,8 @@ Primary implementation files:
 - `src/vulnparse_pin/app/bootstrap.py`
 - `src/vulnparse_pin/cli/commands.py` (`_build_verify_pfh`, `run_verify_command`, `run_intel_command`, `run_gui_command`)
 - `src/vulnparse_pin/core/classes/dataclass.py` (`RunContext`, `Services`, `WebhookRuntimeConfig`)
-- `src/vulnparse_pin/io/pfhandler.py` (`PermFileHandler`, `_UMASK_LOCK`)
-- `src/vulnparse_pin/storage/db.py` (`VppDatabase`, `_validate_duckdb_paths`, `ensure_safe_dir_non_pfh`, `open_for_write_non_pfh`)
+- `src/vulnparse_pin/io/pfhandler.py` (`PermFileHandler`, `_UMASK_LOCK`, `_is_trusted_darwin_root_symlink`)
+- `src/vulnparse_pin/storage/db.py` (`VppDatabase`, `_check_no_symlinks_or_loops`, `_validate_duckdb_paths`, `ensure_safe_dir_non_pfh`, `open_for_write_non_pfh`)
 - `src/vulnparse_pin/ml/registry.py` (`load_signed_model`, `MODEL_HMAC_ENV`)
 - `src/vulnparse_pin/mcp/server.py` (`validate_http_security`, `HttpSecurityPolicy`, `VppMcpServer`)
 - `src/vulnparse_pin/ui/gui_server.py` (`VppGuiHttpServer`, `_VppGuiHttpHandler`, `create_gui_http_server`)
@@ -64,6 +64,7 @@ Because `os.umask()` is process-global, `src/vulnparse_pin/io/pfhandler.py` defi
 - **`ensure_safe_dir_non_pfh(dir_path, dir_mode=0o700)`:** Checks every path ancestor against symlinks and `ELOOP` loops (`_check_no_symlinks_or_loops`), creates missing directories with `0o777 & ~dir_mode` under `_UMASK_LOCK`, and re-verifies post-create.
 - **`open_for_write_non_pfh(target_path, file_mode=0o600, dir_mode=0o700)`:** Validates ancestors and existing targets against symlinks/non-regular files, creates a sibling staging temp file under restricted `umask` (`_UMASK_LOCK`), applies `0o600` POSIX permissions, and atomically replaces the target via `os.replace()`.
 - **`VppDatabase` & `_validate_duckdb_paths()`:** Before opening `.vpp.db`, validates the DB path, all ancestors, and `.wal` / `.tmp` sidecars against symlinks and `ELOOP`. In read-write mode on POSIX, `duckdb.connect()` and `BEGIN TRANSACTION` execute with `umask(0o177)` under `_UMASK_LOCK` so `.vpp.db` and `.wal` are born `0o600` without a race window, followed by `_chmod_0600_if_exists()`.
+- **Darwin SSV root symlink exception (`_is_trusted_darwin_root_symlink()`):** Both `PermFileHandler` (`_inspect_raw_symlinks` and `allow_workspace_root` in `src/vulnparse_pin/io/pfhandler.py`) and `_check_no_symlinks_or_loops()` (`src/vulnparse_pin/storage/db.py`) invoke `_is_trusted_darwin_root_symlink(cur, st)` when traversing path segments. It returns the canonical target `Path` strictly when `sys.platform == "darwin"`, `stat.S_ISLNK(st.st_mode)` is true, `cur.as_posix()` is one of macOS's three immutable Signed System Volume entries in `_DARWIN_ROOT_SYMLINK_TARGETS` (`/var -> private/var` or `/private/var`, `/tmp -> private/tmp` or `/private/tmp`, `/etc -> private/etc` or `/private/etc`), the symlink itself is owned by `uid 0` (`st.st_uid == 0`), `os.readlink(cur)` matches the exact expected target, and `os.lstat(target_path)` verifies a root-owned (`st_uid == 0`) non-symlink directory under `/private`. Traversal then re-anchors `cur` to `target_path` so every subsequent child segment remains subject to strict `os.lstat` symlink and `ELOOP` rejection.
 
 ## Read-Only Default Policy on `vpp verify` (`_build_verify_pfh`)
 

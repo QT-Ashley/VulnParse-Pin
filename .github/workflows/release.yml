@@ -56,6 +56,7 @@ jobs:
         with:
           fetch-depth: 0
           ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Ensure tag SHA matches HEAD and is on main
         id: verify-tag
@@ -146,6 +147,11 @@ jobs:
           print(f"Version alignment OK: {package_version}")
           PY
 
+      - name: Run cross-surface release drift gate
+        env:
+          RELEASE_VERSION: ${{ steps.resolve-tag.outputs.release_version }}
+        run: python scripts/check_release_drift.py --expect-version "${RELEASE_VERSION}"
+
   test-matrix:
     name: Release Test Matrix (Python ${{ matrix.python-version }})
     if: startsWith(github.ref, 'refs/tags/v')
@@ -163,6 +169,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Setup Python ${{ matrix.python-version }}
         uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
@@ -172,12 +179,32 @@ jobs:
       - name: Install system test dependencies
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends groff-base gnupg zstd
+          sudo apt-get install -y --no-install-recommends groff-base gnupg zstd rpm createrepo-c
 
       - name: Install project with test, UI, MCP, and SBOM dependencies in clean venv
         run: |
+          set -euo pipefail
+          # Hash-locked dependency closure for .[dev,ui,mcp,sbom] + isolated local wheel build
           python -m venv /tmp/release-test-venv
-          /tmp/release-test-venv/bin/pip install -e ".[dev,ui,mcp,sbom]"
+          /tmp/release-test-venv/bin/pip install --no-cache-dir --require-hashes --only-binary=:all: -r packaging/requirements-ci.txt
+          rm -rf /tmp/release-self-dist
+          /tmp/release-test-venv/bin/python -m build --no-isolation --wheel --outdir /tmp/release-self-dist
+          rm -rf build ./*.egg-info src/*.egg-info
+          /tmp/release-test-venv/bin/python - <<'PY'
+          import hashlib
+          from pathlib import Path
+
+          wheels = sorted(Path("/tmp/release-self-dist").glob("vulnparse_pin-*.whl"))
+          if len(wheels) != 1:
+              raise SystemExit(f"Expected 1 wheel in /tmp/release-self-dist, found: {wheels}")
+          wheel = wheels[0].resolve()
+          digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
+          Path("/tmp/release-self-wheel.txt").write_text(
+              f"{wheel} --hash=sha256:{digest}\n", encoding="utf-8"
+          )
+          PY
+          /tmp/release-test-venv/bin/pip install --no-cache-dir --no-index --no-deps --require-hashes -r /tmp/release-self-wheel.txt
+          /tmp/release-test-venv/bin/pip check
 
       - name: Run full test suite
         run: /tmp/release-test-venv/bin/pytest -q
@@ -195,6 +222,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Setup Python
         uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
@@ -206,7 +234,7 @@ jobs:
           python -m venv /tmp/build-venv
           /tmp/build-venv/bin/pip install --no-cache-dir --require-hashes --only-binary=:all: -r packaging/requirements-build.txt
           rm -rf dist build ./*.egg-info src/*.egg-info
-          /tmp/build-venv/bin/python -m build --sdist --wheel
+          /tmp/build-venv/bin/python -m build --no-isolation --sdist --wheel
 
       - name: Verify PEP 639 wheel metadata headers and zero copyleft
         run: |
@@ -248,6 +276,18 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+      - name: Upload hash-locked release requirements
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-requirements
+          path: |
+            packaging/requirements-sbom.txt
+            packaging/requirements-runtime.txt
+            packaging/build_pkg_repos.py
+            packaging/build_homebrew_bottle.py
+            packaging/Formula/vulnparse-pin.rb.tmpl
+          if-no-files-found: error
+
   build-linux-packages:
     name: Build & smoke-test Linux packages (${{ matrix.arch }})
     if: startsWith(github.ref, 'refs/tags/v')
@@ -269,6 +309,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Setup Python
         uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
@@ -316,7 +357,7 @@ jobs:
             -e "DEB_NAME=${DEB_NAME}" \
             -e "RELEASE_VERSION=${RELEASE_VERSION}" \
             -v "${PWD}/linux-out:/pkgs:ro" \
-            ubuntu:22.04 bash -euo pipefail -c '
+            ubuntu:22.04@sha256:b000e69a50ff940390233025e7a337fb8469b509e2334fa4d018ac30f3e18cdb bash -euo pipefail -c '
               dpkg -i "/pkgs/${DEB_NAME}"
               vpp --version | grep -F "${RELEASE_VERSION}"
               vulnparse-pin --version | grep -F "${RELEASE_VERSION}"
@@ -342,7 +383,7 @@ jobs:
             -e "RPM_NAME=${RPM_NAME}" \
             -e "RELEASE_VERSION=${RELEASE_VERSION}" \
             -v "${PWD}/linux-out:/pkgs:ro" \
-            rockylinux:9 bash -euo pipefail -c '
+            rockylinux:9@sha256:03303863808e9cd79f0c58c833db3e5f9cde9f2abe16804a267b05dc54af86e4 bash -euo pipefail -c '
               rpm -Uvh "/pkgs/${RPM_NAME}"
               vpp --version | grep -F "${RELEASE_VERSION}"
               vulnparse-pin --version | grep -F "${RELEASE_VERSION}"
@@ -387,6 +428,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Setup Python 3.12 (Linux runners)
         if: matrix.os_kind == 'linux'
@@ -429,7 +471,10 @@ jobs:
 
           "${PY312}" -m venv "${BOTTLE_VENV}"
           mkdir -p "${STAGE_LIBEXEC}/site-packages" bottle-out bottle-meta
-          "${BOTTLE_VENV}/bin/python" -m pip install --no-cache-dir --target "${STAGE_LIBEXEC}/site-packages" "${wheels[0]}[ui]"
+          WHEEL_REQ_LINE="$("${PY312}" -c "import hashlib, pathlib, sys; p = pathlib.Path(sys.argv[1]).resolve(); print(f'{p} --hash=sha256:{hashlib.sha256(p.read_bytes()).hexdigest()}')" "${wheels[0]}")"
+          cat packaging/requirements-ui.txt > "${BOTTLE_VENV}/bottle-reqs.txt"
+          printf '\n%s\n' "${WHEEL_REQ_LINE}" >> "${BOTTLE_VENV}/bottle-reqs.txt"
+          "${BOTTLE_VENV}/bin/python" -m pip install --no-cache-dir --target "${STAGE_LIBEXEC}/site-packages" --require-hashes --only-binary=:all: -r "${BOTTLE_VENV}/bottle-reqs.txt"
           "${PY312}" packaging/generate_cli_assets.py --out-dir "${STAGE_ASSETS}" --version "${RELEASE_VERSION}"
           "${PY312}" packaging/build_homebrew_bottle.py build \
             --version "${RELEASE_VERSION}" \
@@ -498,6 +543,19 @@ jobs:
           merge-multiple: true
           path: dist
 
+      - name: Download hash-locked release requirements
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-requirements
+          path: reqs-in
+
+      - name: Download Homebrew bottle metadata for rehearsal
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: homebrew-meta-*
+          merge-multiple: true
+          path: bottle-meta-in
+
       - name: Setup Python
         uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
         with:
@@ -505,8 +563,10 @@ jobs:
 
       - name: Generate CycloneDX SBOM from built wheel ([ui,mcp]) in isolated runtime venv
         run: |
+          set -euo pipefail
+          # Hash-locked SBOM tool + [ui,mcp] runtime closure + built wheel
           python -m venv /tmp/sbom-tool-venv
-          /tmp/sbom-tool-venv/bin/pip install "cyclonedx-bom>=7.3.0"
+          /tmp/sbom-tool-venv/bin/pip install --no-cache-dir --require-hashes --only-binary=:all: -r reqs-in/requirements-sbom.txt
           python -m venv /tmp/runtime-venv
           shopt -s nullglob
           wheels=(dist/*.whl)
@@ -514,7 +574,20 @@ jobs:
             echo "Expected exactly 1 wheel in dist/, found: ${wheels[*]}" >&2
             exit 1
           fi
-          /tmp/runtime-venv/bin/pip install "${wheels[0]}[ui,mcp]"
+          /tmp/runtime-venv/bin/pip install --no-cache-dir --require-hashes --only-binary=:all: -r reqs-in/requirements-runtime.txt
+          /tmp/sbom-tool-venv/bin/python - "${wheels[0]}" <<'PY'
+          import hashlib
+          import sys
+          from pathlib import Path
+
+          wheel = Path(sys.argv[1]).resolve()
+          digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
+          Path("/tmp/runtime-vpp-wheel.txt").write_text(
+              f"{wheel} --hash=sha256:{digest}\n", encoding="utf-8"
+          )
+          PY
+          /tmp/runtime-venv/bin/pip install --no-cache-dir --no-index --no-deps --require-hashes -r /tmp/runtime-vpp-wheel.txt
+          /tmp/runtime-venv/bin/pip check
           /tmp/sbom-tool-venv/bin/cyclonedx-py environment /tmp/runtime-venv/bin/python --of JSON > dist/vulnparse-pin-sbom.json
           /tmp/sbom-tool-venv/bin/python - <<'PY'
           import json
@@ -547,10 +620,139 @@ jobs:
               raise SystemExit("Optional extra [mcp] missing from release SBOM")
           PY
 
-      - name: Install GPG
+      - name: Install GPG and packaging rehearsal tools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y gnupg
+          sudo apt-get install -y --no-install-recommends gnupg createrepo-c rpm zstd ruby
+
+      - name: Rehearse APT/RPM repo GPG signing and Homebrew formula rendering
+        env:
+          RELEASE_TAG: ${{ needs.validation-gate.outputs.release_tag }}
+          RELEASE_VERSION: ${{ needs.validation-gate.outputs.release_version }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import hashlib
+          import os
+          import shutil
+          import subprocess
+          import sys
+          import tempfile
+          from pathlib import Path
+
+          release_tag = os.environ["RELEASE_TAG"]
+          release_version = os.environ["RELEASE_VERSION"]
+          dist_dir = Path("dist").resolve()
+          reqs_dir = Path("reqs-in").resolve()
+          meta_dir = Path("bottle-meta-in").resolve()
+
+          work_root = Path(tempfile.mkdtemp(prefix="vpp-rc-rehearsal-"))
+          try:
+              gnupg_dir = work_root / "gnupg"
+              gnupg_dir.mkdir(mode=0o700)
+              (gnupg_dir / "gpg-agent.conf").write_text("allow-loopback-pinentry\n", encoding="utf-8")
+              gpg_env = dict(os.environ, GNUPGHOME=str(gnupg_dir))
+              gpg_env.pop("GPG_AGENT_INFO", None)
+              ephemeral_pin = "vpp-release-rehearsal-pin-2026"
+
+              subprocess.run(
+                  [
+                      "gpg", "--batch", "--pinentry-mode", "loopback", "--passphrase-fd", "0",
+                      "--quick-generate-key",
+                      "VulnParse-Pin Release Rehearsal <rehearsal@example.invalid>",
+                      "rsa3072", "default", "2d",
+                  ],
+                  input=ephemeral_pin.encode("utf-8"),
+                  env=gpg_env,
+                  check=True,
+              )
+              fpr_out = subprocess.run(
+                  ["gpg", "--batch", "--with-colons", "--list-secret-keys"],
+                  env=gpg_env,
+                  capture_output=True,
+                  text=True,
+                  check=True,
+              ).stdout
+              fpr = next(line.split(":")[9] for line in fpr_out.splitlines() if line.startswith("fpr:"))
+              key_armored = subprocess.run(
+                  [
+                      "gpg", "--batch", "--yes", "--pinentry-mode", "loopback", "--passphrase-fd", "0",
+                      "--armor", "--export-secret-keys", fpr,
+                  ],
+                  input=ephemeral_pin.encode("utf-8"),
+                  env=gpg_env,
+                  capture_output=True,
+                  check=True,
+              ).stdout.decode("utf-8")
+
+              existing_pool = work_root / "existing-pool"
+              existing_pool.mkdir()
+              repo_out = work_root / "repo-out"
+              sign_env = dict(os.environ)
+              sign_env["GPG_PRIVATE_KEY"] = key_armored
+              sign_env["GPG_PASSPHRASE"] = ephemeral_pin
+              subprocess.run(
+                  [
+                      sys.executable, str(reqs_dir / "build_pkg_repos.py"),
+                      "--deb-dir", str(dist_dir),
+                      "--rpm-dir", str(dist_dir),
+                      "--existing-pool-dir", str(existing_pool),
+                      "--out-dir", str(repo_out),
+                      "--sign-rpms",
+                  ],
+                  env=sign_env,
+                  check=True,
+              )
+
+              verify_gpg = work_root / "verify-gpg"
+              verify_gpg.mkdir(mode=0o700)
+              v_env = dict(os.environ, GNUPGHOME=str(verify_gpg))
+              subprocess.run(["gpg", "--batch", "--import", str(repo_out / "gpg.key")], env=v_env, check=True)
+              subprocess.run(
+                  ["gpg", "--batch", "--verify", str(repo_out / "apt" / "dists" / "stable" / "InRelease")],
+                  env=v_env,
+                  check=True,
+              )
+              rpmdb = work_root / "rpmdb"
+              rpmdb.mkdir()
+              subprocess.run(["rpmkeys", "--dbpath", str(rpmdb), "--import", str(repo_out / "gpg.key")], check=True)
+              signed_rpms = sorted((repo_out / "rpm" / "packages").glob("*.rpm"))
+              if len(signed_rpms) < 2:
+                  raise SystemExit(f"Expected >= 2 signed RPMs in rehearsal repo, found {signed_rpms}")
+              for rpm_file in signed_rpms:
+                  proc = subprocess.run(
+                      ["rpmkeys", "--dbpath", str(rpmdb), "-Kv", str(rpm_file)],
+                      capture_output=True,
+                      text=True,
+                      check=True,
+                  )
+                  combined = f"{proc.stdout}\n{proc.stderr}"
+                  if any(bad in combined for bad in ("NOT OK", "NOKEY", "MISSING KEYS", "BAD")):
+                      raise SystemExit(f"rpmkeys rejected {rpm_file.name}: {combined}")
+
+              sdists = sorted(p for p in dist_dir.glob("*.tar.gz") if not p.name.endswith(".bottle.tar.gz"))
+              if len(sdists) != 1:
+                  raise SystemExit(f"Expected 1 sdist tarball in dist/, found {sdists}")
+              sdist_sha = hashlib.sha256(sdists[0].read_bytes()).hexdigest()
+              sdist_url = f"https://github.com/QT-Ashley/VulnParse-Pin/releases/download/{release_tag}/{sdists[0].name}"
+              formula_out = work_root / "rendered-formula" / "vulnparse-pin.rb"
+              subprocess.run(
+                  [
+                      sys.executable, str(reqs_dir / "build_homebrew_bottle.py"), "render-formula",
+                      "--version", release_version,
+                      "--sdist-url", sdist_url,
+                      "--sdist-sha256", sdist_sha,
+                      "--bottle-metadata-dir", str(meta_dir),
+                      "--out", str(formula_out),
+                  ],
+                  check=True,
+              )
+              subprocess.run(["ruby", "-c", str(formula_out)], check=True)
+              print(f"Downstream repo GPG signing ({len(signed_rpms)} RPMs) and Homebrew formula dry-run passed.")
+          finally:
+              subprocess.run(["gpgconf", "--kill", "gpg-agent"], env=dict(os.environ, GNUPGHOME=str(work_root / "gnupg")), check=False)
+              shutil.rmtree(work_root, ignore_errors=True)
+          PY
 
       - name: Generate SHA256SUMS
         working-directory: dist
@@ -603,7 +805,7 @@ jobs:
 
   publish-pypi:
     name: Publish Python distributions to PyPI
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') && needs.validation-gate.outputs.is_prerelease != 'true'
     runs-on: ubuntu-latest
     needs: [validation-gate, build, finalize-release]
     environment:
@@ -645,6 +847,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Derive OCI image name and release tags
         id: meta
@@ -675,6 +878,17 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           rm -f "$TAGS_FILE"
 
+      - name: Setup Python for deploy Dockerfile rehearsal
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: "3.12"
+
+      - name: Download Python distributions for deploy Dockerfile rehearsal
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: python-dist
+          path: /tmp/ghcr-dist-in
+
       - name: Smoke-test container under --read-only rootfs before publishing
         env:
           VPP_VERSION: ${{ steps.meta.outputs.version }}
@@ -683,9 +897,13 @@ jobs:
           docker build -t "vpp-smoke:${VPP_VERSION}" --build-arg "VPP_VERSION=${VPP_VERSION}" .
           TMP_WORK="$(mktemp -d)"
           TMP_CACHE="$(mktemp -d)"
+          TMP_DEPLOY_WORK="$(mktemp -d)"
+          TMP_DEPLOY_CACHE="$(mktemp -d)"
+          DEPLOY_CTX="$(mktemp -d)"
           mkdir -p "${TMP_CACHE}/data" "${TMP_CACHE}/config" "${TMP_CACHE}/xdg"
-          sudo chown -R 10001:10001 "$TMP_WORK" "$TMP_CACHE"
-          trap 'sudo rm -rf "$TMP_WORK" "$TMP_CACHE"' EXIT
+          mkdir -p "${TMP_DEPLOY_CACHE}/data" "${TMP_DEPLOY_CACHE}/config" "${TMP_DEPLOY_CACHE}/xdg"
+          sudo chown -R 10001:10001 "$TMP_WORK" "$TMP_CACHE" "$TMP_DEPLOY_WORK" "$TMP_DEPLOY_CACHE"
+          trap 'sudo rm -rf "$TMP_WORK" "$TMP_CACHE" "$TMP_DEPLOY_WORK" "$TMP_DEPLOY_CACHE" "$DEPLOY_CTX" /tmp/ghcr-dist-in' EXIT
           docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges:true \
             --tmpfs /tmp:rw,noexec,nosuid \
             -v "${TMP_WORK}:/work" \
@@ -701,6 +919,44 @@ jobs:
             -v "${TMP_WORK}:/work:ro" \
             -v "${TMP_CACHE}:/cache" \
             "vpp-smoke:${VPP_VERSION}" verify /work/demo_out/runmanifest.json
+
+          # Also smoke-test standalone examples/deploy/Dockerfile in offline wheelhouse mode
+          shopt -s nullglob
+          wheels=(/tmp/ghcr-dist-in/vulnparse_pin-*.whl)
+          if (( ${#wheels[@]} != 1 )); then
+            echo "Expected 1 wheel in /tmp/ghcr-dist-in, found: ${wheels[*]}" >&2
+            exit 1
+          fi
+          WHEEL_SHA256="$(sha256sum "${wheels[0]}" | awk '{print $1}')"
+          mkdir -p "${DEPLOY_CTX}/wheelhouse"
+          cp examples/deploy/Dockerfile "${DEPLOY_CTX}/Dockerfile"
+          cp examples/deploy/requirements-runtime.txt "${DEPLOY_CTX}/requirements-runtime.txt"
+          cp "${wheels[0]}" "${DEPLOY_CTX}/wheelhouse/"
+          python -m pip download --require-hashes --only-binary=:all: \
+            --dest "${DEPLOY_CTX}/wheelhouse" \
+            -r examples/deploy/requirements-runtime.txt
+          docker build -t "vpp-deploy-smoke:${VPP_VERSION}" \
+            --build-arg "VPP_PYPI_VERSION=${VPP_VERSION}" \
+            --build-arg "VPP_PYPI_SHA256=${WHEEL_SHA256}" \
+            --build-arg "PIP_NO_INDEX=1" \
+            --build-arg "PIP_FIND_LINKS=/wheels" \
+            -f "${DEPLOY_CTX}/Dockerfile" \
+            "${DEPLOY_CTX}"
+          docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges:true \
+            --tmpfs /tmp:rw,noexec,nosuid \
+            -v "${TMP_DEPLOY_WORK}:/work" \
+            -v "${TMP_DEPLOY_CACHE}:/cache" \
+            "vpp-deploy-smoke:${VPP_VERSION}" --version
+          docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges:true \
+            --tmpfs /tmp:rw,noexec,nosuid \
+            -v "${TMP_DEPLOY_WORK}:/work" \
+            -v "${TMP_DEPLOY_CACHE}:/cache" \
+            "vpp-deploy-smoke:${VPP_VERSION}" demo --no-ui --output-dir /work/demo_out --db /work/.vpp-demo.db
+          docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges:true \
+            --tmpfs /tmp:rw,noexec,nosuid \
+            -v "${TMP_DEPLOY_WORK}:/work:ro" \
+            -v "${TMP_DEPLOY_CACHE}:/cache" \
+            "vpp-deploy-smoke:${VPP_VERSION}" verify /work/demo_out/runmanifest.json
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
@@ -754,6 +1010,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Evaluate phased opt-in for Cloudflare R2 & GPG signing secrets
         id: r2-gate
@@ -870,6 +1127,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Evaluate phased opt-in for Homebrew tap token
         id: tap-gate

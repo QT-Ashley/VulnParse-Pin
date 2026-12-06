@@ -2,14 +2,14 @@
 # Portable Source-Built Container Image for VulnParse-Pin (Apache-2.0)
 #
 # Build directly from this repository checkout:
-#   docker build -t vulnparse-pin:2.1.0 .
-#   docker build --build-arg EXTRAS="" -t vulnparse-pin:2.1.0-headless .
+#   docker build -t vulnparse-pin:2.1.1 .
+#   docker build --build-arg EXTRAS="" -t vulnparse-pin:2.1.1-headless .
 #
 # Run offline demo with read-only rootfs, dropped capabilities, and mounted workspace/cache:
 #   docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges:true \
 #     --tmpfs /tmp:rw,noexec,nosuid \
 #     -v "$PWD:/work" -v "vpp-cache:/cache" \
-#     vulnparse-pin:2.1.0 demo --no-ui --output-dir /work/vpp_demo_output --db /work/.vpp-demo.db
+#     vulnparse-pin:2.1.1 demo --no-ui --output-dir /work/vpp_demo_output --db /work/.vpp-demo.db
 
 # --- Stage 1: Build virtual environment and install VulnParse-Pin from source ---
 FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS builder
@@ -26,11 +26,34 @@ WORKDIR /build
 
 COPY pyproject.toml README.md LICENSE NOTICE ./
 COPY src/ ./src/
+COPY packaging/requirements-*.txt ./packaging/
 COPY LICENSE wheelhous[e] /wheels/
 
-RUN python -m venv /opt/vpp-venv \
-    && target="/build" \
-    && if [ -n "$EXTRAS" ]; then target="/build[${EXTRAS}]"; fi \
+RUN set -eu \
+    && case "$EXTRAS" in \
+         "") deps_req="packaging/requirements-core.txt" ;; \
+         "ui") deps_req="packaging/requirements-ui.txt" ;; \
+         "ui,mcp"|"mcp,ui") deps_req="packaging/requirements-runtime.txt" ;; \
+         *) \
+           echo "ERROR: Unsupported EXTRAS='$EXTRAS'; expected '', 'ui', or 'ui,mcp' (fail-closed hash-pinned build)." >&2; \
+           exit 1; \
+           ;; \
+       esac \
+    && if [ -n "$PIP_FIND_LINKS" ]; then \
+         find_links_lower="$(printf '%s' "$PIP_FIND_LINKS" | tr '[:upper:]' '[:lower:]')"; \
+         case "$find_links_lower" in \
+           http://*|https://*|ftp://*) \
+             echo "ERROR: Remote URL forbidden in PIP_FIND_LINKS='$PIP_FIND_LINKS' (fail-closed)." >&2; \
+             exit 1; \
+             ;; \
+         esac; \
+         if [ ! -d "$PIP_FIND_LINKS" ]; then \
+           echo "ERROR: PIP_FIND_LINKS='$PIP_FIND_LINKS' must be an existing local directory (fail-closed)." >&2; \
+           exit 1; \
+         fi; \
+       fi \
+    && python -m venv /opt/vpp-venv \
+    && mkdir -p /tmp/vpp-dist \
     && no_index="$(printf '%s' "$PIP_NO_INDEX" | tr '[:upper:]' '[:lower:]')" \
     && case "$no_index" in \
          1|true|yes|on) \
@@ -38,31 +61,46 @@ RUN python -m venv /opt/vpp-venv \
              echo "ERROR: PIP_NO_INDEX=$PIP_NO_INDEX requires PIP_FIND_LINKS to be set (fail-closed offline build)." >&2; \
              exit 1; \
            fi; \
-           find_links_lower="$(printf '%s' "$PIP_FIND_LINKS" | tr '[:upper:]' '[:lower:]')"; \
-           case "$find_links_lower" in \
-             http://*|https://*|ftp://*) \
-               echo "ERROR: PIP_NO_INDEX=$PIP_NO_INDEX forbids remote URL in PIP_FIND_LINKS='$PIP_FIND_LINKS' (fail-closed offline build)." >&2; \
+           set -- "$PIP_FIND_LINKS"/build-*.whl; \
+           if [ -f "$1" ]; then \
+             python -m venv /tmp/build-venv; \
+             PIP_NO_INDEX=1 PIP_FIND_LINKS="$PIP_FIND_LINKS" /tmp/build-venv/bin/pip install --no-cache-dir --no-index --find-links="$PIP_FIND_LINKS" --require-hashes --only-binary=:all: -r packaging/requirements-build.txt; \
+             /tmp/build-venv/bin/python -m build --no-isolation --wheel --outdir /tmp/vpp-dist /build; \
+           else \
+             set -- "$PIP_FIND_LINKS"/vulnparse_pin-*.whl; \
+             if [ "$#" -ne 1 ] || [ ! -f "$1" ]; then \
+               echo "ERROR: Offline build requires build-*.whl or exactly one prebuilt vulnparse_pin-*.whl in PIP_FIND_LINKS='$PIP_FIND_LINKS' (fail-closed)." >&2; \
                exit 1; \
-               ;; \
-           esac; \
-           if [ ! -d "$PIP_FIND_LINKS" ]; then \
-             echo "ERROR: PIP_NO_INDEX=$PIP_NO_INDEX requires PIP_FIND_LINKS='$PIP_FIND_LINKS' to be an existing local directory (fail-closed offline build)." >&2; \
-             exit 1; \
+             fi; \
+             cp "$1" /tmp/vpp-dist/; \
            fi; \
-           PIP_NO_INDEX=1 PIP_FIND_LINKS="$PIP_FIND_LINKS" /opt/vpp-venv/bin/pip install --no-cache-dir --no-index --find-links="$PIP_FIND_LINKS" "$target"; \
+           python -c 'import hashlib, pathlib; ws = sorted(pathlib.Path("/tmp/vpp-dist").glob("vulnparse_pin-*.whl")); assert len(ws) == 1, f"Expected 1 wheel in /tmp/vpp-dist, found {ws}"; w = ws[0].resolve(); pathlib.Path("/tmp/vpp-local-wheel.txt").write_text(f"{w} --hash=sha256:{hashlib.sha256(w.read_bytes()).hexdigest()}\n", encoding="utf-8")'; \
+           PIP_NO_INDEX=1 PIP_FIND_LINKS="$PIP_FIND_LINKS" /opt/vpp-venv/bin/pip install --no-cache-dir --no-index --find-links="$PIP_FIND_LINKS" --require-hashes --only-binary=:all: -r "$deps_req"; \
+           PIP_NO_INDEX=1 /opt/vpp-venv/bin/pip install --no-cache-dir --no-index --no-deps --require-hashes -r /tmp/vpp-local-wheel.txt; \
            ;; \
          0|false|no|off|"") \
+           python -m venv /tmp/build-venv; \
            if [ -n "$PIP_FIND_LINKS" ]; then \
-             /opt/vpp-venv/bin/pip install --no-cache-dir --find-links="$PIP_FIND_LINKS" "$target"; \
+             /tmp/build-venv/bin/pip install --no-cache-dir --find-links="$PIP_FIND_LINKS" --require-hashes --only-binary=:all: -r packaging/requirements-build.txt; \
            else \
-             /opt/vpp-venv/bin/pip install --no-cache-dir "$target"; \
+             /tmp/build-venv/bin/pip install --no-cache-dir --require-hashes --only-binary=:all: -r packaging/requirements-build.txt; \
            fi; \
+           /tmp/build-venv/bin/python -m build --no-isolation --wheel --outdir /tmp/vpp-dist /build; \
+           python -c 'import hashlib, pathlib; ws = sorted(pathlib.Path("/tmp/vpp-dist").glob("vulnparse_pin-*.whl")); assert len(ws) == 1, f"Expected 1 wheel in /tmp/vpp-dist, found {ws}"; w = ws[0].resolve(); pathlib.Path("/tmp/vpp-local-wheel.txt").write_text(f"{w} --hash=sha256:{hashlib.sha256(w.read_bytes()).hexdigest()}\n", encoding="utf-8")'; \
+           if [ -n "$PIP_FIND_LINKS" ]; then \
+             /opt/vpp-venv/bin/pip install --no-cache-dir --find-links="$PIP_FIND_LINKS" --require-hashes --only-binary=:all: -r "$deps_req"; \
+           else \
+             /opt/vpp-venv/bin/pip install --no-cache-dir --require-hashes --only-binary=:all: -r "$deps_req"; \
+           fi; \
+           /opt/vpp-venv/bin/pip install --no-cache-dir --no-index --no-deps --require-hashes -r /tmp/vpp-local-wheel.txt; \
            ;; \
          *) \
            echo "ERROR: Unsupported PIP_NO_INDEX value '$PIP_NO_INDEX'." >&2; \
            exit 1; \
            ;; \
-       esac
+       esac \
+    && /opt/vpp-venv/bin/pip check \
+    && rm -rf /tmp/build-venv /tmp/vpp-dist /tmp/vpp-local-wheel.txt
 
 RUN /opt/vpp-venv/bin/python - <<'PY'
 import email.parser
@@ -113,7 +151,7 @@ PY
 # --- Stage 2: Minimal non-root runtime compatible with --read-only rootfs ---
 FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS runtime
 
-ARG VPP_VERSION="2.1.0"
+ARG VPP_VERSION="2.1.1"
 
 LABEL org.opencontainers.image.title="VulnParse-Pin" \
       org.opencontainers.image.description="Audit-defensible vulnerability triage, BOD 26-04 SSVC decisioning, and multi-scanner normalization engine (vpp)." \
