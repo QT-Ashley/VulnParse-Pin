@@ -737,15 +737,16 @@ def test_sign_rpms_preserves_historical_pool_immutability_and_verifies_new_rpm_s
     fake_rpmsign = fake_bin / "rpmsign"
     fake_rpmsign.write_text(
         "#!/usr/bin/env python3\n"
-        "import os, pathlib, sys\n"
+        "import os, pathlib, shlex, sys\n"
         f"log = pathlib.Path({str(log_file)!r})\n"
         "args = sys.argv[1:]\n"
         "assert '--addsign' in args\n"
         "joined = ' '.join(args)\n"
         "assert '__gpg_check_password_cmd /bin/true' in joined, f'Missing check_password override: {joined}'\n"
-        "assert '--passphrase-file ' in joined, f'Missing passphrase-file: {joined}'\n"
-        "assert '%{__gpg} --batch' in joined, f'Malformed __gpg_sign_cmd: {joined}'\n"
-        "pp_path = joined.split('--passphrase-file ', 1)[1].split(' ', 1)[0]\n"
+        "assert '_gpg_digest_algo sha256' in joined, f'Missing digest algo override: {joined}'\n"
+        "assert '_gpg_sign_cmd_extra_args --batch --pinentry-mode loopback --passphrase-file ' in joined, f'Missing _gpg_sign_cmd_extra_args: {joined}'\n"
+        "assert '__plaintext_filename' not in joined and '__gpg_sign_cmd ' not in joined, f'Legacy broken __gpg_sign_cmd macro used: {joined}'\n"
+        "pp_path = shlex.split(joined.split('--passphrase-file ', 1)[1])[0]\n"
         "assert (os.stat(pp_path).st_mode & 0o777) == 0o600\n"
         "rpm_target = pathlib.Path(args[-1])\n"
         "rpm_target.write_bytes(rpm_target.read_bytes() + b'SIGNED_MARKER')\n"
@@ -2867,3 +2868,109 @@ def test_f06_homebrew_audit_libexec_fails_closed_on_non_utf8_metadata(tmp_path: 
 
     with pytest.raises(ValueError, match="non-UTF-8"):
         hb.audit_libexec_licenses(libexec)
+
+
+def test_real_rpmsign_rpmkeys_and_createrepo_end_to_end(tmp_path: Path) -> None:
+    """Real un-mocked rpmbuild + rpmsign + rpmkeys + createrepo_c gate against RPM 4.18+ macro regressions."""
+    rpmbuild_bin = shutil.which("rpmbuild")
+    rpmsign_bin = shutil.which("rpmsign")
+    rpmkeys_bin = shutil.which("rpmkeys")
+    createrepo_bin = shutil.which("createrepo_c")
+    assert rpmbuild_bin, "rpmbuild must be installed on Linux CI/lab runners"
+    assert rpmsign_bin, "rpmsign must be installed on Linux CI/lab runners"
+    assert rpmkeys_bin, "rpmkeys must be installed on Linux CI/lab runners"
+    assert createrepo_bin, "createrepo_c must be installed on Linux CI/lab runners"
+
+    topdir = tmp_path / "rpmbuild"
+    for sub in ("BUILD", "RPMS", "SOURCES", "SPECS", "SRPMS", "BUILDROOT"):
+        (topdir / sub).mkdir(parents=True)
+
+    spec_path = topdir / "SPECS" / "vulnparse-pin.spec"
+    spec_path.write_text(
+        "%global debug_package %{nil}\n"
+        "Name: vulnparse-pin\n"
+        "Version: 2.1.1\n"
+        "Release: 1\n"
+        "Summary: Real rpmsign gate test package\n"
+        "License: Apache-2.0\n"
+        "BuildArch: noarch\n"
+        "\n"
+        "%description\n"
+        "Minimal real RPM binary used to test EphemeralGPGSigner against real rpmsign and rpmkeys.\n"
+        "\n"
+        "%install\n"
+        "mkdir -p %{buildroot}/opt/vulnparse-pin\n"
+        "printf 'vpp-real-rpm-test\\n' > %{buildroot}/opt/vulnparse-pin/marker.txt\n"
+        "\n"
+        "%files\n"
+        "/opt/vulnparse-pin/marker.txt\n",
+        encoding="utf-8",
+    )
+
+    build_proc = subprocess.run(
+        [
+            rpmbuild_bin,
+            "-bb",
+            "--define",
+            f"_topdir {topdir}",
+            "--buildroot",
+            str(topdir / "BUILDROOT"),
+            str(spec_path),
+        ],
+        capture_output=True,
+        check=False,
+    )
+    assert build_proc.returncode == 0, (
+        f"rpmbuild failed (rc={build_proc.returncode}): "
+        f"{build_proc.stderr.decode('utf-8', 'replace')}"
+    )
+
+    built_rpms = list((topdir / "RPMS").rglob("*.rpm"))
+    assert len(built_rpms) == 1, f"Expected 1 built RPM, found: {built_rpms}"
+    new_rpm_dir = tmp_path / "new-rpms"
+    new_rpm_dir.mkdir()
+    rpm_path = new_rpm_dir / built_rpms[0].name
+    shutil.copy2(built_rpms[0], rpm_path)
+
+    digest_before = bpr.compute_rpm_immutable_digest(rpm_path)
+    passphrase = "real rpmsign!pass#2026"
+    priv_key, _ = _generate_ephemeral_gpg_key(passphrase)
+
+    with bpr.EphemeralGPGSigner(priv_key, passphrase) as signer:
+        assert signer.verify_rpm_signature(rpm_path) is False
+
+    out_dir = tmp_path / "repo-out"
+    summary = bpr.build_repositories(
+        out_dir=out_dir,
+        gpg_private_key=priv_key,
+        gpg_passphrase=passphrase,
+        rpm_dirs=[new_rpm_dir],
+        sign_rpms=True,
+    )
+    assert summary["rpm"]["rpm_count"] == 1
+    assert summary["rpm"]["signed_new_rpm_count"] == 1
+
+    signed_rpm = out_dir / "rpm" / "packages" / rpm_path.name
+    assert signed_rpm.is_file()
+    assert signed_rpm.stat().st_size > rpm_path.stat().st_size
+    assert bpr.compute_rpm_immutable_digest(signed_rpm) == digest_before
+    assert (out_dir / "rpm" / "repodata" / "repomd.xml.asc").is_file()
+    assert (out_dir / "gpg.key").is_file()
+
+    with bpr.EphemeralGPGSigner(priv_key, passphrase) as signer:
+        assert signer.verify_rpm_signature(signed_rpm) is True
+
+    # Idempotent retry against existing signed pool preserves signed bytes verbatim and skips re-signing
+    out_dir_retry = tmp_path / "repo-out-retry"
+    retry_summary = bpr.build_repositories(
+        out_dir=out_dir_retry,
+        gpg_private_key=priv_key,
+        gpg_passphrase=passphrase,
+        existing_pool_dir=out_dir,
+        rpm_dirs=[new_rpm_dir],
+        sign_rpms=True,
+    )
+    assert retry_summary["rpm"]["rpm_count"] == 1
+    assert retry_summary["rpm"]["signed_new_rpm_count"] == 0
+    retry_rpm = out_dir_retry / "rpm" / "packages" / rpm_path.name
+    assert retry_rpm.read_bytes() == signed_rpm.read_bytes()

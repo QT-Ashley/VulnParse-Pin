@@ -16,6 +16,7 @@ import lzma
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import stat
 import struct
@@ -580,6 +581,9 @@ class EphemeralGPGSigner:
         gnupghome = Path(tempfile.mkdtemp(prefix="vpp-g-", dir=base_dir))
         os.chmod(gnupghome, 0o700)
         self._gnupghome = gnupghome
+        agent_conf = gnupghome / "gpg-agent.conf"
+        agent_conf.write_text("allow-loopback-pinentry\n", encoding="utf-8")
+        os.chmod(agent_conf, 0o600)
 
         env = dict(os.environ)
         env["GNUPGHOME"] = str(gnupghome)
@@ -840,6 +844,7 @@ class EphemeralGPGSigner:
             )
 
         abs_rpm = str(rpm_path.resolve())
+        abs_gnupghome = str(self._gnupghome.resolve())
         pp_fd, pp_name = tempfile.mkstemp(prefix="pp-", dir=self._gnupghome)
         pp_path = Path(pp_name)
         abs_pp = str(pp_path.resolve())
@@ -847,13 +852,9 @@ class EphemeralGPGSigner:
             os.chmod(pp_path, 0o600)
             with os.fdopen(pp_fd, "wb") as fh:
                 fh.write(self._passphrase_bytes)
-            gpg_sign_cmd = (
-                "%{__gpg} --batch --no-verbose --no-armor "
-                "--pinentry-mode loopback "
-                f"--passphrase-file {abs_pp} "
-                "--digest-algo SHA256 "
-                "-u %{_gpg_name} "
-                "-sbo %{__signature_filename} -- %{__plaintext_filename}"
+            extra_args = (
+                "--batch --pinentry-mode loopback "
+                f"--passphrase-file {shlex.quote(abs_pp)}"
             )
             proc = subprocess.run(
                 [
@@ -862,9 +863,13 @@ class EphemeralGPGSigner:
                     "--define",
                     f"_gpg_name {self.fingerprint}",
                     "--define",
+                    f"_gpg_path {abs_gnupghome}",
+                    "--define",
+                    "_gpg_digest_algo sha256",
+                    "--define",
                     "__gpg_check_password_cmd /bin/true",
                     "--define",
-                    f"__gpg_sign_cmd {gpg_sign_cmd}",
+                    f"_gpg_sign_cmd_extra_args {extra_args}",
                     "--",
                     abs_rpm,
                 ],

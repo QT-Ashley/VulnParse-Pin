@@ -18,6 +18,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.1.1] - 2026-12-05 RPM Package Signing Compatibility & CI Packaging Gate
+
+### Fixed
+
+- **RPM 4.18+ Package Signing (`packaging/build_pkg_repos.py`)**: Replaced the legacy `%__gpg_sign_cmd` override (`%{__plaintext_filename}`) in `EphemeralGPGSigner.sign_rpm_package()` with RPM's native `_gpg_sign_cmd_extra_args`, `_gpg_path`, `_gpg_digest_algo`, and `gpg-agent.conf` `allow-loopback-pinentry` settings so `rpmsign --addsign` succeeds across RPM 4.18+ (`ubuntu-24.04` and Debian Bookworm) to publish signed RPM repositories to Cloudflare R2.
+- **Un-Mocked RPM Signing CI Gate (`.github/workflows/ci.yml`, `.github/workflows/release.yml`, `tests/test_packaging_repos_and_homebrew.py`)**: Installed `rpm` and `createrepo-c` in the CI and release test-matrix environments and added an end-to-end `rpmbuild` + `rpmsign` + `rpmkeys` + `createrepo_c` test gate.
+
 ## [2.1.0] - 2026-12-05 Agentic MCP Server, Explainable Offline ML, Remediation@1.0, Inventory Compilers, Local Browser GUI & Distro Packaging
 
 ### Added
@@ -554,7 +561,8 @@ Incident Response, forensics, and compliance teams can now rely on the RunManife
 - Fixed downstream scoring/reporting usage of asset identity to avoid relying on finding-level IDs.
 - Resolved various unused import and unused variable issues in parser modules.
 
-[Unreleased]: https://github.com/QT-Ashley/VulnParse-Pin/compare/v2.1.0...HEAD
+[Unreleased]: https://github.com/QT-Ashley/VulnParse-Pin/compare/v2.1.1...HEAD
+[2.1.1]: https://github.com/QT-Ashley/VulnParse-Pin/compare/v2.1.0...v2.1.1
 [2.1.0]: https://github.com/QT-Ashley/VulnParse-Pin/compare/v2.0.1...v2.1.0
 [2.0.1]: https://github.com/QT-Ashley/VulnParse-Pin/compare/v2.0.0...v2.0.1
 [2.0.0]: https://github.com/QT-Ashley/VulnParse-Pin/compare/v1.2.2...v2.0.0
