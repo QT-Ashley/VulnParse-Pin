@@ -50,6 +50,28 @@ _SKIP_OUTSIDE_RE = re.compile(r'["{}\[\]]')
 _SKIP_STRING_RE = re.compile(r'["\\]')
 _INCOMPLETE_NUM_TAILS = (".", "e", "E", "e+", "e-", "E+", "E-")
 _MAX_PENDING_RESULTS = 4096
+_MAX_JSON_NESTING_DEPTH = 512
+
+
+def _assert_max_json_depth(val: Any, max_depth: int = _MAX_JSON_NESTING_DEPTH) -> None:
+    """Iteratively reject pathologically deep JSON structures without hitting CPython recursion limits."""
+    if not isinstance(val, (dict, list)):
+        return
+    stack: list[tuple[Any, int]] = [(val, 1)]
+    while stack:
+        cur, depth = stack.pop()
+        if depth > max_depth:
+            raise ValueError("Failed to parse SARIF JSON: maximum nesting depth exceeded")
+        if isinstance(cur, dict):
+            next_depth = depth + 1
+            for child in cur.values():
+                if isinstance(child, (dict, list)):
+                    stack.append((child, next_depth))
+        elif isinstance(cur, list):
+            next_depth = depth + 1
+            for child in cur:
+                if isinstance(child, (dict, list)):
+                    stack.append((child, next_depth))
 _URI_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
 _WIN_DRIVE_URI_RE = re.compile(r"^/+([A-Za-z]:)(/.*)?$")
 _PREFERRED_URI_BASE_KEYS = (
@@ -269,8 +291,14 @@ class _FastSarifStreamReader:
                     elif end == len(buf) and buf[pos] not in ('"', "{", "["):
                         if self._fill():
                             continue
+                if (end - pos) >= 2 * _MAX_JSON_NESTING_DEPTH and isinstance(val, (dict, list)):
+                    _assert_max_json_depth(val)
                 self._pos = end
                 return val
+            except RecursionError as exc:
+                raise ValueError(
+                    "Failed to parse SARIF JSON: maximum nesting depth exceeded"
+                ) from exc
             except json.JSONDecodeError as exc:
                 if self._eof:
                     raise ValueError(f"Failed to parse SARIF JSON: {exc}") from exc

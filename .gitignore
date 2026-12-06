@@ -37,6 +37,7 @@ Dockerfile.lab.dockerignore
 docker-compose.lab.yml
 scripts/*
 !scripts/generate_validation_showcase.py
+!scripts/check_release_drift.py
 .lab_targets/
 .agents/
 FINDINGS_BOARD.md

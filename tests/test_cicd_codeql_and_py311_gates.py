@@ -456,10 +456,12 @@ def test_pillar3_gitignore_checkout_completeness_and_posix_asset_vs_runtime_mode
         "src/vulnparse_pin/resources/models/pre_kev_v1_core.json.sig.json",
         ".github/workflows/ci.yml",
         ".github/workflows/release.yml",
+        ".github/workflows/release-rehearsal.yml",
         ".github/workflows/docs-pages.yml",
         ".github/workflows/scorecard.yml",
         ".github/workflows/codeql.yml",
         ".github/dependabot.yml",
+        "scripts/check_release_drift.py",
         "CODE_OF_CONDUCT.md",
     ]
     for rel_path in required_repo_files:
@@ -937,3 +939,738 @@ def test_pillar4_codeql_python_sast_and_scorecard_pinned_build_gates() -> None:
     release_wf = _load_workflow("release.yml")
     build_run = "\n".join(s.get("run", "") for s in release_wf["jobs"]["build"]["steps"])
     assert "--require-hashes" in build_run and "packaging/requirements-build.txt" in build_run
+
+
+def _iter_shell_segments(raw_script: str) -> list[str]:
+    """Normalize shell/Dockerfile line continuations, drop comment lines, and split into command segments."""
+    non_comment = "\n".join(
+        ln for ln in raw_script.splitlines() if not ln.lstrip().startswith("#")
+    )
+    joined = re.sub(r"\\\r?\n", " ", non_comment)
+    return [seg.strip() for seg in re.split(r"(?:\r?\n|;|&&|\|\|)", joined) if seg.strip()]
+
+
+def _find_unhashed_pip_installs(raw_script: str) -> tuple[int, list[str]]:
+    """Return (total_pip_installs, unhashed_segments) for a shell script or Dockerfile."""
+    pip_re = re.compile(r"\bpip(?:3)?\s+install\b")
+    total = 0
+    unhashed: list[str] = []
+    for seg in _iter_shell_segments(raw_script):
+        if pip_re.search(seg):
+            total += 1
+            if "--require-hashes" not in seg:
+                unhashed.append(seg)
+    return total, unhashed
+
+
+def _find_isolated_build_violations(raw_script: str) -> tuple[int, list[str]]:
+    """Return (total_python_m_build, missing_no_isolation_segments)."""
+    build_re = re.compile(r"\bpython(?:3(?:\.\d+)?)?[\"']?\s+-m\s+build\b")
+    total = 0
+    violations: list[str] = []
+    for seg in _iter_shell_segments(raw_script):
+        if build_re.search(seg):
+            total += 1
+            if "--no-isolation" not in seg:
+                violations.append(seg)
+    return total, violations
+
+
+def test_pillar4_scorecard_pinned_dependencies_and_manifest_version_parity(tmp_path: Path) -> None:
+    """Adversarial gates for F-03/NEW-01, F-04/NEW-02, F-06, and F-08 across workflows, Dockerfiles, packaging, and manifests."""
+    from vulnparse_pin import __version__
+
+    # Self-proof: helpers MUST catch unhashed pip installs and unisolated python -m build
+    tot_bad_pip, bad_pip = _find_unhashed_pip_installs("pip install requests==2.33.1")
+    assert tot_bad_pip == 1 and len(bad_pip) == 1
+    tot_bad_bld, bad_bld = _find_isolated_build_violations("/tmp/venv/bin/python -m build --wheel")
+    assert tot_bad_bld == 1 and len(bad_bld) == 1
+
+    # 1. ZERO unhashed pip installs across ALL workflows, BOTH Dockerfiles, and packaging/build_linux_pkg.py
+    for wf_name, min_pip in (
+        ("ci.yml", 4),
+        ("release.yml", 7),
+        ("release-rehearsal.yml", 5),
+        ("docs-pages.yml", 1),
+    ):
+        wf = _load_workflow(wf_name)
+        all_runs = "\n".join(
+            str(step.get("run") or "")
+            for job in (wf.get("jobs") or {}).values()
+            for step in (job.get("steps") or [])
+        )
+        total, unhashed = _find_unhashed_pip_installs(all_runs)
+        assert total >= min_pip, f"Expected >= {min_pip} pip install commands in {wf_name}, found {total}"
+        assert unhashed == [], f"Unhashed pip install in {wf_name}: {unhashed}"
+
+    for wf_name in ("codeql.yml", "scorecard.yml"):
+        wf = _load_workflow(wf_name)
+        all_runs = "\n".join(
+            str(step.get("run") or "")
+            for job in (wf.get("jobs") or {}).values()
+            for step in (job.get("steps") or [])
+        )
+        _, unhashed = _find_unhashed_pip_installs(all_runs)
+        assert unhashed == [], f"Unhashed pip install in {wf_name}: {unhashed}"
+
+    root_df_text = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
+    deploy_df_text = (REPO_ROOT / "examples" / "deploy" / "Dockerfile").read_text(encoding="utf-8")
+    for label, df_text, min_pip in (
+        ("Dockerfile", root_df_text, 6),
+        ("examples/deploy/Dockerfile", deploy_df_text, 6),
+    ):
+        total, unhashed = _find_unhashed_pip_installs(df_text)
+        assert total >= min_pip, f"Expected >= {min_pip} pip install commands in {label}, found {total}"
+        assert unhashed == [], f"Unhashed pip install in {label}: {unhashed}"
+
+    build_linux_src = (REPO_ROOT / "packaging" / "build_linux_pkg.py").read_text(encoding="utf-8")
+    build_linux_tree = ast.parse(build_linux_src, filename="packaging/build_linux_pkg.py", feature_version=(3, 11))
+    pip_list_literals: list[list[str]] = []
+    for node in ast.walk(build_linux_tree):
+        if isinstance(node, ast.List):
+            str_elts = [
+                elt.value for elt in node.elts if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+            ]
+            if "pip" in str_elts and "install" in str_elts:
+                pip_list_literals.append(str_elts)
+    assert len(pip_list_literals) == 1, f"Expected 1 pip install command list in build_linux_pkg.py, got {pip_list_literals}"
+    assert "--require-hashes" in pip_list_literals[0]
+    assert "--only-binary=:all:" in pip_list_literals[0]
+    assert "requirements-ui.txt" in build_linux_src
+
+    # 2. EVERY python -m build in ci.yml, release.yml, and Dockerfile MUST include --no-isolation
+    for label, text, min_builds in (
+        (
+            "ci.yml",
+            "\n".join(
+                str(s.get("run") or "")
+                for j in (_load_workflow("ci.yml").get("jobs") or {}).values()
+                for s in (j.get("steps") or [])
+            ),
+            2,
+        ),
+        (
+            "release.yml",
+            "\n".join(
+                str(s.get("run") or "")
+                for j in (_load_workflow("release.yml").get("jobs") or {}).values()
+                for s in (j.get("steps") or [])
+            ),
+            2,
+        ),
+        (
+            "release-rehearsal.yml",
+            "\n".join(
+                str(s.get("run") or "")
+                for j in (_load_workflow("release-rehearsal.yml").get("jobs") or {}).values()
+                for s in (j.get("steps") or [])
+            ),
+            1,
+        ),
+        ("Dockerfile", root_df_text, 2),
+    ):
+        total_b, bad_b = _find_isolated_build_violations(text)
+        assert total_b >= min_builds, f"Expected >= {min_builds} 'python -m build' calls in {label}, found {total_b}"
+        assert bad_b == [], f"'python -m build' missing --no-isolation in {label}: {bad_b}"
+
+    # 3. EVERY packaging/requirements-*.txt + examples/deploy/requirements-runtime.txt is 100% == & SHA-256 hash-locked
+    expected_req_files = [
+        REPO_ROOT / "packaging" / "requirements-build.txt",
+        REPO_ROOT / "packaging" / "requirements-core.txt",
+        REPO_ROOT / "packaging" / "requirements-ui.txt",
+        REPO_ROOT / "packaging" / "requirements-runtime.txt",
+        REPO_ROOT / "packaging" / "requirements-sbom.txt",
+        REPO_ROOT / "packaging" / "requirements-ci.txt",
+        REPO_ROOT / "packaging" / "requirements-docs.txt",
+        REPO_ROOT / "examples" / "deploy" / "requirements-runtime.txt",
+    ]
+    hash_re = re.compile(r"--hash=sha256:[0-9a-f]{64}\b")
+    for req_path in expected_req_files:
+        assert req_path.is_file(), f"Missing hash-locked requirements file: {req_path}"
+        if os.name != "nt":
+            mode = stat.S_IMODE(os.lstat(req_path).st_mode)
+            assert mode == 0o644, f"Expected 0o644 on {req_path.relative_to(REPO_ROOT)}, got {oct(mode)}"
+        raw_lines = [
+            ln.strip()
+            for ln in req_path.read_text(encoding="utf-8").splitlines()
+            if ln.strip() and not ln.strip().startswith("#")
+        ]
+        entries = "\n".join(raw_lines).replace("\\\n", " ").splitlines()
+        assert len(entries) >= 5, f"Unexpectedly few pinned entries in {req_path.name}: {len(entries)}"
+        for entry in entries:
+            assert "==" in entry, f"Unpinned package spec in {req_path.name}: {entry}"
+            assert hash_re.search(entry), f"Missing 64-hex SHA-256 hash in {req_path.name}: {entry}"
+
+    assert (REPO_ROOT / "examples" / "deploy" / "requirements-runtime.txt").read_bytes() == (
+        REPO_ROOT / "packaging" / "requirements-runtime.txt"
+    ).read_bytes(), "examples/deploy/requirements-runtime.txt drifted from packaging/requirements-runtime.txt"
+
+    # 4. ALL actions/checkout steps across all 6 workflows enforce persist-credentials: false;
+    #    docs-pages.yml has explicit job-level permissions & trailing newline;
+    #    release.yml pins ubuntu:22.04@sha256: and rockylinux:9@sha256: and transfers requirements via artifact.
+    total_checkouts = 0
+    for wf_name in (
+        "ci.yml",
+        "release.yml",
+        "release-rehearsal.yml",
+        "docs-pages.yml",
+        "codeql.yml",
+        "scorecard.yml",
+    ):
+        wf = _load_workflow(wf_name)
+        for job_name, job in (wf.get("jobs") or {}).items():
+            for step in job.get("steps") or []:
+                if str(step.get("uses") or "").startswith("actions/checkout@"):
+                    total_checkouts += 1
+                    with_cfg = step.get("with") or {}
+                    assert with_cfg.get("persist-credentials") is False, (
+                        f"{wf_name}:{job_name} actions/checkout missing persist-credentials: false"
+                    )
+    assert total_checkouts == 17, f"Expected 17 actions/checkout steps across 6 workflows, found {total_checkouts}"
+
+    docs_raw = (WORKFLOWS_DIR / "docs-pages.yml").read_text(encoding="utf-8")
+    assert docs_raw.endswith("\n"), "docs-pages.yml must end with a trailing newline"
+    docs_wf = _YAML.load(docs_raw)
+    for job_name, job in (docs_wf.get("jobs") or {}).items():
+        assert isinstance(job.get("permissions"), dict) and job["permissions"], (
+            f"docs-pages.yml:{job_name} missing explicit job-level permissions"
+        )
+    assert docs_wf["jobs"]["build"]["permissions"] == {"contents": "read"}
+
+    release_wf = _load_workflow("release.yml")
+    linux_pkg_runs = "\n".join(
+        str(s.get("run") or "") for s in release_wf["jobs"]["build-linux-packages"]["steps"]
+    )
+    assert re.search(r"ubuntu:22\.04@sha256:[0-9a-f]{64}\b", linux_pkg_runs), (
+        "release.yml build-linux-packages must pin ubuntu:22.04 by @sha256 digest"
+    )
+    assert re.search(r"rockylinux:9@sha256:[0-9a-f]{64}\b", linux_pkg_runs), (
+        "release.yml build-linux-packages must pin rockylinux:9 by @sha256 digest"
+    )
+    assert not re.search(r"ubuntu:22\.04(?!@sha256:[0-9a-f]{64})\b", linux_pkg_runs)
+    assert not re.search(r"rockylinux:9(?!@sha256:[0-9a-f]{64})\b", linux_pkg_runs)
+
+    # 5. BOTH Dockerfile and examples/deploy/Dockerfile include Stage-1 HeaderParser Apache-2.0 audit,
+    #    strict VPP_PYPI_SHA256 validation (executed against hostile inputs), and version parity with __version__.
+    for label, df_text in (("Dockerfile", root_df_text), ("examples/deploy/Dockerfile", deploy_df_text)):
+        assert "/opt/vpp-venv/bin/python - <<'PY'" in df_text, f"{label} missing Stage-1 audit heredoc"
+        assert "email.parser.HeaderParser" in df_text, f"{label} missing HeaderParser audit"
+        assert "Apache-2.0" in df_text, f"{label} missing Apache-2.0 audit check"
+        assert "forbidden_re" in df_text, f"{label} missing zero-copyleft regex audit"
+        assert "/opt/vpp-venv/bin/pip check" in df_text, f"{label} missing pip check"
+
+    assert 'r"^[0-9a-f]{64}\\Z"' in deploy_df_text
+    assert 'r"^[0-9]+\\.[0-9]+\\.[0-9]+([a-zA-Z0-9.-]+)?\\Z"' in deploy_df_text
+    val_match = re.search(r"RUN python - <<'PY'\n(.*?)\nPY\n", deploy_df_text, re.DOTALL)
+    assert val_match is not None, "Could not locate validation heredoc in examples/deploy/Dockerfile"
+    val_script = val_match.group(1).replace(
+        'pathlib.Path("/tmp/vpp-reqs/requirements-runtime.txt")',
+        f"pathlib.Path({str(tmp_path / 'requirements-runtime.txt')!r})",
+    )
+    (tmp_path / "requirements-runtime.txt").write_text("# stub\n", encoding="utf-8")
+
+    # Reject empty, uppercase, truncated, newline-injected SHA256 and metacharacter versions
+    for bad_ver, bad_sha in (
+        (__version__, ""),
+        (__version__, "A" * 64),
+        (__version__, "a" * 63),
+        (__version__, ("a" * 64) + "\n--extra-index-url https://evil.example"),
+        (__version__, ("a" * 64) + " --no-deps"),
+        ("2.1.1;id", "a" * 64),
+        ("2.1.1\n--index-url https://evil.example", "a" * 64),
+        ("", "a" * 64),
+    ):
+        proc_bad = subprocess.run(
+            [sys.executable, "-c", val_script],
+            env={**os.environ, "VPP_PYPI_VERSION": bad_ver, "VPP_PYPI_SHA256": bad_sha},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc_bad.returncode != 0, f"Validation unexpectedly accepted ({bad_ver!r}, {bad_sha!r})"
+
+    # Accept valid semver + 64 lowercase hex SHA-256 (online mode)
+    proc_ok = subprocess.run(
+        [sys.executable, "-c", val_script],
+        env={**os.environ, "VPP_PYPI_VERSION": __version__, "VPP_PYPI_SHA256": "a" * 64, "PIP_NO_INDEX": "0"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_ok.returncode == 0, proc_ok.stderr
+
+    # Offline PIP_NO_INDEX=1 mode: verify exact wheel version match, prerelease normalization, and fail-closed mismatches
+    wh_ok = tmp_path / "wh_ok"
+    wh_ok.mkdir()
+    (wh_ok / f"vulnparse_pin-{__version__}-py3-none-any.whl").write_bytes(b"PK\x05\x06" + b"\x00" * 18)
+    proc_off_ok = subprocess.run(
+        [sys.executable, "-c", val_script],
+        env={
+            **os.environ,
+            "VPP_PYPI_VERSION": __version__,
+            "VPP_PYPI_SHA256": "a" * 64,
+            "PIP_NO_INDEX": "1",
+            "PIP_FIND_LINKS": str(wh_ok),
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_off_ok.returncode == 0, proc_off_ok.stderr
+
+    wh_pre = tmp_path / "wh_pre"
+    wh_pre.mkdir()
+    (wh_pre / "vulnparse_pin-2.1.1rc1-py3-none-any.whl").write_bytes(b"PK\x05\x06" + b"\x00" * 18)
+    proc_off_pre = subprocess.run(
+        [sys.executable, "-c", val_script],
+        env={
+            **os.environ,
+            "VPP_PYPI_VERSION": "2.1.1-rc.1",
+            "VPP_PYPI_SHA256": "a" * 64,
+            "PIP_NO_INDEX": "1",
+            "PIP_FIND_LINKS": str(wh_pre),
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_off_pre.returncode == 0, proc_off_pre.stderr
+
+    wh_mismatch = tmp_path / "wh_mismatch"
+    wh_mismatch.mkdir()
+    (wh_mismatch / "vulnparse_pin-2.1.0-py3-none-any.whl").write_bytes(b"PK\x05\x06" + b"\x00" * 18)
+    wh_dup = tmp_path / "wh_dup"
+    wh_dup.mkdir()
+    (wh_dup / f"vulnparse_pin-{__version__}-py3-none-any.whl").write_bytes(b"PK\x05\x06" + b"\x00" * 18)
+    (wh_dup / "vulnparse_pin-2.1.0-py3-none-any.whl").write_bytes(b"PK\x05\x06" + b"\x00" * 18)
+    wh_empty = tmp_path / "wh_empty"
+    wh_empty.mkdir()
+
+    for bad_fl in (str(wh_mismatch), str(wh_dup), str(wh_empty), "", "https://evil.example/wheels"):
+        proc_off_bad = subprocess.run(
+            [sys.executable, "-c", val_script],
+            env={
+                **os.environ,
+                "VPP_PYPI_VERSION": __version__,
+                "VPP_PYPI_SHA256": "a" * 64,
+                "PIP_NO_INDEX": "1",
+                "PIP_FIND_LINKS": bad_fl,
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc_off_bad.returncode != 0, f"Offline validation unexpectedly accepted PIP_FIND_LINKS={bad_fl!r}"
+
+    # 6. Cross-manifest version parity (F-06) + container/K8s securityContext invariants
+    plugin_meta = json.loads((REPO_ROOT / "plugins" / "vpp-mcp" / "plugin.json").read_text(encoding="utf-8"))
+    assert plugin_meta["version"] == __version__
+    assert f'ARG VPP_VERSION="{__version__}"' in root_df_text
+    assert f'ARG VPP_PYPI_VERSION="{__version__}"' in deploy_df_text
+
+    compose_raw = (REPO_ROOT / "examples" / "deploy" / "docker-compose.yml").read_text(encoding="utf-8")
+    assert f"v{__version__}" in compose_raw
+    assert f"ghcr.io/qt-ashley/vulnparse-pin:{__version__}" in compose_raw
+    compose_doc = _YAML.load(compose_raw)
+    for svc_name, svc in compose_doc["services"].items():
+        assert svc["user"] == "10001:10001", f"compose:{svc_name} must run as 10001:10001"
+        assert svc["read_only"] is True, f"compose:{svc_name} must set read_only: true"
+        assert svc["cap_drop"] == ["ALL"], f"compose:{svc_name} must drop ALL capabilities"
+        assert "no-new-privileges:true" in svc["security_opt"]
+
+    k8s_raw = (REPO_ROOT / "examples" / "deploy" / "k8s-cronjob-vpp-drift.yaml").read_text(encoding="utf-8")
+    k8s_docs = list(_YAML.load_all(k8s_raw))
+    cronjob = next(d for d in k8s_docs if isinstance(d, dict) and d.get("kind") == "CronJob")
+    pod_spec = cronjob["spec"]["jobTemplate"]["spec"]["template"]["spec"]
+    assert pod_spec["securityContext"]["runAsNonRoot"] is True
+    assert pod_spec["securityContext"]["runAsUser"] == 10001
+    container = pod_spec["containers"][0]
+    assert container["image"] == f"ghcr.io/qt-ashley/vulnparse-pin:{__version__}"
+    assert container["securityContext"]["allowPrivilegeEscalation"] is False
+    assert container["securityContext"]["readOnlyRootFilesystem"] is True
+    assert container["securityContext"]["capabilities"]["drop"] == ["ALL"]
+
+
+def _normalize_pkg_name(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).strip().lower()
+
+
+def _parse_version_comparable(raw_version: str) -> Any:
+    """Parse a PEP 440 version string via packaging.version.Version when installed, with stdlib tuple fallback."""
+    try:
+        from packaging.version import Version
+
+        return Version(raw_version)
+    except ImportError:
+        s = raw_version.strip().lower()
+        m = re.fullmatch(
+            r"(?:([0-9]+)!)?([0-9]+(?:\.[0-9]+)*)"
+            r"(?:[._-]?(alpha|a|beta|b|rc|c|pre|preview)[._-]?([0-9]+))?"
+            r"(?:[._-]?(post|rev|r)[._-]?([0-9]+))?"
+            r"(?:[._-]?dev[._-]?([0-9]+))?",
+            s,
+        )
+        if not m:
+            raise ValueError(f"Unparseable version string: {raw_version!r}")
+        epoch_s, rel_s, pre_l, pre_n, post_l, post_n, dev_n = m.groups()
+        epoch = int(epoch_s) if epoch_s is not None else 0
+        rel_parts = [int(p) for p in rel_s.split(".")]
+        while len(rel_parts) > 1 and rel_parts[-1] == 0:
+            rel_parts.pop()
+        pre_order = {"a": 0, "alpha": 0, "b": 1, "beta": 1, "c": 2, "rc": 2, "pre": 2, "preview": 2}
+        if pre_l is not None:
+            pre_key = (0, pre_order[pre_l], int(pre_n))
+        elif dev_n is not None and post_l is None:
+            pre_key = (-1, 0, 0)
+        else:
+            pre_key = (1, 0, 0)
+        post_key = (1, int(post_n)) if post_l is not None else (0, 0)
+        dev_key = (0, int(dev_n)) if dev_n is not None else (1, 0)
+        return (epoch, tuple(rel_parts), pre_key, post_key, dev_key)
+
+
+def _parse_pinned_requirements_map(req_path: Path) -> dict[str, str]:
+    """Parse pinned name==version entries from a hash-locked requirements file."""
+    pins: dict[str, str] = {}
+    for raw_line in req_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or line.startswith("--"):
+            continue
+        match = re.match(r"^([A-Za-z0-9._-]+)\s*==\s*([^\s\\;]+)", line)
+        assert match is not None, f"Expected pinned 'pkg==ver' line in {req_path.name}, got: {line!r}"
+        pkg_norm = _normalize_pkg_name(match.group(1))
+        ver = match.group(2)
+        if pkg_norm in pins and pins[pkg_norm] != ver:
+            raise AssertionError(f"Conflicting duplicate pin for {pkg_norm} in {req_path.name}: {pins[pkg_norm]} vs {ver}")
+        pins[pkg_norm] = ver
+    return pins
+
+
+def _check_pyproject_requirements_drift(
+    pyproject_data: dict[str, Any],
+    req_pins: dict[str, dict[str, str]],
+) -> list[str]:
+    """Verify every pyproject.toml dependency/extra satisfies presence and minimum version bounds in requirements-*.txt."""
+    issues: list[str] = []
+    build_reqs = list((pyproject_data.get("build-system") or {}).get("requires") or [])
+    project_cfg = pyproject_data.get("project") or {}
+    core_deps = list(project_cfg.get("dependencies") or [])
+    opt_deps = project_cfg.get("optional-dependencies") or {}
+
+    closure_specs: dict[str, list[str]] = {
+        "requirements-build.txt": build_reqs + [s for s in opt_deps.get("dev", []) if _normalize_pkg_name(re.split(r"[<>=!~;\s\[]", s, maxsplit=1)[0]) == "build"],
+        "requirements-core.txt": core_deps,
+        "requirements-ui.txt": core_deps + list(opt_deps.get("ui") or []),
+        "requirements-runtime.txt": core_deps + list(opt_deps.get("ui") or []) + list(opt_deps.get("mcp") or []),
+        "requirements-sbom.txt": list(opt_deps.get("sbom") or []),
+        "requirements-ci.txt": (
+            build_reqs
+            + core_deps
+            + list(opt_deps.get("dev") or [])
+            + list(opt_deps.get("ui") or [])
+            + list(opt_deps.get("mcp") or [])
+            + list(opt_deps.get("sbom") or [])
+        ),
+    }
+
+    spec_re = re.compile(r"^([A-Za-z0-9._-]+)(?:\[[^\]]+\])?\s*(.*)$")
+    clause_re = re.compile(r"^(>=|<=|==|!=|>|<)\s*([0-9][0-9A-Za-z._-]*)$")
+
+    for req_name, specs in closure_specs.items():
+        pins = req_pins.get(req_name)
+        if pins is None:
+            issues.append(f"Missing parsed requirements map for {req_name}")
+            continue
+        for raw_spec in specs:
+            no_marker = raw_spec.split(";", 1)[0].strip()
+            m = spec_re.match(no_marker)
+            if not m:
+                issues.append(f"{req_name}: unparseable dependency spec {raw_spec!r}")
+                continue
+            pkg = _normalize_pkg_name(m.group(1))
+            constraints_str = m.group(2).strip()
+            pinned_ver_str = pins.get(pkg)
+            if pinned_ver_str is None:
+                issues.append(f"{req_name}: missing top-level pyproject.toml dependency {pkg!r} ({raw_spec!r})")
+                continue
+            pinned_ver = _parse_version_comparable(pinned_ver_str)
+            if not constraints_str:
+                continue
+            for clause in (c.strip() for c in constraints_str.split(",") if c.strip()):
+                cm = clause_re.match(clause)
+                if not cm:
+                    issues.append(f"{req_name}: unsupported constraint {clause!r} on {pkg!r}")
+                    continue
+                op, bound_str = cm.group(1), cm.group(2)
+                bound_ver = _parse_version_comparable(bound_str)
+                ok = (
+                    (op == ">=" and pinned_ver >= bound_ver)
+                    or (op == "<=" and pinned_ver <= bound_ver)
+                    or (op == "==" and pinned_ver == bound_ver)
+                    or (op == "!=" and pinned_ver != bound_ver)
+                    or (op == ">" and pinned_ver > bound_ver)
+                    or (op == "<" and pinned_ver < bound_ver)
+                )
+                if not ok:
+                    issues.append(
+                        f"{req_name}: pinned {pkg}=={pinned_ver_str} violates pyproject.toml bound {op}{bound_str}"
+                    )
+    return issues
+
+
+def test_pillar4_pyproject_requirements_drift_lock() -> None:
+    """Lock pyproject.toml dependencies/extras against packaging/requirements-*.txt presence and >= bounds."""
+    pyproject_data = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    req_names = (
+        "requirements-build.txt",
+        "requirements-core.txt",
+        "requirements-ui.txt",
+        "requirements-runtime.txt",
+        "requirements-sbom.txt",
+        "requirements-ci.txt",
+    )
+    req_pins = {
+        name: _parse_pinned_requirements_map(REPO_ROOT / "packaging" / name)
+        for name in req_names
+    }
+
+    # Self-proof 1: numeric comparison beats naive string comparison (2.10.0 > 2.9.0)
+    assert _parse_version_comparable("2.10.0") > _parse_version_comparable("2.9.0")
+    assert _parse_version_comparable("2.9.0") < _parse_version_comparable("2.10.0")
+
+    # Self-proof 2: downgraded pin violates >= bound and MUST be flagged
+    downgraded = copy.deepcopy(req_pins)
+    downgraded["requirements-core.txt"]["requests"] = "2.32.0"
+    downgrade_issues = _check_pyproject_requirements_drift(pyproject_data, downgraded)
+    assert any("requests==2.32.0" in msg for msg in downgrade_issues), downgrade_issues
+
+    # Self-proof 3: missing extra package MUST be flagged
+    missing_pkg = copy.deepcopy(req_pins)
+    missing_pkg["requirements-ui.txt"].pop("textual", None)
+    missing_issues = _check_pyproject_requirements_drift(pyproject_data, missing_pkg)
+    assert any("missing top-level pyproject.toml dependency 'textual'" in msg for msg in missing_issues), missing_issues
+
+    # Live repository parity check
+    live_issues = _check_pyproject_requirements_drift(pyproject_data, req_pins)
+    assert live_issues == [], "pyproject.toml <-> packaging/requirements-*.txt drift detected:\n" + "\n".join(live_issues)
+
+
+def _dockerignore_pattern_to_regex(pattern: str) -> re.Pattern[str]:
+    """Compile a Docker .dockerignore pattern (supporting **, *, ?) into a full-path regex."""
+    cleaned = pattern.strip().lstrip("/").rstrip("/")
+    parts: list[str] = ["^"]
+    idx = 0
+    length = len(cleaned)
+    while idx < length:
+        if cleaned.startswith("**/", idx):
+            parts.append("(?:.*/)?")
+            idx += 3
+        elif cleaned.startswith("/**", idx):
+            parts.append("(?:/.*)?")
+            idx += 3
+        elif cleaned.startswith("**", idx):
+            parts.append(".*")
+            idx += 2
+        elif cleaned[idx] == "*":
+            parts.append("[^/]*")
+            idx += 1
+        elif cleaned[idx] == "?":
+            parts.append("[^/]")
+            idx += 1
+        else:
+            parts.append(re.escape(cleaned[idx]))
+            idx += 1
+    parts.append(r"\Z")
+    return re.compile("".join(parts))
+
+
+def _is_dockerignored(rel_posix_path: str, dockerignore_lines: list[str]) -> bool:
+    """Evaluate Docker .dockerignore rules in order using moby/patternmatcher last-match-wins semantics."""
+    norm = rel_posix_path.strip().lstrip("/").rstrip("/")
+    segments = norm.split("/")
+    prefixes = ["/".join(segments[:i]) for i in range(1, len(segments) + 1)]
+    excluded = False
+    for raw in dockerignore_lines:
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        is_neg = stripped.startswith("!")
+        pat = stripped[1:].strip() if is_neg else stripped
+        if not pat:
+            continue
+        regex = _dockerignore_pattern_to_regex(pat)
+        if any(regex.match(prefix) for prefix in prefixes):
+            excluded = not is_neg
+    return excluded
+
+
+def test_pillar4_dockerignore_last_match_wins_secret_isolation() -> None:
+    """F-L2-02: Trailing .dockerignore exclusions must block secrets/DBs under re-included wheelhouse/ & examples/deploy/."""
+    # Self-proof: a naive .dockerignore ending in !wheelhouse/ and !examples/deploy/ WOULD leak secrets
+    naive_rules = [
+        "examples/",
+        ".env*",
+        "*.key",
+        "*.vpp.db*",
+        "!wheelhouse/",
+        "!wheelhouse/*.whl",
+        "!examples/deploy/",
+        "!examples/deploy/requirements-runtime.txt",
+    ]
+    assert _is_dockerignored("examples/deploy/.env", naive_rules) is False
+    assert _is_dockerignored("wheelhouse/signing.key", naive_rules) is False
+
+    # Live .dockerignore MUST exclude all secrets, keys, DBs, and work dirs even inside re-included directories
+    live_lines = (REPO_ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()
+    must_exclude = (
+        "examples/deploy/.env",
+        "examples/deploy/.env.prod",
+        "examples/deploy/secret.env",
+        "examples/deploy/work/.vpp.db",
+        "examples/deploy/work/eng.vpp.db-wal",
+        "examples/deploy/work/state.sqlite3",
+        "examples/deploy/signing.key",
+        "examples/deploy/cert.pem",
+        "examples/deploy/SHA256SUMS.asc",
+        "examples/deploy/key.gpg",
+        "examples/deploy/bundle.p12",
+        "wheelhouse/.env",
+        "wheelhouse/.env.local",
+        "wheelhouse/secret.env",
+        "wheelhouse/signing.key",
+        "wheelhouse/cert.pem",
+        "wheelhouse/state.vpp.db",
+        "fuzz/fuzz_parsers.py",
+        "scripts/check_release_drift.py",
+        ".env",
+        "private.key",
+    )
+    for rel_path in must_exclude:
+        assert _is_dockerignored(rel_path, live_lines) is True, (
+            f".dockerignore failed to exclude sensitive/unwanted path under last-match-wins: {rel_path}"
+        )
+
+    # Required build context artifacts MUST remain included
+    must_include = (
+        "examples/deploy/requirements-runtime.txt",
+        "wheelhouse/vulnparse_pin-2.1.1-py3-none-any.whl",
+        "wheelhouse/dep-1.0.0.tar.gz",
+        "packaging/requirements-runtime.txt",
+        "LICENSE",
+        "pyproject.toml",
+        "src/vulnparse_pin/__init__.py",
+    )
+    for rel_path in must_include:
+        assert _is_dockerignored(rel_path, live_lines) is False, (
+            f".dockerignore unexpectedly excluded required build artifact: {rel_path}"
+        )
+
+
+def test_pillar4_release_rehearsal_and_drift_gate_contracts() -> None:
+    """Verify scripts/check_release_drift.py, release-rehearsal.yml zero-secret replica, and release.yml dry-runs."""
+    from vulnparse_pin import __version__
+
+    spec = importlib.util.spec_from_file_location(
+        "check_release_drift_gate",
+        REPO_ROOT / "scripts" / "check_release_drift.py",
+    )
+    assert spec is not None and spec.loader is not None
+    drift_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(drift_mod)
+
+    # 1. Live repository passes Gates 1-6 cleanly and CLI honors --expect-version fail-closed
+    live_issues = drift_mod.check_repository_drift(REPO_ROOT, expect_version=__version__)
+    assert live_issues == [], "Live release drift detected:\n" + "\n".join(live_issues)
+
+    proc_ok = subprocess.run(
+        [sys.executable, str(REPO_ROOT / "scripts" / "check_release_drift.py"), "--expect-version", __version__],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_ok.returncode == 0, proc_ok.stderr
+
+    proc_mismatch = subprocess.run(
+        [sys.executable, str(REPO_ROOT / "scripts" / "check_release_drift.py"), "--expect-version", "0.0.0"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_mismatch.returncode != 0
+
+    # 2. Negative self-proofs: drift helpers MUST catch hardcoded CLI version tests, broken changelog, and lab leaks
+    bad_assert_kw = "ass" + "ert"
+    bad_test_snippet = f"def test_cli():\n    {bad_assert_kw} '2.1.0' in proc.stdout\n"
+    assert drift_mod.scan_test_source_for_hardcoded_cli_version(bad_test_snippet, "synthetic_test.py")
+    assert drift_mod.check_changelog_parity("## [Unreleased]\n## [2.1.0]\n", __version__)
+    assert drift_mod.check_public_doc_text_leaks("Run Dockerfile.lab locally", "synthetic.md")
+
+    # 3. release-rehearsal.yml is strictly zero-secret, triggers automatically, and covers all downstream stages
+    rehearsal_raw = (WORKFLOWS_DIR / "release-rehearsal.yml").read_text(encoding="utf-8")
+    assert "secrets." not in rehearsal_raw, "Non-prod release-rehearsal.yml must never reference GitHub secrets"
+    rehearsal = _load_workflow("release-rehearsal.yml")
+    assert rehearsal["permissions"] == {}
+    on_block = rehearsal.get("on") if "on" in rehearsal else rehearsal.get(True)
+    assert isinstance(on_block, dict)
+    assert on_block.get("workflow_dispatch") == {}
+    assert "release/**" in (on_block.get("push") or {}).get("branches", [])
+    assert "pull_request" in on_block
+
+    reh_jobs = rehearsal["jobs"]
+    for req_job in (
+        "drift-and-build",
+        "rehearse-linux-packages",
+        "rehearse-homebrew-bottles",
+        "rehearse-signing-and-formula",
+        "rehearse-containers-and-docs",
+    ):
+        assert req_job in reh_jobs, f"Missing non-prod rehearsal job {req_job}"
+        assert reh_jobs[req_job].get("permissions") == {"contents": "read"}
+
+    reh_all_runs = "\n".join(
+        str(step.get("run") or "")
+        for job in reh_jobs.values()
+        for step in (job.get("steps") or [])
+    )
+    for required_cmd in (
+        "scripts/check_release_drift.py",
+        "packaging/build_pkg_repos.py",
+        "--sign-rpms",
+        "rpmkeys",
+        "packaging/build_homebrew_bottle.py",
+        "render-formula",
+        '"ruby", "-c"',
+        "VPP_PYPI_SHA256",
+        "PIP_NO_INDEX=1",
+        "mkdocs build --strict",
+    ):
+        assert required_cmd in reh_all_runs, f"release-rehearsal.yml missing required rehearsal step: {required_cmd}"
+
+    # 4. release.yml runs drift gate on validation-gate, downstream repo/formula rehearsal in finalize-release,
+    #    and offline examples/deploy/Dockerfile smoke test in publish-ghcr (exercised on both -rcN and stable tags)
+    release = _load_workflow("release.yml")
+    vg_runs = "\n".join(str(s.get("run") or "") for s in release["jobs"]["validation-gate"]["steps"])
+    fin_runs = "\n".join(str(s.get("run") or "") for s in release["jobs"]["finalize-release"]["steps"])
+    ghcr_runs = "\n".join(str(s.get("run") or "") for s in release["jobs"]["publish-ghcr"]["steps"])
+    assert "scripts/check_release_drift.py" in vg_runs
+    assert "build_pkg_repos.py" in fin_runs and "--sign-rpms" in fin_runs and '"ruby", "-c"' in fin_runs
+    assert "examples/deploy/Dockerfile" in ghcr_runs and "VPP_PYPI_SHA256" in ghcr_runs and "PIP_NO_INDEX=1" in ghcr_runs
+
+    # 4b. Formula template must travel with build_homebrew_bottle.py in release-requirements, and sdist lookup
+    #     in shared dist/ directories must exclude Homebrew .bottle.tar.gz archives.
+    req_upload_step = next(
+        s for s in release["jobs"]["build"]["steps"]
+        if (s.get("with") or {}).get("name") == "release-requirements"
+    )
+    assert "packaging/Formula/vulnparse-pin.rb.tmpl" in str((req_upload_step.get("with") or {}).get("path") or "")
+    assert '.endswith(".bottle.tar.gz")' in fin_runs
+    assert '.endswith(".bottle.tar.gz")' in reh_all_runs
+
+    # 5. BuildKit multi-context COPY safety: examples/deploy/Dockerfile must wildcard the first path segment
+    #    of optional subdir globs so standalone `docker build -f examples/deploy/Dockerfile examples/deploy` never lstat-fails.
+    deploy_df = (REPO_ROOT / "examples" / "deploy" / "Dockerfile").read_text(encoding="utf-8")
+    assert not re.search(r"^COPY\b[^\n]*\bexamples/deploy/", deploy_df, re.MULTILINE | re.IGNORECASE), (
+        "examples/deploy/Dockerfile COPY must wildcard first path segment (example[s]/deplo[y]/...) for BuildKit standalone builds"
+    )

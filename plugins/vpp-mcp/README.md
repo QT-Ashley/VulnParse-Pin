@@ -1,6 +1,6 @@
 # VulnParse-Pin MCP Plugin (`vpp-mcp`)
 
-Local-first MCP server and interactive browser workbench (`ui://vpp/workbench.html`) for VulnParse-Pin v2.1.0. Connect AI assistants or IDE agents directly to your local `.vpp.db` workspace without exposing raw SQL or sending scan data to external services.
+Local-first MCP server and interactive browser workbench (`ui://vpp/workbench.html`) for VulnParse-Pin v2.1.1. Connect AI assistants or IDE agents directly to your local `.vpp.db` workspace without exposing raw SQL or sending scan data to external services.
 
 ## Security Model
 

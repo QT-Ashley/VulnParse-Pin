@@ -158,11 +158,8 @@ def load_pin_manifest(manifest_path: Path | None = None) -> dict[str, Any]:
     return data
 
 
-def verify_sha256(file_path: str | Path, expected_hex: str) -> str:
-    """Stream-hash file_path with SHA-256 and compare in constant time via hmac.compare_digest."""
-    if not isinstance(expected_hex, str) or not _SHA256_RE.fullmatch(expected_hex):
-        raise ValueError(f"Expected SHA-256 must be 64 hex characters, got {expected_hex!r}")
-    expected_lower = expected_hex.lower()
+def sha256_file(file_path: str | Path) -> str:
+    """Stream-hash file_path with SHA-256 and return lowercase 64-char hex digest."""
     target = Path(file_path)
     if not target.is_file():
         raise FileNotFoundError(f"Artifact not found for SHA-256 verification: {target}")
@@ -174,7 +171,16 @@ def verify_sha256(file_path: str | Path, expected_hex: str) -> str:
             if not chunk:
                 break
             digest.update(chunk)
-    actual = digest.hexdigest().lower()
+    return digest.hexdigest().lower()
+
+
+def verify_sha256(file_path: str | Path, expected_hex: str) -> str:
+    """Stream-hash file_path with SHA-256 and compare in constant time via hmac.compare_digest."""
+    if not isinstance(expected_hex, str) or not _SHA256_RE.fullmatch(expected_hex):
+        raise ValueError(f"Expected SHA-256 must be 64 hex characters, got {expected_hex!r}")
+    expected_lower = expected_hex.lower()
+    target = Path(file_path)
+    actual = sha256_file(target)
     if not hmac.compare_digest(actual, expected_lower):
         raise ValueError(
             f"SHA-256 verification failed for {target.name}: expected {expected_lower}, got {actual}"
@@ -961,26 +967,56 @@ def build_stage_root(
     # in python-build-standalone resolves cleanly without LD_LIBRARY_PATH during pip install.
     _install_relative_python_symlinks(venv_dir, _detect_python_exe_name(venv_dir))
 
-    venv_python = venv_dir / "bin" / "python3"
-    pip_cmd = [
-        str(venv_python),
-        "-m",
-        "pip",
-        "install",
-        "--no-cache-dir",
-        "--disable-pip-version-check",
-    ]
-    if no_index:
-        pip_cmd.append("--no-index")
-    if find_links is not None:
-        pip_cmd.extend(["--find-links", str(find_links.resolve())])
-    pip_cmd.append(f"{wheel}[ui]")
+    req_ui = PACKAGING_DIR / "requirements-ui.txt"
+    _assert_not_symlink(req_ui, "requirements-ui.txt")
+    if not req_ui.is_file():
+        raise FileNotFoundError(f"Required hash-locked UI requirements file missing: {req_ui}")
 
-    pip_env = os.environ.copy()
-    pip_env["PIP_DISABLE_PIP_VERSION_CHECK"] = "1"
-    if no_index:
-        pip_env["PIP_NO_INDEX"] = "1"
-    _run_checked(pip_cmd, env=pip_env)
+    wheel_abs = wheel.resolve()
+    wheel_sha = sha256_file(wheel_abs)
+    req_bundle = stage_root / "linux-pkg-reqs.txt"
+    _assert_not_symlink(req_bundle, "temporary linux-pkg-reqs.txt")
+    req_bundle_text = (
+        f"{req_ui.read_text(encoding='utf-8').rstrip()}\n"
+        f"{wheel_abs} --hash=sha256:{wheel_sha}\n"
+    )
+    req_fd = os.open(
+        req_bundle,
+        os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
+        0o600,
+    )
+    try:
+        with os.fdopen(req_fd, "w", encoding="utf-8") as fh:
+            fh.write(req_bundle_text)
+        os.chmod(req_bundle, 0o600)
+
+        venv_python = venv_dir / "bin" / "python3"
+        pip_cmd = [
+            str(venv_python),
+            "-m",
+            "pip",
+            "install",
+            "--no-cache-dir",
+            "--disable-pip-version-check",
+            "--require-hashes",
+            "--only-binary=:all:",
+        ]
+        if no_index:
+            pip_cmd.append("--no-index")
+        if find_links is not None:
+            pip_cmd.extend(["--find-links", str(find_links.resolve())])
+        pip_cmd.extend(["-r", str(req_bundle)])
+
+        pip_env = os.environ.copy()
+        pip_env["PIP_DISABLE_PIP_VERSION_CHECK"] = "1"
+        if no_index:
+            pip_env["PIP_NO_INDEX"] = "1"
+        _run_checked(pip_cmd, env=pip_env)
+    finally:
+        try:
+            req_bundle.unlink(missing_ok=True)
+        except OSError:
+            pass
 
     # Fail-closed zero-copyleft + Apache-2.0 + textual audit
     audit_venv_zero_copyleft(venv_dir)

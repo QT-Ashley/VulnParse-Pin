@@ -1,6 +1,6 @@
 # Testing Guide
 
-This guide explains how to run tests, check `v2.1.0` feature suites, and verify performance benchmarks in VulnParse-Pin.
+This guide explains how to run tests, check `v2.1.1` feature suites, and verify performance benchmarks in VulnParse-Pin.
 
 ## Prerequisites
 
@@ -20,9 +20,9 @@ pip install -e ".[dev,ui]"
 ```
 
 > [!NOTE]
-> `test_tui_pilot.py` and interactive `vpp ui` checks require the `[ui]` extra (`textual>=2.1.0`), whereas `vpp gui` and `test_gui_workbench.py` run with zero extra dependencies. Optional extras `[ml]` (`onnxruntime`) and `[ml-train]` (`scikit-learn`) unlock ONNX inference and model retraining checks, while full CI parity uses `.[dev,ui,mcp,sbom]` alongside the system packages `groff-base`, `gnupg`, and `zstd`.
+> `test_tui_pilot.py` and interactive `vpp ui` checks require the `[ui]` extra (`textual>=2.1.0`), whereas `vpp gui` and `test_gui_workbench.py` run with zero extra dependencies. Optional extras `[ml]` (`onnxruntime`) and `[ml-train]` (`scikit-learn`) unlock ONNX inference and model retraining checks. Full CI parity installs from the hash-locked `packaging/requirements-ci.txt` closure (`--require-hashes --only-binary=:all:` plus `--no-isolation` local wheel build for `.[dev,ui,mcp,sbom]`) alongside the system packages `groff-base`, `gnupg`, `zstd`, `rpm`, and `createrepo-c`.
 
-## Test Suite Layout (`v2.1.0`)
+## Test Suite Layout (`v2.1.1`)
 
 ### Core v2.1 ML, Remediation, Workbench & Inventory Suites
 
@@ -37,6 +37,8 @@ pip install -e ".[dev,ui]"
 - `tests/test_cli_v21_roundtable.py`: End-to-end `v2.1.0` cross-feature CLI integration (all 13 subcommands, `ml_governance` in `RunManifest`, `--fail-on pre-kev`, and `ensure_v21_schema()` migration)
 - `tests/test_validation_showcase.py`: Sanitized multi-scanner operational validation showcase checks
 - `tests/test_cicd_codeql_and_py311_gates.py`: CI/CD workflow CodeQL anti-cache-poisoning and tag-gating checks, `ci.yml`/`release.yml` dependency parity, `.gitignore` and `0o644` static asset hygiene, and repo-wide Python 3.11+ syntax compatibility
+- `tests/test_fuzz_parsers.py`: 4-pillar tests for the Atheris parser fuzzing harness (`fuzz/fuzz_parsers.py` and Atheris-free `fuzz/targets.py`) covering valid parser formats, 64 KiB boundary & zero temp-dir leak checks, offline socket isolation & `SchemaDetector` routing, hostile XXE/UTF-16/deep-JSON corpora, and strict non-masking of `KeyError`/`IndexError`/`RecursionError`
+- `tests/test_packaging_repos_and_homebrew.py`: End-to-end APT (`.deb`) and RPM (`.rpm`) repository generation, RPM 4.18+ `rpmbuild`/`rpmsign`/`rpmkeys`/`createrepo_c` signing (both padded and unpadded RPMs, tampered-sig/foreign-key rejections, `EphemeralGPGSigner` macro/path safety), and Homebrew bottle/formula verification
 
 ### Core v2.0 DuckDB, Pipeline, CLI & TUI Suites
 
@@ -100,10 +102,31 @@ pytest tests/test_storage_duckdb.py tests/test_assets_context.py tests/test_scor
 pytest tests/test_cli_v2.py tests/test_diff_engine.py tests/test_reporting_v2.py tests/test_runmanifest.py tests/test_tui_pilot.py tests/test_demo_offline.py -v
 ```
 
-### Security, streaming parsers & threat-intel verification
+### Security, streaming parsers, fuzzing, packaging & threat-intel verification
 
 ```bash
-pytest tests/test_xxe_hardening.py tests/test_streaming_parsers.py tests/test_intel_v2.py tests/test_cvss_utils.py tests/test_security_hardening.py -v
+pytest tests/test_xxe_hardening.py tests/test_streaming_parsers.py tests/test_fuzz_parsers.py tests/test_packaging_repos_and_homebrew.py tests/test_intel_v2.py tests/test_cvss_utils.py tests/test_security_hardening.py -v
+```
+
+### Coverage-Guided Parser Fuzzing (`fuzz/`)
+
+VulnParse-Pin ships a coverage-guided Atheris harness (`fuzz/fuzz_parsers.py`) backed by an Atheris-free target (`fuzz/targets.py`) so standard `pytest` runs require no Atheris installation while continuous fuzzers can instrument all parsers offline:
+
+```bash
+# Run the 4-pillar offline fuzzing regression suite without Atheris
+pytest tests/test_fuzz_parsers.py -v
+
+# Optional: run coverage-guided fuzzing locally with Atheris installed
+python fuzz/fuzz_parsers.py -max_len=65536 -runs=10000
+```
+
+### Release Drift Gate & Non-Prod Rehearsal (`scripts/check_release_drift.py`)
+
+Before pushing release branches, packaging changes, container manifests, or documentation updates, run the zero-dependency release drift gate locally (automatically enforced on PRs and release branches by `.github/workflows/release-rehearsal.yml`):
+
+```bash
+# Verify version, changelog, lockfile, ignore, workflow, and documentation parity (stdlib-only)
+python scripts/check_release_drift.py
 ```
 
 ### Iteration 1 & 2 cross-component suites

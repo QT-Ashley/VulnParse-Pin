@@ -2490,10 +2490,17 @@ def test_f01_release_workflow_prerelease_tag_detection_and_stable_channel_gating
     assert gh_rel_step["with"]["prerelease"] == "${{ needs.validation-gate.outputs.is_prerelease }}"
     assert gh_rel_step["with"]["make_latest"] == "${{ needs.validation-gate.outputs.is_prerelease == 'true' && 'false' || 'true' }}"
 
-    # publish-pkg-repos and publish-homebrew-tap both gate strictly on refs/tags/v* and off pre-releases
-    for stable_job in ("publish-pkg-repos", "publish-homebrew-tap"):
+    # publish-pypi, publish-pkg-repos, and publish-homebrew-tap all gate strictly on refs/tags/v* and off pre-releases
+    for stable_job in ("publish-pypi", "publish-pkg-repos", "publish-homebrew-tap"):
         cond = jobs[stable_job]["if"]
         assert cond == "startsWith(github.ref, 'refs/tags/v') && needs.validation-gate.outputs.is_prerelease != 'true'"
+
+    # Build, packaging, and finalize-release jobs MUST still run on pre-release tags (no is_prerelease exclusion)
+    for prerelease_job in ("build", "build-linux-packages", "build-homebrew-bottles", "finalize-release"):
+        cond = jobs[prerelease_job]["if"]
+        assert cond == "startsWith(github.ref, 'refs/tags/v')", (
+            f"{prerelease_job} must still run on pre-release tags, got: {cond!r}"
+        )
 
     # Homebrew and Linux package validators both accept dotted RC versions and reject consecutive/trailing dots
     assert hb.validate_version("2.1.0-rc.1") == "2.1.0-rc.1"
@@ -2952,13 +2959,93 @@ def test_real_rpmsign_rpmkeys_and_createrepo_end_to_end(tmp_path: Path) -> None:
 
     signed_rpm = out_dir / "rpm" / "packages" / rpm_path.name
     assert signed_rpm.is_file()
-    assert signed_rpm.stat().st_size > rpm_path.stat().st_size
+    # RPM 4.18+ on Ubuntu 24.04 pre-allocates 4096B RPMSIGTAG_RESERVEDSPACE so in-place signing
+    # may preserve exact byte length while mutating the Signature Header bytes.
+    assert signed_rpm.stat().st_size >= rpm_path.stat().st_size
+    assert signed_rpm.read_bytes() != rpm_path.read_bytes()
     assert bpr.compute_rpm_immutable_digest(signed_rpm) == digest_before
     assert (out_dir / "rpm" / "repodata" / "repomd.xml.asc").is_file()
     assert (out_dir / "gpg.key").is_file()
 
     with bpr.EphemeralGPGSigner(priv_key, passphrase) as signer:
         assert signer.verify_rpm_signature(signed_rpm) is True
+
+    # Negative fail-closed check 1: flipping a byte inside the Signature Header PGP/RSA signature
+    # keeps the immutable Main Header + Payload digest identical yet MUST fail signature verification.
+    raw_signed = bytearray(signed_rpm.read_bytes())
+    sig_nindex, sig_hsize = struct.unpack(
+        ">II", raw_signed[bpr.RPM_LEAD_SIZE + 8 : bpr.RPM_LEAD_SIZE + 16]
+    )
+    sig_data_start = bpr.RPM_LEAD_SIZE + 16 + (16 * sig_nindex)
+    sig_main_offset = bpr.RPM_LEAD_SIZE + 16 + ((16 * sig_nindex + sig_hsize + 7) & ~7)
+    flipped_sig_offsets: list[int] = []
+    for idx in range(sig_nindex):
+        entry_off = bpr.RPM_LEAD_SIZE + 16 + (16 * idx)
+        tag, dtype, rel_off, count = struct.unpack(">IIII", raw_signed[entry_off : entry_off + 16])
+        if tag in (268, 1002, 267, 1005) and dtype == 7 and count > 0:
+            target_off = sig_data_start + rel_off + (count // 2)
+            assert bpr.RPM_LEAD_SIZE + 16 <= target_off < sig_main_offset
+            raw_signed[target_off] ^= 0x01
+            flipped_sig_offsets.append(target_off)
+        elif tag == 273 and rel_off < sig_hsize:
+            target_off = sig_data_start + rel_off
+            assert bpr.RPM_LEAD_SIZE + 16 <= target_off < sig_main_offset
+            raw_signed[target_off] ^= 0x01
+            flipped_sig_offsets.append(target_off)
+    assert flipped_sig_offsets, "Expected at least one PGP/RSA signature tag inside Signature Header"
+    tampered_rpm = tmp_path / "tampered-sig.rpm"
+    tampered_rpm.write_bytes(bytes(raw_signed))
+    assert bpr.compute_rpm_immutable_digest(tampered_rpm) == digest_before
+    with bpr.EphemeralGPGSigner(priv_key, passphrase) as signer:
+        assert signer.verify_rpm_signature(tampered_rpm) is False
+
+    # Negative fail-closed check 2: a foreign GPG keypair MUST fail verification against signed_rpm
+    foreign_passphrase = "foreign-rpm-key-pass-2026"
+    foreign_priv_key, _ = _generate_ephemeral_gpg_key(foreign_passphrase)
+    with bpr.EphemeralGPGSigner(foreign_priv_key, foreign_passphrase) as foreign_signer:
+        assert foreign_signer.verify_rpm_signature(signed_rpm) is False
+
+    # Unpadded RPM built with __gpg_reserved_space=0 MUST strictly grow in size on rpmsign --addsign
+    unpadded_topdir = tmp_path / "rpmbuild-unpadded"
+    for sub in ("BUILD", "RPMS", "SOURCES", "SPECS", "SRPMS", "BUILDROOT"):
+        (unpadded_topdir / sub).mkdir(parents=True)
+    unpadded_spec = unpadded_topdir / "SPECS" / "vulnparse-pin.spec"
+    unpadded_spec.write_text(
+        spec_path.read_text(encoding="utf-8").replace("Release: 1\n", "Release: 2\n", 1),
+        encoding="utf-8",
+    )
+    unpadded_build = subprocess.run(
+        [
+            rpmbuild_bin,
+            "-bb",
+            "--define",
+            f"_topdir {unpadded_topdir}",
+            "--define",
+            "__gpg_reserved_space 0",
+            "--buildroot",
+            str(unpadded_topdir / "BUILDROOT"),
+            str(unpadded_spec),
+        ],
+        capture_output=True,
+        check=False,
+    )
+    assert unpadded_build.returncode == 0, (
+        f"unpadded rpmbuild failed (rc={unpadded_build.returncode}): "
+        f"{unpadded_build.stderr.decode('utf-8', 'replace')}"
+    )
+    unpadded_built = list((unpadded_topdir / "RPMS").rglob("*.rpm"))
+    assert len(unpadded_built) == 1, f"Expected 1 unpadded RPM, found: {unpadded_built}"
+    unpadded_rpm = tmp_path / f"unsigned-{unpadded_built[0].name}"
+    unpadded_signed = tmp_path / unpadded_built[0].name
+    shutil.copy2(unpadded_built[0], unpadded_rpm)
+    shutil.copy2(unpadded_built[0], unpadded_signed)
+    unpadded_digest_before = bpr.compute_rpm_immutable_digest(unpadded_rpm)
+    with bpr.EphemeralGPGSigner(priv_key, passphrase) as signer:
+        assert signer.verify_rpm_signature(unpadded_signed) is False
+        signer.sign_rpm_package(unpadded_signed)
+        assert signer.verify_rpm_signature(unpadded_signed) is True
+    assert unpadded_signed.stat().st_size > unpadded_rpm.stat().st_size
+    assert bpr.compute_rpm_immutable_digest(unpadded_signed) == unpadded_digest_before
 
     # Idempotent retry against existing signed pool preserves signed bytes verbatim and skips re-signing
     out_dir_retry = tmp_path / "repo-out-retry"
@@ -2974,3 +3061,177 @@ def test_real_rpmsign_rpmkeys_and_createrepo_end_to_end(tmp_path: Path) -> None:
     assert retry_summary["rpm"]["signed_new_rpm_count"] == 0
     retry_rpm = out_dir_retry / "rpm" / "packages" / rpm_path.name
     assert retry_rpm.read_bytes() == signed_rpm.read_bytes()
+
+
+def test_f07_ephemeral_gpg_signer_hostile_tmpdir_macro_safety_and_cached_binaries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F-07: Hostile TMPDIR falls back to /tmp or fails closed, TMPDIR is sanitized, rpmsign rejects unsafe paths, and gpg/gpgconf are cached."""
+    passphrase = "f07-hostile-tmpdir-pass-2026"
+    priv_key, _ = _generate_ephemeral_gpg_key(passphrase)
+
+    # 1. Hostile TMPDIR values (RPM macro %, whitespace, shell metachars, >50 chars) fall back to /tmp
+    #    and sanitize self._env["TMPDIR"] to abs_gnupghome.
+    hostile_names = ("%s%(id)", "dir with spaces", "dir$(id)", "a" * 60)
+    for idx, dirname in enumerate(hostile_names):
+        hostile_dir = tmp_path / f"h{idx}" / dirname
+        hostile_dir.mkdir(parents=True)
+        monkeypatch.setenv("TMPDIR", str(hostile_dir))
+        monkeypatch.setattr(tempfile, "tempdir", None)
+        with bpr.EphemeralGPGSigner(priv_key, passphrase) as signer:
+            assert signer._gnupghome is not None
+            abs_home = str(signer._gnupghome.resolve())
+            assert abs_home.startswith("/tmp/vpp-g-")
+            assert bpr.SAFE_RPM_PATH_RE.match(abs_home)
+            assert signer._env["GNUPGHOME"] == abs_home
+            assert signer._env["TMPDIR"] == abs_home
+            assert str(hostile_dir) not in signer._env["TMPDIR"]
+            assert list(hostile_dir.iterdir()) == []
+
+    # 2. When /tmp is unavailable/non-writable AND TMPDIR contains unsafe chars, __enter__ MUST fail closed
+    #    without leaking any temporary directory inside hostile_dir.
+    orig_access = os.access
+
+    def _deny_tmp_access(path: Any, mode: int, *args: Any, **kwargs: Any) -> bool:
+        if str(path) == "/tmp":
+            return False
+        return orig_access(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(bpr.os, "access", _deny_tmp_access)
+    for idx, dirname in enumerate(("%s%(id)", "dir with spaces", "dir$(id)")):
+        hostile_dir = tmp_path / f"no_tmp_{idx}" / dirname
+        hostile_dir.mkdir(parents=True)
+        monkeypatch.setenv("TMPDIR", str(hostile_dir))
+        monkeypatch.setattr(tempfile, "tempdir", None)
+        with pytest.raises(bpr.RepoBuildError, match="unsafe GNUPGHOME path"):
+            with bpr.EphemeralGPGSigner(priv_key, passphrase):
+                pass
+        assert list(hostile_dir.iterdir()) == [], f"Leaked temp dir in {hostile_dir}"
+    monkeypatch.setattr(bpr.os, "access", orig_access)
+
+    # 3. sign_rpm_package independently rejects unsafe _gnupghome / passphrase paths BEFORE invoking rpmsign
+    rpm_file = _make_synthetic_rpm(tmp_path / "f07.rpm")
+    rpmsign_called = tmp_path / "rpmsign_was_called"
+    fake_bin = tmp_path / "f07_fake_bin"
+    fake_bin.mkdir()
+    fake_rpmsign = fake_bin / "rpmsign"
+    fake_rpmsign.write_text(
+        f"#!/bin/sh\necho called > {str(rpmsign_called)!r}\nexit 0\n",
+        encoding="utf-8",
+    )
+    os.chmod(fake_rpmsign, 0o755)
+    fake_rpmkeys = fake_bin / "rpmkeys"
+    fake_rpmkeys.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    os.chmod(fake_rpmkeys, 0o755)
+
+    monkeypatch.setenv("TMPDIR", "/tmp")
+    monkeypatch.setattr(tempfile, "tempdir", None)
+    orig_which = bpr.shutil.which
+    monkeypatch.setattr(
+        bpr.shutil,
+        "which",
+        lambda cmd, *a, **k: (
+            str(fake_rpmsign) if cmd == "rpmsign" else (str(fake_rpmkeys) if cmd == "rpmkeys" else orig_which(cmd, *a, **k))
+        ),
+    )
+    with bpr.EphemeralGPGSigner(priv_key, passphrase) as signer:
+        real_home = signer._gnupghome
+        bad_home = tmp_path / "bad%macro home"
+        bad_home.mkdir()
+        try:
+            signer._gnupghome = bad_home
+            with pytest.raises(bpr.RepoBuildError, match="unsafe GNUPGHOME path"):
+                signer.sign_rpm_package(rpm_file)
+            assert not rpmsign_called.exists()
+
+            signer._gnupghome = real_home
+            orig_mkstemp = bpr.tempfile.mkstemp
+
+            def _poison_mkstemp(*args: Any, **kwargs: Any) -> tuple[int, str]:
+                poison_pp = bad_home / "pp-evil%name"
+                fd = os.open(poison_pp, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o600)
+                return fd, str(poison_pp)
+
+            monkeypatch.setattr(bpr.tempfile, "mkstemp", _poison_mkstemp)
+            with pytest.raises(bpr.RepoBuildError, match="unsafe passphrase file path"):
+                signer.sign_rpm_package(rpm_file)
+            monkeypatch.setattr(bpr.tempfile, "mkstemp", orig_mkstemp)
+            assert not rpmsign_called.exists()
+            assert not (bad_home / "pp-evil%name").exists()
+        finally:
+            signer._gnupghome = real_home
+
+    # 4. Cached self._gpg_bin, self._gpgconf_bin, self._rpmsign_bin, self._rpmkeys_bin, and self._rpm_bin
+    #    defeat post-__enter__ PATH and shutil.which poisoning
+    good_bin = tmp_path / "good_rpm_bin"
+    good_bin.mkdir()
+    good_log = tmp_path / "good_rpm_hits.log"
+    good_rpmsign = good_bin / "rpmsign"
+    good_rpmsign.write_text(
+        f"#!/bin/sh\necho rpmsign >> {str(good_log)!r}\nexit 0\n",
+        encoding="utf-8",
+    )
+    os.chmod(good_rpmsign, 0o755)
+    good_rpmkeys = good_bin / "rpmkeys"
+    good_rpmkeys.write_text(
+        "#!/usr/bin/env python3\n"
+        "import pathlib, sys\n"
+        f"with pathlib.Path({str(good_log)!r}).open('a', encoding='utf-8') as fh:\n"
+        "    fh.write('rpmkeys\\n')\n"
+        "if '--checksig' in sys.argv:\n"
+        "    print(f'{sys.argv[-1]}: digests signatures OK')\n",
+        encoding="utf-8",
+    )
+    os.chmod(good_rpmkeys, 0o755)
+    good_rpm = good_bin / "rpm"
+    good_rpm.write_text(
+        f"#!/bin/sh\necho rpm >> {str(good_log)!r}\nexit 0\n",
+        encoding="utf-8",
+    )
+    os.chmod(good_rpm, 0o755)
+
+    good_tool_map = {
+        "rpmsign": str(good_rpmsign),
+        "rpmkeys": str(good_rpmkeys),
+        "rpm": str(good_rpm),
+    }
+    monkeypatch.setattr(
+        bpr.shutil,
+        "which",
+        lambda cmd, *a, **k: good_tool_map.get(cmd, orig_which(cmd, *a, **k)),
+    )
+
+    poison_dir = tmp_path / "poison_path"
+    poison_dir.mkdir()
+    poison_hit = tmp_path / "poison_hit"
+    for tool_name in ("gpg", "gpgconf", "rpmsign", "rpmkeys", "rpm"):
+        script = poison_dir / tool_name
+        script.write_text(
+            f"#!/bin/sh\necho {tool_name} >> {str(poison_hit)!r}\nexit 99\n",
+            encoding="utf-8",
+        )
+        os.chmod(script, 0o755)
+
+    pub_out = tmp_path / "exported_pub.asc"
+    with bpr.EphemeralGPGSigner(priv_key, passphrase) as signer:
+        assert Path(signer._gpg_bin).is_absolute()
+        assert signer._rpmsign_bin == str(good_rpmsign)
+        assert signer._rpmkeys_bin == str(good_rpmkeys)
+        assert signer._rpm_bin == str(good_rpm)
+        poisoned_path = f"{poison_dir}:{os.environ.get('PATH', '')}"
+        monkeypatch.setenv("PATH", poisoned_path)
+        signer._env["PATH"] = poisoned_path
+        monkeypatch.setattr(
+            bpr.shutil,
+            "which",
+            lambda cmd, *a, **k: str(poison_dir / cmd) if (poison_dir / cmd).exists() else orig_which(cmd, *a, **k),
+        )
+        signer.export_public_key(pub_out)
+        signer.sign_rpm_package(rpm_file)
+        assert signer.verify_rpm_signature(rpm_file) is True
+    assert pub_out.is_file()
+    assert b"-----BEGIN PGP PUBLIC KEY BLOCK-----" in pub_out.read_bytes()
+    recorded_good = good_log.read_text(encoding="utf-8").splitlines()
+    assert "rpmsign" in recorded_good
+    assert recorded_good.count("rpmkeys") >= 2
+    assert not poison_hit.exists(), "Poisoned gpg/gpgconf/rpmsign/rpmkeys/rpm on PATH was unexpectedly executed"

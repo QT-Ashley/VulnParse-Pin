@@ -6,7 +6,7 @@ This policy defines how VulnParse-Pin (`vpp`) introduces, warns on, deprecates, 
 
 Applies to:
 
-1. CLI subcommands (13 total in `v2.1.0`), flags, and exit code semantics
+1. CLI subcommands (13 total in `v2.1.1`), flags, and exit code semantics
 2. Parser selection behavior and parser lifecycle states (`PARSER_SPECS`)
 3. Pass output contracts under `derived` (`ACI@2.0`, `ACI@3.0`, `Scoring@3.0`, `Triage@2.0`, `Remediation@1.0`, `TopN@2.0`, `Summary@2.0`) and `MLPolicyV2` governance
 4. DuckDB workspace schema (`.vpp.db`), JSON/CSV/Dossier/Roadmap/Remediation/Simulator artifacts, and `RunManifest` v2 contracts
@@ -46,7 +46,7 @@ Deprecated compatibility paths must:
 2. State the exact replacement command, flag, or schema version.
 3. Surface at normal operator log levels (or `stderr` for CLI compatibility shims).
 
-## Current Lifecycle Matrix (`v2.1.0`)
+## Current Lifecycle Matrix (`v2.1.1`)
 
 ### Parser Lifecycle (`PARSER_SPECS`)
 
@@ -60,19 +60,19 @@ Deprecated compatibility paths must:
 | `nuclei-jsonl` | `.jsonl`, `.json` | `stable` | Streaming Nuclei JSONL (`active_dast`) |
 | `nessus-csv` | `.csv` | `stable` | Single-pass header-indexed CSV |
 | `qualys-csv` | `.csv` | `stable` | Single-pass header-indexed CSV |
-| `openvas-json` | `.json` | `experimental` / `deprecated` | Retained across `v2.1.0`; earliest removal target `v3.0.0` |
-| `nessus-json` | `.json`, `.nessus` | `experimental` / `deprecated` | Retained across `v2.1.0`; earliest removal target `v3.0.0` |
+| `openvas-json` | `.json` | `experimental` / `deprecated` | Retained across `v2.1.x`; earliest removal target `v3.0.0` |
+| `nessus-json` | `.json`, `.nessus` | `experimental` / `deprecated` | Retained across `v2.1.x`; earliest removal target `v3.0.0` |
 
-### Legacy CLI Compatibility Shim (`v2.1.0`)
+### Legacy CLI Compatibility Shim (`v2.1.1`)
 
-In `v2.1.0`, top-level legacy v1 invocations continue to be rewritten by `_preprocess_legacy_argv()` with a one-line `[DEPRECATED]` notice on `stderr`:
+In `v2.1.1`, top-level legacy v1 invocations continue to be rewritten by `_preprocess_legacy_argv()` with a one-line `[DEPRECATED]` notice on `stderr`:
 
 - `vpp -f <file>` / `vpp --file <file>` → `vpp scan ...`
 - `vpp --demo` → `vpp demo --no-ui ...` (legacy OpenVAS + Nmap demo compatibility mode)
 - `vpp --verify-runmanifest <path>` → `vpp verify <path>`
 - `vpp --debug-path-policy` → `vpp scan --debug-path-policy`
 
-**Deprecation window**: These top-level legacy shims remain retained in `v2.1.0` and will not be removed earlier than `v3.0.0` unless otherwise announced in `CHANGELOG.md`. Note that `--file` / `-f` and `--nmap-ctx` also remain accepted inside `vpp scan` as compatibility aliases.
+**Deprecation window**: These top-level legacy shims remain retained in `v2.1.x` and will not be removed earlier than `v3.0.0` unless otherwise announced in `CHANGELOG.md`. Note that `--file` / `-f` and `--nmap-ctx` also remain accepted inside `vpp scan` as compatibility aliases.
 
 ### v2.1.0 CLI, Pass & Policy Guarantees
 

@@ -1,7 +1,7 @@
 # Kubernetes Hardened CronJob for Daily Threat-Intel Sync + Stale-Assumption Drift Detection
 #
 # Prerequisites:
-#   1. Use ghcr.io/qt-ashley/vulnparse-pin:2.1.0 (or mirror/build from the root Dockerfile to a private enclave registry).
+#   1. Use ghcr.io/qt-ashley/vulnparse-pin:2.1.1 (or mirror/build from the root Dockerfile to a private enclave registry).
 #   2. Seed /work/.vpp.db and /work/decisions.yaml on the PVC (or mount decisions.yaml via ConfigMap).
 #   3. Replace placeholder Secret values below with real random HMAC keys before applying.
 ---
@@ -51,7 +51,7 @@ spec:
           containers:
             - name: vpp-drift
               # Multi-arch attested OCI image (mirror to private registry for air-gapped clusters)
-              image: ghcr.io/qt-ashley/vulnparse-pin:2.1.0
+              image: ghcr.io/qt-ashley/vulnparse-pin:2.1.1
               imagePullPolicy: IfNotPresent
               command:
                 - /bin/bash

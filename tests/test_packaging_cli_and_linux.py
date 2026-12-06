@@ -1198,6 +1198,8 @@ class TestAdversarialGates:
 
     def test_w1_c1_posix_wrapper_isolates_pythonpath_and_pythonhome(self, tmp_path: Path) -> None:
         """W1-C1: /usr/bin/vpp wrapper must invoke python3 -I and defeat PYTHONPATH hijack + PYTHONHOME crash."""
+        from vulnparse_pin import __version__
+
         prefix = tmp_path / "opt_prefix"
         prefix.mkdir()
         (prefix / "venv").symlink_to(Path(sys.prefix), target_is_directory=True)
@@ -1223,7 +1225,7 @@ class TestAdversarialGates:
         )
         assert proc.returncode == 0, f"Wrapper failed under hostile env:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
         assert "HIJACKED_BY_PYTHONPATH" not in (proc.stdout + proc.stderr)
-        assert "2.1.0" in proc.stdout
+        assert proc.stdout.strip() == f"vpp {__version__}"
 
     def test_w1_c1_normalize_tree_permissions_recovers_from_umask_0077(self, tmp_path: Path) -> None:
         """W1-C1: normalize_tree_permissions converts umask 0077 trees to 0755/0644 without following symlinks."""
