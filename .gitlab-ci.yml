@@ -153,7 +153,8 @@ test:python:
     - |
       set -euo pipefail
       apt-get update -qq
-      apt-get install -y --no-install-recommends groff-base gnupg zstd rpm createrepo-c
+      apt-get install -y --no-install-recommends groff-base gnupg gnupg2 zstd rpm createrepo-c
+      [ -x /usr/bin/gpg2 ] || ln -s /usr/bin/gpg /usr/bin/gpg2
       rm -rf /var/lib/apt/lists/*
     - |
       set -euo pipefail
@@ -453,7 +454,8 @@ rehearsal:apt-rpm-repo-signing:
       set -euo pipefail
       export DEBIAN_FRONTEND=noninteractive
       apt-get update -qq
-      apt-get install -y --no-install-recommends python3 gnupg createrepo-c rpm zstd
+      apt-get install -y --no-install-recommends python3 gnupg gnupg2 createrepo-c rpm zstd
+      [ -x /usr/bin/gpg2 ] || ln -s /usr/bin/gpg /usr/bin/gpg2
       rm -rf /var/lib/apt/lists/*
     - |
       set -euo pipefail
