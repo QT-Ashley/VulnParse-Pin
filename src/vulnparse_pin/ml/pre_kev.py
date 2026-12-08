@@ -62,13 +62,13 @@ def _parse_obs_date(raw: Optional[str]) -> Optional[date]:
 
 
 def _clamp_prob(val: Optional[float]) -> Optional[float]:
-    if val is None:
+    if val is None or isinstance(val, bool):
         return None
     try:
         f = float(val)
     except (TypeError, ValueError):
         return None
-    if f != f:  # NaN
+    if not math.isfinite(f):
         return None
     if f > 1.0:
         f = f / 100.0
@@ -222,13 +222,13 @@ def _safe_finite_float(
     lo: Optional[float] = None,
     hi: Optional[float] = None,
 ) -> float:
-    if val is None:
+    if val is None or isinstance(val, bool):
         return default
     try:
         f = float(val)
     except (TypeError, ValueError):
         return default
-    if math.isnan(f) or math.isinf(f):
+    if not math.isfinite(f):
         return default
     if lo is not None and f < lo:
         f = lo

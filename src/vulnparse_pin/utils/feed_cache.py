@@ -113,6 +113,35 @@ class BoundedDecompressStream:
         return False
 
 
+_SENSITIVE_REDIRECT_HEADERS = frozenset({"authorization", "cookie", "proxy-authorization"})
+_MAX_FUTURE_CLOCK_SKEW_SECONDS = 300
+
+
+def _url_origin(url: str) -> Tuple[str, str, int]:
+    """Return canonical (scheme, lower-hostname, effective-port) origin tuple for a URL."""
+    parts = urlsplit(url)
+    scheme = (parts.scheme or "").lower()
+    hostname = (parts.hostname or "").lower()
+    try:
+        port = parts.port
+    except ValueError:
+        port = None
+    if port is None:
+        port = 443 if scheme == "https" else (80 if scheme == "http" else 0)
+    return (scheme, hostname, port)
+
+
+def _strip_sensitive_redirect_headers(headers: Optional[Dict[str, str]]) -> Optional[Dict[str, str]]:
+    """Strip credentials/cookie headers case-insensitively before cross-origin redirects."""
+    if headers is None:
+        return None
+    return {
+        k: v
+        for k, v in headers.items()
+        if str(k).lower() not in _SENSITIVE_REDIRECT_HEADERS
+    }
+
+
 def _validate_https_url(url: str, *, label: str) -> str:
     """Validate that a remote feed URL uses HTTPS and includes a network host."""
     cur_url = str(url or "").strip()
@@ -134,10 +163,14 @@ def _open_https_stream(
 ):
     """
     Open an HTTPS streaming response with allow_redirects=False and strict
-    per-hop HTTPS validation across redirect hops.
+    per-hop HTTPS validation across redirect hops, stripping sensitive auth/cookie
+    headers whenever a redirect crosses origins.
     """
     getter = requests.get if requests_get is None else requests_get
     cur_url = _validate_https_url(url, label=label)
+    req_headers: Optional[Dict[str, str]] = dict(headers) if headers is not None else None
+    initial_origin = _url_origin(cur_url)
+    prev_origin = initial_origin
     for _ in range(max_redirects + 1):
         _validate_https_url(cur_url, label=label)
         req_cm = getter(
@@ -145,7 +178,7 @@ def _open_https_stream(
             allow_redirects=False,
             stream=True,
             timeout=timeout,
-            headers=headers,
+            headers=dict(req_headers) if req_headers is not None else None,
         )
         cm = req_cm if hasattr(req_cm, "__enter__") else contextlib.closing(req_cm)
         with cm as resp:
@@ -159,6 +192,10 @@ def _open_https_stream(
                 parts = urlsplit(next_url)
                 if parts.scheme.lower() != "https" or not parts.netloc:
                     raise RuntimeError(f"{label} request redirected to non-HTTPS URL: {next_url}")
+                next_origin = _url_origin(next_url)
+                if req_headers is not None and (next_origin != prev_origin or next_origin != initial_origin):
+                    req_headers = _strip_sensitive_redirect_headers(req_headers)
+                prev_origin = next_origin
                 cur_url = next_url
                 continue
 
@@ -426,18 +463,25 @@ class FeedCacheManager:
             return False
 
         last_raw = meta.get("last_updated") or meta.get("created_at")
-        if not last_raw:
+        if not isinstance(last_raw, str) or not last_raw.strip():
             self.logger.debug('No last raw timestamp : "%s"', "No timestamp available to determine TTL.")
             return False
 
-
         try:
-            dt = datetime.fromisoformat(last_raw.replace("Z", "+00:00"))
+            dt = datetime.fromisoformat(last_raw.strip().replace("Z", "+00:00"))
         except Exception as e:
             self.logger.debug('Invalid last_updated timestamp in meta for "%s", Timestamp: "%s", Error Trace: "%s".', key, last_raw, e)
             return False
 
+        if dt.tzinfo is None or dt.utcoffset() is None:
+            self.logger.debug('Naive last_updated timestamp in meta for "%s"; failing closed as stale: "%s".', key, last_raw)
+            return False
+
         now = datetime.now(timezone.utc)
+        if dt > now + timedelta(seconds=_MAX_FUTURE_CLOCK_SKEW_SECONDS):
+            self.logger.debug('Future last_updated timestamp in meta for "%s" exceeds clock skew bound; failing closed as stale: "%s".', key, last_raw)
+            return False
+
         age = now - dt
 
         if ttl < 0:
@@ -1274,9 +1318,15 @@ class FeedCacheManager:
         return meta
 
     def _iso_to_dt(self, s: Optional[str]) -> Optional[datetime]:
-        if not s:
+        if not s or not isinstance(s, str):
             return None
-        return datetime.fromisoformat(s.replace("Z", "+00:00"))
+        try:
+            dt = datetime.fromisoformat(s.strip().replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if dt.tzinfo is None or dt.utcoffset() is None:
+            return dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
 
     def _read_local_meta(self, ctx, meta_path: Path) -> Dict[str, str]:
         meta_path = ctx.pfh.ensure_readable_file(meta_path, label = "Feed meta sidecar (.meta.json)")

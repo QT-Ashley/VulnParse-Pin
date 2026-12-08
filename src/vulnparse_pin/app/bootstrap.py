@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from vulnparse_pin import __version__
-from vulnparse_pin.core.apppaths import AppPaths, ensure_user_configs, load_config
+from vulnparse_pin.core.apppaths import AppPaths
 from vulnparse_pin.core.classes.dataclass import FeedSpec, RunContext, Services, WebhookEndpointConfig, WebhookRuntimeConfig
 from vulnparse_pin.core.classes.execution_manifest import LedgerService
 from vulnparse_pin.core.classes.pass_classes import PassRunner
@@ -137,7 +137,10 @@ def initialize_runtime(
     paths_override: Optional[AppPaths] = None,
 ) -> RuntimeBootstrapState:
     paths = paths_override or AppPaths.resolve(portable=getattr(args, "portable", None))
-    paths.ensure_dirs()
+    files = ConfigSource.ensure_files(paths)
+    cfg_yaml_path = files.global_yaml
+    cfg_score_path = files.scoring_json
+    cfg_topn_path = files.topn_json
 
     suppress_banner = bool(quiet_banner) if quiet_banner is not None else bool(getattr(args, "_quiet_banner", False))
     if not suppress_banner:
@@ -159,8 +162,6 @@ def initialize_runtime(
         services=None,
     )
 
-    cfg_yaml_path, cfg_score_path, cfg_topn_path = ensure_user_configs(paths)
-    files = ConfigSource.ensure_files(paths)
     payloads = ConfigSource.read_payloads(ctx, files)
     validation = ConfigValidator.validate(ctx, payloads)
     config_bundle = ConfigProjector.project(validation)

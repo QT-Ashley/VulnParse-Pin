@@ -94,7 +94,11 @@ class PermFileHandler:
         :param dir_mode: *POSIX* Applies directory level permissions to file path.
         """
         self.logger = logger
-        self.root_dir = Path(root_dir).expanduser().resolve() if root_dir is not None else None
+        self.root_dir = (
+            self._resolve_safe(Path(root_dir).expanduser(), label="root_dir")
+            if root_dir is not None
+            else None
+        )
         self.allowed_roots: list[Path] = []
 
         if self.root_dir is not None:
@@ -102,7 +106,9 @@ class PermFileHandler:
 
         if allowed_roots:
             for r in allowed_roots:
-                self.allowed_roots.append(Path(r).expanduser().resolve())
+                resolved = self._resolve_safe(Path(r).expanduser(), label="allowed_root")
+                if resolved not in self.allowed_roots:
+                    self.allowed_roots.append(resolved)
 
         self.max_log_path_chars = max_log_path_chars
         self.hide_home = hide_home
@@ -138,6 +144,17 @@ class PermFileHandler:
         if "\x00" in str(path):
             raise FilePathError(f"{label.capitalize()} contains forbidden NUL byte.")
 
+    @staticmethod
+    def _resolve_safe(path: Path, *, strict: bool = False, label: str = "path") -> Path:
+        try:
+            return path.resolve(strict=strict)
+        except RuntimeError as exc:
+            raise FilePathError(f"{label.capitalize()} contains a symlink loop: {path}") from exc
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise FilePathError(f"{label.capitalize()} contains a symlink loop: {path}") from exc
+            raise FilePathError(f"{label.capitalize()} could not be resolved safely: {path} ({exc})") from exc
+
     def normalize(self, path: PathLike) -> Path:
         """
         Normalize any input into a resolved Path.
@@ -148,11 +165,18 @@ class PermFileHandler:
         else:
             p = Path(path)
 
+        expanded = p.expanduser()
         try:
-            return p.expanduser().resolve()
+            return expanded.resolve()
+        except RuntimeError as exc:
+            raise FilePathError(f"Path contains a symlink loop: {expanded}") from exc
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise FilePathError(f"Path contains a symlink loop: {expanded}") from exc
+            return expanded
         except Exception:
             # Fallback
-            return p.expanduser()
+            return expanded
 
     def relativize(self, path: Path) -> Path:
         """
@@ -174,7 +198,14 @@ class PermFileHandler:
             - Trucated to max_log_path_chars
         """
 
-        p = self.normalize(path)
+        try:
+            p = self.normalize(path)
+        except (FilePathError, RuntimeError, OSError):
+            raw_p = path if isinstance(path, Path) else Path(str(path))
+            try:
+                p = raw_p.expanduser()
+            except Exception:
+                p = raw_p
 
         if relativize:
             p = self.relativize(p)
@@ -238,7 +269,7 @@ class PermFileHandler:
 
         try:
             resolved = raw.resolve(strict=True)
-        except OSError as exc:
+        except (OSError, RuntimeError) as exc:
             raise FilePathError(f"Workspace root could not be resolved safely: {raw} ({exc})") from exc
 
         if not resolved.is_dir():
@@ -429,8 +460,10 @@ class PermFileHandler:
 
         p = self.ensure_readable_file(path, label=label, log=log)
 
-        def _nofollow_read_opener(fpath: str, flags: int) -> int:
-            open_flags = flags | getattr(os, "O_NOFOLLOW", 0)
+        def _safe_read_opener(fpath: str, flags: int) -> int:
+            open_flags = flags | getattr(os, "O_NONBLOCK", 0)
+            if self.forbid_symlinks_read:
+                open_flags |= getattr(os, "O_NOFOLLOW", 0)
             fd = os.open(fpath, open_flags)
             try:
                 st = os.fstat(fd)
@@ -442,10 +475,13 @@ class PermFileHandler:
             return fd
 
         try:
-            use_nofollow = os.name == "posix" and self.forbid_symlinks_read
+            if os.name == "posix":
+                if 'b' in mode:
+                    return open(p, mode, opener=_safe_read_opener)
+                return open(p, mode, encoding=encoding, opener=_safe_read_opener)
             if 'b' in mode:
-                return open(p, mode, opener=_nofollow_read_opener) if use_nofollow else p.open(mode)
-            return open(p, mode, encoding=encoding, opener=_nofollow_read_opener) if use_nofollow else p.open(mode, encoding=encoding)
+                return p.open(mode)
+            return p.open(mode, encoding=encoding)
         except FilePathError:
             raise
         except OSError as e:
@@ -636,10 +672,14 @@ class PermFileHandler:
                 if darwin_target is not None:
                     cur = darwin_target
                     continue
+                try:
+                    link_target = os.readlink(cur)
+                except OSError:
+                    link_target = self.format_for_log(cur, relativize=False)
                 raise FilePathError(
                     f"{label} contains a forbidden symlink for {op}.\n"
-                    f" Component           : {cur}\n"
-                    f" Forbidden component : {cur.resolve(strict=False)}"
+                    f" Component           : {self.format_for_log(cur, relativize=False)}\n"
+                    f" Forbidden component : {link_target}"
                 )
 
     def _assert_not_forbidden_symlink(self, p: PathLike, label: str, op: Literal["read", "write"]) -> None:

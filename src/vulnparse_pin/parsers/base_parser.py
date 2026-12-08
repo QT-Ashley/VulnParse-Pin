@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from datetime import datetime, timezone
+import ipaddress
 import math
 import os
 from pathlib import Path
@@ -174,6 +175,35 @@ def extract_ghsas_from_text(*texts: Optional[str]) -> List[str]:
                     seen.add(norm)
                     found.append(norm)
     return found
+
+
+def normalize_cvss_vector(raw: Optional[str]) -> Optional[str]:
+    """Normalize scanner CVSS vector strings, stripping wrappers, prefixes, and sentinels."""
+    if raw is None:
+        return None
+    s = str(raw).strip()
+    if not s or s.startswith("SENTINEL:"):
+        return None
+    if len(s) >= 2 and s[0] == "(" and s[-1] == ")":
+        s = s[1:-1].strip()
+    if "#" in s:
+        prefix, rest = s.split("#", 1)
+        if prefix.upper().startswith("CVSS"):
+            s = rest.strip()
+    if len(s) >= 2 and s[0] == "(" and s[-1] == ")":
+        s = s[1:-1].strip()
+    return s or None
+
+
+def is_ip_address(value: Optional[str]) -> bool:
+    """Return True if value is a valid IPv4 or IPv6 address literal."""
+    if not value or not isinstance(value, str):
+        return False
+    try:
+        ipaddress.ip_address(value.strip())
+        return True
+    except ValueError:
+        return False
 
 
 def safe_excerpt(text: Optional[str], limit: int = 500) -> str:
@@ -640,21 +670,26 @@ class BaseParser(ABC):
             if len(buf) + len(line) < max_chunk_len:
                 buf += (" " if buf else "") + line
             else:
-                chunks.append(buf.strip())
+                stripped_buf = buf.strip()
+                if stripped_buf:
+                    chunks.append(stripped_buf)
                 buf = line
-        if buf:
-            chunks.append(buf.strip())
+        stripped_buf = buf.strip()
+        if stripped_buf:
+            chunks.append(stripped_buf)
         return chunks
 
     @staticmethod
     def _summarize_plugin_output(output: Optional[str], max_lines: int = 3) -> Tuple[str, List[str]]:
         """Summarize plugin_output field from scanners."""
-        if not output:
+        if output is None or not str(output).strip():
             return ("SENTINEL:No_Plugin_Output", ["SENTINEL:No_Plugin_Output_Src"])
 
-        chunks = BaseParser._smart_chunk_lines(output)
+        chunks = BaseParser._smart_chunk_lines(str(output))
         if not chunks:
-            cleaned = output.strip()
+            cleaned = str(output).strip()
+            if not cleaned:
+                return ("SENTINEL:No_Plugin_Output", ["SENTINEL:No_Plugin_Output_Src"])
             return cleaned, [cleaned]
 
         summary = chunks[0]

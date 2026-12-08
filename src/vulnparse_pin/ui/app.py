@@ -39,17 +39,16 @@ from vulnparse_pin.core.apppaths import AppPaths
 from vulnparse_pin.core.assets_context import (
     AssetContextMatcher,
     DecisionsRegistry,
-    atomic_write_yaml_bytes,
     locked_yaml_file,
     make_deterministic_decision_id,
     merge_decisions_registries,
     upsert_decision,
 )
-from vulnparse_pin.core.classes.dataclass import RunContext, Services
-from vulnparse_pin.core.classes.execution_manifest import LedgerService
+from vulnparse_pin.core.classes.dataclass import RunContext
 from vulnparse_pin.core.config_projector import ConfigProjector, RuntimeConfigBundle
 from vulnparse_pin.core.config_source import ConfigFileSet, ConfigSource
 from vulnparse_pin.core.config_validator import ConfigValidator
+from vulnparse_pin.core.deferral_tx import DeferralTxRequest, execute_transactional_deferral
 from vulnparse_pin.core.diff_engine import DiffEngine
 from vulnparse_pin.core.passes.Remediation.remediation_pass import RemediationPass
 from vulnparse_pin.core.passes.Triage.triage_pass import TriageDecisionPass
@@ -58,7 +57,6 @@ from vulnparse_pin.utils.cvss_utils import resolve_effective_cvss_fields
 from vulnparse_pin.io.pfhandler import PermFileHandler
 from vulnparse_pin.storage.db import VppDatabase
 from vulnparse_pin.storage.repositories import (
-    _table_exists,
     get_finding_detail,
     get_run_summary_counts,
     get_shadow_assets,
@@ -863,6 +861,9 @@ class VppApp(App[None]):
         self.active_run_meta = None
         self.summary_counts = {}
         self.shadow_assets = []
+        self.remediation_actions = []
+        self.selected_remediation_ids = set()
+        self.remediation_sim_result = None
         self.diff_report = None
         self.current_rows = []
         self.total_filtered = 0
@@ -874,6 +875,14 @@ class VppApp(App[None]):
         self.query_one("#finding-inspector", Static).update(_sanitize_tui_text(inspector, single_line=False))
         self.query_one("#diff-panel", Static).update(_sanitize_tui_text(diff_msg, single_line=False))
         self.query_one("#deferrals-panel", Static).update("No workspace loaded.")
+        try:
+            self.query_one("#remediation-table", DataTable).clear()
+        except Exception:
+            pass
+        try:
+            self.query_one("#remediation-sim-banner", Static).update("No workspace loaded.")
+        except Exception:
+            pass
 
     def _load_decisions_registry(self) -> Optional[DecisionsRegistry]:
         pfh = self._ensure_pfh()
@@ -1015,10 +1024,11 @@ class VppApp(App[None]):
     def _reload_findings_with_db(self, db: VppDatabase) -> None:
         if not self.run_id:
             return
+        priority_query = "P1,P1B" if self.filter_priority == "P1" else self.filter_priority
         rows, total = query_findings_page(
             db,
             self.run_id,
-            priority_tier=self.filter_priority,
+            priority_tier=priority_query,
             scoring_track=self.filter_track,
             in_kev=self.filter_kev,
             pre_kev=self.filter_pre_kev,
@@ -1032,7 +1042,7 @@ class VppApp(App[None]):
             rows, total = query_findings_page(
                 db,
                 self.run_id,
-                priority_tier=self.filter_priority,
+                priority_tier=priority_query,
                 scoring_track=self.filter_track,
                 in_kev=self.filter_kev,
                 pre_kev=self.filter_pre_kev,
@@ -1253,6 +1263,8 @@ class VppApp(App[None]):
             self._set_status(f"[ERR] Failed to simulate remediation: {exc}")
 
     def on_data_table_row_highlighted(self, event: DataTable.RowHighlighted) -> None:
+        if getattr(event.data_table, "id", None) != "findings-table":
+            return
         if event.row_key is None or event.row_key.value is None or not self.run_id:
             return
         fid = str(event.row_key.value)
@@ -1633,119 +1645,39 @@ class VppApp(App[None]):
                     or "default"
                 )
 
-            with locked_yaml_file(decisions_target, label="TUI Decisions Config", pfh=pfh) as locked_dec:
-                existed_before = os.path.lexists(str(locked_dec))
-                orig_bytes: Optional[bytes] = None
-                if existed_before:
-                    with pfh.open_for_read(locked_dec, mode="rb", label="TUI Decisions Config", log=False) as fh:
-                        orig_bytes = fh.read()
-
-                inline_decisions: Optional[DecisionsRegistry] = None
+            def _load_inline_decisions() -> Optional[DecisionsRegistry]:
                 raw_assets = getattr(self, "assets_path", None)
                 if raw_assets is not None and os.path.lexists(str(raw_assets)):
                     checked_assets = pfh.ensure_readable_file(raw_assets, label="TUI Assets Config")
                     matcher = AssetContextMatcher.from_file(checked_assets, pfh=pfh)
                     if matcher.inline_decisions:
-                        inline_decisions = matcher.inline_decisions_registry()
+                        return matcher.inline_decisions_registry()
+                return None
 
-                if has_db:
-                    assert cfg_bundle is not None and paths is not None and self.run_id is not None
-                    with VppDatabase(self.db_path, read_only=False) as db:
-                        snap_run_row = db.execute(
-                            "SELECT decisions_sha256, manifest_digest FROM runs WHERE run_id = ?",
-                            [self.run_id],
-                        ).fetchone()
-                        snapshots: List[Tuple[str, List[str], List[Any]]] = []
-                        for tbl in (
-                            "triage_decisions",
-                            "remediation_actions",
-                            "remediation_action_findings",
-                            "ledger_events",
-                        ):
-                            if _table_exists(db.conn, tbl):
-                                cur = db.execute(f"SELECT * FROM {tbl} WHERE run_id = ?", [self.run_id])
-                                snapshots.append((tbl, [d[0] for d in cur.description], cur.fetchall()))
-
-                        try:
-                            saved = upsert_decision(locked_dec, entry, pfh=pfh, hold_lock=False)
-                            reg = DecisionsRegistry.from_file(locked_dec, pfh=pfh)
-                            eff_reg = merge_decisions_registries(reg, inline_decisions) or reg
-                            ui_logger = pfh.logger
-                            services = Services(
-                                db=db,
-                                run_id=self.run_id,
-                                decisions_registry=eff_reg,
-                                ledger=LedgerService(),
-                            )
-                            ctx = RunContext(
-                                paths=paths,
-                                pfh=pfh,
-                                logger=ui_logger,
-                                services=services,
-                                db=db,
-                                run_id=self.run_id,
-                                decisions_registry=eff_reg,
-                            )
-                            TriageDecisionPass(
-                                cfg_bundle.triage_policy,
-                                profile=profile,
-                                decisions_registry=eff_reg,
-                            ).run(ctx)
-                            RemediationPass().run(ctx)
-                            record_deferral_db_update(db, self.run_id, locked_dec, ctx, saved)
-                        except Exception as orig_exc:
-                            rb_errors: List[str] = []
-                            try:
-                                with db.transaction():
-                                    if snap_run_row is not None:
-                                        db.execute(
-                                            "UPDATE runs SET decisions_sha256 = ?, manifest_digest = ? WHERE run_id = ?",
-                                            [snap_run_row[0], snap_run_row[1], self.run_id],
-                                        )
-                                    for tbl, cols_in, rows_in in snapshots:
-                                        if cols_in and _table_exists(db.conn, tbl):
-                                            db.execute(f"DELETE FROM {tbl} WHERE run_id = ?", [self.run_id])
-                                            if rows_in:
-                                                qmarks = ", ".join(["?"] * len(cols_in))
-                                                col_list = ", ".join(cols_in)
-                                                db.conn.executemany(
-                                                    f"INSERT INTO {tbl} ({col_list}) VALUES ({qmarks})",
-                                                    rows_in,
-                                                )
-                            except Exception as db_rb_exc:
-                                rb_errors.append(f"DuckDB rollback failed: {db_rb_exc}")
-                            try:
-                                if existed_before and orig_bytes is not None:
-                                    atomic_write_yaml_bytes(
-                                        locked_dec,
-                                        orig_bytes,
-                                        label="TUI Decisions Config",
-                                        pfh=pfh,
-                                    )
-                                elif not existed_before and os.path.lexists(str(locked_dec)):
-                                    locked_dec.unlink()
-                            except Exception as yaml_rb_exc:
-                                rb_errors.append(f"decisions.yaml rollback failed: {yaml_rb_exc}")
-                            if rb_errors:
-                                raise RuntimeError(
-                                    f"Deferral failed ({orig_exc}) and rollback encountered error(s): {'; '.join(rb_errors)}"
-                                ) from orig_exc
-                            raise
-                else:
-                    try:
-                        saved = upsert_decision(locked_dec, entry, pfh=pfh, hold_lock=False)
-                        DecisionsRegistry.from_file(locked_dec, pfh=pfh)
-                    except Exception:
-                        if existed_before and orig_bytes is not None:
-                            atomic_write_yaml_bytes(
-                                locked_dec,
-                                orig_bytes,
-                                label="TUI Decisions Config",
-                                pfh=pfh,
-                            )
-                        elif not existed_before and os.path.lexists(str(locked_dec)):
-                            locked_dec.unlink()
-                        raise
+            tx_result = execute_transactional_deferral(
+                DeferralTxRequest(
+                    decisions_path=decisions_target,
+                    entry=entry,
+                    decisions_pfh=pfh,
+                    ctx_pfh=pfh,
+                    db_opener=(lambda: VppDatabase(self.db_path, read_only=False)) if has_db else None,
+                    requested_run_id=self.run_id if has_db else None,
+                    bundle=cfg_bundle,
+                    paths=paths,
+                    profile_override=profile if has_db else None,
+                    inline_decisions_loader=_load_inline_decisions,
+                    logger=pfh.logger,
+                    label="TUI Decisions Config",
+                    ledger_component="Triage",
+                    ledger_event_type="DECISION_UPSERT",
+                    lock_fn=locked_yaml_file,
+                    upsert_fn=upsert_decision,
+                    db_record_fn=record_deferral_db_update,
+                    triage_pass_cls=TriageDecisionPass,
+                    remediation_pass_cls=RemediationPass,
+                )
+            )
+            saved = tx_result.decision
 
             self.decisions_path = decisions_target
             self._reload_all()

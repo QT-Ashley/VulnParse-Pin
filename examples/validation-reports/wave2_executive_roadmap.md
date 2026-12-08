@@ -9,8 +9,8 @@
 
 - **Run ID:** lab-wave-2
 - **Triage Profile:** bod-26-04
-- **Generated At (UTC):** 2026-12-03T03:58:46.844360Z
-- **RunManifest Digest:** sha256:7edf27d736177a1f8d7908c3f72343b1d7b9638f3ac6ff0ca14db0e7f8966e44
+- **Generated At (UTC):** 2026-12-08T00:12:08.357518Z
+- **RunManifest Digest:** sha256:33282135a7bade45490ebc75be2a2edfb1164ef33d684285284738fae3ab1202
 
 > **ALERT — 2 INVALIDATED DEFERRAL(S):** Prior risk-acceptance or deferral assumptions no longer hold and require immediate re-triage.
 
@@ -195,8 +195,8 @@
 
 | Finding ID | Asset | CVE | Tier | Op Score | Pre-KEV Score | EPSS (7d / 30d / Slope) | Reasons |
 |------------|-------|-----|------|----------|---------------|-------------------------|---------|
-| fid_v2_e4cc52ca7d88ccb7f58c | edge-api.example.invalid | CVE-2023-43804 | P1 | 10.00 | 0.95 | 0.560 / 0.605 / 0.138 | velocity_surge (positive, contrib=+1.944); verified_exploit=True (positive, contrib=+1.499); high_epss (positive, contrib=+1.298); epss_percentile=0.9850 (positive, contrib=+0.784); cvss_score=9.1 (positive, contrib=+0.502) |
-| fid_v2_dd38a945499c3717ff93 | internal-svc.example.invalid | CVE-2023-43804 | P2 | 9.68 | 0.95 | 0.560 / 0.605 / 0.138 | velocity_surge (positive, contrib=+1.944); verified_exploit=True (positive, contrib=+1.499); high_epss (positive, contrib=+1.298); epss_percentile=0.9850 (positive, contrib=+0.784); cvss_score=9.1 (positive, contrib=+0.502) |
+| fid_v2_e4cc52ca7d88ccb7f58c | edge-api.example.invalid | CVE-2023-43804 | P1 | 10.00 | 0.97 | 0.560 / 0.605 / 0.138 | velocity_surge (positive, contrib=+1.944); verified_exploit=True (positive, contrib=+1.499); high_epss (positive, contrib=+1.298); epss_percentile=0.9850 (positive, contrib=+0.784); cvss_score=9.1 (positive, contrib=+0.502) |
+| fid_v2_dd38a945499c3717ff93 | internal-svc.example.invalid | CVE-2023-43804 | P2 | 9.68 | 0.97 | 0.560 / 0.605 / 0.138 | velocity_surge (positive, contrib=+1.944); verified_exploit=True (positive, contrib=+1.499); high_epss (positive, contrib=+1.298); epss_percentile=0.9850 (positive, contrib=+0.784); cvss_score=9.1 (positive, contrib=+0.502) |
 
 ---
 
@@ -309,5 +309,5 @@
 
 ## Provenance & Integrity Footer
 
-- **Run ID:** lab-wave-2 | **Created (UTC):** 2026-12-03T03:58:41.234180Z | **Manifest Digest:** sha256:7edf27d736177a1f8d7908c3f72343b1d7b9638f3ac6ff0ca14db0e7f8966e44
+- **Run ID:** lab-wave-2 | **Created (UTC):** 2026-12-08T00:12:07.212696Z | **Manifest Digest:** sha256:33282135a7bade45490ebc75be2a2edfb1164ef33d684285284738fae3ab1202
 - **Threat Intel Feeds:** EPSS=v2025.03.14 (2026-11-30T00:00:00+0000), KEV=2026.11.30 (2026-11-30T00:00:00Z), NVD=Offline (5 CVEs)

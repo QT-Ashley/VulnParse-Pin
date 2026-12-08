@@ -8,7 +8,7 @@
 ## VulnParse-Pin Scan Diff Summary (`lab-wave-1` -> `lab-wave-2`)
 
 - **Diff ID:** `diff_v2_e1ee35a4ec2fb69911e4`
-- **Generated (UTC):** 2026-12-03T03:58:50.942830Z
+- **Generated (UTC):** 2026-12-08T00:12:10.145625Z
 
 | Category | Count |
 |----------|-------|

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+import math
 import os
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
@@ -20,11 +21,14 @@ from vulnparse_pin.ml.distilled import (
 )
 from vulnparse_pin.ml.pre_kev import PRE_KEV_LABELS, PreKEVModel, compute_epss_velocity
 from vulnparse_pin.ml.registry import (
+    BUILTIN_MODEL_CLI_ALIASES,
     MAX_MODEL_ARTIFACT_BYTES,
     MODEL_HMAC_ENV,
     VALID_PROVIDERS,
     LoadedModelArtifact,
     ModelIntegrityError,
+    discover_signed_models_in_dir,
+    is_builtin_model_alias,
     load_signed_model,
     write_signed_model_artifact,
 )
@@ -266,8 +270,14 @@ def evaluate_ml_corpus(
             )
             lbls = rec.get("labels") or {}
             for lbl in aci_m.engine.labels:
-                y_true_map[lbl].append(1 if bool(lbls.get(lbl, False)) else 0)
-                y_prob_map[lbl].append(float(pred.capabilities.get(lbl, 0.0)))
+                raw_y = lbls.get(lbl, False)
+                if isinstance(raw_y, float) and not math.isfinite(raw_y):
+                    raise ValueError(f"Non-finite label value for '{lbl}': {raw_y!r}")
+                y_true_map[lbl].append(1 if bool(raw_y) else 0)
+                prob = float(pred.capabilities.get(lbl, 0.0))
+                if not math.isfinite(prob):
+                    raise ValueError(f"Non-finite predicted probability for '{lbl}': {prob!r}")
+                y_prob_map[lbl].append(prob)
 
         per_label = {
             lbl: evaluate_calibration(y_true_map[lbl], y_prob_map[lbl])
@@ -314,8 +324,13 @@ def evaluate_ml_corpus(
             )
             lbls = rec.get("labels") or {}
             target = lbls.get("pre_kev") if isinstance(lbls, Mapping) else rec.get("label")
+            if isinstance(target, float) and not math.isfinite(target):
+                raise ValueError(f"Non-finite label value for 'pre_kev': {target!r}")
             y_true.append(1 if bool(target) else 0)
-            y_prob.append(float(pred.pre_kev_score or 0.0))
+            prob = float(pred.pre_kev_score or 0.0)
+            if not math.isfinite(prob):
+                raise ValueError(f"Non-finite predicted probability for 'pre_kev': {prob!r}")
+            y_prob.append(prob)
 
         metrics = evaluate_calibration(y_true, y_prob)
         return {
@@ -349,33 +364,70 @@ def calibrate_ml_model(
     metrics_by_label: Dict[str, Any] = {}
 
     for lbl in engine.labels:
-        spec_bias = float(updated_payload["models"][lbl].get("bias", 0.0))
-        weights = {str(k): float(v) for k, v in (updated_payload["models"][lbl].get("weights") or {}).items()}
+        raw_bias = updated_payload["models"][lbl].get("bias", 0.0)
+        if isinstance(raw_bias, bool):
+            raise ValueError(f"Invalid boolean bias for label '{lbl}'.")
+        spec_bias = float(raw_bias)
+        if not math.isfinite(spec_bias):
+            raise ValueError(f"Non-finite bias for label '{lbl}': {raw_bias!r}")
+        weights: Dict[str, float] = {}
+        for k, v in (updated_payload["models"][lbl].get("weights") or {}).items():
+            if isinstance(v, bool):
+                raise ValueError(f"Invalid boolean weight for '{lbl}.{k}'.")
+            wv = float(v)
+            if not math.isfinite(wv):
+                raise ValueError(f"Non-finite weight for '{lbl}.{k}': {v!r}")
+            weights[str(k)] = wv
         raw_logits: List[float] = []
         y_true: List[int] = []
         for rec in validation_corpus:
             if "features" in rec and isinstance(rec["features"], Mapping):
-                feats = {str(k): float(v) for k, v in rec["features"].items()}
+                feats: Dict[str, float] = {}
+                for k, v in rec["features"].items():
+                    if isinstance(v, bool):
+                        raise ValueError(f"Invalid boolean feature value for '{k}'.")
+                    fv = float(v)
+                    if not math.isfinite(fv):
+                        raise ValueError(f"Non-finite feature value for '{k}': {v!r}")
+                    feats[str(k)] = fv
             else:
+                num_feats = rec.get("numeric_features")
+                if isinstance(num_feats, Mapping):
+                    for nk, nv in num_feats.items():
+                        if nv is None:
+                            continue
+                        if isinstance(nv, bool):
+                            raise ValueError(f"Invalid boolean numeric feature '{nk}'.")
+                        nfv = float(nv)
+                        if not math.isfinite(nfv):
+                            raise ValueError(f"Non-finite numeric feature '{nk}': {nv!r}")
                 feats = extract_sparse_features(
                     str(rec.get("text") or ""),
-                    numeric_features=rec.get("numeric_features")
-                    if isinstance(rec.get("numeric_features"), Mapping)
+                    numeric_features=num_feats
+                    if isinstance(num_feats, Mapping)
                     else None,
                     structured_tokens=tuple(rec.get("structured_tokens") or ()),
                 )
             z = spec_bias
             for fname, fval in feats.items():
+                if not math.isfinite(fval):
+                    raise ValueError(f"Non-finite feature value for '{fname}': {fval!r}")
                 w_val = weights.get(fname)
                 if w_val is not None:
                     z += w_val * fval
+            if not math.isfinite(z):
+                raise ValueError(f"Non-finite raw logit for label '{lbl}': {z!r}")
             raw_logits.append(z)
             lbls = rec.get("labels") or {}
             y_val = lbls.get(lbl) if isinstance(lbls, Mapping) else rec.get("label")
+            if isinstance(y_val, float) and not math.isfinite(y_val):
+                raise ValueError(f"Non-finite label value for '{lbl}': {y_val!r}")
             y_true.append(1 if bool(y_val) else 0)
 
         a, b = fit_platt_scaler(raw_logits, y_true, from_probs=False)
         cal_probs = [sigmoid(a * z + b) for z in raw_logits]
+        if not all(math.isfinite(p) for p in cal_probs):
+            raise ValueError(f"Non-finite calibrated probability for label '{lbl}'.")
         updated_payload["models"][lbl]["platt"] = {"a": a, "b": b}
         metrics_by_label[lbl] = evaluate_calibration(y_true, cal_probs)
 
@@ -445,6 +497,7 @@ __all__ = [
     "PRE_KEV_LABELS",
     "VALID_ML_MODES",
     "VALID_PROVIDERS",
+    "BUILTIN_MODEL_CLI_ALIASES",
     "MAX_MODEL_ARTIFACT_BYTES",
     "MODEL_HMAC_ENV",
     "LoadedModelArtifact",
@@ -454,6 +507,8 @@ __all__ = [
     "PreKEVModel",
     "compute_epss_velocity",
     "extract_sparse_features",
+    "discover_signed_models_in_dir",
+    "is_builtin_model_alias",
     "load_signed_model",
     "write_signed_model_artifact",
     "resolve_ml_policy",

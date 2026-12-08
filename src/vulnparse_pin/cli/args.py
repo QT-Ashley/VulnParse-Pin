@@ -149,15 +149,26 @@ def _resolve_demo_inputs() -> tuple[Optional[Path], Optional[Path]]:
 
 
 class _OctalAwareDefaultsHelpFormatter(argparse.ArgumentDefaultsHelpFormatter):
-    """Display integer file/dir permission mode defaults in octal (0o600/0o700) rather than decimal."""
+    """Display integer file/dir permission mode defaults in octal (0o600/0o700) and avoid misleading/duplicate default annotations."""
 
     def _get_help_string(self, action: argparse.Action) -> Optional[str]:
         help_text = action.help
         if help_text is None:
             return None
+        if "--allow-symlinks-read" in getattr(action, "option_strings", ()):
+            if "%(default)" not in help_text and "(default:" not in help_text:
+                return f"{help_text} (default: disabled)"
+            return help_text
+        if action.dest == "overlay_mode" and action.default is None:
+            if "%(default)" not in help_text and "(default:" not in help_text:
+                return f"{help_text} (default: flatten)"
+            return help_text
         if action.dest in ("file_mode", "dir_mode") and isinstance(action.default, int):
-            if "%(default)" not in help_text:
+            if "%(default)" not in help_text and "(default:" not in help_text:
                 return f"{help_text} (default: 0o{action.default:03o})"
+            return help_text
+        if "(default:" in help_text:
+            return help_text
         return super()._get_help_string(action)
 
 
@@ -551,7 +562,7 @@ def _configure_scan_parser(scan_parser: argparse.ArgumentParser) -> None:
     output_group.add_argument("--runmanifest-mode", choices=["compact", "expanded"], default="compact", help="Decision detail level in RunManifest ledger.")
     output_group.add_argument("--pretty-print", "-pp", action="store_true", default=False, help="Pretty-print JSON output.")
     output_group.add_argument("--presentation", action="store_true", default=False, help="Export presentation-friendly JSON view.")
-    output_group.add_argument("--overlay-mode", choices=["flatten", "namespace"], default="flatten", help="Overlay mode used with --presentation.")
+    output_group.add_argument("--overlay-mode", choices=["flatten", "namespace"], default=None, help="Overlay mode used with --presentation.")
     output_group.add_argument("--no-csv-sanitize", "-noC", action="store_true", default=False, help="Disable CSV cell sanitization (requires --confirm-unsafe-csv).")
     output_group.add_argument("--confirm-unsafe-csv", action="store_true", default=False, help="Explicitly confirm disabling CSV formula-injection sanitization.")
     output_group.add_argument("--webhook-endpoint", type=valid_https_url, metavar="URL", default=None, help="Override configured webhook delivery target with an HTTPS endpoint.")
@@ -592,8 +603,9 @@ def _validate_scan_args(parser: argparse.ArgumentParser, args: argparse.Namespac
     if args.webhook_oal_filter and not (args.webhook_endpoint or args.file):
         parser.error("--webhook-oal-filter requires a normal scan execution context.")
 
-    if args.overlay_mode != "flatten" and (not args.presentation):
+    if args.overlay_mode is not None and (not args.presentation):
         parser.error("--overlay-mode requires --presentation (e.g. --presentation --overlay-mode namespace).")
+    args.overlay_mode = args.overlay_mode or "flatten"
 
     if args.run_id and args.baseline_run_id and args.run_id == args.baseline_run_id:
         parser.error("--baseline-run-id must differ from --run-id.")
@@ -725,6 +737,7 @@ def build_parser(prog: str = "vpp") -> tuple[argparse.ArgumentParser, dict[str, 
     _add_common_runtime_options(ui_p)
     ui_p.add_argument("--db", default=".vpp.db", metavar="PATH", help="DuckDB workspace path.")
     ui_p.add_argument("--run-id", default=None, metavar="ID", help="Target run_id (defaults to latest run).")
+    ui_p.add_argument("--assets", type=valid_input_file, default=None, metavar="PATH", help="Optional assets.yaml for inline decisions and asset context.")
     ui_p.add_argument("--decisions", type=valid_input_file, default=None, metavar="PATH", help="Optional decisions.yaml for interactive deferrals.")
     ui_p.add_argument("--output-dir", default=".", metavar="DIR", help="Directory for dossier exports triggered inside UI.")
     ui_p.add_argument("--template-dir", type=valid_existing_path, default=None, metavar="DIR", help="Custom Jinja2 templates directory.")

@@ -32,6 +32,7 @@ Inputs (XML / SARIF / JSONL / CSV / Nmap) + CMDB/Cloud Exports (vpp assets)
 - `src/vulnparse_pin/core/` — Core domain engines:
   - `id.py` — Canonical v2 identity (`aid_v2_`, `fid_v2_`, `canonicalize_target_key`) and v1 compatibility helpers.
   - `assets_context.py` — `AssetContextMatcher` (`assets.yaml` 5-tier precedence) and `DecisionsRegistry` (`decisions.yaml` predicates, `upsert_decision`, and `merge_decisions_registries`).
+  - `deferral_tx.py` — Shared transactional governance deferral executor (`execute_transactional_deferral`, `acquire_decisions_lock`, `snapshot_db_run_state`, `rollback_yaml_file_safely`) unifying atomic YAML + DuckDB deferral commits and rollbacks across MCP, GUI, and TUI.
   - `inventory_compiler.py` — `vpp assets` offline inventory compiler, idempotent merger, workspace coverage auditor, shadow-asset bootstrapper, and `fcntl.flock`-guarded rule promoter (`netbox-json`, `netbox-csv`, `aws-ec2`, `gcp-compute`, `azure-vm`, `csv`, `nmap-xml`).
   - `diff_engine.py` — `DiffEngine` scan-over-scan comparison and `--fail-on` policy gate evaluator (`evaluate_fail_gate`).
   - `schema_detector.py` — Single-read 64 KiB bounded format sniffing and parser confidence scoring.
@@ -47,7 +48,7 @@ Inputs (XML / SARIF / JSONL / CSV / Nmap) + CMDB/Cloud Exports (vpp assets)
 - `src/vulnparse_pin/ui/` — Interactive operator surfaces:
   - `app.py` — Optional Textual TUI workbench (`vpp ui`, `vulnparse-pin[ui]`) backed by parameterized DuckDB queries.
   - `gui_server.py` — Zero-dependency local HTTP browser workbench (`vpp gui` / `vpp demo --gui`) reusing `McpToolDispatcher` and `mcp/ui_app.py` (`mode="loopback"`) with CSRF, strict CSP, and opt-in `--allow-write` modals.
-- `src/vulnparse_pin/utils/` — Signed enrichment caches (`feed_cache.py`, `nvdcacher.py`, `enricher.py`, `ghsa_enrichment.py`, `osv_enrichment.py`, `exploit_enrichment_service.py`), clean-room Apache-2.0 CVSS calculator (`cvss_utils.py`), CSV/JSON/Markdown exporters, `RunManifest` builder/verifier (`runmanifest.py`), and HMAC-signed webhooks (`webhook_delivery.py`).
+- `src/vulnparse_pin/utils/` — Signed enrichment caches (`feed_cache.py`, `nvdcacher.py`, `enricher.py`, `ghsa_enrichment.py`, `osv_enrichment.py`, `exploit_enrichment_service.py`), clean-room Apache-2.0 CVSS calculator (`cvss_utils.py`), shared local HTTP security base (`http_hardening.py`: `BoundedThreadingHTTPServer`, `HardenedLocalHttpHandlerBase`, `HttpSecurityPolicy`), CSV/JSON/Markdown exporters, `RunManifest` builder/verifier (`runmanifest.py`), and HMAC-signed webhooks (`webhook_delivery.py`).
 - `src/vulnparse_pin/io/pfhandler.py` — `PermFileHandler` (PFH) path confinement, symlink blocking, and POSIX permission enforcement.
 
 ## DuckDB workspace model (`.vpp.db`)

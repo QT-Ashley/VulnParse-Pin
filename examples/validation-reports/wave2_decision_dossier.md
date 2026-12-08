@@ -1,17 +1,19 @@
 > **Executive Reader Summary — Wave 2 Decision Defense Dossier**
 >
 > - Audit-grade record explaining *why* every Wave 2 finding was prioritized, deprioritized, validly deferred, or automatically invalidated under the **CISA BOD 26-04** profile.
-> - Preserves cross-scanner provenance across **6 real scanners**, tracks **SAST confidence guardrails**, and embeds the sealed offline `RunManifest` digest (`sha256:7edf27d736177a1f8d7908c3f72343b1d7b9638f3ac6ff0ca14db0e7f8966e44`).
+> - Preserves cross-scanner provenance across **6 real scanners**, tracks **SAST confidence guardrails**, and embeds the sealed offline `RunManifest` digest (`sha256:33282135a7bade45490ebc75be2a2edfb1164ef33d684285284738fae3ab1202`).
 > - For an executive overview without full finding tables, start with [`executive_validation_report.md`](executive_validation_report.md) or [`wave2_executive_roadmap.md`](wave2_executive_roadmap.md).
 
 ---
 # VulnParse-Pin Decision Defense Dossier
 
+*Offline, tamper-evident record of which vulnerabilities require scheduled patching, which were safely deferred or deprioritized, and the threat and asset evidence behind each decision.*
+
 - **Run ID:** lab-wave-2
 - **Profile:** bod-26-04
-- **Scope:** Full Run- **Generated At (UTC):** 2026-12-03T03:58:48.249809Z
-- **VPP Version:** 2.1.0
-- **RunManifest Digest:** sha256:7edf27d736177a1f8d7908c3f72343b1d7b9638f3ac6ff0ca14db0e7f8966e44
+- **Scope:** Full Run- **Generated At (UTC):** 2026-12-08T00:12:09.022348Z
+- **VPP Version:** 2.1.1
+- **RunManifest Digest:** sha256:33282135a7bade45490ebc75be2a2edfb1164ef33d684285284738fae3ab1202
 
 > **ALERT — STALE-ASSUMPTION / INVALIDATED DEFERRALS DETECTED (2):** Previously deferred or risk-accepted findings have violated their assumption predicates (e.g., added to CISA KEV, EPSS exceeded, exposure flipped, or expired) and are re-elevated for immediate action.
 
@@ -29,6 +31,14 @@
 | CISA KEV Findings (Run) | 4 |
 | Pre-KEV Early Warning Findings (Run) | 2 |
 | Unmatched Shadow Assets | 2 |
+
+> **How to Read Key Fields:**
+> - **Priority / SLA & SSVC:** `Act` (`P1` / urgent 3-day or 14-day remediation), `Attend` (`P2` / scheduled 14-day or 60-day window), and `Track*` or `Track` (`P3`–`P4` / routine upgrade cycle).
+> - **Op Score (0–10):** Context-adjusted operational risk blending exploit likelihood, asset exposure and criticality, and scanner signal reliability—distinct from raw CVSS severity.
+> - **CVSS (Prov / Ver):** Base severity score paired with the highest-trust source available (`NVD > CNA > GHSA > OSV > Scanner-Supplied`).
+> - **EPSS (Prob / Pct):** FIRST EPSS v5 probability of real-world exploitation within 30 days plus percentile rank across all published CVEs.
+> - **Signal Rel:** Confidence weight of the detection method (`1.00` credentialed host or active DAST, `0.90` container SCA, `0.85` banner, `0.80` probe, `0.55` static SAST).
+> - **Pre-KEV & ACI@3.0:** Early-warning breakout momentum before CISA KEV listing (`Pre-KEV`), and explainable attack-capability signal attributions (`ACI`).
 
 ---
 
@@ -128,7 +138,7 @@ Findings below require scheduled remediation under the active triage profile (`b
 - **Asset:** edge-api.example.invalid (`aid_v2_59b171925c7e8ae3cc4d`, inventory=matched, internet_facing=True, owner=platform-sec@secops.example.invalid, open_ports=8080, 8081)
 - **Triage & BOD 26-04 / SSVC Decision:** Tier=P1, SLA=14-day, SSVC=Act, OAL=OAL-1, Status=active, SSVC Path=`exposed=True|exp=poc|auto=True|impact=total`- **Triage Rationale:** exposed=True\|exp=poc\|auto=True\|impact=total; BOD-26-04: active(internal) or exposed+(auto&total\|epss&gt;=95th\|reliable_total) -&gt; 14-day
 - **Risk Scoring & Track:** Track=`cve_threat`, Operational=10.00/10, Raw=16.00, Band=Critical, Mode=sca_container, Signal Reliability=0.90- **CVSS & Provenance:** 9.1 (v3.1, NVD) — `CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:N`- **EPSS v5:** 62.0% / 98th (model=v2025.03.14, date=2026-11-30T00:00:00+0000)- **CISA KEV & Exploit Evidence:** in_kev=False; verified_exploit=True; heuristic_exploit_mention=False
-- **Pre-KEV Early Warning:** flagged=True, score=0.95, epss_7d=0.560, epss_30d=0.605, slope=0.138; reasons=[velocity_surge (positive, contrib=+1.944); verified_exploit=True (positive, contrib=+1.499); high_epss (positive, contrib=+1.298); epss_percentile=0.9850 (positive, contrib=+0.784); cvss_score=9.1 (positive, contrib=+0.502)]- **ACI Signals:** capabilities=[information_disclosure, initial_access, remote_execution]; chains=[]; confidence=1.00; uplift=2.00
+- **Pre-KEV Early Warning:** flagged=True, score=0.97, epss_7d=0.560, epss_30d=0.605, slope=0.138; reasons=[velocity_surge (positive, contrib=+1.944); verified_exploit=True (positive, contrib=+1.499); high_epss (positive, contrib=+1.298); epss_percentile=0.9850 (positive, contrib=+0.784); cvss_score=9.1 (positive, contrib=+0.502)]- **ACI Signals:** capabilities=[information_disclosure, initial_access, remote_execution]; chains=[]; confidence=1.00; uplift=2.00
 - **ACI@3.0 ML Feature Attributions:** model=`aci_v3_core` confidence=0.22; ml_capabilities=[initial_access (0.22), negated_false_positive (0.15), remote_execution (0.10), ssrf (0.03), deserialization (0.03), sql_injection (0.02), auth_bypass (0.02), privilege_escalation (0.02), command_execution (0.02)]; attributions=[request (+0.947), patched (-0.615), num:has_exploit (+0.449), during (-0.363), to (+0.278)]- **Minimum Patch Set Action(s):** #1 `rem_6669fca5a4b5` (rebuild_image: Rebuild and redeploy image app/edge-api)- **Score Trace Breakdown:** criticality_bonus=1.0, cve_count=1, cvss_points=9.1, epss_points=4.392, exposure_bonus=1.25, heuristic_exploit_points=0.0, kev_points=0.0, multi_cve_additional_points=0.0, operational_score=10.0, pre_clamp_raw_score=17.742, raw_risk_score=16.0, verified_exploit_points=2.0- **Cross-Scanner Evidence Provenance:** source_count=1, deduplicated=False, CVEs=[CVE-2023-43804]
 | # | Source Format | Scanner Signature | Raw Severity | Raw CVSS | Location | Excerpt |
 |---|---------------|-------------------|--------------|----------|----------|---------|
@@ -383,7 +393,7 @@ Findings below require scheduled remediation under the active triage profile (`b
 - **Asset:** internal-svc.example.invalid (`aid_v2_13fe40711e50f5682291`, inventory=matched, internet_facing=False, owner=core-infra@secops.example.invalid, open_ports=9000)
 - **Triage & BOD 26-04 / SSVC Decision:** Tier=P2, SLA=60-day, SSVC=Attend, OAL=OAL-2, Status=active, SSVC Path=`exposed=False|exp=poc|auto=True|impact=total`- **Triage Rationale:** exposed=False\|exp=poc\|auto=True\|impact=total; BOD-26-04: epss&gt;=90th/4% or auto&total or chains or sast+total -&gt; 60-day
 - **Risk Scoring & Track:** Track=`cve_threat`, Operational=9.68/10, Raw=15.49, Band=Critical, Mode=sca_container, Signal Reliability=0.90- **CVSS & Provenance:** 9.1 (v3.1, NVD) — `CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:N`- **EPSS v5:** 62.0% / 98th (model=v2025.03.14, date=2026-11-30T00:00:00+0000)- **CISA KEV & Exploit Evidence:** in_kev=False; verified_exploit=True; heuristic_exploit_mention=False
-- **Pre-KEV Early Warning:** flagged=True, score=0.95, epss_7d=0.560, epss_30d=0.605, slope=0.138; reasons=[velocity_surge (positive, contrib=+1.944); verified_exploit=True (positive, contrib=+1.499); high_epss (positive, contrib=+1.298); epss_percentile=0.9850 (positive, contrib=+0.784); cvss_score=9.1 (positive, contrib=+0.502)]- **ACI Signals:** capabilities=[information_disclosure, initial_access, remote_execution]; chains=[]; confidence=1.00; uplift=2.00
+- **Pre-KEV Early Warning:** flagged=True, score=0.97, epss_7d=0.560, epss_30d=0.605, slope=0.138; reasons=[velocity_surge (positive, contrib=+1.944); verified_exploit=True (positive, contrib=+1.499); high_epss (positive, contrib=+1.298); epss_percentile=0.9850 (positive, contrib=+0.784); cvss_score=9.1 (positive, contrib=+0.502)]- **ACI Signals:** capabilities=[information_disclosure, initial_access, remote_execution]; chains=[]; confidence=1.00; uplift=2.00
 - **ACI@3.0 ML Feature Attributions:** model=`aci_v3_core` confidence=0.22; ml_capabilities=[initial_access (0.22), negated_false_positive (0.15), remote_execution (0.10), ssrf (0.03), deserialization (0.03), sql_injection (0.02), auth_bypass (0.02), privilege_escalation (0.02), command_execution (0.02)]; attributions=[request (+0.947), patched (-0.615), num:has_exploit (+0.449), during (-0.363), to (+0.278)]- **Minimum Patch Set Action(s):** #2 `rem_93e0e7f60740` (rebuild_image: Rebuild and redeploy image app/internal-svc)- **Score Trace Breakdown:** criticality_bonus=0.0, cve_count=1, cvss_points=9.1, epss_points=4.392, exposure_bonus=0.0, heuristic_exploit_points=0.0, kev_points=0.0, multi_cve_additional_points=0.0, operational_score=9.6825, pre_clamp_raw_score=15.492, raw_risk_score=15.492, verified_exploit_points=2.0- **Cross-Scanner Evidence Provenance:** source_count=1, deduplicated=False, CVEs=[CVE-2023-43804]
 | # | Source Format | Scanner Signature | Raw Severity | Raw CVSS | Location | Excerpt |
 |---|---------------|-------------------|--------------|----------|----------|---------|
@@ -525,6 +535,8 @@ This section documents findings explicitly deferred/risk-accepted under `decisio
 | fid_v2_e5e1f25822b04c93b736 | edge-api.example.invalid | CVE-2021-33503 | dec-lab-urllib3-dos-defer | deferred_invalidated | kev_flipped, epss_exceeded | core-infra@secops.example.invalid | 2027-06-01 | kev_flipped: expected in_kev=False, actual=True; epss_exceeded: epss=0.4200 &gt; max_epss=0.0500 |
 
 ### Validly Deferred / Risk-Accepted / Mitigated Findings
+
+Findings below are governed by active, unexpired rules in `decisions.yaml` or inline `assets.yaml` whose compensating assumptions remain verified against current threat intelligence and asset context.
 
 No validly deferred, accepted, or mitigated findings in this scope.
 
@@ -744,6 +756,8 @@ No validly deferred, accepted, or mitigated findings in this scope.
 
 ## Top Remediation Actions ("Minimum Patch Sets")
 
+Ranked package upgrades, container image rebuilds, service fixes, and code changes that retire multiple findings at once. **Cum. Share** tracks the cumulative percentage of total operational risk eliminated when applied from rank #1 downward.
+
 | Rank | Action ID | Type | Title | Target Key | Findings | Assets | KEV | P1 | Pre-KEV | Risk Reduced | Cum. Share |
 |------|-----------|------|-------|------------|----------|--------|-----|----|---------|--------------|------------|
 | 1 | rem_6669fca5a4b5 | rebuild_image | Rebuild and redeploy image app/edge-api | app/edge-api | 117 | 1 | 3 | 16 | 1 | 610.92 | 48.8% |
@@ -765,14 +779,18 @@ No validly deferred, accepted, or mitigated findings in this scope.
 
 ## Pre-KEV Breakouts
 
+Vulnerabilities not yet listed in CISA KEV that exhibit surging 7-day or 30-day EPSS velocity and exploit-breakout indicators, surfaced early for proactive patching.
+
 | Finding ID | Asset | CVE | Tier | Op Score | Pre-KEV Score | EPSS (7d / 30d / Slope) | Reasons |
 |------------|-------|-----|------|----------|---------------|-------------------------|---------|
-| fid_v2_e4cc52ca7d88ccb7f58c | edge-api.example.invalid | CVE-2023-43804 | P1 | 10.00 | 0.95 | 0.560 / 0.605 / 0.138 | velocity_surge (positive, contrib=+1.944); verified_exploit=True (positive, contrib=+1.499); high_epss (positive, contrib=+1.298); epss_percentile=0.9850 (positive, contrib=+0.784); cvss_score=9.1 (positive, contrib=+0.502) |
-| fid_v2_dd38a945499c3717ff93 | internal-svc.example.invalid | CVE-2023-43804 | P2 | 9.68 | 0.95 | 0.560 / 0.605 / 0.138 | velocity_surge (positive, contrib=+1.944); verified_exploit=True (positive, contrib=+1.499); high_epss (positive, contrib=+1.298); epss_percentile=0.9850 (positive, contrib=+0.784); cvss_score=9.1 (positive, contrib=+0.502) |
+| fid_v2_e4cc52ca7d88ccb7f58c | edge-api.example.invalid | CVE-2023-43804 | P1 | 10.00 | 0.97 | 0.560 / 0.605 / 0.138 | velocity_surge (positive, contrib=+1.944); verified_exploit=True (positive, contrib=+1.499); high_epss (positive, contrib=+1.298); epss_percentile=0.9850 (positive, contrib=+0.784); cvss_score=9.1 (positive, contrib=+0.502) |
+| fid_v2_dd38a945499c3717ff93 | internal-svc.example.invalid | CVE-2023-43804 | P2 | 9.68 | 0.97 | 0.560 / 0.605 / 0.138 | velocity_surge (positive, contrib=+1.944); verified_exploit=True (positive, contrib=+1.499); high_epss (positive, contrib=+1.298); epss_percentile=0.9850 (positive, contrib=+0.784); cvss_score=9.1 (positive, contrib=+0.502) |
 
 ---
 
 ## ACI@3.0 ML Feature Attributions
+
+Explainable offline model breakdown showing the top phrases, CWEs, and telemetry features driving inferred attack capabilities for each finding.
 
 | Finding ID | Asset | Model | ML Conf | ML Capabilities | Feature Attributions |
 |------------|-------|-------|---------|-----------------|----------------------|
@@ -1031,6 +1049,8 @@ Assets listed below were observed in scanner or Nmap outputs (`inventory_status 
 
 ## Scan-over-Scan Diff Context (`lab-wave-1` -> `lab-wave-2`)
 
+Posture changes between the baseline scan and this run across newly introduced high-risk findings, threat-intel escalations, verified fixes, waiver drift, and shadow assets.
+
 | Delta Category | Count |
 |----------------|-------|
 | Newly Introduced High-Risk | 1 (of 1 total new) |
@@ -1046,9 +1066,9 @@ Assets listed below were observed in scanner or Nmap outputs (`inventory_status 
 | Artifact / Feed | Provenance Detail |
 |-----------------|-------------------|
 | Run ID | lab-wave-2 |
-| Run Created (UTC) | 2026-12-03T03:58:41.234180Z |
-| RunManifest Digest | sha256:7edf27d736177a1f8d7908c3f72343b1d7b9638f3ac6ff0ca14db0e7f8966e44 |
-| Config / Assets / Decisions SHA-256 | config=sha256:c3ebfec1430414d9683ff44283ad5f7f8b414109c62a6de2abafb0637db23c9f / assets=sha256:3dd9991e6f6a1d3ff4009029396f516b08f740ebf667bedf2ed226dcd3df181d / decisions=sha256:32c2b3754094b31eb7b5c3e5cc5511df8650571d8f1bca864f038179f6d0b6d6 |
+| Run Created (UTC) | 2026-12-08T00:12:07.212696Z |
+| RunManifest Digest | sha256:33282135a7bade45490ebc75be2a2edfb1164ef33d684285284738fae3ab1202 |
+| Config / Assets / Decisions SHA-256 | config=sha256:c3ebfec1430414d9683ff44283ad5f7f8b414109c62a6de2abafb0637db23c9f / assets=sha256:3dd9991e6f6a1d3ff4009029396f516b08f740ebf667bedf2ed226dcd3df181d / decisions=sha256:3fb1c0f8d23f95ad5ef35813c100250d0abfb75c0beffc428067bffefa67eb84 |
 | EPSS Feed | version=v2025.03.14, date=2026-11-30T00:00:00+0000, sha256=be396524c5a68db4eedf32c89c41e7d365f658ebc2a26d72c52f63c5a857aa3a |
 | CISA KEV Feed | version=2026.11.30, released=2026-11-30T00:00:00Z, sha256=7f9df1e753a8aa842e5bac498e764ae1301dde7c048e4a59bcac5b8c6c949215 |
 | NVD / GHSA / OSV | nvd=Offline (5 CVEs), ghsa=True, osv=False |

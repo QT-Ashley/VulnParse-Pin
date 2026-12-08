@@ -311,7 +311,7 @@
             <td>{{ ra.p1_count }}</td>
             <td>{{ ra.pre_kev_count }}</td>
             <td>{{ ra.operational_risk_reduced | fmt_score }}</td>
-            <td>{{ ra.cumulative_risk_share | fmt_pct }}</td>
+            <td>{{ ra.cumulative_risk_share | fmt_ratio_pct }}</td>
           </tr>
           {% endfor %}
         </tbody>

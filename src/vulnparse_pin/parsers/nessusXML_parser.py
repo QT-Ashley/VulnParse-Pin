@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import ipaddress
 from pathlib import Path
 import re
 from typing import Any, Dict, Iterator, List, Optional, Tuple, TYPE_CHECKING
@@ -21,6 +20,8 @@ from vulnparse_pin.parsers.base_parser import (
     extract_cves_from_text,
     extract_cwes_from_text,
     extract_ghsas_from_text,
+    is_ip_address,
+    normalize_cvss_vector,
     normalize_severity,
     safe_excerpt,
 )
@@ -48,31 +49,8 @@ _TRUTHY_TOKENS = frozenset({"true", "yes", "1"})
 _FALSY_TOKENS = frozenset({"false", "no", "0"})
 
 
-def _normalize_cvss_vector(raw: Optional[str]) -> Optional[str]:
-    if raw is None:
-        return None
-    s = str(raw).strip()
-    if not s or s.startswith("SENTINEL:"):
-        return None
-    if len(s) >= 2 and s[0] == "(" and s[-1] == ")":
-        s = s[1:-1].strip()
-    if "#" in s:
-        prefix, rest = s.split("#", 1)
-        if prefix.upper().startswith("CVSS"):
-            s = rest.strip()
-    if len(s) >= 2 and s[0] == "(" and s[-1] == ")":
-        s = s[1:-1].strip()
-    return s or None
-
-
-def _is_ip(value: str) -> bool:
-    if not value:
-        return False
-    try:
-        ipaddress.ip_address(value.strip())
-        return True
-    except ValueError:
-        return False
+_normalize_cvss_vector = normalize_cvss_vector
+_is_ip = is_ip_address
 
 
 class NessusXMLParser(BaseParser):

@@ -48,7 +48,7 @@ from vulnparse_pin.app.runtime_helpers import (
 from vulnparse_pin.cli.args import parse_nvd_years_spec
 from vulnparse_pin.cli.errors import VppError
 from vulnparse_pin.io.pfhandler import FilePathError, FilePermissionError, PermFileHandler
-from vulnparse_pin.core.apppaths import AppPaths, ensure_user_configs
+from vulnparse_pin.core.apppaths import AppPaths
 from vulnparse_pin.core.assets_context import (
     AssetContextMatcher,
     DecisionsRegistry,
@@ -104,9 +104,61 @@ def _stream_file_sha256(path: Optional[Path]) -> Optional[str]:
     return f"sha256:{h.hexdigest()}"
 
 
-def _is_http_url(value: str) -> bool:
-    v = str(value).strip().lower()
-    return v.startswith("http://") or v.startswith("https://")
+from vulnparse_pin.app.io_resolution import (
+    has_url_scheme as _has_url_scheme,
+    is_http_url as _is_http_url,
+    validate_feed_override_url_policy,
+)
+
+
+def _resolve_feed_override_source(
+    ctx: RunContext,
+    raw_override: Any,
+    *,
+    eff_mode: str,
+    feed_name: str,
+    flag_name: str,
+) -> str:
+    source_flag = f"--{feed_name.lower()}-source"
+    try:
+        normalized, is_remote = validate_feed_override_url_policy(
+            raw_override,
+            eff_mode=eff_mode,
+            feed_name=feed_name,
+            source_flag=source_flag,
+            feed_flag=flag_name,
+        )
+    except ValueError as exc:
+        raise VppError(str(exc), exit_code=2) from exc
+
+    if is_remote:
+        return normalized
+
+    try:
+        return str(ctx.pfh.ensure_readable_file(normalized, label=f"{feed_name} Local File"))
+    except (FilePathError, FilePermissionError) as exc:
+        raise VppError(
+            f"Invalid or missing {feed_name} file for {flag_name} '{normalized}': {exc}",
+            exit_code=1,
+        ) from exc
+
+
+def _select_nvd_en_description(cve: Dict[str, Any]) -> str:
+    descs = cve.get("descriptions") or []
+    if not descs:
+        return ""
+    en_desc = next(
+        (
+            (d or {}).get("value")
+            for d in descs
+            if isinstance(d, dict) and str(d.get("lang", "")).lower() == "en"
+        ),
+        None,
+    )
+    if en_desc is not None:
+        return str(en_desc)
+    first = descs[0]
+    return str((first or {}).get("value", "") or "") if isinstance(first, dict) else ""
 
 
 def _build_v2_ctx(base_ctx: RunContext, *, db: Any, run_id: str, asset_matcher: Any = None, decisions_registry: Any = None) -> RunContext:
@@ -221,14 +273,17 @@ def _load_local_nvd_into_cache(
 ) -> int:
     """Load local NVD 2.0 JSON, .json.gz, or directory into NVDFeedCache + SQLite."""
     files: List[Path] = []
-    _check_no_symlinks_or_loops(nvd_source, label="Local NVD source")
+    forbid_sym_read = bool(getattr(ctx.pfh, "forbid_symlinks_read", True))
+    if forbid_sym_read:
+        _check_no_symlinks_or_loops(nvd_source, label="Local NVD source")
     if not os.path.lexists(str(nvd_source)):
         raise VppError(f"NVD source path not found: {nvd_source}", exit_code=1)
     if nvd_source.is_dir():
         for p in sorted(nvd_source.iterdir()):
             if not (p.name.endswith(".json") or p.name.endswith(".json.gz")):
                 continue
-            _check_no_symlinks_or_loops(p, label="Local NVD feed")
+            if forbid_sym_read:
+                _check_no_symlinks_or_loops(p, label="Local NVD feed")
             checked = ctx.pfh.ensure_readable_file(p, label="Local NVD feed", log=False)
             files.append(checked)
     elif nvd_source.is_file():
@@ -240,10 +295,12 @@ def _load_local_nvd_into_cache(
     loaded_count = 0
     for fpath in files:
         if fpath.name.endswith(".json.gz"):
-            _check_no_symlinks_or_loops(fpath, label="Local NVD gzip feed")
+            if forbid_sym_read:
+                _check_no_symlinks_or_loops(fpath, label="Local NVD gzip feed")
+            before_count = len(nvd_cache.lookup)
             nvd_cache.target_cves = set(target_cves) if target_cves else None
             nvd_cache._parse_feed(str(fpath))
-            loaded_count += len(nvd_cache.lookup)
+            loaded_count += max(0, len(nvd_cache.lookup) - before_count)
             continue
 
         # Plain .json NVD 2.0 feed
@@ -260,14 +317,7 @@ def _load_local_nvd_into_cache(
                     cve_id = str(raw_id).strip().upper()
                     if target_cves and cve_id not in target_cves:
                         continue
-                    descs = cve.get("descriptions") or []
-                    desc = ""
-                    if descs:
-                        en_desc = next(
-                            ((d or {}).get("value") for d in descs if isinstance(d, dict) and str(d.get("lang", "")).lower() == "en"),
-                            None,
-                        )
-                        desc = en_desc if en_desc is not None else ((descs[0] or {}).get("value", "") or "")
+                    desc = _select_nvd_en_description(cve)
                     cve_src = str(cve.get("sourceIdentifier") or "").strip() or None
                     cvss, vec, ver, prov, m_src = nvd_cache._choose_cvss(
                         cve.get("metrics") or {}, default_source_identifier=cve_src
@@ -300,8 +350,7 @@ def _load_local_nvd_into_cache(
                     cve_id = str(raw_id).strip().upper()
                     if target_cves and cve_id not in target_cves:
                         continue
-                    descs = cve.get("descriptions") or []
-                    desc = ((descs[0] or {}).get("value", "") or "") if descs else ""
+                    desc = _select_nvd_en_description(cve)
                     cve_src = str(cve.get("sourceIdentifier") or "").strip() or None
                     cvss, vec, ver, prov, m_src = nvd_cache._choose_cvss(
                         cve.get("metrics") or {}, default_source_identifier=cve_src
@@ -365,30 +414,55 @@ def _load_duckdb_sources(
     exploit_data: Dict[str, Any] = {}
     if not bool(getattr(args, "no_exploit", False)):
         edb_arg = getattr(args, "exploit_db", None)
+        edb_source_mode = str(getattr(args, "exploit_source", "online") or "online").strip().lower()
+        eff_edb_mode = "offline" if (offline_mode or edb_source_mode == "offline") else "online"
         if edb_arg:
-            src_path = ctx.pfh.ensure_readable_file(edb_arg, label="Exploit-DB Input File")
-            exploit_data = load_exploit_data(
-                ctx,
-                source=str(src_path),
-                force_refresh=bool(getattr(args, "refresh_cache", False)),
-                allow_regen=bool(getattr(args, "allow_regen", False)),
-            )
-        elif offline_mode or getattr(args, "exploit_source", "online") == "offline":
-            cache_edb, _, _ = fc.resolve("exploit_db")
-            if cache_edb.exists():
+            if _is_http_url(str(edb_arg)) or _has_url_scheme(str(edb_arg)):
+                raise VppError(
+                    f"--exploit-db expects a local CSV path, not a URL: {edb_arg}",
+                    exit_code=2,
+                )
+            try:
+                src_path = ctx.pfh.ensure_readable_file(edb_arg, label="Exploit-DB Input File")
                 exploit_data = load_exploit_data(
                     ctx,
-                    source=str(cache_edb),
-                    force_refresh=False,
+                    source=str(src_path),
+                    force_refresh=bool(getattr(args, "refresh_cache", False)),
                     allow_regen=bool(getattr(args, "allow_regen", False)),
                 )
+            except VppError:
+                raise
+            except (FilePathError, FilePermissionError, OSError, RuntimeError, ValueError) as exc:
+                raise VppError(f"Failed to load Exploit-DB file '{edb_arg}': {exc}", exit_code=1) from exc
+        elif eff_edb_mode == "offline":
+            cache_edb, _, _ = fc.resolve("exploit_db")
+            if os.path.lexists(str(cache_edb)):
+                try:
+                    exploit_data = load_exploit_data(
+                        ctx,
+                        source=str(cache_edb),
+                        force_refresh=False,
+                        allow_regen=bool(getattr(args, "allow_regen", False)),
+                    )
+                except VppError:
+                    raise
+                except (FilePathError, FilePermissionError, OSError, RuntimeError, ValueError) as exc:
+                    raise VppError(
+                        f"Offline Exploit-DB cache integrity or load failure ({cache_edb}): {exc}",
+                        exit_code=1,
+                    ) from exc
             elif cache_edb.parent.exists() and any(cache_edb.parent.glob(f"{cache_edb.name}.tampered.*")):
                 raise VppError(
                     f"Refusing to continue: quarantined tampered Exploit-DB cache detected in {cache_edb.parent}. Re-sync a verified feed.",
                     exit_code=1,
                 )
-            elif getattr(args, "exploit_source", "online") == "offline" and not offline_mode:
+            elif edb_source_mode == "offline" and not offline_mode:
                 raise VppError("Offline Exploit-DB source requires --exploit-db PATH.", exit_code=2)
+            else:
+                ctx.logger.warning(
+                    "Offline mode: default local Exploit-DB cache not found (%s); continuing with empty Exploit-DB data.",
+                    cache_edb,
+                )
         else:
             exploit_data = load_exploit_data(
                 ctx,
@@ -447,31 +521,46 @@ def _load_duckdb_sources(
     kev_data: Any = {}
     if not bool(getattr(args, "no_kev", False)):
         kev_override = getattr(args, "kev_feed", None)
+        kev_source_mode = str(getattr(args, "kev_source", "online") or "online").strip().lower()
+        eff_kev_mode = "offline" if (offline_mode or kev_source_mode == "offline") else "online"
         kev_cache_path, _, _ = fc.resolve("kev")
-        if kev_override:
-            if offline_mode and _is_http_url(str(kev_override)):
-                raise VppError("--offline does not allow HTTP/HTTPS KEV URLs.", exit_code=2)
-            kev_src = (
-                str(ctx.pfh.ensure_readable_file(kev_override, label="KEV Local File"))
-                if (offline_mode or not _is_http_url(str(kev_override)))
-                else str(kev_override)
-            )
-            kev_data = load_kev(
+        if kev_override is not None:
+            kev_src = _resolve_feed_override_source(
                 ctx,
-                kev_src,
-                force_refresh=bool(getattr(args, "refresh_cache", False)),
-                allow_regen=bool(getattr(args, "allow_regen", False)),
-                target_cves=target_cves or None,
+                kev_override,
+                eff_mode=eff_kev_mode,
+                feed_name="KEV",
+                flag_name="--kev-feed",
             )
-        elif offline_mode or getattr(args, "kev_source", "online") == "offline":
-            if kev_cache_path.exists():
+            try:
                 kev_data = load_kev(
                     ctx,
-                    str(kev_cache_path),
-                    force_refresh=False,
+                    kev_src,
+                    force_refresh=bool(getattr(args, "refresh_cache", False)),
                     allow_regen=bool(getattr(args, "allow_regen", False)),
                     target_cves=target_cves or None,
                 )
+            except VppError:
+                raise
+            except (FilePathError, FilePermissionError, OSError, RuntimeError, ValueError) as exc:
+                raise VppError(f"Failed to load KEV feed '{kev_override}': {exc}", exit_code=1) from exc
+        elif eff_kev_mode == "offline":
+            if os.path.lexists(str(kev_cache_path)):
+                try:
+                    kev_data = load_kev(
+                        ctx,
+                        str(kev_cache_path),
+                        force_refresh=False,
+                        allow_regen=bool(getattr(args, "allow_regen", False)),
+                        target_cves=target_cves or None,
+                    )
+                except VppError:
+                    raise
+                except (FilePathError, FilePermissionError, OSError, RuntimeError, ValueError) as exc:
+                    raise VppError(
+                        f"Offline KEV cache integrity or load failure ({kev_cache_path}): {exc}",
+                        exit_code=1,
+                    ) from exc
             elif kev_cache_path.parent.exists() and any(kev_cache_path.parent.glob(f"{kev_cache_path.name}.tampered.*")):
                 raise VppError(
                     f"Refusing to continue: quarantined tampered KEV cache detected in {kev_cache_path.parent}. Re-sync a verified feed.",
@@ -479,6 +568,11 @@ def _load_duckdb_sources(
                 )
             elif not offline_mode:
                 raise VppError(f"Missing offline KEV cache: {kev_cache_path}", exit_code=1)
+            else:
+                ctx.logger.warning(
+                    "Offline mode: default local KEV cache not found (%s); continuing with empty KEV data.",
+                    kev_cache_path,
+                )
         else:
             kev_data = load_kev(
                 ctx,
@@ -492,31 +586,46 @@ def _load_duckdb_sources(
     epss_data: Any = {}
     if not bool(getattr(args, "no_epss", False)):
         epss_override = getattr(args, "epss_feed", None)
+        epss_source_mode = str(getattr(args, "epss_source", "online") or "online").strip().lower()
+        eff_epss_mode = "offline" if (offline_mode or epss_source_mode == "offline") else "online"
         epss_cache_path, _, _ = fc.resolve("epss")
-        if epss_override:
-            if offline_mode and _is_http_url(str(epss_override)):
-                raise VppError("--offline does not allow HTTP/HTTPS EPSS URLs.", exit_code=2)
-            epss_src = (
-                str(ctx.pfh.ensure_readable_file(epss_override, label="EPSS Local File"))
-                if (offline_mode or not _is_http_url(str(epss_override)))
-                else str(epss_override)
-            )
-            epss_data = load_epss(
+        if epss_override is not None:
+            epss_src = _resolve_feed_override_source(
                 ctx,
-                path_url=epss_src,
-                force_refresh=bool(getattr(args, "refresh_cache", False)),
-                allow_regen=bool(getattr(args, "allow_regen", False)),
-                target_cves=target_cves or None,
+                epss_override,
+                eff_mode=eff_epss_mode,
+                feed_name="EPSS",
+                flag_name="--epss-feed",
             )
-        elif offline_mode or getattr(args, "epss_source", "online") == "offline":
-            if epss_cache_path.exists():
+            try:
                 epss_data = load_epss(
                     ctx,
-                    path_url=str(epss_cache_path),
-                    force_refresh=False,
+                    path_url=epss_src,
+                    force_refresh=bool(getattr(args, "refresh_cache", False)),
                     allow_regen=bool(getattr(args, "allow_regen", False)),
                     target_cves=target_cves or None,
                 )
+            except VppError:
+                raise
+            except (FilePathError, FilePermissionError, OSError, RuntimeError, ValueError) as exc:
+                raise VppError(f"Failed to load EPSS feed '{epss_override}': {exc}", exit_code=1) from exc
+        elif eff_epss_mode == "offline":
+            if os.path.lexists(str(epss_cache_path)):
+                try:
+                    epss_data = load_epss(
+                        ctx,
+                        path_url=str(epss_cache_path),
+                        force_refresh=False,
+                        allow_regen=bool(getattr(args, "allow_regen", False)),
+                        target_cves=target_cves or None,
+                    )
+                except VppError:
+                    raise
+                except (FilePathError, FilePermissionError, OSError, RuntimeError, ValueError) as exc:
+                    raise VppError(
+                        f"Offline EPSS cache integrity or load failure ({epss_cache_path}): {exc}",
+                        exit_code=1,
+                    ) from exc
             elif epss_cache_path.parent.exists() and any(epss_cache_path.parent.glob(f"{epss_cache_path.name}.tampered.*")):
                 raise VppError(
                     f"Refusing to continue: quarantined tampered EPSS cache detected in {epss_cache_path.parent}. Re-sync a verified feed.",
@@ -524,6 +633,11 @@ def _load_duckdb_sources(
                 )
             elif not offline_mode:
                 raise VppError(f"Missing offline EPSS cache: {epss_cache_path}", exit_code=1)
+            else:
+                ctx.logger.warning(
+                    "Offline mode: default local EPSS cache not found (%s); continuing with empty EPSS data.",
+                    epss_cache_path,
+                )
         else:
             epss_data = load_epss(
                 ctx,
@@ -967,8 +1081,7 @@ def run_demo_command(args: Any) -> int:
             epss_dir=cache_dir / "epss",
             exploitdb_dir=cache_dir / "exploit_db",
         )
-        iso_paths.ensure_dirs()
-        ensure_user_configs(iso_paths)
+        files = ConfigSource.ensure_files(iso_paths)
 
         bootstrap_log = iso_paths.log_dir / "demo.log"
         logger = LoggerWrapper(str(bootstrap_log), log_level=str(getattr(args, "log_level", "INFO") or "INFO"))
@@ -991,7 +1104,6 @@ def run_demo_command(args: Any) -> int:
 
         out_dir = authorize_output_dir(pfh, args.output_dir, label="Demo Output Directory")
 
-        files = ConfigSource.ensure_files(iso_paths)
         init_ctx = RunContext(paths=iso_paths, pfh=pfh, logger=logger, services=None)
         payloads = ConfigSource.read_payloads(init_ctx, files)
         validation = ConfigValidator.validate(init_ctx, payloads)
@@ -1345,21 +1457,52 @@ def _make_offline_re_enrich_args(args: Any) -> Any:
     return SimpleNamespace(**ns_dict)
 
 
+def _copy_file_to_temp_0600(pfh: Any, src_path: Path, dst_path: Path, *, label: str) -> None:
+    with pfh.open_for_read(src_path, mode="rb", label=label, log=False) as src_fh:
+        fd = os.open(
+            str(dst_path),
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+        fd_owned = True
+        try:
+            if os.name == "posix" and hasattr(os, "fchmod"):
+                os.fchmod(fd, 0o600)
+            dst_fh = os.fdopen(fd, "wb")
+            fd_owned = False
+            with dst_fh:
+                shutil.copyfileobj(src_fh, dst_fh, length=1024 * 1024)
+        except Exception:
+            if fd_owned:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            try:
+                if os.path.lexists(str(dst_path)):
+                    os.unlink(dst_path)
+            except OSError:
+                pass
+            raise
+
+
 def _copy_db_to_temp_for_re_enrich(pfh: Any, db_path: Path, tmp_dir: Path) -> Path:
     """Copy a DuckDB workspace (and WAL if present) into tmp_dir via PFH read validation at 0o600."""
     temp_db = tmp_dir / db_path.name
-    db_fd = os.open(str(temp_db), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
-    with pfh.open_for_read(db_path, mode="rb", label="DuckDB Workspace", log=False) as src_fh:
-        with os.fdopen(db_fd, "wb") as dst_fh:
-            shutil.copyfileobj(src_fh, dst_fh, length=1024 * 1024)
+    _copy_file_to_temp_0600(pfh, db_path, temp_db, label="DuckDB Workspace")
     wal_path = Path(f"{db_path}.wal")
     if os.path.lexists(str(wal_path)):
         _check_no_symlinks_or_loops(wal_path, label="DuckDB WAL sidecar")
         temp_wal = tmp_dir / wal_path.name
-        wal_fd = os.open(str(temp_wal), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
-        with pfh.open_for_read(wal_path, mode="rb", label="DuckDB WAL sidecar", log=False) as src_wal:
-            with os.fdopen(wal_fd, "wb") as dst_wal:
-                shutil.copyfileobj(src_wal, dst_wal, length=1024 * 1024)
+        try:
+            _copy_file_to_temp_0600(pfh, wal_path, temp_wal, label="DuckDB WAL sidecar")
+        except Exception:
+            try:
+                if os.path.lexists(str(temp_db)):
+                    os.unlink(temp_db)
+            except OSError:
+                pass
+            raise
     return temp_db
 
 
@@ -1888,7 +2031,14 @@ def run_ui_command(args: Any) -> int:
     runtime = initialize_runtime(args, quiet_banner=True)
     if runtime.debug_path_policy_only:
         return 0
-    db_path = _authorize_existing_db_path(runtime.pfh, args.db, read_only=False)
+    pfh = runtime.pfh
+
+    raw_db = Path(args.db)
+    try:
+        _check_no_symlinks_or_loops(raw_db, label="DuckDB Workspace")
+    except ValueError as exc:
+        raise VppError(str(exc), exit_code=1) from exc
+    db_path = _authorize_existing_db_path(pfh, raw_db, read_only=False)
 
     requested_run_id = getattr(args, "run_id", None)
     try:
@@ -1902,20 +2052,41 @@ def run_ui_command(args: Any) -> int:
         raise VppError(f"Failed to open DuckDB workspace '{db_path}': {exc}", exit_code=1) from exc
 
     decisions_arg = getattr(args, "decisions", None)
+    decisions_path: Optional[Path] = None
     if decisions_arg:
+        raw_dec = Path(decisions_arg)
         try:
-            dec_file = runtime.pfh.ensure_readable_file(decisions_arg, label="Decisions Config")
-            DecisionsRegistry.from_file(dec_file, pfh=runtime.pfh)
+            _check_no_symlinks_or_loops(raw_dec, label="Decisions Config")
+            dec_file = pfh.ensure_readable_file(raw_dec, label="Decisions Config")
+            DecisionsRegistry.from_file(dec_file, pfh=pfh)
+            decisions_path = authorize_output_path(pfh, raw_dec, label="Decisions Config")
+        except VppError:
+            raise
         except Exception as exc:
             raise VppError(f"Invalid decisions.yaml '{decisions_arg}': {exc}", exit_code=1) from exc
+
+    assets_arg = getattr(args, "assets", None)
+    assets_path: Optional[Path] = None
+    if assets_arg:
+        raw_assets = Path(assets_arg)
+        try:
+            if getattr(pfh, "forbid_symlinks_read", True):
+                _check_no_symlinks_or_loops(raw_assets, label="Assets Config")
+            assets_path = pfh.ensure_readable_file(raw_assets, label="Assets Config")
+            AssetContextMatcher.from_file(assets_path, pfh=pfh)
+        except VppError:
+            raise
+        except Exception as exc:
+            raise VppError(f"Invalid assets.yaml '{assets_arg}': {exc}", exit_code=1) from exc
 
     app = VppApp(
         db_path=db_path,
         run_id=requested_run_id,
-        decisions_path=decisions_arg,
+        assets_path=assets_path,
+        decisions_path=decisions_path,
         output_dir=getattr(args, "output_dir", "."),
         template_dir=getattr(args, "template_dir", None),
-        pfh=runtime.pfh,
+        pfh=pfh,
         config_bundle=runtime.config_bundle,
         app_paths=runtime.paths,
     )
@@ -2647,6 +2818,13 @@ def run_intel_command(args: Any) -> int:
         return 0
 
     # action == "sync"
+    if feed_sel == "ghsa" and not getattr(args, "ghsa", None):
+        raise VppError("'vpp intel sync --feed ghsa' requires --ghsa PATH.", exit_code=2)
+    if feed_sel == "osv" and not getattr(args, "osv", None):
+        raise VppError("'vpp intel sync --feed osv' requires --osv PATH.", exit_code=2)
+    if feed_sel == "nvd" and (bool(getattr(args, "no_nvd", False)) or runtime.nvd_cache is None):
+        raise VppError("'vpp intel sync --feed nvd' cannot run when NVD is disabled (--no-nvd).", exit_code=2)
+
     from vulnparse_pin.utils.enricher import load_epss, load_kev
     from vulnparse_pin.utils.exploit_enrichment_service import load_exploit_data
     from vulnparse_pin.utils.ghsa_enrichment import GHSAEnrichmentSource
@@ -2695,12 +2873,20 @@ def run_intel_command(args: Any) -> int:
 
     if feed_sel in ("all", "ghsa") and getattr(args, "ghsa", None):
         ghsa_src = GHSAEnrichmentSource(ctx)
-        ghsa_src.load_offline(db_path=str(args.ghsa), force_reindex=force)
+        if not ghsa_src.load_offline(db_path=str(args.ghsa), force_reindex=force):
+            raise VppError(
+                f"Failed to sync GHSA offline feed from '{args.ghsa}': source was empty, unreadable, or invalid.",
+                exit_code=1,
+            )
         synced.append("ghsa")
 
     if feed_sel in ("all", "osv") and getattr(args, "osv", None):
         osv_src = OSVEnrichmentSource(ctx)
-        osv_src.load_offline(db_path=str(args.osv), force_reindex=force)
+        if not osv_src.load_offline(db_path=str(args.osv), force_reindex=force):
+            raise VppError(
+                f"Failed to sync OSV offline feed from '{args.osv}': source was empty, unreadable, or invalid.",
+                exit_code=1,
+            )
         synced.append("osv")
 
     print(f"[OK] Synced intel feeds: {', '.join(synced) if synced else 'none'}")
@@ -2744,6 +2930,89 @@ def _load_ml_corpus_records(pfh: PermFileHandler, corpus_path: Optional[Path]) -
     raise ValueError("ML corpus JSON must be a list of objects or {'records': [...]}.")
 
 
+_ML_BUILTIN_ACI_ALIASES = frozenset({"aci", "aci_v3", "aci_v3_core", "aci@3.0"})
+_ML_BUILTIN_PRE_KEV_ALIASES = frozenset({"pre_kev", "pre-kev", "pre_kev_v1", "pre_kev_v1_core", "pre_kev@1.0"})
+_ML_BUILTIN_ALIASES = _ML_BUILTIN_ACI_ALIASES | _ML_BUILTIN_PRE_KEV_ALIASES
+
+
+def _inspect_ml_workspace_summary(
+    pfh: PermFileHandler,
+    raw_db: Any,
+    requested_run_id: Optional[str],
+) -> Dict[str, Any]:
+    from vulnparse_pin.storage.repositories import _table_columns, _table_exists
+    from vulnparse_pin.utils.runmanifest import _resolve_ml_governance_from_db
+
+    db_path = _authorize_existing_db_path(pfh, raw_db, read_only=True)
+    try:
+        with VppDatabase(db_path, read_only=True) as db:
+            runs = list_runs(db)
+            req_rid = str(requested_run_id).strip() if requested_run_id is not None and str(requested_run_id).strip() else None
+            if req_rid is not None:
+                if not any(str(r["run_id"]) == req_rid for r in runs):
+                    raise VppError(f"Run '{req_rid}' does not exist in {db_path}.", exit_code=1)
+                target_run_id = req_rid
+            elif runs:
+                target_run_id = str(runs[0]["run_id"])
+            else:
+                return {
+                    "db_path": str(db_path),
+                    "run_id": None,
+                    "ml_governance": None,
+                    "aci_signals_count": 0,
+                    "pre_kev_alert_count": 0,
+                }
+
+            run_row = db.execute(
+                "SELECT intel_metadata_json FROM runs WHERE run_id = ?",
+                [target_run_id],
+            ).fetchone()
+            intel_meta: Dict[str, Any] = {}
+            if run_row and run_row[0]:
+                try:
+                    parsed_meta = json.loads(str(run_row[0]))
+                    if isinstance(parsed_meta, dict):
+                        intel_meta = parsed_meta
+                except Exception:
+                    intel_meta = {}
+
+            ml_governance: Optional[Dict[str, Any]]
+            try:
+                ml_governance = _resolve_ml_governance_from_db(db.conn, target_run_id, intel_meta)
+            except Exception as exc:
+                ml_governance = {"error": str(exc)}
+
+            aci_signals_count = 0
+            if _table_exists(db.conn, "aci_signals"):
+                aci_row = db.execute(
+                    "SELECT COUNT(*) FROM aci_signals WHERE run_id = ?",
+                    [target_run_id],
+                ).fetchone()
+                aci_signals_count = int(aci_row[0] or 0) if aci_row else 0
+
+            summary_counts = get_run_summary_counts(db, target_run_id)
+            pre_kev_alert_count = int(summary_counts.get("pre_kev_findings") or 0)
+            if pre_kev_alert_count == 0 and int(summary_counts.get("total_findings") or 0) == 0:
+                if "pre_kev_flag" in _table_columns(db.conn, "enrichment_snapshots"):
+                    pk_snap = db.execute(
+                        "SELECT COUNT(*) FROM enrichment_snapshots WHERE run_id = ? AND COALESCE(pre_kev_flag, FALSE)",
+                        [target_run_id],
+                    ).fetchone()
+                    pre_kev_alert_count = int(pk_snap[0] or 0) if pk_snap else 0
+
+            return {
+                "db_path": str(db_path),
+                "run_id": target_run_id,
+                "ml_governance": ml_governance,
+                "aci_signals_count": aci_signals_count,
+                "pre_kev_alert_count": pre_kev_alert_count,
+            }
+    except VppError:
+        raise
+    except (duckdb.Error, OSError, ValueError) as exc:
+        raise VppError(f"Failed to inspect DuckDB workspace '{db_path}': {exc}", exit_code=1) from exc
+
+
 def run_ml_command(args: Any) -> int:
     args._quiet_banner = True
     args.no_nvd = True
@@ -2753,6 +3022,7 @@ def run_ml_command(args: Any) -> int:
         return 0
 
     try:
+        import vulnparse_pin.ml as _ml_mod
         from vulnparse_pin.ml import (
             calibrate_ml_model,
             evaluate_ml_corpus,
@@ -2762,15 +3032,54 @@ def run_ml_command(args: Any) -> int:
     except ImportError as exc:
         raise VppError(f"VulnParse-Pin ML module is unavailable: {exc}", exit_code=1) from exc
 
+    def _get_load_signed_model() -> Any:
+        fn = getattr(_ml_mod, "load_signed_model", None)
+        if callable(fn):
+            return fn
+        from vulnparse_pin.ml.registry import load_signed_model as _reg_load
+
+        return _reg_load
+
+    def _get_discover_signed_models() -> Any:
+        fn = getattr(_ml_mod, "discover_signed_models_in_dir", None)
+        if callable(fn):
+            return fn
+        from vulnparse_pin.ml.registry import discover_signed_models_in_dir as _reg_discover
+
+        return _reg_discover
+
     action = str(getattr(args, "action", "status") or "status").strip().lower()
     pfh = runtime.pfh
     corpus_arg = getattr(args, "corpus", None)
     corpus_path = pfh.ensure_readable_file(corpus_arg, label="ML Corpus") if corpus_arg else None
     out_arg = getattr(args, "output", None)
     out_path = authorize_output_path(pfh, out_arg, label="ML Output") if out_arg else None
+    model_dir_arg = getattr(args, "model_dir", None)
     model_arg = str(getattr(args, "model", "aci") or "aci").strip()
+    model_arg_lower = model_arg.lower()
     provider_arg = str(getattr(args, "provider", "auto") or "auto").strip()
     task_arg = str(getattr(args, "task", "pre_kev_breakout") or "pre_kev_breakout").strip()
+
+    def _resolve_custom_model(raw_model: str, model_dir_path: Optional[Path]) -> tuple[Path, Any, str]:
+        candidate = Path(raw_model).expanduser()
+        if model_dir_path is not None and not candidate.is_absolute() and not os.path.lexists(str(candidate)):
+            in_dir = model_dir_path / candidate
+            if os.path.lexists(str(in_dir)):
+                candidate = in_dir
+        readable = Path(pfh.ensure_readable_file(candidate, label="ML Model Artifact"))
+        loader = _get_load_signed_model()
+        loaded_art = loader(readable, provider=provider_arg)
+        art_task = str(getattr(loaded_art, "task", "") or "").strip()
+        if art_task == "aci_capabilities":
+            inferred_model = "aci"
+        elif art_task == "pre_kev_breakout":
+            inferred_model = "pre_kev"
+        else:
+            raise VppError(
+                f"Unsupported ML model task '{art_task}' in artifact '{readable}'.",
+                exit_code=1,
+            )
+        return readable, loaded_art, inferred_model
 
     try:
         if action == "status":
@@ -2780,22 +3089,85 @@ def run_ml_command(args: Any) -> int:
                 ctx=runtime.ctx,
                 provider=provider_arg,
             )
+            if isinstance(result, dict):
+                result = dict(result)
+                if model_dir_arg:
+                    model_dir_path = Path(pfh.ensure_readable_dir(model_dir_arg, label="ML Model Directory"))
+                    discover_fn = _get_discover_signed_models()
+                    result["model_dir"] = str(model_dir_path)
+                    result["model_dir_artifacts"] = discover_fn(
+                        model_dir_path,
+                        provider=provider_arg,
+                        pfh=pfh,
+                    )
+
+                raw_db_arg = getattr(args, "db", None)
+                run_id_arg = getattr(args, "run_id", None)
+                db_explicit = bool(raw_db_arg is not None and str(raw_db_arg) != ".vpp.db")
+                run_id_explicit = bool(run_id_arg is not None and str(run_id_arg).strip())
+                db_lexists = bool(raw_db_arg) and os.path.lexists(str(raw_db_arg))
+                if db_explicit or run_id_explicit or db_lexists:
+                    result["workspace_summary"] = _inspect_ml_workspace_summary(
+                        pfh,
+                        raw_db_arg or ".vpp.db",
+                        run_id_arg,
+                    )
         elif action == "eval":
             if corpus_path is None:
                 raise VppError("'vpp ml eval' requires --corpus PATH.", exit_code=2)
-            records = _load_ml_corpus_records(pfh, corpus_path)
-            result = _invoke_ml_fn(
-                evaluate_ml_corpus,
-                corpus=records,
-                model=model_arg,
-                provider=provider_arg,
+            model_dir_path = (
+                Path(pfh.ensure_readable_dir(model_dir_arg, label="ML Model Directory"))
+                if model_dir_arg
+                else None
             )
+            records = _load_ml_corpus_records(pfh, corpus_path)
+            if model_arg_lower in _ML_BUILTIN_ALIASES:
+                eval_model = "aci" if model_arg_lower in _ML_BUILTIN_ACI_ALIASES else "pre_kev"
+                result = _invoke_ml_fn(
+                    evaluate_ml_corpus,
+                    corpus=records,
+                    model=eval_model,
+                    provider=provider_arg,
+                )
+            else:
+                custom_path, _, inferred_model = _resolve_custom_model(model_arg, model_dir_path)
+                result = _invoke_ml_fn(
+                    evaluate_ml_corpus,
+                    corpus=records,
+                    model=inferred_model,
+                    model_path=custom_path,
+                    provider=provider_arg,
+                )
         elif action == "calibrate":
             if corpus_path is None:
                 raise VppError("'vpp ml calibrate' requires --corpus PATH.", exit_code=2)
+            model_dir_path: Optional[Path] = None
+            if model_dir_arg:
+                model_dir_path = (
+                    authorize_output_dir(pfh, model_dir_arg, label="ML Model Directory")
+                    if out_path is None
+                    else Path(pfh.ensure_readable_dir(model_dir_arg, label="ML Model Directory"))
+                )
             records = _load_ml_corpus_records(pfh, corpus_path)
+            if model_arg_lower in _ML_BUILTIN_ALIASES:
+                cal_target: Any = (
+                    "aci_v3_core"
+                    if model_arg_lower in _ML_BUILTIN_ACI_ALIASES
+                    else "pre_kev_v1_core"
+                )
+                cal_stem = str(cal_target)
+            else:
+                custom_path, loaded_art, _ = _resolve_custom_model(model_arg, model_dir_path)
+                cal_target = custom_path
+                cal_stem = str(getattr(loaded_art, "model_id", None) or custom_path.stem)
+            if out_path is None and model_dir_path is not None:
+                out_path = authorize_output_path(
+                    pfh,
+                    model_dir_path / f"{cal_stem}_calibrated.json",
+                    label="ML Output",
+                )
             result = calibrate_ml_model(
-                model_arg if model_arg not in ("aci", "pre_kev") else ("aci_v3_core" if model_arg == "aci" else "pre_kev_v1_core"),
+                cal_target,
                 records,
                 output_path=out_path,
                 provider=provider_arg,
@@ -2803,6 +3175,19 @@ def run_ml_command(args: Any) -> int:
         elif action == "train":
             if corpus_path is None:
                 raise VppError("'vpp ml train' requires --corpus PATH.", exit_code=2)
+            if model_dir_arg:
+                model_dir_path = authorize_output_dir(pfh, model_dir_arg, label="ML Model Directory")
+                if out_path is None:
+                    default_fname = (
+                        "aci_v3_custom.json"
+                        if task_arg == "aci_capabilities"
+                        else "pre_kev_v1_custom.json"
+                    )
+                    out_path = authorize_output_path(
+                        pfh,
+                        model_dir_path / default_fname,
+                        label="ML Output",
+                    )
             records = _load_ml_corpus_records(pfh, corpus_path)
             result = train_ml_model(
                 records,
@@ -2817,7 +3202,7 @@ def run_ml_command(args: Any) -> int:
         raise VppError(f"ML '{action}' failed: {exc}", exit_code=1) from exc
 
     payload = asdict(result) if is_dataclass(result) else result
-    if isinstance(payload, dict) and "payload" in payload and not getattr(args, "output", None):
+    if isinstance(payload, dict) and "payload" in payload and out_path is None:
         payload = {k: v for k, v in payload.items() if k != "payload"}
     if getattr(args, "json_output", False):
         print(json.dumps(payload, indent=2, default=str))
@@ -2880,15 +3265,24 @@ def run_mcp_command(args: Any) -> int:
         ws_root = pfh.allow_workspace_root(ws_root_arg)
 
     assets_arg = getattr(args, "assets", None)
-    assets_path = pfh.ensure_readable_file(assets_arg, label="Assets Config") if assets_arg else None
+    assets_path: Optional[Path] = None
+    if assets_arg:
+        raw_assets = Path(assets_arg)
+        if allow_write or getattr(pfh, "forbid_symlinks_read", True):
+            try:
+                _check_no_symlinks_or_loops(raw_assets, label="Assets Config")
+            except ValueError as exc:
+                raise VppError(str(exc), exit_code=1) from exc
+        assets_path = pfh.ensure_readable_file(raw_assets, label="Assets Config")
     decisions_arg = getattr(args, "decisions", None)
     decisions_path: Optional[Path] = None
     if decisions_arg:
         raw_dec = Path(decisions_arg)
-        try:
-            _check_no_symlinks_or_loops(raw_dec, label="Decisions Config")
-        except ValueError as exc:
-            raise VppError(str(exc), exit_code=1) from exc
+        if allow_write or getattr(pfh, "forbid_symlinks_read", True):
+            try:
+                _check_no_symlinks_or_loops(raw_dec, label="Decisions Config")
+            except ValueError as exc:
+                raise VppError(str(exc), exit_code=1) from exc
         if os.path.lexists(str(raw_dec)):
             decisions_path = pfh.ensure_readable_file(raw_dec, label="Decisions Config")
         elif allow_write:
@@ -2896,21 +3290,23 @@ def run_mcp_command(args: Any) -> int:
         else:
             decisions_path = pfh.ensure_readable_file(raw_dec, label="Decisions Config")
 
-    mcp_pfh_roots: List[Path] = []
     if ws_root is not None:
-        mcp_pfh_roots.append(ws_root.resolve())
-    mcp_pfh_roots.append(db_path.resolve().parent)
-    if assets_path is not None:
-        mcp_pfh_roots.append(assets_path.resolve().parent)
-    if decisions_path is not None:
-        mcp_pfh_roots.append(decisions_path.resolve().parent)
-    if bool(getattr(args, "portable", False)):
-        mcp_pfh_roots.append(Path.cwd().resolve())
+        dedup_roots: List[Path] = [ws_root.resolve()]
+        eff_enforce_root_read = True
+    else:
+        mcp_pfh_roots: List[Path] = [db_path.resolve().parent]
+        if assets_path is not None:
+            mcp_pfh_roots.append(assets_path.resolve().parent)
+        if decisions_path is not None:
+            mcp_pfh_roots.append(decisions_path.resolve().parent)
+        if bool(getattr(args, "portable", False)):
+            mcp_pfh_roots.append(Path.cwd().resolve())
 
-    dedup_roots: List[Path] = []
-    for root in mcp_pfh_roots:
-        if root not in dedup_roots:
-            dedup_roots.append(root)
+        dedup_roots = []
+        for root in mcp_pfh_roots:
+            if root not in dedup_roots:
+                dedup_roots.append(root)
+        eff_enforce_root_read = bool(getattr(args, "enforce_root_read", False))
 
     mcp_pfh = PermFileHandler(
         logger=mcp_logger,
@@ -2920,7 +3316,7 @@ def run_mcp_command(args: Any) -> int:
         hide_home=True,
         forbid_symlinks_read=bool(getattr(args, "forbid_symlinks_read", True)),
         forbid_symlinks_write=bool(getattr(args, "forbid_symlinks_write", True)),
-        enforce_roots_on_read=bool(getattr(args, "enforce_root_read", False)),
+        enforce_roots_on_read=eff_enforce_root_read,
         enforce_roots_on_write=bool(getattr(args, "enforce_root_write", True)),
         file_mode=0o600 if getattr(args, "file_mode", None) is None else int(getattr(args, "file_mode")),
         dir_mode=0o700 if getattr(args, "dir_mode", None) is None else int(getattr(args, "dir_mode")),
@@ -2936,7 +3332,7 @@ def run_mcp_command(args: Any) -> int:
         portable=bool(getattr(args, "portable", False)),
         forbid_symlinks_read=bool(getattr(args, "forbid_symlinks_read", True)),
         forbid_symlinks_write=bool(getattr(args, "forbid_symlinks_write", True)),
-        enforce_root_read=bool(getattr(args, "enforce_root_read", False)),
+        enforce_root_read=eff_enforce_root_read,
         enforce_root_write=bool(getattr(args, "enforce_root_write", True)),
     )
 
@@ -2993,10 +3389,11 @@ def run_gui_command(args: Any) -> int:
     assets_path: Optional[Path] = None
     if assets_arg:
         raw_assets = Path(assets_arg)
-        try:
-            _check_no_symlinks_or_loops(raw_assets, label="Assets Config")
-        except ValueError as exc:
-            raise VppError(str(exc), exit_code=1) from exc
+        if allow_write or getattr(pfh, "forbid_symlinks_read", True):
+            try:
+                _check_no_symlinks_or_loops(raw_assets, label="Assets Config")
+            except ValueError as exc:
+                raise VppError(str(exc), exit_code=1) from exc
         if os.path.lexists(str(raw_assets)):
             assets_path = pfh.ensure_readable_file(raw_assets, label="Assets Config")
             try:
@@ -3012,10 +3409,11 @@ def run_gui_command(args: Any) -> int:
     decisions_path: Optional[Path] = None
     if decisions_arg:
         raw_dec = Path(decisions_arg)
-        try:
-            _check_no_symlinks_or_loops(raw_dec, label="Decisions Config")
-        except ValueError as exc:
-            raise VppError(str(exc), exit_code=1) from exc
+        if allow_write or getattr(pfh, "forbid_symlinks_read", True):
+            try:
+                _check_no_symlinks_or_loops(raw_dec, label="Decisions Config")
+            except ValueError as exc:
+                raise VppError(str(exc), exit_code=1) from exc
         if os.path.lexists(str(raw_dec)):
             decisions_path = pfh.ensure_readable_file(raw_dec, label="Decisions Config")
             try:
@@ -3031,27 +3429,29 @@ def run_gui_command(args: Any) -> int:
     template_dir: Optional[Path] = None
     if template_dir_arg:
         raw_tpl = Path(template_dir_arg).expanduser()
-        if bool(getattr(args, "forbid_symlinks_read", True)):
+        if getattr(pfh, "forbid_symlinks_read", True):
             try:
                 _check_no_symlinks_or_loops(raw_tpl, label="Template Directory")
             except ValueError as exc:
                 raise VppError(str(exc), exit_code=1) from exc
         template_dir = raw_tpl
 
-    gui_roots: List[Path] = []
     if ws_root is not None:
-        gui_roots.append(ws_root.resolve())
-    gui_roots.append(db_path.resolve().parent)
-    if assets_path is not None:
-        gui_roots.append(assets_path.resolve().parent)
-    if decisions_path is not None:
-        gui_roots.append(decisions_path.resolve().parent)
-    if template_dir is not None and template_dir.exists():
-        gui_roots.append(template_dir.resolve())
-    if bool(getattr(args, "portable", False)):
-        gui_roots.append(Path.cwd().resolve())
+        dedup_roots: List[Path] = [ws_root.resolve()]
+        eff_enforce_root_read = True
+    else:
+        gui_roots: List[Path] = [db_path.resolve().parent]
+        if assets_path is not None:
+            gui_roots.append(assets_path.resolve().parent)
+        if decisions_path is not None:
+            gui_roots.append(decisions_path.resolve().parent)
+        if template_dir is not None and template_dir.exists():
+            gui_roots.append(template_dir.resolve())
+        if bool(getattr(args, "portable", False)):
+            gui_roots.append(Path.cwd().resolve())
+        dedup_roots = list(dict.fromkeys(gui_roots))
+        eff_enforce_root_read = bool(getattr(args, "enforce_root_read", False))
 
-    dedup_roots: List[Path] = list(dict.fromkeys(gui_roots))
     gui_pfh = PermFileHandler(
         logger=gui_logger,
         root_dir=dedup_roots[0],
@@ -3060,7 +3460,7 @@ def run_gui_command(args: Any) -> int:
         hide_home=True,
         forbid_symlinks_read=bool(getattr(args, "forbid_symlinks_read", True)),
         forbid_symlinks_write=bool(getattr(args, "forbid_symlinks_write", True)),
-        enforce_roots_on_read=bool(getattr(args, "enforce_root_read", False)),
+        enforce_roots_on_read=eff_enforce_root_read,
         enforce_roots_on_write=bool(getattr(args, "enforce_root_write", True)),
         file_mode=0o600 if getattr(args, "file_mode", None) is None else int(getattr(args, "file_mode")),
         dir_mode=0o700 if getattr(args, "dir_mode", None) is None else int(getattr(args, "dir_mode")),
@@ -3078,7 +3478,7 @@ def run_gui_command(args: Any) -> int:
         portable=bool(getattr(args, "portable", False)),
         forbid_symlinks_read=bool(getattr(args, "forbid_symlinks_read", True)),
         forbid_symlinks_write=bool(getattr(args, "forbid_symlinks_write", True)),
-        enforce_root_read=bool(getattr(args, "enforce_root_read", False)),
+        enforce_root_read=eff_enforce_root_read,
         enforce_root_write=bool(getattr(args, "enforce_root_write", True)),
     )
     return serve_gui(
@@ -3121,6 +3521,8 @@ def run_assets_command(args: Any) -> int:
 
         checked_inputs: List[Path] = []
         for inp in getattr(args, "inputs", None) or []:
+            # Raw inventory export sources are unconditionally fail-closed on symlinks
+            # (matching inventory_compiler._read_bytes_safe Pillar 4 invariant).
             try:
                 _check_no_symlinks_or_loops(Path(inp).expanduser(), label="Inventory Export")
             except ValueError as exc:
@@ -3143,10 +3545,11 @@ def run_assets_command(args: Any) -> int:
         merge_arg = getattr(args, "merge", None)
         merge_stats: Optional[Dict[str, int]] = None
         if merge_arg:
-            try:
-                _check_no_symlinks_or_loops(Path(merge_arg).expanduser(), label="Existing Assets Config")
-            except ValueError as exc:
-                raise VppError(str(exc), exit_code=1) from exc
+            if getattr(pfh, "forbid_symlinks_read", True):
+                try:
+                    _check_no_symlinks_or_loops(Path(merge_arg).expanduser(), label="Existing Assets Config")
+                except ValueError as exc:
+                    raise VppError(str(exc), exit_code=1) from exc
             merge_file = pfh.ensure_readable_file(merge_arg, label="Existing Assets Config")
             try:
                 safe_y = YAML(typ="safe", pure=True)
@@ -3217,10 +3620,11 @@ def run_assets_command(args: Any) -> int:
         asset_matcher: Optional[AssetContextMatcher] = None
         assets_arg = getattr(args, "assets", None)
         if assets_arg:
-            try:
-                _check_no_symlinks_or_loops(Path(assets_arg).expanduser(), label="Assets Config")
-            except ValueError as exc:
-                raise VppError(str(exc), exit_code=1) from exc
+            if getattr(pfh, "forbid_symlinks_read", True):
+                try:
+                    _check_no_symlinks_or_loops(Path(assets_arg).expanduser(), label="Assets Config")
+                except ValueError as exc:
+                    raise VppError(str(exc), exit_code=1) from exc
             asset_file = pfh.ensure_readable_file(assets_arg, label="Assets Config")
             try:
                 asset_matcher = AssetContextMatcher.from_file(asset_file, pfh=pfh)
@@ -3299,10 +3703,11 @@ def run_assets_command(args: Any) -> int:
         merge_arg = getattr(args, "merge", None)
         merge_stats = None
         if merge_arg:
-            try:
-                _check_no_symlinks_or_loops(Path(merge_arg).expanduser(), label="Existing Assets Config")
-            except ValueError as exc:
-                raise VppError(str(exc), exit_code=1) from exc
+            if getattr(pfh, "forbid_symlinks_read", True):
+                try:
+                    _check_no_symlinks_or_loops(Path(merge_arg).expanduser(), label="Existing Assets Config")
+                except ValueError as exc:
+                    raise VppError(str(exc), exit_code=1) from exc
             merge_file = pfh.ensure_readable_file(merge_arg, label="Existing Assets Config")
             try:
                 safe_y = YAML(typ="safe", pure=True)

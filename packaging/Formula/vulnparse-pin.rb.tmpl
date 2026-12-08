@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2025-2026 Quashawn Ashley
 
+require "digest"
+
 class VulnparsePin < Formula
   desc "Vulnerability Intelligence and Decision Support Engine"
   homepage "https://vulnparse-pin.com"
@@ -17,8 +19,26 @@ __BOTTLE_SHA256_LINES__
 
   def install
     python3 = Formula["python@3.12"].opt_bin/"python3.12"
+    build_venv = buildpath/"build-venv"
+    system python3, "-m", "venv", build_venv
+    system build_venv/"bin/python", "-m", "pip", "install",
+           "--no-cache-dir", "--require-hashes", "--only-binary=:all:",
+           "-r", buildpath/"packaging/requirements-build.txt"
+    system build_venv/"bin/python", "-m", "build", "--no-isolation",
+           "--wheel", "--outdir", buildpath/"dist-wheel", buildpath
+
     system python3, "-m", "venv", libexec
-    system libexec/"bin/python", "-m", "pip", "install", "--no-cache-dir", ".[ui]"
+    system libexec/"bin/python", "-m", "pip", "install",
+           "--no-cache-dir", "--require-hashes", "--only-binary=:all:",
+           "-r", buildpath/"packaging/requirements-ui.txt"
+
+    wheel = Dir[buildpath/"dist-wheel/*.whl"].fetch(0)
+    wheel_sha = Digest::SHA256.file(wheel).hexdigest
+    wheel_req = buildpath/"vpp-wheel.txt"
+    wheel_req.write("#{wheel} --hash=sha256:#{wheel_sha}\n")
+    system libexec/"bin/python", "-m", "pip", "install",
+           "--no-cache-dir", "--no-index", "--no-deps", "--require-hashes",
+           "-r", wheel_req
 
     %w[vpp vulnparse-pin].each do |cmd|
       (bin/cmd).write <<~SH

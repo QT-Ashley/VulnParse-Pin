@@ -60,30 +60,32 @@ def _score_signal_components_from_policy_values(
     raw = 0.0
     reasons: List[str] = []
 
-    if cvss is not None:
+    if cvss is not None and not isinstance(cvss, bool):
         try:
             c = float(cvss)
-            raw += c
-            reasons.append(f"cvss={c:.2f}")
+            if math.isfinite(c):
+                raw += c
+                reasons.append(f"cvss={c:.2f}")
         except (TypeError, ValueError):
             pass
 
-    if epss is not None:
+    if epss is not None and not isinstance(epss, bool):
         try:
             e = float(epss)
-            e = min(max(e, float(policy_values["epss_min"])), float(policy_values["epss_max"]))
-            e_scaled = e * float(policy_values["epss_scale"])
+            if math.isfinite(e):
+                e = min(max(e, float(policy_values["epss_min"])), float(policy_values["epss_max"]))
+                e_scaled = e * float(policy_values["epss_scale"])
 
-            mult = 1.0
-            if e >= 0.70:
-                mult = float(policy_values["w_epss_high"])
-                reasons.append(f"epss_high*{policy_values['w_epss_high']:g}")
-            elif e >= 0.40:
-                mult = float(policy_values["w_epss_medium"])
-                reasons.append(f"epss_medium*{policy_values['w_epss_medium']:g}")
+                mult = 1.0
+                if e >= 0.70:
+                    mult = float(policy_values["w_epss_high"])
+                    reasons.append(f"epss_high*{policy_values['w_epss_high']:g}")
+                elif e >= 0.40:
+                    mult = float(policy_values["w_epss_medium"])
+                    reasons.append(f"epss_medium*{policy_values['w_epss_medium']:g}")
 
-            raw += e_scaled * mult
-            reasons.append(f"epss={e:.5f}({e_scaled:.2f})")
+                raw += e_scaled * mult
+                reasons.append(f"epss={e:.5f}({e_scaled:.2f})")
         except (TypeError, ValueError):
             pass
 
@@ -114,9 +116,13 @@ def _score_components_from_policy(
         return None
 
     if whole_cve_raw is not None:
+        if isinstance(whole_cve_raw, bool):
+            return None
         try:
             raw = float(whole_cve_raw)
         except (TypeError, ValueError):
+            return None
+        if not math.isfinite(raw):
             return None
         reasons = list(attrs.get("whole_cve_reason_parts") or ["Whole-of-CVEs Aggregated"])
     else:
@@ -127,6 +133,8 @@ def _score_components_from_policy(
             epss=epss,
             policy_values=policy_values,
         )
+        if not reasons or not math.isfinite(raw):
+            return None
 
     if nmap_open_port:
         nmap_bonus = float(policy_values.get("nmap_port_bonus", 0.0))
@@ -505,10 +513,10 @@ class ScoringPass(Pass):
         if not cve_id:
             return None
 
-        cvss = record.get("resolved_cvss_score")
+        cvss = _safe_float(record.get("resolved_cvss_score"))
         if cvss is None:
-            cvss = record.get("scanner_cvss_score")
-        epss = record.get("epss_score")
+            cvss = _safe_float(record.get("scanner_cvss_score"))
+        epss = _safe_float(record.get("epss_score"))
         kev = bool(record.get("cisa_kev", False))
         exploit = bool(record.get("exploit_available", False))
 
@@ -519,10 +527,12 @@ class ScoringPass(Pass):
             epss=epss,
             policy_values=self._policy_values(),
         )
-        if raw <= 0.0:
+        if not math.isfinite(raw) or raw <= 0.0:
             return None
 
         score = (raw / self.policy.max_raw_risk) * self.policy.max_op_risk
+        if not math.isfinite(score):
+            return None
         score = max(0.0, min(score, self.policy.max_op_risk))
         band = self._band(raw)
         return {
@@ -882,13 +892,15 @@ class ScoringPass(Pass):
             return self._score_one_cached(f, asset_id, attrs)
 
         signature = self._score_signature(attrs)
-        cached = score_memo.get(signature)
+        with self._memo_lock:
+            has_cached = signature in score_memo
+            cached = score_memo.get(signature) if has_cached else None
 
-        if cached is None and signature not in score_memo:
+        if not has_cached:
             computed = self._calculate_score_components(attrs)
             with self._memo_lock:
                 score_memo[signature] = computed
-            cached = computed
+                cached = computed
 
         if cached is None:
             return None
@@ -907,11 +919,17 @@ class ScoringPass(Pass):
 
     def _score_signature(self, attrs: Dict[str, Any]) -> Tuple[bool, bool, Any, Any, bool]:
         """Build deterministic memoization key from cached scoring inputs."""
+        cvss = attrs.get("cvss", None)
+        epss = attrs.get("epss", None)
+        if isinstance(cvss, bool) or (isinstance(cvss, float) and not math.isfinite(cvss)):
+            cvss = None
+        if isinstance(epss, bool) or (isinstance(epss, float) and not math.isfinite(epss)):
+            epss = None
         return (
             bool(attrs.get("kev", False)),
             bool(attrs.get("exploit", False)),
-            attrs.get("cvss", None),
-            attrs.get("epss", None),
+            cvss,
+            epss,
             bool(attrs.get("nmap_open_port", False)),
         )
 
@@ -934,9 +952,13 @@ class ScoringPass(Pass):
             return None
 
         if whole_cve_raw is not None:
+            if isinstance(whole_cve_raw, bool):
+                return None
             try:
                 raw = float(whole_cve_raw)
             except (TypeError, ValueError):
+                return None
+            if not math.isfinite(raw):
                 return None
             reasons = list(attrs.get("whole_cve_reason_parts") or ["Whole-of-CVEs Aggregated"])
         else:
@@ -947,6 +969,8 @@ class ScoringPass(Pass):
                 epss=epss,
                 policy_values=self._policy_values(),
             )
+            if not reasons or not math.isfinite(raw):
+                return None
 
         # NMAP Component
         if nmap_open_port:
@@ -1054,13 +1078,13 @@ def _norm_cwe(val: Any) -> Optional[str]:
 
 
 def _safe_float(val: Any) -> Optional[float]:
-    if val is None:
+    if val is None or isinstance(val, bool):
         return None
     try:
         f = float(val)
     except (TypeError, ValueError):
         return None
-    if math.isnan(f) or math.isinf(f):
+    if not math.isfinite(f):
         return None
     return f
 
@@ -2813,6 +2837,7 @@ class ScoringV3Pass(Pass):
                 scored_findings[fid] = sf
                 f.raw_risk_score = raw_s
                 f.operational_score = op_s
+                f.risk_score = op_s
                 f.risk_band = band
                 f.score_trace = trace
                 raw_sum += raw_s

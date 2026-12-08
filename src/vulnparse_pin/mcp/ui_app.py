@@ -540,6 +540,8 @@ _WORKBENCH_JS = """
     preKevFindings: [],
     findings: [],
     findingsTotal: 0,
+    findingsOffset: 0,
+    findingsPageSize: 100,
     findingsFilter: "all",
     findingsSearch: "",
     selectedFindingId: null,
@@ -927,6 +929,9 @@ _WORKBENCH_JS = """
     if (Array.isArray(data.findings)) {
       state.findings = data.findings;
       state.findingsTotal = safeNum(data.total, data.findings.length);
+      if (hasOwn(data, "offset")) {
+        state.findingsOffset = Math.max(0, safeNum(data.offset, 0));
+      }
       if (hintName === "vpp_query_findings") {
         var pre = [];
         for (var i = 0; i < data.findings.length; i += 1) {
@@ -1211,6 +1216,7 @@ _WORKBENCH_JS = """
       state.actions = snap.actions;
       state.findings = snap.findings;
       state.findingsTotal = snap.findings.length;
+      state.findingsOffset = 0;
       state.preKevFindings = snap.pre_kev_findings;
       state.diffReport = snap.diff;
       var snapDefList = Array.isArray(snap.deferred_findings) ? snap.deferred_findings : [];
@@ -1419,8 +1425,12 @@ _WORKBENCH_JS = """
       renderFindings();
       return;
     }
-    var params = { run_id: state.runId || undefined, limit: 100, offset: 0 };
-    if (state.findingsFilter === "p1") { params.priority = "P1"; }
+    var params = {
+      run_id: state.runId || undefined,
+      limit: state.findingsPageSize,
+      offset: state.findingsOffset
+    };
+    if (state.findingsFilter === "p1") { params.priority = "P1,P1B"; }
     else if (state.findingsFilter === "active") { params.decision_status = "active"; }
     else if (state.findingsFilter === "deferred") { params.decision_status = "waived"; }
     else if (state.findingsFilter === "invalidated") { params.decision_status = "invalidated"; }
@@ -1437,6 +1447,7 @@ _WORKBENCH_JS = """
 
   function loadLoopbackRunData(runId) {
     state.runId = runId || state.runId;
+    state.findingsOffset = 0;
     state.selectedActionIds = Object.create(null);
     state.simResult = null;
     state.findingDetail = null;
@@ -1472,30 +1483,43 @@ _WORKBENCH_JS = """
       sel.classList.add("vpp-hidden");
       return;
     }
+    var prevBase = baseSel ? String(baseSel.value || "") : "";
+    var prevTarget = tgtSel ? String(tgtSel.value || "") : "";
+    var runIdSet = Object.create(null);
+    for (var rIdx = 0; rIdx < state.runs.length; rIdx += 1) {
+      runIdSet[String(state.runs[rIdx].run_id)] = true;
+    }
+    var keepBase = Boolean(prevBase && hasOwn(runIdSet, prevBase));
+    var keepTarget = Boolean(prevTarget && hasOwn(runIdSet, prevTarget));
     sel.classList.remove("vpp-hidden");
     clearNode(sel);
     if (baseSel) { clearNode(baseSel); }
     if (tgtSel) { clearNode(tgtSel); }
     for (var i = 0; i < state.runs.length; i += 1) {
       var r = state.runs[i];
-      var lbl = String(r.run_id) + " (" + String(r.profile || "default") + ", " + String(r.finding_count || 0) + " findings)";
+      var ridStr = String(r.run_id);
+      var lbl = ridStr + " (" + String(r.profile || "default") + ", " + String(r.finding_count || 0) + " findings)";
       var opt = el("option", null, lbl);
-      opt.value = r.run_id;
-      if (r.run_id === state.runId) { opt.selected = true; }
+      opt.value = ridStr;
+      if (ridStr === state.runId) { opt.selected = true; }
       sel.appendChild(opt);
       if (baseSel) {
-        var bOpt = el("option", null, r.run_id);
-        bOpt.value = r.run_id;
-        if (i === 1) { bOpt.selected = true; }
+        var bOpt = el("option", null, ridStr);
+        bOpt.value = ridStr;
+        if (keepBase ? (ridStr === prevBase) : (i === 1)) { bOpt.selected = true; }
         baseSel.appendChild(bOpt);
       }
       if (tgtSel) {
-        var tOpt = el("option", null, r.run_id);
-        tOpt.value = r.run_id;
-        if (r.run_id === state.runId || (i === 0 && !state.runId)) { tOpt.selected = true; }
+        var tOpt = el("option", null, ridStr);
+        tOpt.value = ridStr;
+        if (keepTarget ? (ridStr === prevTarget) : (ridStr === state.runId || (i === 0 && !state.runId))) {
+          tOpt.selected = true;
+        }
         tgtSel.appendChild(tOpt);
       }
     }
+    if (baseSel && keepBase) { baseSel.value = prevBase; }
+    if (tgtSel && keepTarget) { tgtSel.value = prevTarget; }
   }
 
   function renderOverview() {
@@ -1791,8 +1815,12 @@ _WORKBENCH_JS = """
   function renderFindings() {
     var listNode = document.getElementById("vpp-findings-list");
     var countNode = document.getElementById("vpp-findings-count");
+    var prevBtn = document.getElementById("vpp-findings-prev");
+    var nextBtn = document.getElementById("vpp-findings-next");
     clearNode(listNode);
     var items = state.findings || [];
+    var pageSize = Math.max(1, safeNum(state.findingsPageSize, 100));
+    var totalCount = safeNum(state.findingsTotal, items.length);
     if (state.mode === "static-simulator") {
       if (state.findingsFilter === "deferred" && state.snapshot && Array.isArray(state.snapshot.deferred_findings)) {
         items = state.snapshot.deferred_findings.filter(function (f) { return isWaivedStatus(f.decision_status); });
@@ -1816,10 +1844,25 @@ _WORKBENCH_JS = """
         }
         return true;
       });
+      totalCount = items.length;
+      state.findingsTotal = totalCount;
+      if (state.findingsOffset >= totalCount) {
+        state.findingsOffset = totalCount > 0 ? (Math.floor((totalCount - 1) / pageSize) * pageSize) : 0;
+      }
+      items = items.slice(state.findingsOffset, state.findingsOffset + pageSize);
     }
+    var offsetVal = Math.max(0, safeNum(state.findingsOffset, 0));
     if (countNode) {
-      countNode.textContent = "Showing " + String(items.length) + " of " + String(state.findingsTotal || items.length);
+      if (totalCount === 0 || items.length === 0) {
+        countNode.textContent = "Showing 0 of " + String(totalCount);
+      } else {
+        var startIdx = offsetVal + 1;
+        var endIdx = Math.min(totalCount, offsetVal + items.length);
+        countNode.textContent = "Showing " + String(startIdx) + "-" + String(endIdx) + " of " + String(totalCount);
+      }
     }
+    if (prevBtn) { prevBtn.disabled = offsetVal <= 0; }
+    if (nextBtn) { nextBtn.disabled = (offsetVal + items.length) >= totalCount; }
     if (items.length === 0) {
       listNode.appendChild(el("div", "vpp-empty", "No findings match the current filter."));
       return;
@@ -2554,6 +2597,7 @@ _WORKBENCH_JS = """
       (function (btn) {
         btn.addEventListener("click", function () {
           state.findingsFilter = btn.getAttribute("data-ffilter");
+          state.findingsOffset = 0;
           for (var z = 0; z < fFilterBtns.length; z += 1) {
             fFilterBtns[z].classList.toggle("vpp-btn-active", fFilterBtns[z] === btn);
           }
@@ -2566,11 +2610,30 @@ _WORKBENCH_JS = """
     if (fSearchBtn && fSearchIn) {
       var runSearch = function () {
         state.findingsSearch = fSearchIn.value || "";
+        state.findingsOffset = 0;
         loadFindings();
       };
       fSearchBtn.addEventListener("click", runSearch);
       fSearchIn.addEventListener("keydown", function (ev) {
         if (ev.key === "Enter") { ev.preventDefault(); runSearch(); }
+      });
+    }
+    var fPrevBtn = document.getElementById("vpp-findings-prev");
+    if (fPrevBtn) {
+      fPrevBtn.addEventListener("click", function () {
+        if (state.findingsOffset > 0) {
+          state.findingsOffset = Math.max(0, state.findingsOffset - state.findingsPageSize);
+          loadFindings();
+        }
+      });
+    }
+    var fNextBtn = document.getElementById("vpp-findings-next");
+    if (fNextBtn) {
+      fNextBtn.addEventListener("click", function () {
+        if (state.findingsOffset + state.findingsPageSize < safeNum(state.findingsTotal, 0)) {
+          state.findingsOffset += state.findingsPageSize;
+          loadFindings();
+        }
       });
     }
     var aFilterBtns = document.querySelectorAll("[data-afilter]");
@@ -2905,6 +2968,8 @@ def render_workbench_html(
         '        <button class="vpp-btn" type="button" data-ffilter="track_a">Track A</button>\n'
         '        <button class="vpp-btn" type="button" data-ffilter="track_b">Track B</button>\n'
         '        <span id="vpp-findings-count" class="vpp-sub"></span>\n'
+        '        <button id="vpp-findings-prev" class="vpp-btn" type="button" disabled>Prev</button>\n'
+        '        <button id="vpp-findings-next" class="vpp-btn" type="button" disabled>Next</button>\n'
         "      </div>\n"
         "    </div>\n"
         '    <div class="vpp-split">\n'

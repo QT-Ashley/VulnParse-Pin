@@ -21,37 +21,37 @@
     "pre_kev_findings": 0,
     "remediation_action_count": 14,
     "by_priority_tier": {
-      "P4": 29,
       "P2": 12,
+      "P4": 29,
       "P1": 24,
       "P3": 177
     },
     "by_sla_bucket": {
       "14-day": 20,
       "60-day": 12,
-      "Fix on Upgrade": 206,
-      "3-day + Forensic Triage": 4
+      "3-day + Forensic Triage": 4,
+      "Fix on Upgrade": 206
     },
     "by_decision_status": {
-      "active": 240,
-      "deferred_valid": 2
+      "deferred_valid": 2,
+      "active": 240
     },
     "by_risk_band": {
       "Low": 41,
       "High": 46,
-      "Informational": 7,
       "Critical": 8,
-      "Medium": 140
+      "Medium": 140,
+      "Informational": 7
     },
     "by_severity": {
-      "High": 87,
+      "Low": 27,
       "Medium": 112,
       "Critical": 16,
-      "Low": 27
+      "High": 87
     },
     "by_scoring_track": {
-      "exposure_weakness": 82,
-      "cve_threat": 160
+      "cve_threat": 160,
+      "exposure_weakness": 82
     },
     "deferred_invalidated": 0
   },
@@ -69,36 +69,36 @@
     "remediation_action_count": 14,
     "by_priority_tier": {
       "P2": 12,
-      "P1": 27,
       "P4": 29,
-      "P3": 175
+      "P3": 175,
+      "P1": 27
     },
     "by_sla_bucket": {
       "14-day": 21,
       "3-day + Forensic Triage": 6,
-      "Fix on Upgrade": 204,
-      "60-day": 12
+      "60-day": 12,
+      "Fix on Upgrade": 204
     },
     "by_decision_status": {
       "active": 241,
       "deferred_invalidated": 2
     },
     "by_risk_band": {
-      "Low": 41,
       "High": 50,
+      "Low": 41,
       "Informational": 7,
       "Critical": 12,
       "Medium": 133
     },
     "by_severity": {
-      "Low": 27,
       "High": 87,
+      "Low": 27,
       "Medium": 112,
       "Critical": 17
     },
     "by_scoring_track": {
-      "exposure_weakness": 82,
-      "cve_threat": 161
+      "cve_threat": 161,
+      "exposure_weakness": 82
     },
     "deferred_invalidated": 2
   },
@@ -296,7 +296,7 @@
       "epss_delta_7d": 0.56,
       "epss_delta_30d": 0.605,
       "epss_slope": 0.138111,
-      "pre_kev_score": 0.9542,
+      "pre_kev_score": 0.9663,
       "pre_kev_flag": true,
       "pre_kev_reasons": [
         "velocity_surge (positive, contrib=+1.944)",
@@ -596,6 +596,6 @@
   },
   "runmanifest": {
     "verify_status": "PASS",
-    "manifest_digest": "sha256:7edf27d736177a1f8d7908c3f72343b1d7b9638f3ac6ff0ca14db0e7f8966e44"
+    "manifest_digest": "sha256:33282135a7bade45490ebc75be2a2edfb1164ef33d684285284738fae3ab1202"
   }
 }

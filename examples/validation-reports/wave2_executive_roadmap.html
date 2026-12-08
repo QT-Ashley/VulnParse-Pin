@@ -8,22 +8,22 @@
     :root {
       --bg: #f8fafc;
       --surface: #ffffff;
-      --border: #cbd5e1;
-      --text: #0f172a;
-      --muted: #475569;
-      --accent: #1d4ed8;
-      --p1: #991b1b;
+      --border: #d8dee8;
+      --text: #111318;
+      --muted: #4b5563;
+      --accent: #b91622;
+      --p1: #8f101a;
       --p1-bg: #fee2e2;
       --p2: #9a3412;
       --p2-bg: #ffedd5;
       --p3: #854d0e;
       --p3-bg: #fef9c3;
-      --ok: #166534;
-      --ok-bg: #dcfce7;
+      --ok: #047857;
+      --ok-bg: #d1fae5;
       --warn-bg: #fef2f2;
-      --warn-border: #b91c1c;
+      --warn-border: #b91622;
       --shadow-bg: #fffbeb;
-      --shadow-border: #d97706;
+      --shadow-border: #b45309;
     }
     * { box-sizing: border-box; }
     body {
@@ -44,6 +44,13 @@
       padding: 20px 24px;
       margin-bottom: 20px;
     }
+    .brand-row {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      margin-bottom: 10px;
+    }
+    .brand-row h1 { margin: 0; font-size: 24px; }
     h1 { margin: 0 0 8px 0; font-size: 24px; }
     h2 {
       margin: 26px 0 12px 0;
@@ -136,12 +143,15 @@
 <body>
   <div class="container">
     <header>
-      <h1>Executive Vulnerability Summary &amp; Client Remediation Roadmap</h1>
+      <div class="brand-row">
+        <svg viewBox="0 0 128 128" width="38" height="38" fill="none" role="img" aria-label="VulnParse-Pin emblem"><defs><clipPath id="vpp-clip-l-report"><path d="M64 23.5 L25 36.5 C27 72 40 94 64 108.5 Z" /></clipPath><clipPath id="vpp-clip-r-report"><path d="M64 23.5 L103 36.5 C101 72 88 94 64 108.5 Z" /></clipPath><mask id="vpp-cutout-report"><rect width="128" height="128" fill="#FFFFFF" /><path d="M49 2.5 H79 L75.5 11.5 L74 24.5 L82.5 33 V37.5 H70.5 L69 81 L66.5 125 H61.5 L59 81 L57.5 37.5 H45.5 V33 L54 24.5 L52.5 11.5 Z" fill="#000000" /><circle cx="64" cy="74" r="13.5" fill="#000000" /></mask></defs><g mask="url(#vpp-cutout-report)"><path d="M64 17 L18 32 C20 74 35 100 64 116 Z" fill="#111318" /><path d="M64 23.5 L25 36.5 C27 72 40 94 64 108.5 Z" fill="#1E2128" /><g clip-path="url(#vpp-clip-l-report)" stroke="#8B93A1" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M40 28 V43 L47 50 V56" /><path d="M23 55 H35 L42 62 V74" /><path d="M27 69 L36 78 L46 88 V102" /><circle cx="47" cy="56" r="2.6" fill="#8B93A1" stroke="none" /><circle cx="42" cy="74" r="2.6" fill="#8B93A1" stroke="none" /></g><path d="M64 17 L110 32 C108 74 93 100 64 116 Z" fill="#B91622" /><path d="M64 23.5 L103 36.5 C101 72 88 94 64 108.5 Z" fill="#FFFFFF" /><g clip-path="url(#vpp-clip-r-report)" stroke="#B91622" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M88 28 V43 L81 50 V56" /><path d="M105 55 H93 L86 62 V74" /><path d="M101 69 L92 78 L82 88 V102" /><circle cx="81" cy="56" r="2.6" fill="#B91622" stroke="none" /><circle cx="86" cy="74" r="2.6" fill="#B91622" stroke="none" /></g></g><g><path d="M53 6 H75 L72 11 L70 26 L78 34 H67.5 L66.2 80 L64 123 L61.8 80 L60.5 34 H50 L58 26 L56 11 Z" fill="#B91622" /><circle cx="64" cy="74" r="9" fill="#B91622" /><path d="M64 6 H75 L72 11 L70 26 L78 34 H67.5 L66.2 80 L64 123 Z" fill="#8F101A" /><path d="M64 65 A9 9 0 0 1 64 83 Z" fill="#8F101A" /></g></svg>
+        <h1>Executive Vulnerability Summary &amp; Client Remediation Roadmap</h1>
+      </div>
       <div class="meta-row">
         <div><strong>Run ID:</strong> <code>lab-wave-2</code></div>
         <div><strong>Profile:</strong> <code>bod-26-04</code></div>
-        <div><strong>Generated (UTC):</strong> 2026-12-03T03:58:47.569862Z</div>
-        <div><strong>RunManifest Digest:</strong> <code>sha256:7edf27d736177a1f8d7908c3f72343b1d7b9638f3ac6ff0ca14db0e7f8966e44</code></div>
+        <div><strong>Generated (UTC):</strong> 2026-12-08T00:12:08.723381Z</div>
+        <div><strong>RunManifest Digest:</strong> <code>sha256:33282135a7bade45490ebc75be2a2edfb1164ef33d684285284738fae3ab1202</code></div>
       </div>
     </header>
     <section class="card" aria-label="Executive Reader Summary">
@@ -1081,7 +1091,7 @@
             <td><code>CVE-2023-43804</code></td>
             <td>P1</td>
             <td>10.00</td>
-            <td>0.95</td>
+            <td>0.97</td>
             <td>0.560 / 0.605 / 0.138</td>
             <td>velocity_surge (positive, contrib=+1.944); verified_exploit=True (positive, contrib=+1.499); high_epss (positive, contrib=+1.298); epss_percentile=0.9850 (positive, contrib=+0.784); cvss_score=9.1 (positive, contrib=+0.502)</td>
           </tr>
@@ -1091,7 +1101,7 @@
             <td><code>CVE-2023-43804</code></td>
             <td>P2</td>
             <td>9.68</td>
-            <td>0.95</td>
+            <td>0.97</td>
             <td>0.560 / 0.605 / 0.138</td>
             <td>velocity_surge (positive, contrib=+1.944); verified_exploit=True (positive, contrib=+1.499); high_epss (positive, contrib=+1.298); epss_percentile=0.9850 (positive, contrib=+0.784); cvss_score=9.1 (positive, contrib=+0.502)</td>
           </tr>
@@ -1699,7 +1709,7 @@ urllib3 is an HTTP client library for Python. From 1.26.0 until 2.8.0, the proxy
     </section>
 
     <footer>
-      <div><strong>Run ID:</strong> <code>lab-wave-2</code> | <strong>Created (UTC):</strong> 2026-12-03T03:58:41.234180Z | <strong>RunManifest Digest:</strong> <code>sha256:7edf27d736177a1f8d7908c3f72343b1d7b9638f3ac6ff0ca14db0e7f8966e44</code></div>
+      <div><strong>Run ID:</strong> <code>lab-wave-2</code> | <strong>Created (UTC):</strong> 2026-12-08T00:12:07.212696Z | <strong>RunManifest Digest:</strong> <code>sha256:33282135a7bade45490ebc75be2a2edfb1164ef33d684285284738fae3ab1202</code></div>
       <div><strong>Intel Provenance:</strong> EPSS=v2025.03.14 (2026-11-30T00:00:00+0000) | KEV=2026.11.30 (2026-11-30T00:00:00Z) | NVD=Offline (5 CVEs)</div>
     </footer>
   </div>

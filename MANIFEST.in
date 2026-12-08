@@ -1,2 +1,4 @@
 include LICENSE NOTICE README.md
 include packaging/generate_cli_assets.py
+include packaging/requirements-build.txt
+include packaging/requirements-ui.txt

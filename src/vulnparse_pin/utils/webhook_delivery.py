@@ -27,7 +27,11 @@ from vulnparse_pin.core.config_validator import (
     validate_webhook_https_url,
     validate_webhook_resolved_dns,
 )
-from vulnparse_pin.utils.markdown_report import _operational_action_lane_for_finding, _resolve_triage_policy_from_ctx
+from vulnparse_pin.utils.markdown_report import (
+    _operational_action_lane_for_finding,
+    _resolve_derived_pass,
+    _resolve_triage_policy_from_ctx,
+)
 from vulnparse_pin.utils.runmanifest import _canonical_json
 
 
@@ -407,17 +411,62 @@ def _build_compact_payload(
     endpoint: Any,
 ) -> dict[str, Any]:
     derived = getattr(scan_result, "derived", None)
-    getter = getattr(derived, "get", None)
-    topn_result = getter("TopN@1.0") if callable(getter) else None
-    summary_result = getter("Summary@1.0") if callable(getter) else None
-    aci_result = getter("ACI@1.0") if callable(getter) else None
+    scoring_result = _resolve_derived_pass(derived, "Scoring@", preferred_order=("3.0", "2.0", "1.0"))
+    topn_result = _resolve_derived_pass(derived, "TopN@", preferred_order=("3.0", "2.0", "1.0"))
+    summary_result = _resolve_derived_pass(derived, "Summary@", preferred_order=("2.0", "1.0"))
+    aci_result = _resolve_derived_pass(derived, "ACI@", preferred_order=("3.0", "2.0", "1.0"))
 
+    scoring_data = _coerce_mapping(getattr(scoring_result, "data", None))
     topn_data = _coerce_mapping(getattr(topn_result, "data", None))
     summary_data = _coerce_mapping(getattr(summary_result, "data", None))
     aci_data = _coerce_mapping(getattr(aci_result, "data", None))
 
-    ranked_assets = topn_data.get("assets", []) or []
-    global_top_findings = topn_data.get("global_top_findings", []) or []
+    scored_findings_map = (
+        scoring_data.get("scored_findings", {})
+        if isinstance(scoring_data.get("scored_findings"), dict)
+        else {}
+    )
+    raw_ranked_assets = topn_data.get("assets", []) or []
+    ranked_assets = [
+        coerced for item in raw_ranked_assets if (coerced := _coerce_mapping(item))
+    ]
+    raw_global_top = topn_data.get("global_top_findings", []) or []
+    global_top_findings = [
+        coerced for item in raw_global_top if (coerced := _coerce_mapping(item))
+    ]
+    if not global_top_findings and topn_data:
+        fba = topn_data.get("findings_by_asset", {})
+        if isinstance(fba, dict):
+            for aid_key, flist in fba.items():
+                if not isinstance(flist, (list, tuple)):
+                    continue
+                for raw_ref in flist:
+                    coerced_ref = _coerce_mapping(raw_ref)
+                    if coerced_ref:
+                        if not coerced_ref.get("asset_id") and aid_key:
+                            coerced_ref = dict(coerced_ref)
+                            coerced_ref["asset_id"] = str(aid_key)
+                        global_top_findings.append(coerced_ref)
+    if not global_top_findings and topn_result is None and scored_findings_map:
+        for fid_key, raw_sf in scored_findings_map.items():
+            sf_map = _coerce_mapping(raw_sf)
+            if not sf_map:
+                continue
+            op_score = sf_map.get("operational_score")
+            if op_score is None:
+                op_score = sf_map.get("raw_score", 0.0)
+            global_top_findings.append(
+                {
+                    "finding_id": str(sf_map.get("finding_id") or fid_key),
+                    "asset_id": str(sf_map.get("asset_id") or ""),
+                    "score": float(op_score or 0.0),
+                    "risk_band": str(sf_map.get("risk_band") or ""),
+                }
+            )
+        global_top_findings.sort(
+            key=lambda item: (-float(item.get("score", 0.0) or 0.0), str(item.get("finding_id") or ""))
+        )
+
     aci_findings = aci_data.get("finding_semantics", {}) if isinstance(aci_data.get("finding_semantics"), dict) else {}
     triage_policy = _resolve_triage_policy_from_ctx(ctx)
 
@@ -425,26 +474,34 @@ def _build_compact_payload(
     finding_lookup = _finding_lookup(scan_result)
     asset_exposure_map: dict[str, bool] = {}
     for ranked in ranked_assets:
-        if not isinstance(ranked, dict):
-            continue
         asset_id = str(ranked.get("asset_id", "") or "").strip()
         inference = ranked.get("inference", {}) if isinstance(ranked.get("inference"), dict) else {}
         if asset_id:
             asset_exposure_map[asset_id] = bool(inference.get("externally_facing_inferred", False))
+    for aid_key, asset_obj in asset_lookup.items():
+        if aid_key not in asset_exposure_map and bool(getattr(asset_obj, "internet_facing", False)):
+            asset_exposure_map[aid_key] = True
 
     filtered_top_findings: list[dict[str, Any]] = []
     for finding_ref in global_top_findings:
-        if not isinstance(finding_ref, dict):
-            continue
         finding_id = str(finding_ref.get("finding_id", "") or "").strip()
         asset_id = str(finding_ref.get("asset_id", "") or "").strip()
         if not finding_id:
             continue
         finding_obj = finding_lookup.get(finding_id)
-        aci_rec = aci_findings.get(finding_id, {}) if isinstance(aci_findings.get(finding_id), dict) else {}
+        if not asset_id and finding_obj is not None:
+            asset_id = str(getattr(finding_obj, "asset_id", "") or "").strip()
+        srec = _coerce_mapping(scored_findings_map.get(finding_id))
+        aci_rec = _coerce_mapping(aci_findings.get(finding_id))
         chain_candidates = [str(value) for value in (aci_rec.get("chain_candidates", []) or [])]
         confidence = float(aci_rec.get("confidence", 0.0) or 0.0)
-        risk_band = str(finding_ref.get("risk_band", ""))
+        risk_band = str(finding_ref.get("risk_band") or srec.get("risk_band") or "")
+        raw_score_val = finding_ref.get("score")
+        if raw_score_val is None:
+            raw_score_val = srec.get("operational_score")
+        if raw_score_val is None:
+            raw_score_val = srec.get("raw_score")
+        score_val = float(raw_score_val or 0.0)
         exploit_available = bool(getattr(finding_obj, "exploit_available", False)) if finding_obj is not None else False
         cisa_kev = bool(getattr(finding_obj, "cisa_kev", False)) if finding_obj is not None else False
         externally_facing = bool(asset_exposure_map.get(asset_id, False))
@@ -501,13 +558,17 @@ def _build_compact_payload(
             "finding_id": finding_id,
             "asset_id": asset_id,
             "title": str(getattr(finding_obj, "title", "") or ""),
-            "score": float(finding_ref.get("score", 0.0) or 0.0),
-            "risk_band": str(finding_ref.get("risk_band", "") or ""),
+            "score": score_val,
+            "risk_band": risk_band,
             "lane": lane_name,
             "priority_tier": priority_tier,
             "sla_bucket": sla_bucket,
-            "port": finding_ref.get("port"),
-            "protocol": finding_ref.get("proto"),
+            "port": (
+                finding_ref.get("port")
+                if finding_ref.get("port") is not None
+                else (getattr(finding_obj, "affected_port", None) if finding_obj is not None else None)
+            ),
+            "protocol": finding_ref.get("proto") or (getattr(finding_obj, "protocol", None) if finding_obj is not None else None),
             "exploit_available": exploit_available,
             "cisa_kev": cisa_kev,
         }
@@ -564,7 +625,7 @@ def _build_compact_payload(
         "oal_filter_applied": str(getattr(endpoint, "oal_filter", "all")),
         "asset_count": int(getattr(getattr(scan_result, "scan_metadata", None), "asset_count", len(getattr(scan_result, "assets", []) or [])) or 0),
         "finding_count": int(getattr(getattr(scan_result, "scan_metadata", None), "vulnerability_count", 0) or 0),
-        "scored_count": int(overview.get("scored_findings", 0) or 0),
+        "scored_count": int(overview.get("scored_findings", 0) or len(scored_findings_map) or 0),
         "top_findings": filtered_top_findings,
         "top_assets": top_assets,
         "aci_summary": {

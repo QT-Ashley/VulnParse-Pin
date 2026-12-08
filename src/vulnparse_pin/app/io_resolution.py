@@ -6,12 +6,75 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 import os
+import re
+from typing import Any
+from urllib.parse import urlsplit
 
 from colorama import Fore, Style
 
 from vulnparse_pin.app.bootstrap import RuntimeBootstrapState
 from vulnparse_pin.app.runtime_helpers import authorize_output_path
 from vulnparse_pin.cli.errors import VppError
+
+_URL_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*://")
+
+
+def is_http_url(value: Any) -> bool:
+    v = str(value or "").strip().lower()
+    return v.startswith("http://") or v.startswith("https://")
+
+
+def has_url_scheme(value: Any) -> bool:
+    v = str(value or "").strip()
+    if _URL_SCHEME_RE.match(v):
+        return True
+    v_low = v.lower()
+    return v_low.startswith(("http:", "https:", "ftp:", "file:"))
+
+
+def validate_feed_override_url_policy(
+    raw_override: Any,
+    *,
+    eff_mode: str,
+    feed_name: str,
+    source_flag: str,
+    feed_flag: str | None = None,
+) -> tuple[str, bool]:
+    """
+    Validate a KEV/EPSS feed override value against unified online/offline URL policy.
+
+    Returns ``(normalized_value, is_remote_https_url)`` and raises ``ValueError`` on
+    empty values, any URL scheme in offline mode, or any non-HTTPS/malformed URL in
+    online mode.
+    """
+    raw = str(raw_override).strip() if raw_override is not None else ""
+    flag_label = feed_flag or source_flag
+    if not raw:
+        raise ValueError(f"{flag_label} must not be empty.")
+
+    mode = str(eff_mode or "online").strip().lower()
+    has_scheme = is_http_url(raw) or has_url_scheme(raw)
+
+    if mode == "offline":
+        if has_scheme:
+            raise ValueError(
+                f"{source_flag} offline does not allow HTTP/HTTPS or URL {feed_name} overrides via {flag_label}: {raw}"
+            )
+        return raw, False
+
+    if has_scheme:
+        if not raw.lower().startswith("https://"):
+            raise ValueError(
+                f"{source_flag} online requires an HTTPS URL override (rejected '{raw}')."
+            )
+        parsed = urlsplit(raw)
+        if not parsed.netloc:
+            raise ValueError(
+                f"{source_flag} online requires an HTTPS URL override with a valid host (rejected '{raw}')."
+            )
+        return raw, True
+
+    return raw, False
 
 
 @dataclass(frozen=True)
@@ -137,47 +200,58 @@ def resolve_io_paths_and_modes(args, runtime: RuntimeBootstrapState, kev_feed: s
             label="CSV-Sanitization",
         )
 
-    def _is_http_url(value: str) -> bool:
-        v = str(value).strip().lower()
-        return v.startswith("http://") or v.startswith("https://")
-
-    def _is_https_url(value: str) -> bool:
-        return str(value).strip().lower().startswith("https://")
-
     kev_source: str | Path | None = None
-    eff_kev_mode: Optional[str] = None
+    eff_kev_mode: str | None = None
     if not getattr(args, "no_kev", False):
         kev_override = getattr(args, "kev_feed", None)
-        eff_kev_mode = "offline" if (offline_flag or (kev_override and not _is_http_url(str(kev_override)))) else getattr(args, "kev_source", "online")
-        if kev_override:
-            if eff_kev_mode == "offline" and _is_http_url(str(kev_override)):
-                raise ValueError("--kev-source offline does not allow HTTP/HTTPS KEV overrides.")
-            if eff_kev_mode == "online" and (not _is_https_url(str(kev_override))):
-                raise ValueError("--kev-source online requires an HTTPS URL override.")
-            kev_source = (
-                pfh.ensure_readable_file(kev_override, label="KEV Local Cache File")
-                if eff_kev_mode == "offline"
-                else kev_override
+        base_kev_mode = (
+            "offline"
+            if (offline_flag or str(getattr(args, "kev_source", "online") or "online").strip().lower() == "offline")
+            else "online"
+        )
+        if kev_override is not None:
+            norm_kev, is_remote_kev = validate_feed_override_url_policy(
+                kev_override,
+                eff_mode=base_kev_mode,
+                feed_name="KEV",
+                source_flag="--kev-source",
+                feed_flag="--kev-feed",
             )
+            if is_remote_kev:
+                eff_kev_mode = "online"
+                kev_source = norm_kev
+            else:
+                eff_kev_mode = "offline"
+                kev_source = pfh.ensure_readable_file(norm_kev, label="KEV Local Cache File")
         else:
+            eff_kev_mode = base_kev_mode
             kev_source = kev_path if eff_kev_mode == "offline" else kev_feed
 
     epss_source: str | Path | None = None
-    eff_epss_mode: Optional[str] = None
+    eff_epss_mode: str | None = None
     if not getattr(args, "no_epss", False):
         epss_override = getattr(args, "epss_feed", None)
-        eff_epss_mode = "offline" if (offline_flag or (epss_override and not _is_http_url(str(epss_override)))) else getattr(args, "epss_source", "online")
-        if epss_override:
-            if eff_epss_mode == "offline" and _is_http_url(str(epss_override)):
-                raise ValueError("--epss-source offline does not allow HTTP/HTTPS EPSS overrides.")
-            if eff_epss_mode == "online" and (not _is_https_url(str(epss_override))):
-                raise ValueError("--epss-source online requires an HTTPS URL override.")
-            epss_source = (
-                pfh.ensure_readable_file(epss_override, label="EPSS Local Cache File")
-                if eff_epss_mode == "offline"
-                else epss_override
+        base_epss_mode = (
+            "offline"
+            if (offline_flag or str(getattr(args, "epss_source", "online") or "online").strip().lower() == "offline")
+            else "online"
+        )
+        if epss_override is not None:
+            norm_epss, is_remote_epss = validate_feed_override_url_policy(
+                epss_override,
+                eff_mode=base_epss_mode,
+                feed_name="EPSS",
+                source_flag="--epss-source",
+                feed_flag="--epss-feed",
             )
+            if is_remote_epss:
+                eff_epss_mode = "online"
+                epss_source = norm_epss
+            else:
+                eff_epss_mode = "offline"
+                epss_source = pfh.ensure_readable_file(norm_epss, label="EPSS Local Cache File")
         else:
+            eff_epss_mode = base_epss_mode
             epss_source = epss_path if eff_epss_mode == "offline" else epss_feed
 
     if (not getattr(args, "no_kev", False)) and eff_kev_mode == "offline":

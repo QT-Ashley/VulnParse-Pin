@@ -2,6 +2,7 @@
 # Copyright 2025-2026 Quashawn Ashley
 
 from __future__ import annotations
+import errno
 import os
 import stat
 import sys
@@ -12,6 +13,7 @@ from vulnparse_pin import __version__
 from vulnparse_pin.core.config_source import ConfigSource
 from vulnparse_pin.core.config_validator import ConfigValidator
 from vulnparse_pin.core.config_projector import ConfigProjector
+from vulnparse_pin.io.pfhandler import _UMASK_LOCK, _is_trusted_darwin_root_symlink
 
 if TYPE_CHECKING:
     from vulnparse_pin.core.classes.dataclass import RunContext
@@ -127,8 +129,31 @@ class AppPaths:
         }
 
         for path, mode in dirs.items():
-            path.mkdir(parents=True, exist_ok=True)
-            _harden_dir(path, mode)
+            safe_path = _assert_no_symlink_components(path, label="Application directory")
+            try:
+                st_existing = os.lstat(safe_path)
+            except FileNotFoundError:
+                st_existing = None
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    raise ValueError(f"Refusing symlink loop in Application directory: {safe_path}") from exc
+                raise ValueError(f"Could not inspect Application directory: {safe_path} ({exc})") from exc
+            if st_existing is not None:
+                if stat.S_ISLNK(st_existing.st_mode):
+                    raise ValueError(f"Refusing symlink in Application directory: {safe_path}")
+                if not stat.S_ISDIR(st_existing.st_mode):
+                    raise ValueError(f"Expected directory for Application directory, found non-directory: {safe_path}")
+
+            if os.name == "posix":
+                with _UMASK_LOCK:
+                    old_umask = os.umask(0o777 & ~mode)
+                    try:
+                        safe_path.mkdir(mode=mode, parents=True, exist_ok=True)
+                    finally:
+                        os.umask(old_umask)
+            else:
+                safe_path.mkdir(parents=True, exist_ok=True)
+            _harden_dir(safe_path, mode)
 
     def config_path_yaml(self) -> Path:
         return self.config_dir / "config.yaml"
@@ -166,17 +191,74 @@ def load_config(ctx: "RunContext") -> Tuple[dict, dict, dict]:
     bundle = ConfigProjector.project(validation)
     return bundle.global_config, bundle.scoring_config, bundle.topn_config
 
+def _assert_no_symlink_components(path: Path, *, label: str = "Application directory") -> Path:
+    """
+    Walk every ancestor and target component with os.lstat and fail closed on symlinks,
+    exempting ONLY root-owned Darwin Signed System Volume root symlinks
+    (`/var -> private/var`, `/tmp -> private/tmp`, `/etc -> private/etc`).
+    """
+    raw_str = str(path)
+    if "\x00" in raw_str or not raw_str.strip():
+        raise ValueError(f"{label} path must be non-empty and must not contain NUL bytes.")
+    raw = path.expanduser()
+    if not raw.is_absolute():
+        raw = Path(os.getcwd()) / raw
+
+    anchor = Path(raw.anchor) if raw.anchor else Path("/")
+    parts = raw.parts[1:] if raw.anchor else raw.parts
+    cur = anchor
+    for part in parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            cur = cur.parent
+            continue
+        cur = cur / part
+        try:
+            st = os.lstat(cur)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise ValueError(f"Refusing symlink loop in {label}: {cur}") from exc
+            raise ValueError(f"Could not inspect {label} for symlinks: {cur} ({exc})") from exc
+        if stat.S_ISLNK(st.st_mode):
+            darwin_target = _is_trusted_darwin_root_symlink(cur, st)
+            if darwin_target is not None:
+                cur = darwin_target
+                continue
+            raise ValueError(f"Refusing symlink in {label}: {cur}")
+    return cur
+
+
 def _harden_dir(path: Path, mode: int) -> None:
     """
-    Best effort POSIX perm hardening.
-    No-op on windows.
+    Fail-closed POSIX permission hardening via O_DIRECTORY | O_NOFOLLOW + os.fchmod.
+    Still validates symlink components on all platforms; chmod is a no-op on Windows.
     """
+    safe_path = _assert_no_symlink_components(path, label="Application directory")
     if os.name == "nt":
         return
 
+    open_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
     try:
-        current = stat.S_IMODE(path.stat().st_mode)
+        fd = os.open(str(safe_path), open_flags)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise ValueError(f"Refusing symlink or non-directory in Application directory: {safe_path}") from exc
+        if exc.errno in (errno.EACCES, errno.EPERM):
+            raise PermissionError("Invalid permissions. Unable to set permission mode on path.") from exc
+        raise
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISDIR(st.st_mode):
+            raise ValueError(f"Refusing non-directory in Application directory: {safe_path}")
+        current = stat.S_IMODE(st.st_mode)
         if current != mode:
-            path.chmod(mode)
-    except (PermissionError, NameError, ImportError) as e:
-        raise PermissionError("Invalid permissions. Unable to set permission mode on path.") from e
+            try:
+                os.fchmod(fd, mode)
+            except PermissionError as e:
+                raise PermissionError("Invalid permissions. Unable to set permission mode on path.") from e
+    finally:
+        os.close(fd)

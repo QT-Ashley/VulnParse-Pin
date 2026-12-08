@@ -122,13 +122,13 @@ def _json_loads_safe(raw: Optional[str], default: Any) -> Any:
 
 
 def _safe_float(val: Any) -> Optional[float]:
-    if val is None or val == "":
+    if val is None or isinstance(val, bool) or val == "":
         return None
     try:
         f = float(val)
     except (TypeError, ValueError):
         return None
-    if math.isnan(f) or math.isinf(f):
+    if not math.isfinite(f):
         return None
     return f
 
@@ -253,11 +253,19 @@ def _fmt_epss(value: Any, percentile: Any = None) -> str:
 
 
 def _fmt_pct(value: Any) -> str:
+    """Format an already-scaled percentage (e.g. 0.5 -> '0.5%', 54.9 -> '54.9%')."""
     num = _safe_float(value)
     if num is None:
         return "N/A"
-    pct_val = num * 100.0 if num <= 1.0 else num
-    return f"{pct_val:.1f}%"
+    return f"{num:.1f}%"
+
+
+def _fmt_ratio_pct(value: Any) -> str:
+    """Format a unitless ratio (e.g. 0.005 -> '0.5%', 1.5 -> '150.0%') as a percentage."""
+    num = _safe_float(value)
+    if num is None:
+        return "N/A"
+    return f"{num * 100.0:.1f}%"
 
 
 def _json_pretty(value: Any) -> str:
@@ -312,6 +320,7 @@ def _build_jinja_env(template_dir: Optional[Union[str, Path]] = None) -> Environ
     env.filters["fmt_score"] = _fmt_score
     env.filters["fmt_epss"] = _fmt_epss
     env.filters["fmt_pct"] = _fmt_pct
+    env.filters["fmt_ratio_pct"] = _fmt_ratio_pct
     env.filters["json_pretty"] = _json_pretty
     return env
 
@@ -1798,7 +1807,7 @@ def render_remediation_markdown(db: Any, run_id: str, *, limit: int = 1000) -> s
         f"| Active Findings Covered | {total_findings} |",
         f"| CISA KEV / P1 / Pre-KEV / P2 Covered | {total_kev} / {total_p1} / {total_pre_kev} / {total_p2} |",
         f"| Total Operational Risk Reduced | {_fmt_score(total_risk)} |",
-        f"| Cumulative Risk Share Covered | {_fmt_pct(max_share)} |",
+        f"| Cumulative Risk Share Covered | {_fmt_ratio_pct(max_share)} |",
         "",
         "## Top Remediation Actions (Minimum Patch Sets)",
         "",
@@ -1828,7 +1837,7 @@ def render_remediation_markdown(db: Any, run_id: str, *, limit: int = 1000) -> s
             f"| {int(a.get('pre_kev_count') or 0)} "
             f"| {int(a.get('p2_count') or 0)} "
             f"| {_fmt_score(a.get('operational_risk_reduced'))} "
-            f"| {_fmt_pct(a.get('cumulative_risk_share'))} |"
+            f"| {_fmt_ratio_pct(a.get('cumulative_risk_share'))} |"
         )
 
     lines.extend(["", "## Action Details", ""])
@@ -1954,7 +1963,7 @@ def render_simulation_markdown(sim_payload: Dict[str, Any]) -> str:
     raw_pct = _safe_float(sim_payload.get("risk_reduction_pct"))
     if raw_pct is None:
         raw_pct = (d_risk / b_risk * 100.0) if b_risk > 0.0 else 0.0
-    pct_display = _fmt_pct(max(0.0, raw_pct) / 100.0)
+    pct_display = _fmt_pct(max(0.0, raw_pct))
 
     lines: List[str] = [
         "# VulnParse-Pin Counterfactual Remediation Simulation Memo",
@@ -1968,7 +1977,7 @@ def render_simulation_markdown(sim_payload: Dict[str, Any]) -> str:
         goal_status = "Met" if bool(goal_summary.get("goal_met")) else "Not Met"
         target_pct = _safe_float(goal_summary.get("target_risk_pct"))
         if target_pct is not None:
-            target_str = f" (target {_fmt_pct(max(0.0, target_pct) / 100.0)})"
+            target_str = f" (target {_fmt_pct(max(0.0, target_pct))})"
         else:
             target_str = ""
         goal_sel_cnt = _safe_nonneg_int(goal_summary.get("selected_count"), len(selected_actions))
@@ -2024,7 +2033,7 @@ def render_simulation_markdown(sim_payload: Dict[str, Any]) -> str:
                 f"| {_safe_nonneg_int(act.get('p1_count'))} "
                 f"| {_safe_nonneg_int(act.get('pre_kev_count'))} "
                 f"| {_fmt_score(act.get('operational_risk_reduced'))} "
-                f"| {_fmt_pct(act.get('cumulative_risk_share'))} |"
+                f"| {_fmt_ratio_pct(act.get('cumulative_risk_share'))} |"
             )
 
     lines.extend(["", "## SLA Bucket Shift", ""])

@@ -39,6 +39,11 @@ pip install -e ".[dev,ui]"
 - `tests/test_cicd_codeql_and_py311_gates.py`: CI/CD workflow CodeQL anti-cache-poisoning and tag-gating checks, `ci.yml`/`release.yml` dependency parity, `.gitignore` and `0o644` static asset hygiene, and repo-wide Python 3.11+ syntax compatibility
 - `tests/test_fuzz_parsers.py`: 4-pillar tests for the Atheris parser fuzzing harness (`fuzz/fuzz_parsers.py` and Atheris-free `fuzz/targets.py`) covering valid parser formats, 64 KiB boundary & zero temp-dir leak checks, offline socket isolation & `SchemaDetector` routing, hostile XXE/UTF-16/deep-JSON corpora, and strict non-masking of `KeyError`/`IndexError`/`RecursionError`
 - `tests/test_packaging_repos_and_homebrew.py`: End-to-end APT (`.deb`) and RPM (`.rpm`) repository generation, RPM 4.18+ `rpmbuild`/`rpmsign`/`rpmkeys`/`createrepo_c` signing (both padded and unpadded RPMs, tampered-sig/foreign-key rejections, `EphemeralGPGSigner` macro/path safety), and Homebrew bottle/formula verification
+- `tests/test_phase1_v212_cli_core_gates.py`: Regression checks for `PermFileHandler` symlink/FIFO guards, atomic config and directory initialization, `vpp ml` custom model and workspace telemetry, `vpp intel sync` fail-closed checks, `vpp diff` tier/run-order gates, and threat-intel redirect/traversal defenses
+- `tests/test_phase1_v212_engine_storage_gates.py`: Regression checks for DuckDB batch deduplication and zero-finding re-ingest, thread-safe `NVDFeedCache` locking, finite-number and thread-safe scoring/calibration/triage guards, parser chunking and buffer caps, and percentage formatting
+- `tests/test_phase1_v212_mcp_ui_pkg_gates.py`: Regression checks for `--workspace-root` read confinement, multi-tier `P1`/`P1B` and `decision_status` filtering, workbench pagination and `Diff & Drift` selector state, Homebrew Formula hash-locked builds, and `check_release_drift.py` pre-release/supply-chain gates
+- `tests/test_phase2_v212_ergonomics_and_cleanup.py`: Regression checks for CLI help/flag symmetry (`--allow-symlinks-read`, `--overlay-mode`, `vpp ui --assets`), unified offline/HTTPS feed-override policy, centralized parser CVSS/IP helpers, version-tolerant pass resolution, and clean deprecated v1 JSON parser errors
+- `tests/test_shared_deferral_and_http_hardening.py`: Unit and adversarial tests for the shared transactional deferral engine (`deferral_tx.py`) and local HTTP security base (`http_hardening.py`) across `vpp mcp`, `vpp gui`, and `vpp ui`
 
 ### Core v2.0 DuckDB, Pipeline, CLI & TUI Suites
 
@@ -106,6 +111,12 @@ pytest tests/test_cli_v2.py tests/test_diff_engine.py tests/test_reporting_v2.py
 
 ```bash
 pytest tests/test_xxe_hardening.py tests/test_streaming_parsers.py tests/test_fuzz_parsers.py tests/test_packaging_repos_and_homebrew.py tests/test_intel_v2.py tests/test_cvss_utils.py tests/test_security_hardening.py -v
+```
+
+### Shared hardening & multi-surface regression suites
+
+```bash
+pytest tests/test_phase1_v212_cli_core_gates.py tests/test_phase1_v212_engine_storage_gates.py tests/test_phase1_v212_mcp_ui_pkg_gates.py tests/test_phase2_v212_ergonomics_and_cleanup.py tests/test_shared_deferral_and_http_hardening.py -v
 ```
 
 ### Coverage-Guided Parser Fuzzing (`fuzz/`)

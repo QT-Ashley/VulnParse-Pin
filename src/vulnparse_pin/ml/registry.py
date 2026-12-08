@@ -15,7 +15,7 @@ import json
 import os
 from pathlib import Path
 import stat
-from typing import Any, Dict, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 from vulnparse_pin.storage.db import _check_no_symlinks_or_loops, open_for_write_non_pfh
 
@@ -33,6 +33,22 @@ _BUILTIN_MODEL_MAP: Dict[str, str] = {
     "pre_kev_v1": "pre_kev_v1_core.json",
     "pre_kev@1.0": "pre_kev_v1_core.json",
 }
+
+BUILTIN_MODEL_CLI_ALIASES = frozenset(
+    {
+        "aci",
+        "pre_kev",
+        "pre-kev",
+        *_BUILTIN_MODEL_MAP.keys(),
+    }
+)
+
+
+def is_builtin_model_alias(model_id_or_path: Union[str, Path]) -> bool:
+    """Return True if the supplied identifier matches a built-in model alias."""
+    if isinstance(model_id_or_path, Path):
+        return False
+    return str(model_id_or_path or "").strip().lower() in BUILTIN_MODEL_CLI_ALIASES
 
 
 class ModelIntegrityError(ValueError):
@@ -474,3 +490,55 @@ def write_signed_model_artifact(
         fh.write(sig_text)
 
     return target
+
+
+def discover_signed_models_in_dir(
+    model_dir: Union[str, Path],
+    *,
+    provider: str = "auto",
+    hmac_key: Optional[Union[str, bytes]] = None,
+    pfh: Optional[Any] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Validate and list signed ML model JSON artifacts inside `model_dir`,
+    skipping `.sig.json` sidecars and recording integrity status per artifact.
+    """
+    target_dir = Path(model_dir).expanduser()
+    if pfh is not None:
+        target_dir = Path(pfh.ensure_readable_dir(target_dir, label="ML Model Directory"))
+    else:
+        _check_no_symlinks_or_loops(target_dir, label="ML Model Directory")
+        if not target_dir.is_dir():
+            raise FileNotFoundError(f"ML model directory does not exist: {target_dir}")
+
+    discovered: List[Dict[str, Any]] = []
+    for entry in sorted(target_dir.iterdir()):
+        if not entry.name.endswith(".json") or entry.name.endswith(".sig.json"):
+            continue
+        try:
+            if pfh is not None:
+                entry = Path(pfh.ensure_readable_file(entry, label="ML Model Artifact", log=False))
+            loaded = load_signed_model(entry, provider=provider, hmac_key=hmac_key)
+            discovered.append(
+                {
+                    "model_id": loaded.model_id,
+                    "version": loaded.version,
+                    "task": loaded.task,
+                    "path": str(loaded.path),
+                    "sha256": loaded.sha256,
+                    "size_bytes": loaded.size_bytes,
+                    "signature_valid": True,
+                    "signature_mode": loaded.signature_mode,
+                    "provider": loaded.provider,
+                }
+            )
+        except Exception as exc:
+            discovered.append(
+                {
+                    "model_id": entry.stem,
+                    "path": str(entry),
+                    "signature_valid": False,
+                    "error": str(exc),
+                }
+            )
+    return discovered

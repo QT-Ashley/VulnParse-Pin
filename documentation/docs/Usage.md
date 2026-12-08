@@ -47,7 +47,7 @@ Every subcommand (`scan`, `demo`, `diff`, `ui`, `gui`, `export`, `verify`, `defe
 ### Filesystem Security Options (`PermFileHandler`)
 
 - `--forbid-symlinks-read`, `--forbid-symlinks_read`, `-Sr`: Reject symlinks when resolving read paths (default: `True`).
-- `--allow-symlinks-read`: Explicitly allow following symlinks during read operations.
+- `--allow-symlinks-read`: Explicitly allow following symlinks during read operations (default: disabled; symlinks are blocked unless passed). Note that `vpp assets compile` unconditionally rejects symlinked raw inventory export files even when `--allow-symlinks-read` is set.
 - `--forbid-symlinks-write`, `--forbid-symlinks_write`, `-Sw`: Reject symlinks when resolving write paths (default: `True`).
 - `--enforce-root-read`, `-err`: Restrict read operations to `PermFileHandler` acceptable roots (default: `False`). Without `--portable`, `root_dir` is the OS user data directory (for example `~/.local/share/VulnParse-Pin/`), so scanning files under `$PWD` fails closed with `FilePathError`. Pair `--enforce-root-read` with `--portable` (`-P`) when scanning or verifying files under `$PWD`.
 - `--enforce-root-write`, `-erw`: Restrict write operations to `PermFileHandler` acceptable roots (default: `True`; explicit CLI output paths are authorized via `authorize_output_path` without escaping symlink checks).
@@ -190,7 +190,7 @@ vpp diff [OPTIONS] [base] [target]
 | `--profile {default,bod-26-04}` | `None` | Triage profile override (inherits the stored run's profile, or `default` when diffing scan files directly). |
 | `--offline` | `False` | Offline enrichment mode when ingesting two scan files on the fly. |
 | `--re-enrich` | `False` | Re-evaluate target run CVEs against current local KEV/EPSS/NVD caches before diffing without mutating frozen historical `runs` rows (works in both 1-run and multi-run `.vpp.db` workspaces for scheduled drift checks when no new scan files are supplied). |
-| `--fail-on {p1,p2,kev,pre-kev,stale-assumption,none}` | `none` | Exit with code `2` when the specified delta condition triggers (`pre-kev` fires on newly flagged Pre-KEV breakout CVEs). |
+| `--fail-on {p1,p2,kev,pre-kev,stale-assumption,none}` | `none` | Exit with code `2` when the specified delta condition triggers (`p1` and `p2` also trigger on non-implicit invalidated deferrals whose active target tier reaches `P1`, or `P1`/`P2` for `p2`, even when suppressed in baseline; `pre-kev` fires on newly flagged Pre-KEV breakout CVEs). |
 | `--output-md PATH` | `None` | Write Markdown diff report. |
 | `--output-pr-comment PATH` | `None` | Write concise PR comment Markdown. |
 | `--output-json PATH` | `None` | Write structured JSON diff report. |
@@ -215,14 +215,15 @@ vpp ui [OPTIONS]
 
 | Flag | Default | Description |
 | --- | --- | --- |
-| `--db PATH` | `.vpp.db` | DuckDB workspace path. |
+| `--db PATH` | `.vpp.db` | DuckDB workspace path (external `--db` paths outside `$PWD` are authorized via `PermFileHandler` without symlink escapes). |
 | `--run-id ID` | Latest run | Target `run_id` to display. |
-| `--decisions PATH` | `None` | Optional `decisions.yaml` enabling interactive deferrals (`f` modal). |
+| `--assets PATH` | `None` | Optional `assets.yaml` for inline decisions and asset context. |
+| `--decisions PATH` | `None` | Optional `decisions.yaml` enabling interactive deferrals (`f` modal; external paths are authorized via `PermFileHandler`). |
 | `--output-dir DIR` | `.` | Directory for dossier exports triggered via `e` / `E`. |
 | `--template-dir DIR` | `None` | Custom Jinja2 templates directory. |
 
 Keyboard shortcuts inside `vpp ui`:
-- `1` / `2` / `3` / `4`: Filter by priority tier `P1` / `P2` / `P3` / `P4` (automatically switches back to the **Findings** tab and focuses the table if pressed from **Diff & Stale Assumptions**)
+- `1` / `2` / `3` / `4`: Filter by priority tier (`1` matches both `P1` and `P1B`; `2` / `3` / `4` match `P2` / `P3` / `P4`) and automatically switch back to the **Findings** tab and focus the table if pressed from **Diff & Stale Assumptions** or **Deferrals & Waivers**
 - `0`: Clear all filters (automatically switches back to **Findings** if on **Diff**)
 - `t`: Cycle scoring track (`cve_threat` / `exposure_weakness` / all; auto-switches back to **Findings**)
 - `k`: Toggle CISA KEV filter (auto-switches back to **Findings**)
@@ -234,6 +235,7 @@ Keyboard shortcuts inside `vpp ui`:
 - `[` / `]`: Previous / next page
 - `r`: Cycle across available scan runs recorded in `.vpp.db`
 - `d`: Switch to **Diff & Stale Assumptions** tab
+- `w`: Switch to **Deferrals & Waivers** tab
 - `e` / `E`: Export selected finding dossier / full run dossier
 - `f`: Open deferral / acceptance / mitigation modal (`Enter` in **Rationale** moves focus to **Owner** when empty, and `Enter` submits once required fields are populated)
 - `?`: Open the compact keybinding help modal (`Esc`, `?`, or `Enter` closes; main-screen hotkeys are blocked while open)
@@ -260,7 +262,7 @@ vpp gui [OPTIONS]
 | `--auth-token-env ENV_VAR` | `None` | Environment variable holding a Bearer token (required and `>= 16` chars for non-loopback binds; checked via `hmac.compare_digest`). |
 | `--assets PATH` | `None` | Optional `assets.yaml` for inventory audit (`Assets & Shadow IT` tab) and Shadow-IT promotion. |
 | `--decisions PATH` | `None` | Optional `decisions.yaml` for write-gated deferral recording. |
-| `--workspace-root DIR` | `None` | Explicit workspace root directory for `PermFileHandler` path confinement. |
+| `--workspace-root DIR` | `None` | Explicit workspace root directory for `PermFileHandler` path confinement. When set, read confinement is enabled by default (`enforce_root_read=True`) and confines file reads and writes strictly to `[workspace_root]`. |
 | `--template-dir DIR` | `None` | Custom Jinja2 reporting templates directory for GUI exports. |
 
 Examples:
@@ -355,7 +357,7 @@ vpp intel [status|sync] [OPTIONS]
 
 | Flag | Default | Description |
 | --- | --- | --- |
-| `action` (positional) | `status` | `status` (read-only cache inspection) or `sync` (fetch/hydrate feeds). |
+| `action` (positional) | `status` | `status` (read-only cache inspection) or `sync` (fetch/hydrate feeds; fails closed if `--feed ghsa`/`osv` omits `--ghsa`/`--osv`, if `--feed nvd` is combined with `--no-nvd`, or if an offline GHSA/OSV source fails to load). |
 | `--feed {all,nvd,epss,kev,exploit_db,ghsa,osv}` | `all` | Specific feed to inspect or sync. |
 | `--refresh` | `False` | Force feed refresh during `sync`. |
 | `--allow-regen`, `--allow_regen` | `False` | Allow local checksum regeneration if missing during `sync`. |
@@ -387,12 +389,12 @@ vpp ml [status|eval|calibrate|train] [OPTIONS]
 | Flag | Default | Description |
 | --- | --- | --- |
 | `action` (positional) | `status` | Action: `status`, `eval`, `calibrate`, or `train`. |
-| `--db PATH` | `.vpp.db` | DuckDB workspace path. |
-| `--run-id ID` | `None` | Target `run_id`. |
+| `--db PATH` | `.vpp.db` | DuckDB workspace path for read-only workspace ML telemetry in `vpp ml status` (fails closed if an explicitly provided `--db` is missing). |
+| `--run-id ID` | `None` | Target `run_id` for read-only `vpp ml status` workspace inspection (fails closed if missing in `--db`). |
 | `--corpus PATH` | `None` | Evaluation, calibration, or training corpus JSON/JSONL path (required for `eval`, `calibrate`, `train`). |
-| `--model MODEL` | `aci` | Target model identifier or artifact path (`aci`, `pre_kev`, or custom path). |
+| `--model MODEL` | `aci` | Target model identifier or custom signed artifact path (`aci`, `pre_kev`, or a path verified via its companion `.sig.json`). |
 | `--task {aci_capabilities,pre_kev_breakout}` | `pre_kev_breakout` | Training task name for `vpp ml train`. |
-| `--model-dir DIR` | `None` | Directory for model artifacts and calibration outputs. |
+| `--model-dir DIR` | `None` | Directory used to discover signed models (`status`), resolve relative `--model` paths, or place default output artifacts (`calibrate`/`train`). |
 | `--output PATH`, `-o PATH` | `None` | Optional output path for calibrated/trained signed artifact. |
 | `--provider {auto,core,onnx}` | `auto` | Inference backend provider. |
 | `--json` | `False` | Emit structured JSON output. |
@@ -419,7 +421,7 @@ vpp mcp [OPTIONS]
 | `--db PATH` | `.vpp.db` | DuckDB workspace database path. |
 | `--transport {stdio,streamable-http}` | `stdio` | MCP transport mode (`stdio` isolates all diagnostics to `stderr`). |
 | `--host HOST` | `127.0.0.1` | HTTP bind host (non-loopback refuses startup without `--auth-token-env`). |
-| `--port PORT` | `8765` | HTTP listen port for `streamable-http` (`1..65535`). |
+| `--port PORT` | `8765` | HTTP listen port for `streamable-http` (`0..65535`; `0` selects an ephemeral OS-assigned port). |
 | `--auth-token-env ENV_VAR` | `None` | Environment variable holding the Bearer token (required and `>= 16` chars for non-loopback HTTP binds; verified via `hmac.compare_digest`). |
 | `--allow-write` | `False` | Enable opt-in write tools (`vpp_scan_and_diff`, `vpp_propose_deferral`, `vpp_export_dossier`). |
 | `--assets PATH` | `None` | Optional `assets.yaml` for MCP scan operations. |
@@ -456,7 +458,7 @@ Compile offline CMDB, cloud, or Nmap inventory exports into schema-validated `as
 vpp assets {compile|audit|bootstrap} [inputs ...] [OPTIONS]
 ```
 
-- **`compile`** requires one or more positional `inputs` files (`64 MiB` max per file, symlink-rejected).
+- **`compile`** requires one or more positional `inputs` files (`64 MiB` max per file; raw inventory export inputs unconditionally reject symlinks even when `--allow-symlinks-read` is set).
 - **`audit`** and **`bootstrap`** reject positional `inputs` (use `--db` and optional `--assets`).
 
 | Flag | Default | Description |

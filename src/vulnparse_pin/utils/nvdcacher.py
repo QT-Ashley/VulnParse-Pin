@@ -61,8 +61,8 @@ class NVDFeedCache:
         self.ctx = ctx
         self.lookup: Dict[str, Dict[str, Any]] = {}
         self.target_cves: Optional[Set[str]] = None  # CVEs to index (if filtering)
-        # lock to protect lookup when parsing in parallel
-        self._lock = threading.Lock()
+        # re-entrant lock to protect lookup and SQLite/signature operations when parsing in parallel
+        self._lock = threading.RLock()
         self._sqlite_enabled = False
         self._sqlite_path: Optional[str] = None
         self._sqlite_sig_path: Optional[str] = None
@@ -384,177 +384,183 @@ class NVDFeedCache:
         if not valid_targets:
             return set()
 
-        if not self._sqlite_enabled or not self._sqlite_path:
-            return set(valid_targets)
+        with self._lock:
+            if not self._sqlite_enabled or not self._sqlite_path:
+                return set(valid_targets)
 
-        if not self._sqlite_verify_signature():
-            self.ctx.logger.warning(
-                "NVD SQLite signature verification failed during hydrate; rebuilding local index.",
-                extra={"vp_label": "NVD Optimization"},
-            )
-            self._sqlite_quarantine_and_reset()
-            return set(valid_targets)
-
-        unresolved = set(valid_targets)
-        try:
-            all_rows: List[Tuple[Any, ...]] = []
-            batch = sorted(valid_targets)
-            with contextlib.closing(sqlite3.connect(self._sqlite_path)) as conn:
-                with conn:
-                    for i in range(0, len(batch), _SQLITE_CHUNK_SIZE):
-                        chunk = batch[i:i + _SQLITE_CHUNK_SIZE]
-                        placeholders = ",".join("?" for _ in chunk)
-                        sql = (
-                            "SELECT cve_id, description, cvss_score, cvss_vector, "
-                            "cvss_version, cvss_provenance, source_identifier, published, last_modified "
-                            f"FROM nvd_records WHERE cve_id IN ({placeholders})"
-                        )
-                        all_rows.extend(conn.execute(sql, tuple(chunk)).fetchall())
-
-            for row in all_rows:
-                (
-                    cve_id,
-                    description,
-                    cvss_score,
-                    cvss_vector,
-                    cvss_version,
-                    cvss_provenance,
-                    source_identifier,
-                    published,
-                    last_modified,
-                ) = row
-                self.lookup[cve_id] = {
-                    "id": cve_id,
-                    "description": description or "",
-                    "cvss_score": cvss_score,
-                    "cvss_vector": cvss_vector,
-                    "cvss_version": cvss_version,
-                    "cvss_provenance": cvss_provenance,
-                    "source_identifier": source_identifier,
-                    "published": published,
-                    "last_modified": last_modified,
-                }
-                unresolved.discard(cve_id)
-
-            if all_rows:
-                self.ctx.logger.debug(
-                    "NVD SQLite warm-hit: hydrated=%d unresolved=%d",
-                    len(all_rows),
-                    len(unresolved),
+            if not self._sqlite_verify_signature():
+                self.ctx.logger.warning(
+                    "NVD SQLite signature verification failed during hydrate; rebuilding local index.",
                     extra={"vp_label": "NVD Optimization"},
                 )
-        except (OSError, sqlite3.DatabaseError, ValueError, TypeError) as exc:
-            self.ctx.logger.warning(
-                "NVD SQLite hydrate failed; continuing with feed parse: %s",
-                exc,
-                extra={"vp_label": "NVD Optimization"},
-            )
-        return unresolved
+                self._sqlite_quarantine_and_reset()
+                return set(valid_targets)
+
+            unresolved = set(valid_targets)
+            try:
+                all_rows: List[Tuple[Any, ...]] = []
+                batch = sorted(valid_targets)
+                with contextlib.closing(sqlite3.connect(self._sqlite_path)) as conn:
+                    with conn:
+                        for i in range(0, len(batch), _SQLITE_CHUNK_SIZE):
+                            chunk = batch[i:i + _SQLITE_CHUNK_SIZE]
+                            placeholders = ",".join("?" for _ in chunk)
+                            sql = (
+                                "SELECT cve_id, description, cvss_score, cvss_vector, "
+                                "cvss_version, cvss_provenance, source_identifier, published, last_modified "
+                                f"FROM nvd_records WHERE cve_id IN ({placeholders})"
+                            )
+                            all_rows.extend(conn.execute(sql, tuple(chunk)).fetchall())
+
+                for row in all_rows:
+                    (
+                        cve_id,
+                        description,
+                        cvss_score,
+                        cvss_vector,
+                        cvss_version,
+                        cvss_provenance,
+                        source_identifier,
+                        published,
+                        last_modified,
+                    ) = row
+                    self.lookup[cve_id] = {
+                        "id": cve_id,
+                        "description": description or "",
+                        "cvss_score": cvss_score,
+                        "cvss_vector": cvss_vector,
+                        "cvss_version": cvss_version,
+                        "cvss_provenance": cvss_provenance,
+                        "source_identifier": source_identifier,
+                        "published": published,
+                        "last_modified": last_modified,
+                    }
+                    unresolved.discard(cve_id)
+
+                if all_rows:
+                    self.ctx.logger.debug(
+                        "NVD SQLite warm-hit: hydrated=%d unresolved=%d",
+                        len(all_rows),
+                        len(unresolved),
+                        extra={"vp_label": "NVD Optimization"},
+                    )
+            except (OSError, sqlite3.DatabaseError, ValueError, TypeError) as exc:
+                self.ctx.logger.warning(
+                    "NVD SQLite hydrate failed; continuing with feed parse: %s",
+                    exc,
+                    extra={"vp_label": "NVD Optimization"},
+                )
+            return unresolved
 
     def _sqlite_upsert(self, records: List[Dict[str, Any]]) -> None:
         """Persist parsed records to SQLite index in batch."""
-        if not self._sqlite_enabled or not self._sqlite_path or not records:
+        if not records:
             return
 
-        if not self._sqlite_verify_signature():
-            self.ctx.logger.warning(
-                "NVD SQLite signature verification failed during upsert; rebuilding local index.",
-                extra={"vp_label": "NVD Optimization"},
-            )
-            self._sqlite_quarantine_and_reset()
+        with self._lock:
+            if not self._sqlite_enabled or not self._sqlite_path:
+                return
 
-        now_utc = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-        payload = [
-            (
-                r.get("id"),
-                r.get("description", ""),
-                r.get("cvss_score"),
-                r.get("cvss_vector"),
-                r.get("cvss_version"),
-                r.get("cvss_provenance"),
-                r.get("source_identifier"),
-                r.get("published"),
-                r.get("last_modified"),
-                now_utc,
-            )
-            for r in records
-            if r.get("id")
-        ]
+            if not self._sqlite_verify_signature():
+                self.ctx.logger.warning(
+                    "NVD SQLite signature verification failed during upsert; rebuilding local index.",
+                    extra={"vp_label": "NVD Optimization"},
+                )
+                self._sqlite_quarantine_and_reset()
 
-        if not payload:
-            return
+            now_utc = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+            payload = [
+                (
+                    r.get("id"),
+                    r.get("description", ""),
+                    r.get("cvss_score"),
+                    r.get("cvss_vector"),
+                    r.get("cvss_version"),
+                    r.get("cvss_provenance"),
+                    r.get("source_identifier"),
+                    r.get("published"),
+                    r.get("last_modified"),
+                    now_utc,
+                )
+                for r in records
+                if r.get("id")
+            ]
 
-        try:
-            with contextlib.closing(sqlite3.connect(self._sqlite_path)) as conn:
-                with conn:
-                    conn.executemany(
-                        """
-                        INSERT INTO nvd_records (
-                            cve_id, description, cvss_score, cvss_vector,
-                            cvss_version, cvss_provenance, source_identifier,
-                            published, last_modified, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        ON CONFLICT(cve_id) DO UPDATE SET
-                            description=excluded.description,
-                            cvss_score=excluded.cvss_score,
-                            cvss_vector=excluded.cvss_vector,
-                            cvss_version=excluded.cvss_version,
-                            cvss_provenance=excluded.cvss_provenance,
-                            source_identifier=excluded.source_identifier,
-                            published=excluded.published,
-                            last_modified=excluded.last_modified,
-                            updated_at=excluded.updated_at
-                        """,
-                        payload,
-                    )
-            self._sqlite_prune()
-            self._sqlite_write_signature()
-        except (OSError, sqlite3.DatabaseError, ValueError, TypeError) as exc:
-            self.ctx.logger.warning(
-                "NVD SQLite upsert failed; in-memory index remains available: %s",
-                exc,
-                extra={"vp_label": "NVD Optimization"},
-            )
+            if not payload:
+                return
+
+            try:
+                with contextlib.closing(sqlite3.connect(self._sqlite_path)) as conn:
+                    with conn:
+                        conn.executemany(
+                            """
+                            INSERT INTO nvd_records (
+                                cve_id, description, cvss_score, cvss_vector,
+                                cvss_version, cvss_provenance, source_identifier,
+                                published, last_modified, updated_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            ON CONFLICT(cve_id) DO UPDATE SET
+                                description=excluded.description,
+                                cvss_score=excluded.cvss_score,
+                                cvss_vector=excluded.cvss_vector,
+                                cvss_version=excluded.cvss_version,
+                                cvss_provenance=excluded.cvss_provenance,
+                                source_identifier=excluded.source_identifier,
+                                published=excluded.published,
+                                last_modified=excluded.last_modified,
+                                updated_at=excluded.updated_at
+                            """,
+                            payload,
+                        )
+                self._sqlite_prune()
+                self._sqlite_write_signature()
+            except (OSError, sqlite3.DatabaseError, ValueError, TypeError) as exc:
+                self.ctx.logger.warning(
+                    "NVD SQLite upsert failed; in-memory index remains available: %s",
+                    exc,
+                    extra={"vp_label": "NVD Optimization"},
+                )
 
     def _sqlite_get_one(self, cve_id: str) -> Optional[Dict[str, Any]]:
-        if not self._sqlite_enabled or not self._sqlite_path:
-            return None
         if not self._is_valid_cve_id(cve_id):
             return None
         normalized = cve_id.strip().upper()
-        if not self._sqlite_verify_signature():
-            self.ctx.logger.warning(
-                "NVD SQLite signature verification failed during lookup; rebuilding local index.",
-                extra={"vp_label": "NVD Optimization"},
-            )
-            self._sqlite_quarantine_and_reset()
-            return None
-        try:
-            with contextlib.closing(sqlite3.connect(self._sqlite_path)) as conn:
-                with conn:
-                    row = conn.execute(
-                        "SELECT cve_id, description, cvss_score, cvss_vector, "
-                        "cvss_version, cvss_provenance, source_identifier, published, last_modified "
-                        "FROM nvd_records WHERE cve_id = ?",
-                        (normalized,),
-                    ).fetchone()
-
-            if not row:
+        with self._lock:
+            if not self._sqlite_enabled or not self._sqlite_path:
                 return None
-            cve, desc, cvss, vector, ver, prov, src_id, pub, mod = row
-            return {
-                "id": cve,
-                "description": desc or "",
-                "cvss_score": cvss,
-                "cvss_vector": vector,
-                "cvss_version": ver,
-                "cvss_provenance": prov,
-                "source_identifier": src_id,
-                "published": pub,
-                "last_modified": mod,
-            }
-        except (OSError, sqlite3.DatabaseError, ValueError, TypeError):
-            return None
+            if not self._sqlite_verify_signature():
+                self.ctx.logger.warning(
+                    "NVD SQLite signature verification failed during lookup; rebuilding local index.",
+                    extra={"vp_label": "NVD Optimization"},
+                )
+                self._sqlite_quarantine_and_reset()
+                return None
+            try:
+                with contextlib.closing(sqlite3.connect(self._sqlite_path)) as conn:
+                    with conn:
+                        row = conn.execute(
+                            "SELECT cve_id, description, cvss_score, cvss_vector, "
+                            "cvss_version, cvss_provenance, source_identifier, published, last_modified "
+                            "FROM nvd_records WHERE cve_id = ?",
+                            (normalized,),
+                        ).fetchone()
+
+                if not row:
+                    return None
+                cve, desc, cvss, vector, ver, prov, src_id, pub, mod = row
+                return {
+                    "id": cve,
+                    "description": desc or "",
+                    "cvss_score": cvss,
+                    "cvss_vector": vector,
+                    "cvss_version": ver,
+                    "cvss_provenance": prov,
+                    "source_identifier": src_id,
+                    "published": pub,
+                    "last_modified": mod,
+                }
+            except (OSError, sqlite3.DatabaseError, ValueError, TypeError):
+                return None
 
     def refresh(self, *, config: dict, feed_cache, refresh_cache: bool, offline: bool, years: Optional[Set[int]] = None, include_modified: bool = True, target_cves: Optional[Set[str]] = None) -> None:
         feeds = nvd_feed_plan(config)
@@ -905,12 +911,13 @@ class NVDFeedCache:
             return default_record
 
         normalized = cve_id.strip().upper()
-        record = self.lookup.get(cve_id) or self.lookup.get(normalized)
-        if not record:
-            sqlite_record = self._sqlite_get_one(normalized)
-            if sqlite_record:
-                self.lookup[normalized] = sqlite_record
-                record = sqlite_record
+        with self._lock:
+            record = self.lookup.get(cve_id) or self.lookup.get(normalized)
+            if not record:
+                sqlite_record = self._sqlite_get_one(normalized)
+                if sqlite_record:
+                    self.lookup[normalized] = sqlite_record
+                    record = sqlite_record
         if not record:
             return default_record
 
