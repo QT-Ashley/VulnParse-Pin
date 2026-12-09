@@ -1,6 +1,6 @@
 # ML Calibration and Benchmarks
 
-VulnParse-Pin `v2.1.1` provides **Explainable Offline ML** across two signed, sub-200 KB distilled core models under `src/vulnparse_pin/resources/models/`:
+VulnParse-Pin `v2.1.2` provides **Explainable Offline ML** across two signed, sub-200 KB distilled core models under `src/vulnparse_pin/resources/models/`:
 
 - **`aci_v3_core` (`ACI@3.0`):** Calibrated 9-label linear text + structured-tag + numeric-primitive classifier predicting attack capabilities and false-positive negation cues, emitting signed top-K per-feature attributions inside `score_trace["ml_aci"]`.
 - **`pre_kev_v1_core` (`Pre-KEV@1.0`):** Calibrated logistic + Platt-scaled breakout predictor consuming 7-day / 30-day EPSS deltas, trailing log-odds OLS velocity slope (`epss_slope`), CVSS normalization, and exploit-momentum signals.

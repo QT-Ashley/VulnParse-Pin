@@ -1,6 +1,6 @@
 # Architecture
 
-VulnParse-Pin (`vpp`) v2.1.1 (`Apache-2.0`) is organized as a DuckDB-backed, streaming vulnerability intelligence and decision-support pipeline with strict seam boundaries between ingestion, persistence, enrichment, offline ML, derived passes, scan-over-scan diffing, counterfactual simulation, agentic/browser workbenches, and artifact rendering:
+VulnParse-Pin (`vpp`) v2.1.2 (`Apache-2.0`) is organized as a DuckDB-backed, streaming vulnerability intelligence and decision-support pipeline with strict seam boundaries between ingestion, persistence, enrichment, offline ML, derived passes, scan-over-scan diffing, counterfactual simulation, agentic/browser workbenches, and artifact rendering:
 
 ```text
 Inputs (XML / SARIF / JSONL / CSV / Nmap) + CMDB/Cloud Exports (vpp assets)
@@ -53,7 +53,7 @@ Inputs (XML / SARIF / JSONL / CSV / Nmap) + CMDB/Cloud Exports (vpp assets)
 
 ## DuckDB workspace model (`.vpp.db`)
 
-In v2.1.1, `.vpp.db` is the primary workspace store across `scan`, `demo`, `diff`, `ui`, `gui`, `export`, `defer`, `ml`, `mcp`, `assets`, and `simulate`:
+In v2.1.2, `.vpp.db` is the primary workspace store across `scan`, `demo`, `diff`, `ui`, `gui`, `export`, `defer`, `ml`, `mcp`, `assets`, and `simulate`:
 
 | Table | Purpose |
 | --- | --- |

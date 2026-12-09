@@ -1,6 +1,6 @@
 # Runtime Policy Deep Dive
 
-This page explains runtime control-plane policy in VulnParse-Pin v2.1.1 (`Apache-2.0`): `PermFileHandler` (PFH), `_UMASK_LOCK` & non-PFH atomic writes, DuckDB workspace permissions, read-only `vpp verify` enforcement, signed ML artifact verification (`VP_MODEL_HMAC_KEY`), webhook HMAC signing (`VP_WEBHOOK_HMAC_KEY`), `vpp mcp`/`vpp gui` HTTP & `--allow-write` controls, logging policy, and `RunContext` / `Services` wiring.
+This page explains runtime control-plane policy in VulnParse-Pin v2.1.2 (`Apache-2.0`): `PermFileHandler` (PFH), `_UMASK_LOCK` & non-PFH atomic writes, DuckDB workspace permissions, read-only `vpp verify` enforcement, signed ML artifact verification (`VP_MODEL_HMAC_KEY`), webhook HMAC signing (`VP_WEBHOOK_HMAC_KEY`), `vpp mcp`/`vpp gui` HTTP & `--allow-write` controls, logging policy, and `RunContext` / `Services` wiring.
 
 ## Scope
 

@@ -1,6 +1,6 @@
 # Testing Guide
 
-This guide explains how to run tests, check `v2.1.1` feature suites, and verify performance benchmarks in VulnParse-Pin.
+This guide explains how to run tests, check `v2.1.2` feature suites, and verify performance benchmarks in VulnParse-Pin.
 
 ## Prerequisites
 
@@ -22,7 +22,7 @@ pip install -e ".[dev,ui]"
 > [!NOTE]
 > `test_tui_pilot.py` and interactive `vpp ui` checks require the `[ui]` extra (`textual>=2.1.0`), whereas `vpp gui` and `test_gui_workbench.py` run with zero extra dependencies. Optional extras `[ml]` (`onnxruntime`) and `[ml-train]` (`scikit-learn`) unlock ONNX inference and model retraining checks. Full CI parity installs from the hash-locked `packaging/requirements-ci.txt` closure (`--require-hashes --only-binary=:all:` plus `--no-isolation` local wheel build for `.[dev,ui,mcp,sbom]`) alongside the system packages `groff-base`, `gnupg`, `zstd`, `rpm`, and `createrepo-c`.
 
-## Test Suite Layout (`v2.1.1`)
+## Test Suite Layout (`v2.1.2`)
 
 ### Core v2.1 ML, Remediation, Workbench & Inventory Suites
 

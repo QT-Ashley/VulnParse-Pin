@@ -67,12 +67,12 @@ gpg --verify SHA256SUMS.asc SHA256SUMS
 sha256sum -c --ignore-missing SHA256SUMS
 
 # 2. (Optional, where GitHub CLI is available) Verify SLSA build provenance
-gh attestation verify vulnparse-pin_2.1.1-1_amd64.deb --repo QT-Ashley/VulnParse-Pin
+gh attestation verify vulnparse-pin_2.1.2-1_amd64.deb --repo QT-Ashley/VulnParse-Pin
 
 # 3. Install offline with zero system Python or internet access required
-sudo dpkg -i vulnparse-pin_2.1.1-1_amd64.deb
+sudo dpkg -i vulnparse-pin_2.1.2-1_amd64.deb
 # Or on RHEL / Rocky / Alma / Fedora:
-sudo rpm -Uvh vulnparse-pin-2.1.1-1.x86_64.rpm
+sudo rpm -Uvh vulnparse-pin-2.1.2-1.x86_64.rpm
 ```
 
 ## Python Installation (`pipx` / `uv` / `pip`)

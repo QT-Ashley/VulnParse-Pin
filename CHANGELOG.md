@@ -18,7 +18,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.1.2] - 2026-12-08 SSDLC Security Hardening, Shipped ML Corpus, Quarterly Retraining & Contributor Standards
+
 ### Added
+
+- **SSDLC Contributor Standards & PR/MR Templates (`CONTRIBUTING.md`, `.github/PULL_REQUEST_TEMPLATE.md`, `.gitlab/merge_request_templates/Default.md`)**: Documented plain-English SSDLC engineering requirements—fail-closed security invariants, anti-relaxation rules, the 4-pillar test standard, Python 3.11+ AST parity, hash-locked lockfiles, and `scripts/check_release_drift.py`—paired with matching GitHub Pull Request and GitLab Merge Request checklists.
 
 - **Glama MCP Quality & Maintenance Badge (`README.md`, `plugins/vpp-mcp/README.md`)**: Added the Glama MCP server score badge (`badges/score.svg`) to the project README and `vpp-mcp` plugin README so operators and IDE users can inspect live MCP server quality and maintenance status at a glance.
 - **Shared Transactional Deferral Engine & Hardened HTTP Base (`src/vulnparse_pin/core/deferral_tx.py`, `src/vulnparse_pin/utils/http_hardening.py`)**: Extracted unified transactional deferral execution (`execute_transactional_deferral`) and local HTTP security enforcement (`BoundedThreadingHTTPServer`, `HardenedLocalHttpHandlerBase`, `HttpSecurityPolicy`) so `vpp mcp`, `vpp gui`, and `vpp ui` share the exact same atomic YAML + DuckDB rollback and local HTTP protections instead of maintaining duplicate code.
@@ -645,7 +649,8 @@ Incident Response, forensics, and compliance teams can now rely on the RunManife
 - Fixed downstream scoring/reporting usage of asset identity to avoid relying on finding-level IDs.
 - Resolved various unused import and unused variable issues in parser modules.
 
-[Unreleased]: https://github.com/QT-Ashley/VulnParse-Pin/compare/v2.1.1...HEAD
+[Unreleased]: https://github.com/QT-Ashley/VulnParse-Pin/compare/v2.1.2...HEAD
+[2.1.2]: https://github.com/QT-Ashley/VulnParse-Pin/compare/v2.1.1...v2.1.2
 [2.1.1]: https://github.com/QT-Ashley/VulnParse-Pin/compare/v2.1.0...v2.1.1
 [2.1.0]: https://github.com/QT-Ashley/VulnParse-Pin/compare/v2.0.1...v2.1.0
 [2.0.1]: https://github.com/QT-Ashley/VulnParse-Pin/compare/v2.0.0...v2.0.1

@@ -70,8 +70,10 @@ REQUIRED_TRACKED_FILES = (
     ".github/workflows/codeql.yml",
     ".github/workflows/scorecard.yml",
     ".github/workflows/ml-quarterly-retrain.yml",
+    ".github/PULL_REQUEST_TEMPLATE.md",
     ".github/dependabot.yml",
     ".gitlab-ci.yml",
+    ".gitlab/merge_request_templates/Default.md",
     "examples/deploy/requirements-runtime.txt",
     "fuzz/__init__.py",
     "fuzz/fuzz_parsers.py",
@@ -103,6 +105,9 @@ REQUIRED_TRACKED_FILES = (
 
 STATIC_0644_ASSETS = (
     "scripts/check_release_drift.py",
+    "CONTRIBUTING.md",
+    ".github/PULL_REQUEST_TEMPLATE.md",
+    ".gitlab/merge_request_templates/Default.md",
     "examples/deploy/requirements-runtime.txt",
     "packaging/requirements-build.txt",
     "packaging/requirements-core.txt",
@@ -541,6 +546,7 @@ def _check_gate3_and_4_ignores_and_modes(repo_root: Path, version: str) -> list[
             "fuzz/fuzz_parsers.py",
             "scripts/check_release_drift.py",
             ".gitlab-ci.yml",
+            ".gitlab/merge_request_templates/Default.md",
             "benchmarks/ml/corpus/dataset_manifest.json",
             ".env",
         )
@@ -920,6 +926,9 @@ def _check_gate6_docs_and_mkdocs(repo_root: Path, version: str) -> list[str]:
     public_md_files: list[Path] = [
         repo_root / "README.md",
         repo_root / "CHANGELOG.md",
+        repo_root / "CONTRIBUTING.md",
+        repo_root / ".github" / "PULL_REQUEST_TEMPLATE.md",
+        repo_root / ".gitlab" / "merge_request_templates" / "Default.md",
         repo_root / "examples" / "README.md",
         repo_root / "plugins" / "vpp-mcp" / "README.md",
     ]
