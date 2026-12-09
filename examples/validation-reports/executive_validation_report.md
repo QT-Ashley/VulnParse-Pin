@@ -8,10 +8,10 @@ This report translates a real, end-to-end **6-scanner vulnerability management e
 
 - **6 Real Scanners Unified Offline:** Ingested live outputs from **Trivy**, **Grype**, **OpenGrep SAST**, **Nuclei**, **Nmap**, and **Greenbone/OpenVAS** across **5 targets** spanning 3 tiers (3 managed assets + 2 unmanaged Shadow IT hosts).
 - **Noise Collapsed Automatically:** Compressed **259 raw scanner evidence rows** into **243 deduplicated Wave 2 findings** (`161` CVE threats + `82` live exposures/weaknesses) and grouped them into just **14 ranked remediation actions**.
-- **3 Image Rebuilds Eliminate 95.8% of Total Risk:** Applying only the **Top 3** container rebuild actions resolves **232 of 243 findings** and cuts total operational risk by **95.8%** — while just **2 actions** clear **100% of CISA KEV** findings (135 findings, **54.9%** risk reduction).
+- **3 Image Rebuilds Eliminate 95.8% of Total Risk:** Applying only the **Top 3** container rebuild actions resolves **232 of 243 findings** and cuts total operational risk by **95.8%** — while just **2 actions** clear **100% of CISA KEV** findings (135 findings, **55.2%** risk reduction).
 - **Stale Waivers Caught Before an Audit:** Between Wave 1 and Wave 2, VulnParse-Pin detected **2 invalidated deferrals** (including `CVE-2021-33503`, whose prior risk acceptance broke when it entered CISA KEV and crossed its EPSS limit) and exited `vpp diff --fail-on stale-assumption` with fail-closed CI code **`2`**.
 - **Pre-KEV Early Warning & SAST Noise Caps:** Caught **2 Pre-KEV breakout findings** from live EPSS velocity surges, merged **OpenVAS + Nuclei + Nmap** detections on Shadow IT host `198.51.100.99` into a single asset without duplicate rows, and applied the `0.55` SAST signal-reliability guardrail across **3 static findings** (capping **2** at `P2`/`60-day` while letting **1** ML-corroborated exposed command-injection risk surface at `P1`/`14-day`).
-- **Cryptographic Audit Proof Offline:** Sealed the Wave 2 run with a hash-chained `RunManifest` digest (`sha256:33282135a7bade45490ebc75be2a2edfb1164ef33d684285284738fae3ab1202`) that passed `vpp verify` cleanly (`PASS`) with zero external network calls.
+- **Cryptographic Audit Proof Offline:** Sealed the Wave 2 run with a hash-chained `RunManifest` digest (`sha256:5b647e2e2e4437da972a1e4c578e1449d1426fe1a8d6ddf0e635a8c0b0fed549`) that passed `vpp verify` cleanly (`PASS`) with zero external network calls.
 
 ---
 
@@ -81,16 +81,16 @@ Instead of handing engineering teams **243 individual tickets**, VulnParse-Pin's
 
 | Rank | Action Type | Recommended Action | Findings Resolved | KEVs | P1s | Risk Reduced | Cumulative Share | Why This Matters |
 | :---: | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
-| #1 | `rebuild_image` | Rebuild and redeploy image app/edge-api | 117 | 3 | 16 | 610.92 | 48.8% | Rebuilds the container image and patches dozens of OS/application CVEs in one rollout. |
-| #2 | `rebuild_image` | Rebuild and redeploy image app/internal-svc | 18 | 1 | 1 | 76.48 | 54.9% | Rebuilds the container image and patches dozens of OS/application CVEs in one rollout. |
-| #3 | `rebuild_image` | Rebuild and redeploy image app/juice-shop | 97 | 0 | 8 | 511.85 | 95.8% | Rebuilds the container image and patches dozens of OS/application CVEs in one rollout. |
+| #1 | `rebuild_image` | Rebuild and redeploy image app/edge-api | 117 | 3 | 16 | 609.01 | 49.0% | Rebuilds the container image and patches dozens of OS/application CVEs in one rollout. |
+| #2 | `rebuild_image` | Rebuild and redeploy image app/internal-svc | 18 | 1 | 1 | 76.31 | 55.2% | Rebuilds the container image and patches dozens of OS/application CVEs in one rollout. |
+| #3 | `rebuild_image` | Rebuild and redeploy image app/juice-shop | 97 | 0 | 8 | 504.48 | 95.8% | Rebuilds the container image and patches dozens of OS/application CVEs in one rollout. |
 | #4 | `fix_code_location` | Fix CWE-306 in http://198.51.100.99:8888/admin/console | 1 | 0 | 1 | 10.00 | 96.6% | Locks down an exposed, unauthenticated Shadow IT admin console (CWE-306). |
-| #5 | `fix_code_location` | Fix CWE-78 in app/edge-api/vuln_handlers.py | 1 | 0 | 1 | 5.36 | 97.0% | Fixes a high-confidence command-injection code path corroborated by ACI@3.0 ML on an internet-facing asset. |
-| #6 | `fix_code_location` | Fix CWE-89 in app/edge-api/vuln_handlers.py | 1 | 0 | 0 | 4.94 | 97.4% | Fixes a static source-code flaw capped at P2 (60-day) by the SAST confidence guardrail. |
-| #7 | `fix_code_location` | Fix CWE-798 in app/edge-api/vuln_handlers.py | 1 | 0 | 0 | 4.36 | 97.8% | Fixes a static source-code flaw capped at P2 (60-day) by the SAST confidence guardrail. |
+| #5 | `fix_code_location` | Fix CWE-78 in app/edge-api/vuln_handlers.py | 1 | 0 | 1 | 5.37 | 97.0% | Fixes a high-confidence command-injection code path corroborated by ACI@3.0 ML on an internet-facing asset. |
+| #6 | `fix_code_location` | Fix CWE-89 in app/edge-api/vuln_handlers.py | 1 | 0 | 0 | 5.06 | 97.4% | Fixes a static source-code flaw capped at P2 (60-day) by the SAST confidence guardrail. |
+| #7 | `fix_code_location` | Fix CWE-798 in app/edge-api/vuln_handlers.py | 1 | 0 | 0 | 4.12 | 97.8% | Fixes a static source-code flaw capped at P2 (60-day) by the SAST confidence guardrail. |
 | #8 | `remediate_service` | Remediate tcp/8888: Disable the TRACE and TRACK methods in your web server configuration. Please ... | 1 | 0 | 0 | 6.36 | 98.3% | Hardens a live exposed service port or web server configuration on the target host. |
 
-- **`vpp simulate --goal clear-kev`:** Resolves all **4 KEV findings** (plus **131 co-located CVEs**, **135 total**) in just **2 container rebuilds**, cutting operational risk by **54.9%**.
+- **`vpp simulate --goal clear-kev`:** Resolves all **4 KEV findings** (plus **131 co-located CVEs**, **135 total**) in just **2 container rebuilds**, cutting operational risk by **55.2%**.
 - **`vpp simulate --top 3`:** Resolves **232 of 243 findings** (**95.5%** of the entire backlog) and reduces total operational risk by **95.8%** in 3 rebuild rollouts.
 
 ---

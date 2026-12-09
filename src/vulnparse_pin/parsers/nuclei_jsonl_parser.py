@@ -38,6 +38,10 @@ _is_ip = is_ip_address
 _MAX_JSONL_LINE_BYTES = 8 * 1024 * 1024
 
 
+def _reject_nan_constant(constant: str) -> Any:
+    raise ValueError(f"Invalid non-standard JSON constant in Nuclei JSONL input: {constant!r}")
+
+
 def _strip_url_userinfo(raw_url: Optional[str]) -> Optional[str]:
     """Strip embedded username/password from URLs while preserving scheme, host, port, path, and query."""
     if not raw_url:
@@ -127,7 +131,7 @@ class NucleiJSONLParser(BaseParser):
 
         for ln in lines[:16]:
             try:
-                obj = json.loads(ln)
+                obj = json.loads(ln, parse_constant=_reject_nan_constant)
             except Exception:
                 # Handle a single huge JSONL line truncated at the 64 KB sniff boundary
                 if inspected == 0 and len(lines) == 1 and len(raw_head) >= 65_536:
@@ -217,7 +221,7 @@ class NucleiJSONLParser(BaseParser):
                 if not line:
                     continue
                 try:
-                    obj = json.loads(line.decode("utf-8"))
+                    obj = json.loads(line.decode("utf-8"), parse_constant=_reject_nan_constant)
                 except Exception:
                     malformed_rows += 1
                     continue

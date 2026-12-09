@@ -1,6 +1,6 @@
 # Usage
 
-This is the authoritative **v2.1.0** CLI reference for VulnParse-Pin (`vpp` / `vulnparse-pin`, or `python -m vulnparse_pin`).
+This is the authoritative **v2.1.1** CLI reference for VulnParse-Pin (`vpp` / `vulnparse-pin`, or `python -m vulnparse_pin`).
 
 For a 5-minute walkthrough, see [Getting Started In 5 Minutes](Getting%20Started%20In%205%20Minutes.md). For complete runnable pipelines, see [Workflow Examples](Workflow%20Examples.md) and [Deployment Options](Deployment%20Options.md).
 
@@ -105,11 +105,11 @@ vpp scan [OPTIONS] [files ...]
 | `--exploit-source {online,offline}`, `-es` | `online` | Select Exploit-DB source mode (`offline` without `--offline` requires `--exploit-db`). |
 | `--kev-feed KEV_FEED`, `--kev` | `None` | Override KEV feed with a local path or HTTPS URL. |
 | `--epss-feed EPSS_FEED`, `--epss` | `None` | Override EPSS feed with a local path or HTTPS URL. |
-| `--nvd NVD_SOURCE`, `--nvd-source` | `None` | Local NVD 2.0 `.json`, `.json.gz`, or directory of NVD feeds. |
+| `--nvd NVD_SOURCE`, `--nvd-source` | `None` | Local NVD 2.0 `.json`, `.json.gz`, or directory of NVD feeds (empty or whitespace-only values fail closed with exit `2`). |
 | `--exploit-db PATH`, `-edb PATH` | `None` | Local Exploit-DB CSV file. |
-| `--ghsa [PATH\|online]` | `None` (disabled) | Opt-in GHSA enrichment: bare `--ghsa` or `--ghsa online` queries GitHub API; `--ghsa PATH` loads a local advisory directory/cache. |
+| `--ghsa [PATH\|online]` | `None` (disabled) | Opt-in GHSA enrichment: bare `--ghsa` or `--ghsa online` queries GitHub API; `--ghsa PATH` loads a local advisory directory/cache (empty or whitespace-only values fail closed with exit `2`). |
 | `--ghsa-budget COUNT` | `None` (`25` in `config.yaml`) | Positive integer cap on online GHSA CVE lookups (only valid with online `--ghsa`). |
-| `--osv PATH` | `None` | Optional offline OSV JSON file, directory, or ZIP archive. |
+| `--osv PATH` | `None` | Optional offline OSV JSON file, directory, or ZIP archive (empty or whitespace-only values fail closed with exit `2`). |
 | `--nmap PATH`, `--nmap-ctx PATH`, `-nmap PATH` | `None` | Optional Nmap `nmaprun` `.xml` file for open-port attack-surface context (`NmapAdapter@1.0`). |
 | `--refresh-cache` | `False` | Force refresh of feed caches. |
 | `--allow_regen`, `--allow-regen` | `False` | Allow local cache checksum/meta regeneration if missing. |
@@ -237,7 +237,7 @@ Keyboard shortcuts inside `vpp ui`:
 - `d`: Switch to **Diff & Stale Assumptions** tab
 - `w`: Switch to **Deferrals & Waivers** tab
 - `e` / `E`: Export selected finding dossier / full run dossier
-- `f`: Open deferral / acceptance / mitigation modal (`Enter` in **Rationale** moves focus to **Owner** when empty, and `Enter` submits once required fields are populated)
+- `f`: Open deferral / acceptance / mitigation modal (`Enter` in **Rationale** moves focus to **Owner** when empty, and `Enter` submits once required fields are populated). Includes optional assumption inputs (`Max EPSS`, `Assume in_kev`, `Internet Facing`) with posture-safe `auto` defaults, enforces a strict future UTC expiry (`YYYY-MM-DD > today UTC`), and shows `"inline assets.yaml"` as the target registry when `--decisions` is not set.
 - `?`: Open the compact keybinding help modal (`Esc`, `?`, or `Enter` closes; main-screen hotkeys are blocked while open)
 - `q`: Quit
 
@@ -291,6 +291,8 @@ vpp export --format FORMAT [OPTIONS]
 | `--db PATH` | `.vpp.db` | DuckDB workspace path. |
 | `--run-id ID` | Latest run | Target `run_id`. |
 | `--finding-id ID` | `None` | Optional single `finding_id` for `dossier-md` / `dossier-html`. |
+| `--assets PATH` | `None` | Optional `assets.yaml` for inline decisions during diff-aware exports. |
+| `--decisions PATH` | `None` | Optional `decisions.yaml` for deferral/assumption evaluation during diff-aware exports (merged with inline `assets.yaml` decisions). |
 | `--output PATH`, `-o PATH` | stdout (`dossier-*`/`roadmap-*`/`remediation-*`/`simulator-html`) or `vpp_<run_id>.<ext>` | Output file path. |
 | `--template-dir DIR` | `None` | Custom Jinja2 templates directory. |
 | `--csv-profile {full,analyst,audit}` | `full` | CSV export column profile (`--format csv`). |
@@ -364,10 +366,10 @@ vpp intel [status|sync] [OPTIONS]
 | `--kev-feed PATH_OR_URL` | `None` | Custom KEV source for `sync`. |
 | `--epss-feed PATH_OR_URL` | `None` | Custom EPSS source for `sync`. |
 | `--exploit-db PATH`, `-edb PATH` | `None` | Local Exploit-DB CSV source for `sync`. |
-| `--nvd PATH` | `None` | Local NVD JSON / `.json.gz` / directory for `sync`. |
+| `--nvd PATH` | `None` | Local NVD JSON / `.json.gz` / directory for `sync` (empty or whitespace-only values fail closed with exit `2`). |
 | `--years YEARS` | `config.yaml` NVD policy range (`start_year`..`end_year`) | Optional NVD year, range, or comma-separated list for `vpp intel sync --feed nvd` (for example `2024`, `2021-2026`, or `2021,2023-2025`). When omitted, syncs the configured `config.yaml` NVD policy year range (`start_year`..`end_year`). |
-| `--ghsa PATH` | `None` | Local GHSA advisory JSON/directory for `sync`. |
-| `--osv PATH` | `None` | Local OSV JSON/directory/zip for `sync`. |
+| `--ghsa PATH` | `None` | Local GHSA advisory JSON/directory for `sync` (empty or whitespace-only values fail closed with exit `2`). |
+| `--osv PATH` | `None` | Local OSV JSON/directory/zip for `sync` (empty or whitespace-only values fail closed with exit `2`). |
 | `--json` | `False` | Print `vpp intel status` output as structured JSON. |
 
 Example NVD range sync:
@@ -388,10 +390,10 @@ vpp ml [status|eval|calibrate|train] [OPTIONS]
 
 | Flag | Default | Description |
 | --- | --- | --- |
-| `action` (positional) | `status` | Action: `status`, `eval`, `calibrate`, or `train`. |
+| `action` (positional) | `status` | Action: `status`, `eval`, `calibrate`, or `train` (`status` also verifies and reports `shipped_corpus` integrity and record counts). |
 | `--db PATH` | `.vpp.db` | DuckDB workspace path for read-only workspace ML telemetry in `vpp ml status` (fails closed if an explicitly provided `--db` is missing). |
 | `--run-id ID` | `None` | Target `run_id` for read-only `vpp ml status` workspace inspection (fails closed if missing in `--db`). |
-| `--corpus PATH` | `None` | Evaluation, calibration, or training corpus JSON/JSONL path (required for `eval`, `calibrate`, `train`). |
+| `--corpus PATH` | `None` | Evaluation, calibration, or training corpus JSON/JSONL path, or `shipped` to use the bundled verified reference corpus (required for `eval`, `calibrate`, `train`). |
 | `--model MODEL` | `aci` | Target model identifier or custom signed artifact path (`aci`, `pre_kev`, or a path verified via its companion `.sig.json`). |
 | `--task {aci_capabilities,pre_kev_breakout}` | `pre_kev_breakout` | Training task name for `vpp ml train`. |
 | `--model-dir DIR` | `None` | Directory used to discover signed models (`status`), resolve relative `--model` paths, or place default output artifacts (`calibrate`/`train`). |
@@ -403,6 +405,7 @@ Examples:
 
 ```bash
 vpp ml status --json
+vpp ml eval --model aci --corpus shipped --json
 vpp ml eval --model aci --corpus holdout_aci.jsonl --json
 ```
 

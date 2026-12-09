@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 import re
 from datetime import date, datetime, timezone
@@ -521,6 +522,22 @@ def _format_finding_inspector(
     return "\n".join(lines)
 
 
+def _parse_optional_tri_bool(raw: Any) -> Tuple[bool, Optional[bool]]:
+    """Parse an optional tri-state boolean assumption (`auto`/blank -> None, true/false -> bool)."""
+    if raw is None or raw == Select.BLANK:
+        return True, None
+    if isinstance(raw, bool):
+        return True, raw
+    text = _sanitize_tui_text(raw, single_line=True).strip().lower()
+    if text in ("", "auto", "unset"):
+        return True, None
+    if text in ("true", "yes", "1"):
+        return True, True
+    if text in ("false", "no", "0"):
+        return True, False
+    return False, None
+
+
 class DeferralModal(ModalScreen[Optional[Dict[str, Any]]]):
     """Modal form to record or update a finding deferral/acceptance/mitigation."""
 
@@ -574,10 +591,41 @@ class DeferralModal(ModalScreen[Optional[Dict[str, Any]]]):
                 with Vertical(classes="defer-col-last"):
                     yield Label("Expires (YYYY-MM-DD):")
                     yield Input(placeholder="YYYY-MM-DD", id="defer-expires")
-            yield Label("Rationale:")
-            yield Input(placeholder="Justification for deferral/acceptance/mitigation", id="defer-rationale")
-            yield Label("Owner:")
-            yield Input(placeholder="Owner (e.g., secops@acme.test)", id="defer-owner")
+            with Horizontal(classes="defer-row"):
+                with Vertical(classes="defer-col"):
+                    yield Label("Rationale:")
+                    yield Input(placeholder="Justification for decision", id="defer-rationale")
+                with Vertical(classes="defer-col-last"):
+                    yield Label("Owner:")
+                    yield Input(placeholder="secops@acme.test", id="defer-owner")
+            with Horizontal(classes="defer-row"):
+                with Vertical(classes="defer-col"):
+                    yield Label("Max EPSS (0..1):")
+                    yield Input(placeholder="auto", id="defer-max-epss")
+                with Vertical(classes="defer-col"):
+                    yield Label("Assume in_kev:")
+                    yield Select(
+                        options=[
+                            ("auto", ""),
+                            ("false", "false"),
+                            ("true", "true"),
+                        ],
+                        value="",
+                        allow_blank=False,
+                        id="defer-in-kev",
+                    )
+                with Vertical(classes="defer-col-last"):
+                    yield Label("Internet Facing:")
+                    yield Select(
+                        options=[
+                            ("auto", ""),
+                            ("false", "false"),
+                            ("true", "true"),
+                        ],
+                        value="",
+                        allow_blank=False,
+                        id="defer-internet-exposed",
+                    )
             yield Static("", id="defer-error", markup=False)
             with Horizontal(id="defer-buttons"):
                 yield Button("Save", variant="primary", id="defer-save")
@@ -588,6 +636,53 @@ class DeferralModal(ModalScreen[Optional[Dict[str, Any]]]):
 
     def action_cancel(self) -> None:
         self.dismiss(None)
+
+    def _read_optional_widget_value(self, selector: str) -> Any:
+        try:
+            widget = self.query_one(selector)
+        except Exception:
+            return None
+        val = getattr(widget, "value", None)
+        if val is None or val == Select.BLANK:
+            return None
+        return val
+
+    def _smart_default_assumptions(self) -> Dict[str, Any]:
+        finding = getattr(self, "_finding", None)
+        if not isinstance(finding, dict):
+            finding = {}
+        trace = finding.get("score_trace")
+        if not isinstance(trace, dict):
+            trace = {}
+
+        finding_in_kev = bool(finding.get("in_kev") or trace.get("in_kev"))
+        raw_facing = trace.get("internet_facing")
+        if raw_facing is None:
+            raw_facing = finding.get("internet_facing")
+        finding_facing: Optional[bool] = bool(raw_facing) if raw_facing is not None else None
+
+        raw_epss = finding.get("epss_score")
+        if raw_epss is None:
+            raw_epss = trace.get("epss_score")
+        finding_epss: Optional[float] = None
+        if raw_epss is not None and not isinstance(raw_epss, bool):
+            try:
+                ev = float(raw_epss)
+                if math.isfinite(ev) and 0.0 <= ev <= 1.0:
+                    finding_epss = ev
+            except (TypeError, ValueError):
+                pass
+
+        defaults: Dict[str, Any] = {}
+        if not finding_in_kev:
+            defaults["in_kev"] = False
+        if finding_facing is not None:
+            defaults["internet_facing"] = finding_facing
+        if finding_epss is not None:
+            defaults["max_epss"] = round(min(1.0, finding_epss + 0.05), 4)
+        if not defaults:
+            defaults["max_epss"] = 1.0
+        return defaults
 
     def _submit(self) -> None:
         asset_pattern = _sanitize_tui_text(self.query_one("#defer-asset", Input).value, single_line=True).strip()
@@ -607,10 +702,47 @@ class DeferralModal(ModalScreen[Optional[Dict[str, Any]]]):
                 err_widget.update("Expiry date must use YYYY-MM-DD format.")
                 return
             try:
-                date.fromisoformat(expires)
+                exp_date = date.fromisoformat(expires)
             except ValueError:
                 err_widget.update(f"Invalid calendar expiry date: {expires}")
                 return
+            today_utc = datetime.now(timezone.utc).date()
+            if exp_date <= today_utc:
+                err_widget.update(
+                    f"Expiry date must be strictly in the future (after {today_utc.isoformat()} UTC)."
+                )
+                return
+
+        assumptions: Dict[str, Any] = {}
+        raw_max_epss = self._read_optional_widget_value("#defer-max-epss")
+        max_epss_text = _sanitize_tui_text(raw_max_epss, single_line=True).strip() if raw_max_epss is not None else ""
+        if max_epss_text:
+            try:
+                epss_val = float(max_epss_text)
+            except ValueError:
+                err_widget.update("Max EPSS must be a number between 0.0 and 1.0.")
+                return
+            if not math.isfinite(epss_val) or epss_val < 0.0 or epss_val > 1.0:
+                err_widget.update("Max EPSS must be a finite number between 0.0 and 1.0.")
+                return
+            assumptions["max_epss"] = round(epss_val, 6)
+
+        ok_kev, parsed_kev = _parse_optional_tri_bool(self._read_optional_widget_value("#defer-in-kev"))
+        if not ok_kev:
+            err_widget.update("Assume in_kev must be auto, true, or false.")
+            return
+        if parsed_kev is not None:
+            assumptions["in_kev"] = parsed_kev
+
+        ok_exp, parsed_exp = _parse_optional_tri_bool(self._read_optional_widget_value("#defer-internet-exposed"))
+        if not ok_exp:
+            err_widget.update("Internet Facing assumption must be auto, true, or false.")
+            return
+        if parsed_exp is not None:
+            assumptions["internet_facing"] = parsed_exp
+
+        if not assumptions:
+            assumptions = self._smart_default_assumptions()
 
         payload: Dict[str, Any] = {
             "asset_pattern": asset_pattern,
@@ -618,6 +750,7 @@ class DeferralModal(ModalScreen[Optional[Dict[str, Any]]]):
             "status": status,
             "rationale": rationale,
             "owner": owner,
+            "assumptions": assumptions,
         }
         if expires:
             payload["expires_at"] = expires
@@ -1441,7 +1574,8 @@ class VppApp(App[None]):
 
         lines.append("")
         if reg is not None and reg.entries:
-            lines.append(f"Decisions Registry ({len(reg.entries)} rule(s) from {_sanitize_tui_text(str(self.decisions_path))}):")
+            source_label = str(self.decisions_path) if self.decisions_path is not None else "inline assets.yaml"
+            lines.append(f"Decisions Registry ({len(reg.entries)} rule(s) from {_sanitize_tui_text(source_label)}):")
             for ent in reg.entries[:100]:
                 pat = _sanitize_tui_text(ent.asset_pattern or ent.asset_id or "(all assets)")
                 owner = _sanitize_tui_text(ent.owner or "-")

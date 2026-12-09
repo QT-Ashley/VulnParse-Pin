@@ -1,5 +1,6 @@
 .git/
 .github/
+.gitlab-ci.yml
 .agents/
 .agent/
 .venv*

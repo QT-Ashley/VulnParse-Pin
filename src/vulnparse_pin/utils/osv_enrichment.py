@@ -20,6 +20,7 @@ import math
 import os
 from pathlib import Path, PurePosixPath
 import re
+import secrets
 import sqlite3
 import stat
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
@@ -164,14 +165,16 @@ class OSVEnrichmentSource:
         )
 
     def _sqlite_cache_policy(self) -> Dict[str, int]:
-        cfg = getattr(self.ctx, "config", {}) or {}
-        if not isinstance(cfg, dict):
+        cfg = getattr(self.ctx, "config", None)
+        if not isinstance(cfg, dict) or not cfg:
             services = getattr(self.ctx, "services", None)
             cfg = getattr(services, "global_config", {}) or {}
         enrichment = cfg.get("enrichment", {}) if isinstance(cfg, dict) else {}
         osv_cache = enrichment.get("osv_cache", {}) if isinstance(enrichment, dict) else {}
 
         def _as_int(value: Any, default: int) -> int:
+            if isinstance(value, bool):
+                return default
             try:
                 return int(value)
             except (TypeError, ValueError):
@@ -222,24 +225,53 @@ class OSVEnrichmentSource:
             "updated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
             "schema": 1,
         }
-        sig_path = self.ctx.pfh.ensure_writable_file(
-            self._sqlite_sig_path,
-            label="OSV SQLite Signature",
-            create_parents=True,
-            overwrite=True,
+        assert_sqlite_regular_non_symlink(self._sqlite_sig_path, label="OSV SQLite Signature")
+        sig_path = Path(
+            self.ctx.pfh.ensure_writable_file(
+                self._sqlite_sig_path,
+                label="OSV SQLite Signature",
+                create_parents=True,
+                overwrite=True,
+            )
         )
-        with self.ctx.pfh.open_for_write(
-            sig_path,
-            mode="w",
-            encoding="utf-8",
-            label="OSV SQLite Signature",
-        ) as f:
-            json.dump(payload, f, indent=2)
-        if os.name != "nt":
+        assert_sqlite_regular_non_symlink(sig_path, label="OSV SQLite Signature")
+        serialized = json.dumps(payload, indent=2, allow_nan=False)
+        if os.name == "posix":
+            tmp_path = sig_path.with_name(f".{sig_path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp")
+            open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+            if hasattr(os, "O_NOFOLLOW"):
+                open_flags |= os.O_NOFOLLOW
+            fd = os.open(str(tmp_path), open_flags, 0o600)
             try:
-                os.chmod(sig_path, 0o600)
-            except OSError:
-                pass
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    raise PermissionError(f"Refusing non-regular OSV SQLite Signature temp file: {tmp_path}")
+                if hasattr(os, "fchmod"):
+                    os.fchmod(fd, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    fd = -1
+                    f.write(serialized)
+                    f.flush()
+                os.replace(str(tmp_path), str(sig_path))
+            except Exception:
+                if fd >= 0:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                try:
+                    os.unlink(str(tmp_path))
+                except OSError:
+                    pass
+                raise
+        else:
+            with self.ctx.pfh.open_for_write(
+                sig_path,
+                mode="w",
+                encoding="utf-8",
+                label="OSV SQLite Signature",
+            ) as f:
+                f.write(serialized)
 
     def _sqlite_verify_signature(self) -> bool:
         if not self._sqlite_enabled or not self._sqlite_path:
@@ -321,12 +353,17 @@ class OSVEnrichmentSource:
                                 DELETE FROM osv_advisories
                                 WHERE osv_id IN (
                                     SELECT osv_id FROM osv_advisories
-                                    ORDER BY COALESCE(updated_at, '') ASC
+                                    ORDER BY COALESCE(updated_at, '') ASC, osv_id ASC
                                     LIMIT ?
                                 )
                                 """,
                                 (trim,),
                             )
+                    for idx_tbl in ("osv_cve_index", "osv_ghsa_index", "osv_package_index"):
+                        conn.execute(
+                            f"DELETE FROM {idx_tbl} WHERE NOT EXISTS ("
+                            f"SELECT 1 FROM osv_advisories a WHERE a.osv_id = {idx_tbl}.osv_id)"
+                        )
         except (OSError, sqlite3.DatabaseError) as exc:
             if getattr(self.ctx, "logger", None) is not None:
                 self.ctx.logger.warning(f"OSV SQLite prune failed: {exc}")
@@ -556,6 +593,10 @@ class OSVEnrichmentSource:
         unix_mode = (info.external_attr >> 16) & 0o170000
         if unix_mode == stat.S_IFLNK:
             raise OSVSecurityError(f"Zip entry is a forbidden symlink: {name}")
+        if info.file_size < 0 or info.compress_size < 0:
+            raise OSVSecurityError(
+                f"Zip entry {name} declares negative size metadata (file_size={info.file_size}, compress_size={info.compress_size})"
+            )
         if info.file_size > self.max_zip_entry_bytes:
             raise OSVSecurityError(
                 f"Zip entry {name} declared size {info.file_size} exceeds limit {self.max_zip_entry_bytes}"
@@ -563,6 +604,14 @@ class OSVEnrichmentSource:
         if info.compress_size == 0 and info.file_size > 0:
             raise OSVSecurityError(
                 f"Zip entry {name} declares non-zero size {info.file_size} with zero compressed size"
+            )
+        if not info.is_dir() and info.compress_type != zipfile.ZIP_STORED and info.compress_size == 0:
+            raise OSVSecurityError(
+                f"Zip entry {name} declares zero compressed size for compressed stream (compression ratio hazard)"
+            )
+        if not info.is_dir() and info.file_size == 0 and info.compress_size > 64:
+            raise OSVSecurityError(
+                f"Zip entry {name} declares zero uncompressed size with {info.compress_size} compressed bytes (possible zip-bomb header forgery)"
             )
         if info.compress_size > 0 and info.file_size > 1024 * 1024:
             ratio = info.file_size / float(info.compress_size)
@@ -604,7 +653,16 @@ class OSVEnrichmentSource:
                                 raise OSVSecurityError(
                                     f"OSV zip bundle total decompressed size exceeds limit {self.max_zip_total_bytes}"
                                 )
-                            if entry_bytes > 1024 * 1024 and info.compress_size > 0:
+                            if info.compress_size <= 0:
+                                if (
+                                    (info.compress_type != zipfile.ZIP_STORED and entry_bytes > 0)
+                                    or entry_bytes > 1024 * 1024
+                                    or entry_bytes > self.max_zip_ratio
+                                ):
+                                    raise OSVSecurityError(
+                                        f"OSV zip entry {info.filename} expanded to {entry_bytes} bytes with zero declared compressed size (ratio exceeds safety limit {self.max_zip_ratio})"
+                                    )
+                            elif entry_bytes > 1024 * 1024 or (info.file_size == 0 and entry_bytes > 0):
                                 live_ratio = entry_bytes / float(info.compress_size)
                                 if live_ratio > self.max_zip_ratio:
                                     raise OSVSecurityError(
@@ -992,7 +1050,9 @@ class OSVEnrichmentSource:
                         if len(batch) >= 2000:
                             self._sqlite_upsert_advisories(batch)
                             batch.clear()
-                except (OSError, json.JSONDecodeError):
+                except OSVSecurityError:
+                    raise
+                except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
                     continue
             if batch:
                 self._sqlite_upsert_advisories(batch)
@@ -1018,8 +1078,9 @@ class OSVEnrichmentSource:
             batch = []
             loaded_count = 0
             if source_path.suffix.lower() == ".zip":
-                st = source_path.stat()
-                source_key = f"{source_path.resolve()}:{st.st_mtime_ns}:{st.st_size}"
+                validated_zip = self.ctx.pfh.ensure_readable_file(source_path, label="OSV ZIP Bundle")
+                st = validated_zip.stat()
+                source_key = f"{validated_zip.resolve()}:{st.st_mtime_ns}:{st.st_size}"
                 if force_reindex and self._sqlite_enabled:
                     self._sqlite_clear()
                 if self._sqlite_enabled and (not force_reindex) and has_targets and self._sqlite_has_source(source_key):
@@ -1031,7 +1092,7 @@ class OSVEnrichmentSource:
                     )
                     self._is_loaded = True
                     return True
-                for adv in self._iter_zip_advisories(source_path):
+                for adv in self._iter_zip_advisories(validated_zip):
                     self._index_advisory(adv)
                     batch.append(adv)
                     loaded_count += 1
@@ -1049,7 +1110,9 @@ class OSVEnrichmentSource:
                         self._index_advisory(adv)
                         batch.append(adv)
                         loaded_count += 1
-                except (OSError, json.JSONDecodeError):
+                except OSVSecurityError:
+                    raise
+                except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
                     return False
                 if batch:
                     self._sqlite_upsert_advisories(batch)

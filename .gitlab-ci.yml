@@ -24,6 +24,7 @@ stages:
   - release-rehearsal
   - release-gitlab
   - mirror
+  - ml-refresh
 
 variables:
   GIT_DEPTH: "0"
@@ -843,3 +844,313 @@ mirror:github:
         echo "ERROR: Neither CI_COMMIT_BRANCH nor CI_COMMIT_TAG is set." >&2
         exit 1
       fi
+
+# ==============================================================================
+# Stage 7: ml-refresh (Scheduled Quarterly ML Corpus Harvest, Retrain & MR)
+# ==============================================================================
+
+ml:quarterly-harvest-train:
+  stage: ml-refresh
+  image: ${PYTHON_312_SLIM_IMAGE}
+  resource_group: ml-quarterly-refresh
+  needs: []
+  variables:
+    GIT_TERMINAL_PROMPT: "0"
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule" && $VPP_QUARTERLY_ML_REFRESH == "true"'
+      when: on_success
+    - if: '$CI_COMMIT_BRANCH == "main" || $CI_COMMIT_BRANCH =~ /^release\//'
+      when: manual
+      allow_failure: true
+  script:
+    - |
+      set -euo pipefail
+      export DEBIAN_FRONTEND=noninteractive
+      apt-get update -qq
+      apt-get install -y --no-install-recommends groff-base gnupg zstd rpm createrepo-c git curl ca-certificates
+      apt-get install -y --no-install-recommends gnupg2 || true
+      [ -x /usr/bin/gpg2 ] || ln -s /usr/bin/gpg /usr/bin/gpg2
+      rm -rf /var/lib/apt/lists/*
+    - |
+      set -euo pipefail
+      python -m venv /tmp/ci-venv
+      /tmp/ci-venv/bin/pip install --no-cache-dir --require-hashes --only-binary=:all: -r packaging/requirements-ci.txt
+      rm -rf /tmp/ci-self-dist
+      /tmp/ci-venv/bin/python -m build --no-isolation --wheel --outdir /tmp/ci-self-dist
+      rm -rf build ./*.egg-info src/*.egg-info
+      /tmp/ci-venv/bin/python - <<'PY'
+      import hashlib
+      from pathlib import Path
+
+      wheels = sorted(Path("/tmp/ci-self-dist").glob("vulnparse_pin-*.whl"))
+      if len(wheels) != 1:
+          raise SystemExit(f"Expected 1 wheel in /tmp/ci-self-dist, found: {wheels}")
+      wheel = wheels[0].resolve()
+      digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
+      Path("/tmp/ci-self-wheel.txt").write_text(f"{wheel} --hash=sha256:{digest}\n", encoding="utf-8")
+      PY
+      /tmp/ci-venv/bin/pip install --no-cache-dir --no-index --no-deps --require-hashes -r /tmp/ci-self-wheel.txt
+      /tmp/ci-venv/bin/pip check
+    - |
+      set -euo pipefail
+      rm -rf /tmp/ml-refresh-bundle
+      mkdir -p /tmp/ml-refresh-bundle
+      /tmp/ci-venv/bin/python benchmarks/ml/harvest_corpus.py --online --summary-out /tmp/ml-refresh-bundle/refresh_summary.json
+      /tmp/ci-venv/bin/python benchmarks/ml/train_models.py
+
+      # Rebuild and reinstall local wheel so showcase regeneration and pytest exercise the refreshed bundled models/corpus
+      rm -rf /tmp/ci-self-dist
+      /tmp/ci-venv/bin/python -m build --no-isolation --wheel --outdir /tmp/ci-self-dist
+      rm -rf build ./*.egg-info src/*.egg-info
+      /tmp/ci-venv/bin/python - <<'PY'
+      import hashlib
+      from pathlib import Path
+
+      wheels = sorted(Path("/tmp/ci-self-dist").glob("vulnparse_pin-*.whl"))
+      if len(wheels) != 1:
+          raise SystemExit(f"Expected 1 wheel in /tmp/ci-self-dist, found: {wheels}")
+      wheel = wheels[0].resolve()
+      digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
+      Path("/tmp/ci-self-wheel.txt").write_text(f"{wheel} --hash=sha256:{digest}\n", encoding="utf-8")
+      PY
+      /tmp/ci-venv/bin/pip install --no-cache-dir --no-index --no-deps --force-reinstall --require-hashes -r /tmp/ci-self-wheel.txt
+      /tmp/ci-venv/bin/pip check
+
+      /tmp/ci-venv/bin/python scripts/generate_validation_showcase.py
+      /tmp/ci-venv/bin/python scripts/check_release_drift.py
+      GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 /tmp/ci-venv/bin/pytest -q
+    - |
+      set -euo pipefail
+      set +x
+      default_branch="${CI_DEFAULT_BRANCH:-main}"
+      changed="$(git status --porcelain -- \
+        benchmarks/ml/corpus \
+        benchmarks/ml/scorecard.json \
+        src/vulnparse_pin/resources/models \
+        examples/validation-reports)"
+      if [ "${CI_COMMIT_BRANCH:-}" != "${default_branch}" ]; then
+        echo "Skipping GitLab MR creation on non-default branch; verified refresh artifacts remain archived for 30 days."
+      elif [ -z "${changed}" ]; then
+        echo "No ML corpus or model changes detected; skipping GitLab MR creation."
+      elif [ -z "${GITLAB_ML_MR_TOKEN:-}" ]; then
+        echo "ML corpus or model changes detected, but GITLAB_ML_MR_TOKEN is unset; skipping automated MR creation."
+      else
+        export SSL_CERT_FILE="${CI_SERVER_TLS_CA_FILE:-/etc/ssl/certs/ca-certificates.crt}"
+        push_url="${CI_PROJECT_URL}.git"
+        case "${push_url}" in
+          https://*) ;;
+          *)
+            echo "ERROR: CI_PROJECT_URL must use https://" >&2
+            exit 1
+            ;;
+        esac
+        case "${push_url}" in
+          *@*)
+            echo "ERROR: push_url must not embed credentials (@)" >&2
+            exit 1
+            ;;
+        esac
+
+        git_cfg="$(mktemp)"
+        cleanup() {
+          rm -f "${git_cfg}"
+        }
+        trap cleanup EXIT
+        chmod 0600 "${git_cfg}"
+
+        auth_b64="$(printf 'oauth2:%s' "${GITLAB_ML_MR_TOKEN}" | base64 | tr -d '\r\n')"
+        gitlab_origin="$(printf '%s' "${push_url}" | sed -E 's#^(https://[^/]+).*#\1/#')"
+        git config --file "${git_cfg}" "http.${gitlab_origin}.extraHeader" "Authorization: Basic ${auth_b64}"
+        if [ -n "${CI_SERVER_TLS_CA_FILE:-}" ] && [ -f "${CI_SERVER_TLS_CA_FILE}" ]; then
+          git config --file "${git_cfg}" http.sslCAInfo "${CI_SERVER_TLS_CA_FILE}"
+        fi
+        git config --file "${git_cfg}" user.name "VulnParse-Pin ML Refresh Bot"
+        git config --file "${git_cfg}" user.email "ml-refresh-bot@gitlab.local"
+        git config --file "${git_cfg}" commit.gpgsign false
+        export GIT_CONFIG_GLOBAL="${git_cfg}"
+        export GIT_CONFIG_NOSYSTEM=1
+        export GIT_TERMINAL_PROMPT=0
+        unset auth_b64
+
+        refresh_branch="chore/ml-quarterly-refresh"
+        git checkout -B "${refresh_branch}"
+        git add -- \
+          benchmarks/ml/corpus \
+          benchmarks/ml/scorecard.json \
+          src/vulnparse_pin/resources/models \
+          examples/validation-reports
+        if git diff --cached --quiet; then
+          echo "No staged ML corpus or model changes detected; skipping GitLab MR creation."
+        else
+          git commit -m "chore(ml): quarterly ML corpus refresh and model retrain"
+          git push --force "${push_url}" "HEAD:refs/heads/${refresh_branch}"
+          /tmp/ci-venv/bin/python - <<'PY'
+      import json
+      import os
+      import re
+      import ssl
+      from pathlib import Path
+      from urllib import parse, request
+
+      def clean_cell(val: object, limit: int = 120) -> str:
+          text = str(val)
+          text = re.sub(r"(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)", "", text)
+          text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", text)
+          text = re.sub(r"\x9b[0-?]*[ -/]*[@-~]", "", text)
+          text = re.sub(r"\x1b[@-Z\\-_]", "", text)
+          text = re.sub(r"[\r\n\t]+", " ", text)
+          text = re.sub(r"[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]", "", text)
+          text = text.strip()[:limit]
+          return (
+              text.replace("&", "&amp;")
+              .replace("<", "&lt;")
+              .replace(">", "&gt;")
+              .replace("\\", "&#92;")
+              .replace("|", "&#124;")
+              .replace("`", "&#96;")
+              .replace("[", "&#91;")
+              .replace("]", "&#93;")
+          )
+
+      api_v4 = os.environ.get("CI_API_V4_URL", "").rstrip("/")
+      project_id = os.environ.get("CI_PROJECT_ID", "").strip()
+      target_branch = os.environ.get("CI_DEFAULT_BRANCH", "main").strip() or "main"
+      source_branch = "chore/ml-quarterly-refresh"
+      mr_auth = os.environ.get("GITLAB_ML_MR_TOKEN", "")
+      ca_file = os.environ.get("SSL_CERT_FILE", "/etc/ssl/certs/ca-certificates.crt")
+
+      if not api_v4.startswith("https://"):
+          raise SystemExit("CI_API_V4_URL must use https://")
+      if not re.fullmatch(r"[0-9]+", project_id):
+          raise SystemExit(f"Invalid numeric CI_PROJECT_ID: {project_id!r}")
+      if not mr_auth:
+          raise SystemExit("GITLAB_ML_MR_TOKEN is required to open Merge Request")
+
+      ssl_ctx = ssl.create_default_context(cafile=ca_file) if Path(ca_file).is_file() else ssl.create_default_context()
+
+      lines = [
+          "## Quarterly ML Corpus Refresh & Model Retrain",
+          "",
+          "Automated scheduled refresh generated by GitLab CI (`ml:quarterly-harvest-train`).",
+          "All harvested corpus manifests, retrained core models, validation showcase artifacts, release drift gates, and the full pytest suite passed before this Merge Request was opened.",
+          "",
+      ]
+
+      summary_path = Path("/tmp/ml-refresh-bundle/refresh_summary.json")
+      if summary_path.is_file():
+          summary = json.loads(summary_path.read_text(encoding="utf-8"))
+          if isinstance(summary, dict):
+              scalar_rows = []
+              for k, v in sorted(summary.items()):
+                  if isinstance(v, (str, int, float, bool)):
+                      scalar_rows.append((k, v))
+                  elif isinstance(v, dict):
+                      for sub_k, sub_v in sorted(v.items()):
+                          if isinstance(sub_v, (str, int, float, bool)):
+                              scalar_rows.append((f"{k}.{sub_k}", sub_v))
+              if scalar_rows:
+                  lines.extend([
+                      "### Harvest Summary",
+                      "",
+                      "| Field | Value |",
+                      "| :--- | :--- |",
+                  ])
+                  for k, v in scalar_rows[:40]:
+                      lines.append(f"| {clean_cell(k, 60)} | {clean_cell(v, 120)} |")
+                  lines.append("")
+
+      scorecard_path = Path("benchmarks/ml/scorecard.json")
+      if scorecard_path.is_file():
+          sc = json.loads(scorecard_path.read_text(encoding="utf-8"))
+          models = sc.get("models") if isinstance(sc, dict) else {}
+          if isinstance(models, dict) and models:
+              lines.extend([
+                  "### Model Scorecard Verification",
+                  "",
+                  "| Model | Version | Size (bytes) | ROC-AUC | PR-AUC | ECE | SHA-256 |",
+                  "| :--- | :--- | ---: | ---: | ---: | ---: | :--- |",
+              ])
+              for model_id, meta in sorted(models.items()):
+                  if not isinstance(meta, dict):
+                      continue
+                  roc = meta.get("macro_roc_auc", meta.get("roc_auc", "n/a"))
+                  pr_auc = meta.get("macro_pr_auc", meta.get("pr_auc", "n/a"))
+                  ece = meta.get("macro_ece", meta.get("ece", "n/a"))
+                  lines.append(
+                      f"| {clean_cell(model_id, 40)} "
+                      f"| {clean_cell(meta.get('version', 'n/a'), 20)} "
+                      f"| {clean_cell(meta.get('size_bytes', 'n/a'), 20)} "
+                      f"| {clean_cell(roc, 20)} "
+                      f"| {clean_cell(pr_auc, 20)} "
+                      f"| {clean_cell(ece, 20)} "
+                      f"| {clean_cell(meta.get('sha256', 'n/a'), 80)} |"
+                  )
+              lines.append("")
+
+      lines.extend([
+          "### Verification Gates Passed",
+          "",
+          "- `benchmarks/ml/harvest_corpus.py --online`",
+          "- `benchmarks/ml/train_models.py`",
+          "- `scripts/generate_validation_showcase.py`",
+          "- `scripts/check_release_drift.py`",
+          "- `pytest -q`",
+          "",
+      ])
+
+      mr_title = "chore(ml): quarterly ML corpus refresh and model retrain"
+      mr_description = "\n".join(lines)
+      base_url = f"{api_v4}/projects/{project_id}/merge_requests"
+      headers = {
+          "PRIVATE-TOKEN": mr_auth,
+          "Content-Type": "application/json",
+          "Accept": "application/json",
+      }
+
+      query = parse.urlencode({
+          "state": "opened",
+          "source_branch": source_branch,
+          "target_branch": target_branch,
+      })
+      list_req = request.Request(f"{base_url}?{query}", headers=headers, method="GET")
+      with request.urlopen(list_req, context=ssl_ctx, timeout=30) as resp:
+          existing = json.loads(resp.read().decode("utf-8"))
+
+      if isinstance(existing, list) and existing:
+          iid = int(existing[0]["iid"])
+          payload = json.dumps({"title": mr_title, "description": mr_description}).encode("utf-8")
+          upd_req = request.Request(f"{base_url}/{iid}", data=payload, headers=headers, method="PUT")
+          with request.urlopen(upd_req, context=ssl_ctx, timeout=30) as resp:
+              mr_obj = json.loads(resp.read().decode("utf-8"))
+          print(f"[+] Updated GitLab Merge Request !{iid}: {mr_obj.get('web_url', '')}")
+      else:
+          payload = json.dumps({
+              "source_branch": source_branch,
+              "target_branch": target_branch,
+              "title": mr_title,
+              "description": mr_description,
+              "remove_source_branch": True,
+          }).encode("utf-8")
+          crt_req = request.Request(base_url, data=payload, headers=headers, method="POST")
+          with request.urlopen(crt_req, context=ssl_ctx, timeout=30) as resp:
+              mr_obj = json.loads(resp.read().decode("utf-8"))
+          print(f"[+] Created GitLab Merge Request !{mr_obj.get('iid', '')}: {mr_obj.get('web_url', '')}")
+      PY
+        fi
+      fi
+    - |
+      set -euo pipefail
+      mkdir -p ml-refresh-out
+      cp /tmp/ml-refresh-bundle/refresh_summary.json ml-refresh-out/refresh_summary.json
+  artifacts:
+    name: "vpp-ml-refresh-${CI_COMMIT_SHORT_SHA}"
+    paths:
+      - benchmarks/ml/corpus/
+      - benchmarks/ml/scorecard.json
+      - src/vulnparse_pin/resources/models/
+      - examples/validation-reports/
+      - ml-refresh-out/refresh_summary.json
+    exclude:
+      - "**/__pycache__/**"
+      - "**/*.py[cod]"
+    expire_in: 30 days

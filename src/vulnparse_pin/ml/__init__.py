@@ -9,13 +9,28 @@ from copy import deepcopy
 import math
 import os
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
-from vulnparse_pin.core.config_projector import MLPolicyV2, RuntimeConfigBundle, VppConfigV2, _build_ml_policy_v2
+if TYPE_CHECKING:
+    from vulnparse_pin.core.config_projector import MLPolicyV2, RuntimeConfigBundle, VppConfigV2
+
 from vulnparse_pin.ml.aci_model import ACI_ML_LABELS, ACIModel, OFFENSIVE_ACI_LABELS
-from vulnparse_pin.ml.calibration import evaluate_calibration, fit_platt_scaler, sigmoid
+from vulnparse_pin.ml.calibration import _require_finite_float, evaluate_calibration, fit_platt_scaler, sigmoid
+from vulnparse_pin.ml.corpus import (
+    CORPUS_SCHEMA_VERSION,
+    MAX_SHIPPED_CORPUS_BYTES,
+    SHIPPED_CORPUS_FILES,
+    SHIPPED_CORPUS_MANIFEST_NAME,
+    get_shipped_corpus_manifest,
+    get_shipped_corpus_status,
+    load_shipped_corpus,
+    normalize_corpus_task,
+    resolve_corpus_records,
+    validate_corpus_record,
+)
 from vulnparse_pin.ml.distilled import (
     DistilledLinearModel,
+    _coerce_binary_label,
     extract_sparse_features,
     train_sparse_multilabel_model,
 )
@@ -39,6 +54,8 @@ VALID_ML_MODES = frozenset({"off", "shadow", "active"})
 def _extract_ml_mapping(config_or_policy: Any) -> Optional[Mapping[str, Any]]:
     if config_or_policy is None:
         return None
+    from vulnparse_pin.core.config_projector import MLPolicyV2, RuntimeConfigBundle, VppConfigV2
+
     if isinstance(config_or_policy, MLPolicyV2):
         return {
             "mode": config_or_policy.mode,
@@ -148,6 +165,8 @@ def resolve_ml_policy(
             raise ValueError(f"Invalid CLI ML provider '{cli_provider}'. Expected one of {sorted(VALID_PROVIDERS)}.")
         base_cfg["provider"] = norm_cli_prov
 
+    from vulnparse_pin.core.config_projector import _build_ml_policy_v2
+
     return _build_ml_policy_v2({"ml": base_cfg})
 
 
@@ -231,7 +250,14 @@ def get_ml_status(
         "sklearn_available": _package_available("sklearn"),
         "hmac_required": bool(os.getenv(MODEL_HMAC_ENV)),
         "models": models_info,
+        "shipped_corpus": get_shipped_corpus_status(strict=strict),
     }
+
+
+def _coerce_optional_flag(val: Any, *, name: str) -> bool:
+    if isinstance(val, float) and not math.isfinite(val):
+        raise ValueError(f"Non-finite boolean flag value for '{name}': {val!r}.")
+    return bool(val)
 
 
 def evaluate_ml_corpus(
@@ -264,19 +290,18 @@ def evaluate_ml_corpus(
                 scanner_sigs=tuple(rec.get("scanner_sigs") or ()),
                 references=tuple(rec.get("references") or ()),
                 affected_port=rec.get("affected_port"),
-                has_exploit=bool(rec.get("has_exploit", False)),
-                in_kev=bool(rec.get("in_kev", False)),
+                has_exploit=_coerce_optional_flag(rec.get("has_exploit", False), name="has_exploit"),
+                in_kev=_coerce_optional_flag(rec.get("in_kev", False), name="in_kev"),
                 top_k=top_k,
             )
-            lbls = rec.get("labels") or {}
+            raw_lbls = rec.get("labels")
+            if raw_lbls is not None and not isinstance(raw_lbls, Mapping):
+                raise ValueError(f"Record 'labels' must be a mapping, got {type(raw_lbls).__name__}.")
+            lbls = raw_lbls if isinstance(raw_lbls, Mapping) else {}
             for lbl in aci_m.engine.labels:
                 raw_y = lbls.get(lbl, False)
-                if isinstance(raw_y, float) and not math.isfinite(raw_y):
-                    raise ValueError(f"Non-finite label value for '{lbl}': {raw_y!r}")
-                y_true_map[lbl].append(1 if bool(raw_y) else 0)
-                prob = float(pred.capabilities.get(lbl, 0.0))
-                if not math.isfinite(prob):
-                    raise ValueError(f"Non-finite predicted probability for '{lbl}': {prob!r}")
+                y_true_map[lbl].append(_coerce_binary_label(raw_y, label_name=lbl))
+                prob = _require_finite_float(pred.capabilities.get(lbl, 0.0), name=f"pred.capabilities[{lbl!r}]")
                 y_prob_map[lbl].append(prob)
 
         per_label = {
@@ -313,23 +338,21 @@ def evaluate_ml_corpus(
             )
             pred = pk_m.predict_cve(
                 velocity=vel,
-                in_kev=bool(rec.get("in_kev", False)),
+                in_kev=_coerce_optional_flag(rec.get("in_kev", False), name="in_kev"),
                 cvss_score=rec.get("cvss_score"),
-                verified_exploit=bool(rec.get("verified_exploit", False)),
-                heuristic_exploit=bool(rec.get("heuristic_exploit", False)),
-                has_advisory=bool(rec.get("has_advisory", False)),
+                verified_exploit=_coerce_optional_flag(rec.get("verified_exploit", False), name="verified_exploit"),
+                heuristic_exploit=_coerce_optional_flag(rec.get("heuristic_exploit", False), name="heuristic_exploit"),
+                has_advisory=_coerce_optional_flag(rec.get("has_advisory", False), name="has_advisory"),
                 cwes=tuple(rec.get("cwes") or ()),
                 text=str(rec.get("text") or ""),
                 top_k=top_k,
             )
-            lbls = rec.get("labels") or {}
-            target = lbls.get("pre_kev") if isinstance(lbls, Mapping) else rec.get("label")
-            if isinstance(target, float) and not math.isfinite(target):
-                raise ValueError(f"Non-finite label value for 'pre_kev': {target!r}")
-            y_true.append(1 if bool(target) else 0)
-            prob = float(pred.pre_kev_score or 0.0)
-            if not math.isfinite(prob):
-                raise ValueError(f"Non-finite predicted probability for 'pre_kev': {prob!r}")
+            raw_lbls = rec.get("labels")
+            if raw_lbls is not None and not isinstance(raw_lbls, Mapping):
+                raise ValueError(f"Record 'labels' must be a mapping, got {type(raw_lbls).__name__}.")
+            target = raw_lbls.get("pre_kev", False) if isinstance(raw_lbls, Mapping) else rec.get("label", False)
+            y_true.append(_coerce_binary_label(target, label_name="pre_kev"))
+            prob = _require_finite_float(pred.pre_kev_score or 0.0, name="pred.pre_kev_score")
             y_prob.append(prob)
 
         metrics = evaluate_calibration(y_true, y_prob)
@@ -364,48 +387,35 @@ def calibrate_ml_model(
     metrics_by_label: Dict[str, Any] = {}
 
     for lbl in engine.labels:
-        raw_bias = updated_payload["models"][lbl].get("bias", 0.0)
-        if isinstance(raw_bias, bool):
-            raise ValueError(f"Invalid boolean bias for label '{lbl}'.")
-        spec_bias = float(raw_bias)
-        if not math.isfinite(spec_bias):
-            raise ValueError(f"Non-finite bias for label '{lbl}': {raw_bias!r}")
+        spec_bias = _require_finite_float(
+            updated_payload["models"][lbl].get("bias", 0.0),
+            name=f"models[{lbl!r}].bias",
+        )
         weights: Dict[str, float] = {}
         for k, v in (updated_payload["models"][lbl].get("weights") or {}).items():
-            if isinstance(v, bool):
-                raise ValueError(f"Invalid boolean weight for '{lbl}.{k}'.")
-            wv = float(v)
-            if not math.isfinite(wv):
-                raise ValueError(f"Non-finite weight for '{lbl}.{k}': {v!r}")
-            weights[str(k)] = wv
+            weights[str(k)] = _require_finite_float(v, name=f"models[{lbl!r}].weights[{k!r}]")
         raw_logits: List[float] = []
         y_true: List[int] = []
         for rec in validation_corpus:
             if "features" in rec and isinstance(rec["features"], Mapping):
-                feats: Dict[str, float] = {}
-                for k, v in rec["features"].items():
-                    if isinstance(v, bool):
-                        raise ValueError(f"Invalid boolean feature value for '{k}'.")
-                    fv = float(v)
-                    if not math.isfinite(fv):
-                        raise ValueError(f"Non-finite feature value for '{k}': {v!r}")
-                    feats[str(k)] = fv
+                feats: Dict[str, float] = {
+                    str(k): _require_finite_float(v, name=f"features[{k!r}]")
+                    for k, v in rec["features"].items()
+                }
             else:
                 num_feats = rec.get("numeric_features")
+                clean_num_feats: Optional[Dict[str, float]] = None
                 if isinstance(num_feats, Mapping):
+                    clean_num_feats = {}
                     for nk, nv in num_feats.items():
                         if nv is None:
                             continue
-                        if isinstance(nv, bool):
-                            raise ValueError(f"Invalid boolean numeric feature '{nk}'.")
-                        nfv = float(nv)
-                        if not math.isfinite(nfv):
-                            raise ValueError(f"Non-finite numeric feature '{nk}': {nv!r}")
+                        clean_num_feats[str(nk)] = _require_finite_float(
+                            nv, name=f"numeric_features[{nk!r}]"
+                        )
                 feats = extract_sparse_features(
                     str(rec.get("text") or ""),
-                    numeric_features=num_feats
-                    if isinstance(num_feats, Mapping)
-                    else None,
+                    numeric_features=clean_num_feats,
                     structured_tokens=tuple(rec.get("structured_tokens") or ()),
                 )
             z = spec_bias
@@ -418,11 +428,11 @@ def calibrate_ml_model(
             if not math.isfinite(z):
                 raise ValueError(f"Non-finite raw logit for label '{lbl}': {z!r}")
             raw_logits.append(z)
-            lbls = rec.get("labels") or {}
-            y_val = lbls.get(lbl) if isinstance(lbls, Mapping) else rec.get("label")
-            if isinstance(y_val, float) and not math.isfinite(y_val):
-                raise ValueError(f"Non-finite label value for '{lbl}': {y_val!r}")
-            y_true.append(1 if bool(y_val) else 0)
+            raw_lbls = rec.get("labels")
+            if raw_lbls is not None and not isinstance(raw_lbls, Mapping):
+                raise ValueError(f"Record 'labels' must be a mapping, got {type(raw_lbls).__name__}.")
+            y_val = raw_lbls.get(lbl, False) if isinstance(raw_lbls, Mapping) else rec.get("label", False)
+            y_true.append(_coerce_binary_label(y_val, label_name=lbl))
 
         a, b = fit_platt_scaler(raw_logits, y_true, from_probs=False)
         cal_probs = [sigmoid(a * z + b) for z in raw_logits]
@@ -498,8 +508,12 @@ __all__ = [
     "VALID_ML_MODES",
     "VALID_PROVIDERS",
     "BUILTIN_MODEL_CLI_ALIASES",
+    "CORPUS_SCHEMA_VERSION",
     "MAX_MODEL_ARTIFACT_BYTES",
+    "MAX_SHIPPED_CORPUS_BYTES",
     "MODEL_HMAC_ENV",
+    "SHIPPED_CORPUS_FILES",
+    "SHIPPED_CORPUS_MANIFEST_NAME",
     "LoadedModelArtifact",
     "ModelIntegrityError",
     "DistilledLinearModel",
@@ -508,8 +522,14 @@ __all__ = [
     "compute_epss_velocity",
     "extract_sparse_features",
     "discover_signed_models_in_dir",
+    "get_shipped_corpus_manifest",
+    "get_shipped_corpus_status",
     "is_builtin_model_alias",
+    "load_shipped_corpus",
     "load_signed_model",
+    "normalize_corpus_task",
+    "resolve_corpus_records",
+    "validate_corpus_record",
     "write_signed_model_artifact",
     "resolve_ml_policy",
     "resolve_effective_ml_mode",

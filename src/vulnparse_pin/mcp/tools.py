@@ -927,6 +927,34 @@ class McpToolDispatcher:
         )
         return VppDatabase(checked, read_only=False)
 
+    def _default_config_dir(self) -> Path:
+        if self.config.workspace_root is not None:
+            return Path(self.config.workspace_root).expanduser()
+        return Path(self.config.db_path).expanduser().parent
+
+    def _resolve_default_decisions_path(self) -> Path:
+        if self.config.decisions_path is not None:
+            return Path(self.config.decisions_path).expanduser()
+        return self._default_config_dir() / "decisions.yaml"
+
+    def _resolve_existing_decisions_path(self) -> Optional[Path]:
+        if self.config.decisions_path is not None:
+            candidate = Path(self.config.decisions_path).expanduser()
+            return candidate if os.path.lexists(str(candidate)) else None
+        if self.config.workspace_root is not None:
+            candidate = Path(self.config.workspace_root).expanduser() / "decisions.yaml"
+            return candidate if os.path.lexists(str(candidate)) else None
+        return None
+
+    def _resolve_existing_assets_path(self) -> Optional[Path]:
+        if self.config.assets_path is not None:
+            candidate = Path(self.config.assets_path).expanduser()
+            return candidate if os.path.lexists(str(candidate)) else None
+        if self.config.workspace_root is not None:
+            candidate = Path(self.config.workspace_root).expanduser() / "assets.yaml"
+            return candidate if os.path.lexists(str(candidate)) else None
+        return None
+
     def _load_effective_decisions_registry(
         self,
         *,
@@ -935,7 +963,7 @@ class McpToolDispatcher:
     ) -> Optional[DecisionsRegistry]:
         """Load decisions.yaml (when present) merged with inline assets.yaml waivers."""
         file_reg: Optional[DecisionsRegistry] = None
-        raw_dec = decisions_file if decisions_file is not None else self.config.decisions_path
+        raw_dec = decisions_file if decisions_file is not None else self._resolve_existing_decisions_path()
         if raw_dec is not None and os.path.lexists(str(raw_dec)):
             dec_pfh = self._pfh_for_decisions(raw_dec)
             checked_dec = dec_pfh.ensure_readable_file(raw_dec, label="Decisions Config")
@@ -945,12 +973,14 @@ class McpToolDispatcher:
         if asset_matcher is not None:
             if asset_matcher.inline_decisions:
                 inline_reg = asset_matcher.inline_decisions_registry()
-        elif self.config.assets_path is not None and os.path.lexists(str(self.config.assets_path)):
-            assets_pfh = self._pfh_for_assets(self.config.assets_path)
-            assets_file = assets_pfh.ensure_readable_file(self.config.assets_path, label="Assets Config")
-            matcher = AssetContextMatcher.from_file(assets_file, pfh=assets_pfh)
-            if matcher.inline_decisions:
-                inline_reg = matcher.inline_decisions_registry()
+        else:
+            raw_assets = self._resolve_existing_assets_path()
+            if raw_assets is not None and os.path.lexists(str(raw_assets)):
+                assets_pfh = self._pfh_for_assets(raw_assets)
+                assets_file = assets_pfh.ensure_readable_file(raw_assets, label="Assets Config")
+                matcher = AssetContextMatcher.from_file(assets_file, pfh=assets_pfh)
+                if matcher.inline_decisions:
+                    inline_reg = matcher.inline_decisions_registry()
 
         return merge_decisions_registries(file_reg, inline_reg)
 
@@ -1277,9 +1307,10 @@ class McpToolDispatcher:
 
         eff_reg = self._load_effective_decisions_registry()
         decisions_sha: Optional[str] = None
-        if self.config.decisions_path is not None and os.path.lexists(str(self.config.decisions_path)):
-            dec_pfh = self._pfh_for_decisions(self.config.decisions_path)
-            dec_file = dec_pfh.ensure_readable_file(self.config.decisions_path, label="Decisions Config")
+        raw_dec_for_sha = self._resolve_existing_decisions_path()
+        if raw_dec_for_sha is not None and os.path.lexists(str(raw_dec_for_sha)):
+            dec_pfh = self._pfh_for_decisions(raw_dec_for_sha)
+            dec_file = dec_pfh.ensure_readable_file(raw_dec_for_sha, label="Decisions Config")
             digest_h = sha256()
             with dec_pfh.open_for_read(dec_file, mode="rb", label="Decisions Config", log=False) as fh:
                 for chunk in iter(lambda: fh.read(1024 * 1024), b""):
@@ -1875,16 +1906,22 @@ class McpToolDispatcher:
 
         asset_matcher: Optional[AssetContextMatcher] = None
         assets_sha: Optional[str] = None
-        if self.config.assets_path is not None:
-            assets_pfh = self._pfh_for_assets(self.config.assets_path)
-            asset_file = assets_pfh.ensure_readable_file(self.config.assets_path, label="Assets Config")
+        raw_assets_scan = (
+            Path(self.config.assets_path).expanduser()
+            if self.config.assets_path is not None
+            else self._resolve_existing_assets_path()
+        )
+        if raw_assets_scan is not None:
+            assets_pfh = self._pfh_for_assets(raw_assets_scan)
+            asset_file = assets_pfh.ensure_readable_file(raw_assets_scan, label="Assets Config")
             asset_matcher = AssetContextMatcher.from_file(asset_file, pfh=assets_pfh)
             assets_sha = _stream_file_sha256(asset_file)
 
         decisions_sha: Optional[str] = None
-        if self.config.decisions_path is not None and os.path.lexists(str(self.config.decisions_path)):
-            dec_pfh = self._pfh_for_decisions(self.config.decisions_path)
-            dec_file = dec_pfh.ensure_readable_file(self.config.decisions_path, label="Decisions Config")
+        raw_dec_scan = self._resolve_existing_decisions_path()
+        if raw_dec_scan is not None and os.path.lexists(str(raw_dec_scan)):
+            dec_pfh = self._pfh_for_decisions(raw_dec_scan)
+            dec_file = dec_pfh.ensure_readable_file(raw_dec_scan, label="Decisions Config")
             decisions_sha = _stream_file_sha256(dec_file)
         decisions_reg = self._load_effective_decisions_registry(asset_matcher=asset_matcher)
 
@@ -1988,7 +2025,7 @@ class McpToolDispatcher:
         expires_str, _ = _parse_future_iso_expiry(expires_at)
         assumptions = _normalize_assumptions(raw_assumptions)
 
-        decisions_raw = self.config.decisions_path or (self.config.db_path.expanduser().parent / "decisions.yaml")
+        decisions_raw = self._resolve_default_decisions_path()
         dec_pfh = self._pfh_for_decisions(decisions_raw)
         decisions_target = dec_pfh.ensure_writable_file(
             decisions_raw,
@@ -2014,9 +2051,10 @@ class McpToolDispatcher:
         }
 
         def _load_inline_decisions() -> Optional[DecisionsRegistry]:
-            if self.config.assets_path is not None and os.path.lexists(str(self.config.assets_path)):
-                assets_pfh = self._pfh_for_assets(self.config.assets_path)
-                assets_file = assets_pfh.ensure_readable_file(self.config.assets_path, label="Assets Config")
+            raw_assets = self._resolve_existing_assets_path()
+            if raw_assets is not None and os.path.lexists(str(raw_assets)):
+                assets_pfh = self._pfh_for_assets(raw_assets)
+                assets_file = assets_pfh.ensure_readable_file(raw_assets, label="Assets Config")
                 matcher = AssetContextMatcher.from_file(assets_file, pfh=assets_pfh)
                 if matcher.inline_decisions:
                     return matcher.inline_decisions_registry()
@@ -2089,9 +2127,12 @@ class McpToolDispatcher:
         with self._open_db_ro() as db:
             run_id, _, runs = _resolve_run_id(db, args.get("run_id"))
             diff_report = None
-            if len(runs) >= 2:
+            if fmt in ("dossier-md", "dossier-html", "roadmap-md", "roadmap-html") and len(runs) >= 2:
+                eff_reg = self._load_effective_decisions_registry()
                 try:
-                    diff_report = DiffEngine(db).compare(target_run_id=run_id, persist=False)
+                    diff_report = DiffEngine(db, decisions_registry=eff_reg).compare(
+                        target_run_id=run_id, persist=False
+                    )
                 except Exception:
                     diff_report = None
 

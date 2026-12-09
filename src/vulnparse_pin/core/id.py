@@ -93,6 +93,28 @@ _NON_IDNA_HOST_CHARS = frozenset("/@:* ")
 _URI_SCHEME_PREFIX_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
 _WIN_DRIVE_URI_PATH_RE = re.compile(r"^/+([A-Za-z]:)(/.*)?$")
 _TRIVIAL_REPO_PATHS = frozenset({"", "/", "."})
+_OCI_DIGEST_SUFFIX_RE = re.compile(r"@([a-z0-9_+.-]+):([0-9a-fA-F]+)$", re.IGNORECASE)
+_KNOWN_OCI_DIGEST_ALGOS = frozenset(
+    {
+        "sha256",
+        "sha384",
+        "sha512",
+        "sha512_256",
+        "sha512-256",
+        "sha224",
+        "sha1",
+        "md5",
+        "blake2b",
+        "blake2s",
+        "blake3",
+        "sha3-256",
+        "sha3-384",
+        "sha3-512",
+        "sha3_256",
+        "sha3_384",
+        "sha3_512",
+    }
+)
 
 
 def _normalize_domain_host(host: str) -> str:
@@ -273,7 +295,24 @@ def normalize_image_or_repo(image_or_repo: Optional[str]) -> Optional[str]:
             if norm.endswith(".git"):
                 norm = norm[:-4]
         return norm
-    redacted_target = raw.split("#", 1)[0].split("?", 1)[0].strip().replace("\\", "/")
+    redacted_target = raw.split("#", 1)[0].split("?", 1)[0].strip().replace("\\", "/").rstrip("/")
+    digest_suffix = ""
+    digest_match = _OCI_DIGEST_SUFFIX_RE.search(redacted_target)
+    if digest_match is not None:
+        prefix_part = redacted_target[: digest_match.start()]
+        algo = digest_match.group(1).lower()
+        hex_part = digest_match.group(2).lower()
+        # Separate trailing OCI digests without misclassifying user[:pass]@host:port as a digest.
+        is_oci_digest = (
+            algo in _KNOWN_OCI_DIGEST_ALGOS
+            or ("/" in prefix_part and (not hex_part.isdigit() or len(hex_part) >= 8))
+            or len(hex_part) >= 16
+        )
+        if is_oci_digest:
+            if not prefix_part or prefix_part.endswith("/"):
+                return None
+            redacted_target = prefix_part
+            digest_suffix = f"@{algo}:{hex_part}"
     if "/" in redacted_target:
         auth_seg, rest_seg = redacted_target.split("/", 1)
         if auth_seg and "@" in auth_seg:
@@ -295,7 +334,7 @@ def normalize_image_or_repo(image_or_repo: Optional[str]) -> Optional[str]:
         lowered = lowered[:-4].rstrip("/")
     if not lowered or lowered in _TRIVIAL_REPO_PATHS:
         return None
-    return lowered
+    return f"{lowered}{digest_suffix}" if digest_suffix else lowered
 
 
 def canonicalize_target_key(

@@ -373,6 +373,58 @@ def _query_all_run_assets(db: Any, run_id: str) -> List[Dict[str, Any]]:
     return out
 
 
+def _strip_ansi_fallback(value: Any) -> str:
+    """Strip ANSI/OSC escape sequences and control characters via renderer helper."""
+    from vulnparse_pin.reporting.renderer import _strip_ansi_and_control
+
+    return _strip_ansi_and_control(value, preserve_newlines=False)
+
+
+def _parse_sanitized_ports_fallback(raw_ports: Any) -> List[Any]:
+    parsed = _json_loads_safe(raw_ports, [])
+    if not isinstance(parsed, list):
+        return []
+    out: List[Any] = []
+    for item in parsed:
+        if isinstance(item, int) and not isinstance(item, bool):
+            out.append(item)
+        elif item is not None:
+            clean = _strip_ansi_fallback(item).strip()
+            if clean:
+                out.append(clean)
+    return out
+
+
+def _extract_sanitized_env_fallback(raw_env: Any) -> Optional[str]:
+    parsed = _json_loads_safe(raw_env, None)
+    items: List[str] = []
+    if isinstance(parsed, list):
+        for elem in parsed:
+            c = _strip_ansi_fallback(elem).strip()
+            if c and c not in items:
+                items.append(c)
+    elif isinstance(parsed, dict):
+        val = parsed.get("environment") or parsed.get("env") or parsed.get("env_tags")
+        if val is None and isinstance(parsed.get("tags"), dict):
+            val = parsed["tags"].get("environment") or parsed["tags"].get("env")
+        if isinstance(val, list):
+            for elem in val:
+                c = _strip_ansi_fallback(elem).strip()
+                if c and c not in items:
+                    items.append(c)
+        elif isinstance(val, str):
+            c = _strip_ansi_fallback(val).strip()
+            if c:
+                items.append(c)
+    elif isinstance(raw_env, str):
+        raw_s = raw_env.strip()
+        if raw_s and raw_s not in ("{}", "[]", "null"):
+            c = _strip_ansi_fallback(raw_s).strip()
+            if c:
+                items.append(c)
+    return ", ".join(items) if items else None
+
+
 def _render_simulator_html_fallback(db: Any, run_id: str) -> str:
     """In-memory static-simulator HTML builder using compact finding-index set-cover snapshot."""
     conn = getattr(db, "conn", db)
@@ -389,6 +441,65 @@ def _render_simulator_html_fallback(db: Any, run_id: str) -> str:
         "profile": (run_row[3] if run_row and run_row[3] else "default"),
         "manifest_digest": run_row[4] if run_row else None,
     }
+
+    asset_agg: Dict[str, Dict[str, Any]] = {}
+    if _table_exists(conn, "assets"):
+        a_cols = _table_columns(conn, "assets")
+        sel_host = "hostname" if "hostname" in a_cols else "NULL"
+        sel_ip = "ip_address" if "ip_address" in a_cols else "NULL"
+        sel_uri = "target_uri" if "target_uri" in a_cols else "NULL"
+        sel_img = "image_or_repo" if "image_or_repo" in a_cols else "NULL"
+        sel_inv = "inventory_status" if "inventory_status" in a_cols else "'unknown'"
+        sel_decl = "declared_criticality" if "declared_criticality" in a_cols else "NULL"
+        sel_der = "derived_criticality" if "derived_criticality" in a_cols else "NULL"
+        sel_rule = "matched_rule_id" if "matched_rule_id" in a_cols else "NULL"
+        sel_facing = "internet_facing" if "internet_facing" in a_cols else "NULL"
+        sel_ports = "open_ports_json" if "open_ports_json" in a_cols else "NULL"
+        sel_owner = "owner" if "owner" in a_cols else "NULL"
+        sel_env = "env_tags_json" if "env_tags_json" in a_cols else "NULL"
+        a_rows = conn.execute(
+            f"""
+            SELECT
+                asset_id, {sel_host}, {sel_ip}, {sel_uri}, {sel_img}, {sel_inv},
+                {sel_decl}, {sel_der}, {sel_rule}, {sel_facing}, {sel_ports},
+                {sel_owner}, {sel_env}
+            FROM assets
+            WHERE run_id = ?
+            ORDER BY asset_id ASC
+            """,
+            [rid],
+        ).fetchall()
+        for (
+            raw_aid, raw_host, raw_ip, raw_uri, raw_img, raw_inv,
+            raw_decl, raw_der, raw_rule, raw_facing, raw_ports,
+            raw_owner, raw_env,
+        ) in a_rows:
+            clean_aid = _strip_ansi_fallback(raw_aid or "")
+            clean_host = _strip_ansi_fallback(raw_host) if raw_host else None
+            clean_ip = _strip_ansi_fallback(raw_ip) if raw_ip else None
+            clean_uri = _strip_ansi_fallback(raw_uri) if raw_uri else None
+            clean_img = _strip_ansi_fallback(raw_img) if raw_img else None
+            clean_label = clean_host or clean_ip or clean_uri or clean_img or clean_aid
+            clean_inv = _strip_ansi_fallback(raw_inv or "") or "unknown"
+            asset_agg[clean_aid] = {
+                "asset_id": clean_aid,
+                "label": clean_label,
+                "hostname": clean_host,
+                "ip_address": clean_ip,
+                "inventory_status": clean_inv,
+                "declared_criticality": _strip_ansi_fallback(raw_decl) if raw_decl else None,
+                "derived_criticality": _strip_ansi_fallback(raw_der) if raw_der else None,
+                "matched_rule_id": _strip_ansi_fallback(raw_rule) if raw_rule else None,
+                "internet_facing": bool(raw_facing) if raw_facing is not None else None,
+                "open_ports": _parse_sanitized_ports_fallback(raw_ports),
+                "owner": _strip_ansi_fallback(raw_owner) if raw_owner else None,
+                "environment": _extract_sanitized_env_fallback(raw_env),
+                "finding_count": 0,
+                "kev_count": 0,
+                "p1_count": 0,
+                "pre_kev_count": 0,
+                "total_risk_raw": 0.0,
+            }
 
     snap_cols = _table_columns(conn, "enrichment_snapshots")
     has_pre_kev = "pre_kev_flag" in snap_cols
@@ -425,7 +536,8 @@ def _render_simulator_html_fallback(db: Any, run_id: str) -> str:
             COALESCE(td.priority_tier, '') AS priority_tier,
             COALESCE(td.sla_bucket, 'Unclassified') AS sla_bucket,
             COALESCE(td.decision_status, 'active') AS decision_status,
-            td.decision_id
+            td.decision_id,
+            f.asset_id
         FROM findings f
         LEFT JOIN assets a ON a.run_id = f.run_id AND a.asset_id = f.asset_id
         LEFT JOIN scores s ON s.run_id = f.run_id AND s.finding_id = f.finding_id
@@ -449,33 +561,96 @@ def _render_simulator_html_fallback(db: Any, run_id: str) -> str:
     compact_findings: List[Dict[str, Any]] = []
     fid_to_idx: Dict[str, int] = {}
     for idx, row in enumerate(finding_rows):
-        fid = str(row[0])
-        fid_to_idx[fid] = idx
+        fid = _strip_ansi_fallback(row[0])
+        fid_to_idx[str(row[0])] = idx
+        clean_aid = _strip_ansi_fallback(row[13] or "")
+        clean_label = _strip_ansi_fallback(row[4] or "")
+        clean_inv = _strip_ansi_fallback(row[5] or "matched") or "matched"
+        op_score = round(_safe_finite_nonneg(row[6]), 4)
+        in_kev_flag = bool(row[7])
+        pre_kev_val = bool(row[8])
+        tier_str = _strip_ansi_fallback(row[9] or "")
         compact_findings.append(
             {
                 "finding_id": fid,
-                "primary_cve": row[1],
-                "title": str(row[2] or ""),
-                "scoring_track": str(row[3] or "cve_threat"),
-                "hostname": str(row[4] or ""),
-                "inventory_status": str(row[5] or "matched"),
-                "operational_score": round(_safe_finite_nonneg(row[6]), 4),
-                "in_kev": bool(row[7]),
-                "pre_kev_flag": bool(row[8]),
-                "priority_tier": str(row[9] or ""),
-                "sla_bucket": str(row[10] or "Unclassified"),
-                "decision_status": str(row[11] or "active"),
-                "decision_id": str(row[12]) if row[12] else None,
+                "primary_cve": _strip_ansi_fallback(row[1]).upper() if row[1] else None,
+                "title": _strip_ansi_fallback(row[2] or ""),
+                "scoring_track": _strip_ansi_fallback(row[3] or "cve_threat"),
+                "asset_id": clean_aid,
+                "hostname": clean_label,
+                "inventory_status": clean_inv,
+                "operational_score": op_score,
+                "in_kev": in_kev_flag,
+                "pre_kev_flag": pre_kev_val,
+                "priority_tier": tier_str,
+                "sla_bucket": _strip_ansi_fallback(row[10] or "Unclassified"),
+                "decision_status": _strip_ansi_fallback(row[11] or "active"),
+                "decision_id": _strip_ansi_fallback(row[12]) if row[12] else None,
             }
         )
+        a_entry = asset_agg.get(clean_aid)
+        if a_entry is None:
+            a_entry = {
+                "asset_id": clean_aid,
+                "label": clean_label or clean_aid,
+                "hostname": clean_label or None,
+                "ip_address": None,
+                "inventory_status": clean_inv,
+                "declared_criticality": None,
+                "derived_criticality": None,
+                "matched_rule_id": None,
+                "internet_facing": None,
+                "open_ports": [],
+                "owner": None,
+                "environment": None,
+                "finding_count": 0,
+                "kev_count": 0,
+                "p1_count": 0,
+                "pre_kev_count": 0,
+                "total_risk_raw": 0.0,
+            }
+            asset_agg[clean_aid] = a_entry
+        a_entry["finding_count"] += 1
+        if in_kev_flag:
+            a_entry["kev_count"] += 1
+        if tier_str.upper() in ("P1", "P1B"):
+            a_entry["p1_count"] += 1
+        if pre_kev_val:
+            a_entry["pre_kev_count"] += 1
+        a_entry["total_risk_raw"] += float(op_score)
+
+    assets_list: List[Dict[str, Any]] = []
+    for entry in asset_agg.values():
+        assets_list.append(
+            {
+                "asset_id": entry["asset_id"],
+                "label": entry["label"],
+                "hostname": entry["hostname"],
+                "ip_address": entry["ip_address"],
+                "inventory_status": entry["inventory_status"],
+                "declared_criticality": entry["declared_criticality"],
+                "derived_criticality": entry["derived_criticality"],
+                "matched_rule_id": entry["matched_rule_id"],
+                "internet_facing": entry["internet_facing"],
+                "open_ports": entry["open_ports"],
+                "owner": entry["owner"],
+                "environment": entry["environment"],
+                "finding_count": int(entry["finding_count"]),
+                "kev_count": int(entry["kev_count"]),
+                "p1_count": int(entry["p1_count"]),
+                "pre_kev_count": int(entry["pre_kev_count"]),
+                "total_risk": round(float(entry["total_risk_raw"]), 4),
+            }
+        )
+    assets_list.sort(key=lambda item: (-item["total_risk"], -item["finding_count"], item["asset_id"]))
 
     non_active_rows, _ = query_findings_page(db, rid, decision_status="non_active", limit=500, offset=0)
     deferred_findings = [
         {
-            "finding_id": str(item.get("finding_id") or ""),
-            "primary_cve": item.get("primary_cve"),
-            "title": str(item.get("title") or ""),
-            "hostname": str(
+            "finding_id": _strip_ansi_fallback(item.get("finding_id") or ""),
+            "primary_cve": _strip_ansi_fallback(item.get("primary_cve")).upper() if item.get("primary_cve") else None,
+            "title": _strip_ansi_fallback(item.get("title") or ""),
+            "hostname": _strip_ansi_fallback(
                 item.get("hostname")
                 or item.get("ip_address")
                 or item.get("target_uri")
@@ -483,13 +658,13 @@ def _render_simulator_html_fallback(db: Any, run_id: str) -> str:
                 or item.get("asset_id")
                 or ""
             ),
-            "priority_tier": str(item.get("priority_tier") or ""),
-            "sla_bucket": str(item.get("sla_bucket") or "Unclassified"),
+            "priority_tier": _strip_ansi_fallback(item.get("priority_tier") or ""),
+            "sla_bucket": _strip_ansi_fallback(item.get("sla_bucket") or "Unclassified"),
             "operational_score": round(_safe_finite_nonneg(item.get("operational_score")), 4),
             "in_kev": bool(item.get("in_kev")),
-            "decision_status": str(item.get("decision_status") or "active"),
-            "decision_id": item.get("decision_id"),
-            "rationale_summary": str(item.get("rationale_summary") or ""),
+            "decision_status": _strip_ansi_fallback(item.get("decision_status") or "active"),
+            "decision_id": _strip_ansi_fallback(item.get("decision_id")) if item.get("decision_id") else None,
+            "rationale_summary": _strip_ansi_fallback(item.get("rationale_summary") or ""),
         }
         for item in non_active_rows
     ]
@@ -517,17 +692,19 @@ def _render_simulator_html_fallback(db: Any, run_id: str) -> str:
         item["finding_indices"] = sorted(set(action_idx_map.get(str(act["action_id"]), [])))
         enriched_actions.append(item)
 
+    shadow_assets = [a for a in assets_list if a["inventory_status"] == "unmatched_shadow"][:50]
     snapshot = {
         "schema_version": "simulator.v1",
         "generated_at_utc": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
-        "run_id": rid,
-        "profile": run_meta["profile"],
+        "run_id": _strip_ansi_fallback(rid),
+        "profile": _strip_ansi_fallback(run_meta["profile"]),
         "run_meta": run_meta,
         "summary": summary,
         "findings": compact_findings,
         "deferred_findings": deferred_findings,
         "actions": enriched_actions,
-        "shadow_assets": get_shadow_assets(db, rid)[:50],
+        "assets": assets_list,
+        "shadow_assets": shadow_assets,
     }
     snap_json = json.dumps(snapshot, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
     return render_workbench_html(
@@ -620,25 +797,52 @@ class VppGuiApp:
                 continue
         return False
 
+    def _default_config_dir(self) -> Path:
+        if self.config.workspace_root is not None:
+            return Path(self.config.workspace_root).expanduser()
+        return Path(self.config.db_path).expanduser().parent
+
     def _resolve_existing_assets_path(self) -> Optional[Path]:
-        """Resolve configured assets.yaml or sibling `<db_dir>/assets.yaml` if present."""
+        """Resolve configured assets.yaml or default workspace_root / sibling assets.yaml if present."""
         if self.config.assets_path is not None:
             candidate = Path(self.config.assets_path).expanduser()
             return candidate if os.path.lexists(str(candidate)) else None
-        fallback = Path(self.config.db_path).expanduser().parent / "assets.yaml"
-        if os.path.lexists(str(fallback)) and self._is_within_pfh_roots(fallback):
-            return fallback
+        fallback = self._default_config_dir() / "assets.yaml"
+        if os.path.lexists(str(fallback)):
+            if self.config.workspace_root is not None or self._is_within_pfh_roots(fallback):
+                return fallback
         return None
 
     def _resolve_existing_decisions_path(self) -> Optional[Path]:
-        """Resolve configured decisions.yaml or sibling `<db_dir>/decisions.yaml` if present."""
+        """Resolve configured decisions.yaml or default workspace_root / sibling decisions.yaml if present."""
         if self.config.decisions_path is not None:
             candidate = Path(self.config.decisions_path).expanduser()
             return candidate if os.path.lexists(str(candidate)) else None
-        fallback = Path(self.config.db_path).expanduser().parent / "decisions.yaml"
-        if os.path.lexists(str(fallback)) and self._is_within_pfh_roots(fallback):
-            return fallback
+        fallback = self._default_config_dir() / "decisions.yaml"
+        if os.path.lexists(str(fallback)):
+            if self.config.workspace_root is not None or self._is_within_pfh_roots(fallback):
+                return fallback
         return None
+
+    def _load_effective_decisions_registry(self) -> Optional[DecisionsRegistry]:
+        """Load decisions.yaml merged with inline assets.yaml waivers via PFH."""
+        file_reg: Optional[DecisionsRegistry] = None
+        raw_dec = self._resolve_existing_decisions_path()
+        if raw_dec is not None:
+            dec_pfh = self.dispatcher._pfh_for_decisions(raw_dec)
+            checked_dec = dec_pfh.ensure_readable_file(raw_dec, label="Decisions Config")
+            file_reg = DecisionsRegistry.from_file(checked_dec, pfh=dec_pfh)
+
+        inline_reg: Optional[DecisionsRegistry] = None
+        raw_assets = self._resolve_existing_assets_path()
+        if raw_assets is not None:
+            assets_pfh = self.dispatcher._pfh_for_assets(raw_assets)
+            checked_assets = assets_pfh.ensure_readable_file(raw_assets, label="Assets Config")
+            matcher = AssetContextMatcher.from_file(checked_assets, pfh=assets_pfh)
+            if matcher.inline_decisions:
+                inline_reg = matcher.inline_decisions_registry()
+
+        return merge_decisions_registries(file_reg, inline_reg)
 
     def _handle_list_runs(self, args: Dict[str, Any]) -> Dict[str, Any]:
         if args:
@@ -947,8 +1151,11 @@ class VppGuiApp:
                 run_id, _, runs = _resolve_run_id(db, req_run)
                 diff_report = None
                 if fmt in ("dossier-html", "dossier-md", "roadmap-html", "roadmap-md") and len(runs) >= 2:
+                    eff_reg = self._load_effective_decisions_registry()
                     try:
-                        diff_report = DiffEngine(db).compare(target_run_id=run_id, persist=False)
+                        diff_report = DiffEngine(db, decisions_registry=eff_reg).compare(
+                            target_run_id=run_id, persist=False
+                        )
                     except Exception:
                         diff_report = None
 
@@ -1048,7 +1255,11 @@ class VppGuiApp:
         assumptions = _normalize_assumptions(raw_assumptions)
 
         with self._exec_lock:
-            decisions_raw = self.config.decisions_path or (Path(self.config.db_path).expanduser().parent / "decisions.yaml")
+            decisions_raw = (
+                Path(self.config.decisions_path).expanduser()
+                if self.config.decisions_path is not None
+                else (self._default_config_dir() / "decisions.yaml")
+            )
             dec_pfh = self.dispatcher._pfh_for_decisions(decisions_raw)
             decisions_target = dec_pfh.ensure_writable_file(
                 decisions_raw,
@@ -1220,7 +1431,11 @@ class VppGuiApp:
         aliases = list(dict.fromkeys(_normalize_str_list(args.get("aliases"), field_name="aliases")))
 
         with self._exec_lock:
-            assets_raw = self.config.assets_path or (Path(self.config.db_path).expanduser().parent / "assets.yaml")
+            assets_raw = (
+                Path(self.config.assets_path).expanduser()
+                if self.config.assets_path is not None
+                else (self._default_config_dir() / "assets.yaml")
+            )
             assets_pfh = self.dispatcher._pfh_for_assets(assets_raw)
             assets_target = assets_pfh.ensure_writable_file(
                 assets_raw,

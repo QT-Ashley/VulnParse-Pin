@@ -1,6 +1,6 @@
 # Architecture
 
-VulnParse-Pin (`vpp`) v2.1.0 (`Apache-2.0`) is organized as a DuckDB-backed, streaming vulnerability intelligence and decision-support pipeline with strict seam boundaries between ingestion, persistence, enrichment, offline ML, derived passes, scan-over-scan diffing, counterfactual simulation, agentic/browser workbenches, and artifact rendering:
+VulnParse-Pin (`vpp`) v2.1.1 (`Apache-2.0`) is organized as a DuckDB-backed, streaming vulnerability intelligence and decision-support pipeline with strict seam boundaries between ingestion, persistence, enrichment, offline ML, derived passes, scan-over-scan diffing, counterfactual simulation, agentic/browser workbenches, and artifact rendering:
 
 ```text
 Inputs (XML / SARIF / JSONL / CSV / Nmap) + CMDB/Cloud Exports (vpp assets)
@@ -39,7 +39,7 @@ Inputs (XML / SARIF / JSONL / CSV / Nmap) + CMDB/Cloud Exports (vpp assets)
   - `config_source.py`, `config_validator.py`, `config_projector.py` — 4-stage config pipeline projecting `config.yaml`, `scoring.json`, and `tn_triage.json` into typed `RuntimeConfigBundle` (`VppConfigV2`, including `MLPolicyV2`).
   - `passes/` — `NmapAdapterPass` (`nmap_adapter@1.0`), `ACIV2Pass` / `ACIV3Pass` (`ACI@2.0` / `ACI@3.0`), `ScoringV3Pass` (`Scoring@3.0`), `TriageDecisionPass` (`Triage@2.0`), `RemediationPass` (`Remediation@1.0` + read-only `simulate_remediation`), `TopNV2Pass` (`TopN@2.0`), `SummaryV2Pass` (`Summary@2.0`), and `run_v2_duckdb_pipeline()`.
 - `src/vulnparse_pin/ml/` — Explainable offline ML subsystem (`vpp ml`):
-  - `aci_model.py` (`ACI@3.0` / `aci_v3_core` 9-label capability and negation classifier emitting signed top-K attributions), `pre_kev.py` (`pre_kev_v1_core` EPSS velocity & breakout detector), `distilled.py`, `calibration.py`, and `registry.py` (fail-closed `.sig.json` SHA-256 / `VP_MODEL_HMAC_KEY` verification and optional ONNX Runtime provider).
+  - `aci_model.py` (`ACI@3.0` / `aci_v3_core` 9-label capability and negation classifier emitting signed top-K attributions), `pre_kev.py` (`pre_kev_v1_core` EPSS velocity & breakout detector), `distilled.py`, `calibration.py`, `corpus.py` (fail-closed loader/validator for the bundled reference corpus under `resources/models/corpus/` and external user corpora), and `registry.py` (fail-closed `.sig.json` SHA-256 / `VP_MODEL_HMAC_KEY` verification and optional ONNX Runtime provider).
 - `src/vulnparse_pin/mcp/` — Zero-dependency JSON-RPC 2.0 MCP server (`vpp mcp`) and unified workbench renderer:
   - `server.py` — Hardened `stdio` and `streamable-http` transports (`VppMcpServer`, `VppMcpHttpServer`, `HttpSecurityPolicy`).
   - `tools.py` — `McpToolDispatcher` exposing 7 read-only tools by default and 3 opt-in `--allow-write` tools (`PermFileHandler`-confined).
@@ -53,7 +53,7 @@ Inputs (XML / SARIF / JSONL / CSV / Nmap) + CMDB/Cloud Exports (vpp assets)
 
 ## DuckDB workspace model (`.vpp.db`)
 
-In v2.1.0, `.vpp.db` is the primary workspace store across `scan`, `demo`, `diff`, `ui`, `gui`, `export`, `defer`, `ml`, `mcp`, `assets`, and `simulate`:
+In v2.1.1, `.vpp.db` is the primary workspace store across `scan`, `demo`, `diff`, `ui`, `gui`, `export`, `defer`, `ml`, `mcp`, `assets`, and `simulate`:
 
 | Table | Purpose |
 | --- | --- |
@@ -66,7 +66,7 @@ In v2.1.0, `.vpp.db` is the primary workspace store across `scan`, `demo`, `diff
 | `enrichment_snapshots` | Run-scoped NVD/CNA/GHSA/OSV CVSS provenance, EPSS v5 score/percentile/model, KEV metadata, exploit flags, and EPSS velocity / `pre_kev_*` signals |
 | `aci_signals` | `ACI@2.0` / `ACI@3.0` inferred attack capabilities, chains, matched tokens, confidence, uplift, and `ml_*` capability attributions |
 | `scores` | `Scoring@3.0` dual-track `raw_risk_score`, `operational_score`, `risk_band`, and `score_trace_json` |
-| `triage_decisions` | `Triage@2.0` priority tier (`P1`/`P1B`/`P2`/`P3`/`P4`), `oal_compat`, `ssvc_action`, SLA bucket, decision status |
+| `triage_decisions` | `Triage@2.0` priority tier (`P1`/`P2`/`P3`/`P4`; `P1B` retained as a legacy query/UI filter alias), `oal_compat`, `ssvc_action`, SLA bucket, decision status |
 | `diff_events` | Persisted `DiffEngine` scan-over-scan deltas and stale-assumption invalidations |
 | `ledger_events` | Append-only SHA-256 hash-chained decision provenance events |
 | `remediation_actions` | `Remediation@1.0` ranked minimum-patch actions (`upgrade_package`, `rebuild_image`, `remediate_service`, `fix_code_location`) and risk-reduction totals |

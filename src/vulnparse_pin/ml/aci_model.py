@@ -50,6 +50,7 @@ class ACIMLPrediction:
     model_id: str
     model_sha256: str
     provider: str
+    offensive_confidence: float = 0.0
 
 
 def build_aci_text_and_features(
@@ -88,7 +89,7 @@ def build_aci_text_and_features(
         numeric["has_exploit"] = 1.0
     if in_kev:
         numeric["in_kev"] = 1.0
-    if isinstance(affected_port, int) and affected_port in _REMOTE_PORTS:
+    if isinstance(affected_port, int) and not isinstance(affected_port, bool) and affected_port in _REMOTE_PORTS:
         numeric["remote_port"] = 1.0
 
     return combined_text, numeric, tuple(dict.fromkeys(structured))
@@ -180,7 +181,11 @@ class ACIModel:
         )[: max(1, int(top_k))]
 
         rounded_probs = {lbl: round(float(probs.get(lbl, 0.0)), 4) for lbl in self.engine.labels}
-        confidence = round(max(rounded_probs.values(), default=0.0), 4)
+        confidence = round(max(probs.values(), default=0.0), 6)
+        offensive_confidence = round(
+            max((probs.get(lbl, 0.0) for lbl in OFFENSIVE_ACI_LABELS), default=0.0),
+            6,
+        )
 
         return ACIMLPrediction(
             capabilities=rounded_probs,
@@ -189,4 +194,5 @@ class ACIModel:
             model_id=self.artifact.model_id,
             model_sha256=self.artifact.sha256,
             provider=self.artifact.provider,
+            offensive_confidence=offensive_confidence,
         )

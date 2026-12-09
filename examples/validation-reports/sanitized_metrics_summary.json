@@ -27,31 +27,31 @@
       "P3": 177
     },
     "by_sla_bucket": {
-      "14-day": 20,
       "60-day": 12,
+      "Fix on Upgrade": 206,
       "3-day + Forensic Triage": 4,
-      "Fix on Upgrade": 206
+      "14-day": 20
     },
     "by_decision_status": {
-      "deferred_valid": 2,
-      "active": 240
+      "active": 240,
+      "deferred_valid": 2
     },
     "by_risk_band": {
       "Low": 41,
       "High": 46,
+      "Informational": 7,
       "Critical": 8,
-      "Medium": 140,
-      "Informational": 7
+      "Medium": 140
     },
     "by_severity": {
+      "High": 87,
       "Low": 27,
       "Medium": 112,
-      "Critical": 16,
-      "High": 87
+      "Critical": 16
     },
     "by_scoring_track": {
-      "cve_threat": 160,
-      "exposure_weakness": 82
+      "exposure_weakness": 82,
+      "cve_threat": 160
     },
     "deferred_invalidated": 0
   },
@@ -68,31 +68,31 @@
     "pre_kev_findings": 2,
     "remediation_action_count": 14,
     "by_priority_tier": {
-      "P2": 12,
       "P4": 29,
-      "P3": 175,
-      "P1": 27
+      "P1": 27,
+      "P2": 12,
+      "P3": 175
     },
     "by_sla_bucket": {
       "14-day": 21,
+      "Fix on Upgrade": 204,
       "3-day + Forensic Triage": 6,
-      "60-day": 12,
-      "Fix on Upgrade": 204
+      "60-day": 12
     },
     "by_decision_status": {
       "active": 241,
       "deferred_invalidated": 2
     },
     "by_risk_band": {
-      "High": 50,
       "Low": 41,
-      "Informational": 7,
+      "High": 45,
       "Critical": 12,
-      "Medium": 133
+      "Medium": 138,
+      "Informational": 7
     },
     "by_severity": {
-      "High": 87,
       "Low": 27,
+      "High": 87,
       "Medium": 112,
       "Critical": 17
     },
@@ -240,36 +240,36 @@
   ],
   "pre_kev_and_kev": [
     {
-      "cve_id": "CVE-2021-33503",
-      "epss_score": 0.42,
-      "epss_delta_7d": 0.395,
-      "epss_delta_30d": 0.408,
-      "epss_slope": 0.115267,
-      "pre_kev_score": 0.935,
-      "pre_kev_flag": false,
-      "pre_kev_reasons": [
-        "velocity_surge (positive, contrib=+1.944)",
-        "verified_exploit=True (positive, contrib=+1.499)",
-        "high_epss (positive, contrib=+1.298)",
-        "epss_percentile=0.9600 (positive, contrib=+0.764)",
-        "cvss_score=7.5 (positive, contrib=+0.413)"
-      ],
-      "in_kev": true
-    },
-    {
       "cve_id": "CVE-2024-3094",
       "epss_score": 0.854,
       "epss_delta_7d": 0.839,
       "epss_delta_30d": 0.849,
       "epss_slope": 0.197072,
-      "pre_kev_score": 0.8957,
+      "pre_kev_score": 0.9561,
       "pre_kev_flag": false,
       "pre_kev_reasons": [
-        "velocity_surge (positive, contrib=+1.944)",
-        "high_epss (positive, contrib=+1.298)",
-        "epss_percentile=0.9962 (positive, contrib=+0.792)",
-        "epss_delta_30d=+0.8490 (positive, contrib=+0.699)",
-        "epss_score=0.8540 (positive, contrib=+0.606)"
+        "velocity_surge (positive, contrib=+2.000)",
+        "high_epss (positive, contrib=+1.282)",
+        "epss_percentile=0.9962 (positive, contrib=+0.869)",
+        "epss_delta_30d=+0.8490 (positive, contrib=+0.808)",
+        "epss_score=0.8540 (positive, contrib=+0.714)"
+      ],
+      "in_kev": true
+    },
+    {
+      "cve_id": "CVE-2021-33503",
+      "epss_score": 0.42,
+      "epss_delta_7d": 0.395,
+      "epss_delta_30d": 0.408,
+      "epss_slope": 0.115267,
+      "pre_kev_score": 0.928,
+      "pre_kev_flag": false,
+      "pre_kev_reasons": [
+        "velocity_surge (positive, contrib=+2.000)",
+        "verified_exploit=True (positive, contrib=+1.408)",
+        "high_epss (positive, contrib=+1.282)",
+        "epss_percentile=0.9600 (positive, contrib=+0.837)",
+        "epss_delta_30d=+0.4080 (positive, contrib=+0.388)"
       ],
       "in_kev": true
     },
@@ -279,14 +279,14 @@
       "epss_delta_7d": 0.0,
       "epss_delta_30d": 0.0,
       "epss_slope": 0.0,
-      "pre_kev_score": 0.6217,
+      "pre_kev_score": 0.758,
       "pre_kev_flag": false,
       "pre_kev_reasons": [
-        "verified_exploit=True (positive, contrib=+1.499)",
-        "high_epss (positive, contrib=+1.298)",
-        "epss_percentile=0.9999 (positive, contrib=+0.795)",
-        "epss_score=0.9721 (positive, contrib=+0.690)",
-        "cvss_score=10.0 (positive, contrib=+0.551)"
+        "verified_exploit=True (positive, contrib=+1.408)",
+        "high_epss (positive, contrib=+1.282)",
+        "epss_percentile=0.9999 (positive, contrib=+0.872)",
+        "epss_score=0.9721 (positive, contrib=+0.812)",
+        "cvss_score=10.0 (positive, contrib=+0.391)"
       ],
       "in_kev": true
     },
@@ -296,14 +296,14 @@
       "epss_delta_7d": 0.56,
       "epss_delta_30d": 0.605,
       "epss_slope": 0.138111,
-      "pre_kev_score": 0.9663,
+      "pre_kev_score": 0.9704,
       "pre_kev_flag": true,
       "pre_kev_reasons": [
-        "velocity_surge (positive, contrib=+1.944)",
-        "verified_exploit=True (positive, contrib=+1.499)",
-        "high_epss (positive, contrib=+1.298)",
-        "epss_percentile=0.9850 (positive, contrib=+0.784)",
-        "cvss_score=9.1 (positive, contrib=+0.502)"
+        "velocity_surge (positive, contrib=+2.000)",
+        "verified_exploit=True (positive, contrib=+1.408)",
+        "high_epss (positive, contrib=+1.282)",
+        "epss_percentile=0.9850 (positive, contrib=+0.859)",
+        "epss_delta_30d=+0.6050 (positive, contrib=+0.576)"
       ],
       "in_kev": false
     }
@@ -321,8 +321,8 @@
       "kev_count": 3,
       "p1_count": 16,
       "pre_kev_count": 1,
-      "operational_risk_reduced": 610.9172,
-      "cumulative_risk_share": 0.488016
+      "operational_risk_reduced": 609.0134,
+      "cumulative_risk_share": 0.490361
     },
     {
       "rank": 2,
@@ -335,8 +335,8 @@
       "kev_count": 1,
       "p1_count": 1,
       "pre_kev_count": 1,
-      "operational_risk_reduced": 76.4777,
-      "cumulative_risk_share": 0.549108
+      "operational_risk_reduced": 76.3107,
+      "cumulative_risk_share": 0.551804
     },
     {
       "rank": 3,
@@ -349,8 +349,8 @@
       "kev_count": 0,
       "p1_count": 8,
       "pre_kev_count": 0,
-      "operational_risk_reduced": 511.8474,
-      "cumulative_risk_share": 0.957985
+      "operational_risk_reduced": 504.4838,
+      "cumulative_risk_share": 0.958001
     },
     {
       "rank": 4,
@@ -364,7 +364,7 @@
       "p1_count": 1,
       "pre_kev_count": 0,
       "operational_risk_reduced": 10.0,
-      "cumulative_risk_share": 0.965973
+      "cumulative_risk_share": 0.966052
     },
     {
       "rank": 5,
@@ -377,8 +377,8 @@
       "kev_count": 0,
       "p1_count": 1,
       "pre_kev_count": 0,
-      "operational_risk_reduced": 5.3569,
-      "cumulative_risk_share": 0.970252
+      "operational_risk_reduced": 5.3669,
+      "cumulative_risk_share": 0.970374
     },
     {
       "rank": 6,
@@ -391,8 +391,8 @@
       "kev_count": 0,
       "p1_count": 0,
       "pre_kev_count": 0,
-      "operational_risk_reduced": 4.9354,
-      "cumulative_risk_share": 0.974195
+      "operational_risk_reduced": 5.0621,
+      "cumulative_risk_share": 0.97445
     },
     {
       "rank": 7,
@@ -405,8 +405,8 @@
       "kev_count": 0,
       "p1_count": 0,
       "pre_kev_count": 0,
-      "operational_risk_reduced": 4.3624,
-      "cumulative_risk_share": 0.97768
+      "operational_risk_reduced": 4.125,
+      "cumulative_risk_share": 0.977771
     },
     {
       "rank": 8,
@@ -420,7 +420,7 @@
       "p1_count": 0,
       "pre_kev_count": 0,
       "operational_risk_reduced": 6.3569,
-      "cumulative_risk_share": 0.982758
+      "cumulative_risk_share": 0.982889
     },
     {
       "rank": 9,
@@ -434,7 +434,7 @@
       "p1_count": 0,
       "pre_kev_count": 0,
       "operational_risk_reduced": 5.8009,
-      "cumulative_risk_share": 0.987392
+      "cumulative_risk_share": 0.98756
     },
     {
       "rank": 10,
@@ -448,7 +448,7 @@
       "p1_count": 0,
       "pre_kev_count": 0,
       "operational_risk_reduced": 4.7812,
-      "cumulative_risk_share": 0.991211
+      "cumulative_risk_share": 0.99141
     },
     {
       "rank": 11,
@@ -462,7 +462,7 @@
       "p1_count": 0,
       "pre_kev_count": 0,
       "operational_risk_reduced": 3.2406,
-      "cumulative_risk_share": 0.9938
+      "cumulative_risk_share": 0.994019
     },
     {
       "rank": 12,
@@ -476,7 +476,7 @@
       "p1_count": 0,
       "pre_kev_count": 0,
       "operational_risk_reduced": 3.2406,
-      "cumulative_risk_share": 0.996388
+      "cumulative_risk_share": 0.996628
     },
     {
       "rank": 13,
@@ -489,8 +489,8 @@
       "kev_count": 0,
       "p1_count": 0,
       "pre_kev_count": 0,
-      "operational_risk_reduced": 2.2607,
-      "cumulative_risk_share": 0.998194
+      "operational_risk_reduced": 2.0938,
+      "cumulative_risk_share": 0.998314
     },
     {
       "rank": 14,
@@ -503,7 +503,7 @@
       "kev_count": 0,
       "p1_count": 0,
       "pre_kev_count": 0,
-      "operational_risk_reduced": 2.2607,
+      "operational_risk_reduced": 2.0938,
       "cumulative_risk_share": 1.0
     }
   ],
@@ -538,7 +538,7 @@
         "p1_count": 27,
         "p2_count": 12,
         "pre_kev_count": 2,
-        "total_operational_risk": 1251.8386
+        "total_operational_risk": 1241.9697
       },
       "after": {
         "finding_count": 108,
@@ -546,7 +546,7 @@
         "p1_count": 10,
         "p2_count": 2,
         "pre_kev_count": 0,
-        "total_operational_risk": 564.4437
+        "total_operational_risk": 556.6456
       },
       "delta": {
         "finding_count": 135,
@@ -554,9 +554,9 @@
         "p1_count": 17,
         "p2_count": 10,
         "pre_kev_count": 2,
-        "total_operational_risk": 687.3949
+        "total_operational_risk": 685.3241
       },
-      "risk_reduction_pct": 54.91,
+      "risk_reduction_pct": 55.18,
       "goal_summary": {
         "goal": "clear-kev",
         "goal_met": true,
@@ -573,7 +573,7 @@
         "p1_count": 27,
         "p2_count": 12,
         "pre_kev_count": 2,
-        "total_operational_risk": 1251.8386
+        "total_operational_risk": 1241.9697
       },
       "after": {
         "finding_count": 11,
@@ -581,7 +581,7 @@
         "p1_count": 2,
         "p2_count": 2,
         "pre_kev_count": 0,
-        "total_operational_risk": 52.5963
+        "total_operational_risk": 52.1618
       },
       "delta": {
         "finding_count": 232,
@@ -589,13 +589,13 @@
         "p1_count": 25,
         "p2_count": 10,
         "pre_kev_count": 2,
-        "total_operational_risk": 1199.2423
+        "total_operational_risk": 1189.8079
       },
       "risk_reduction_pct": 95.8
     }
   },
   "runmanifest": {
     "verify_status": "PASS",
-    "manifest_digest": "sha256:33282135a7bade45490ebc75be2a2edfb1164ef33d684285284738fae3ab1202"
+    "manifest_digest": "sha256:5b647e2e2e4437da972a1e4c578e1449d1426fe1a8d6ddf0e635a8c0b0fed549"
   }
 }

@@ -17,7 +17,7 @@ def _require_finite_float(val: Any, *, name: str) -> float:
     except (TypeError, ValueError) as exc:
         raise ValueError(f"{name} must be a finite real number, got {val!r}.") from exc
     if not math.isfinite(f):
-        raise ValueError(f"{name} must be finite, got {val!r}.")
+        raise ValueError(f"Non-finite {name}: must be finite, got {val!r}.")
     return f
 
 
@@ -29,7 +29,7 @@ def _require_finite_label(val: Any, *, name: str = "y_true") -> float:
     except (TypeError, ValueError) as exc:
         raise ValueError(f"{name} must be a finite numeric label, got {val!r}.") from exc
     if not math.isfinite(f):
-        raise ValueError(f"{name} must be finite, got {val!r}.")
+        raise ValueError(f"Non-finite {name}: must be finite, got {val!r}.")
     return f
 
 
@@ -113,7 +113,7 @@ def compute_roc_auc(y_true: Sequence[int], y_score: Sequence[float]) -> float:
     pos_total = sum(lbl for _, lbl in validated)
     neg_total = n - pos_total
     if pos_total == 0 or neg_total == 0:
-        return 1.0 if pos_total == n else 0.5
+        return 0.5
 
     paired = sorted(validated, key=lambda item: item[0])
     rank_sum_pos = 0.0

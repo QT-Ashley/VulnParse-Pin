@@ -63,6 +63,7 @@ from vulnparse_pin.core.classes.execution_manifest import LedgerService
 from vulnparse_pin.core.config_projector import ConfigProjector
 from vulnparse_pin.core.config_source import ConfigSource
 from vulnparse_pin.core.config_validator import ConfigValidator
+from vulnparse_pin.core.deferral_tx import DeferralTxRequest, execute_transactional_deferral
 from vulnparse_pin.core.diff_engine import (
     DiffEngine,
     _evaluate_assumed_state_predicates,
@@ -474,7 +475,10 @@ def _load_duckdb_sources(
     # NVD
     nvd_cache = runtime.nvd_cache
     nvd_status = runtime.nvd_status
-    nvd_override = getattr(args, "nvd_source", None)
+    nvd_override_raw = getattr(args, "nvd_source", None)
+    if nvd_override_raw is not None and not str(nvd_override_raw).strip():
+        raise VppError("--nvd/--nvd-source path must not be empty or whitespace.", exit_code=2)
+    nvd_override = str(nvd_override_raw).strip() if nvd_override_raw is not None else None
     if not bool(getattr(args, "no_nvd", False)) and nvd_cache is not None:
         if nvd_override:
             nvd_path = Path(nvd_override)
@@ -649,18 +653,21 @@ def _load_duckdb_sources(
 
     # GHSA
     ghsa_source_obj = None
-    ghsa_arg = getattr(args, "ghsa", None)
-    if ghsa_arg:
+    ghsa_raw = getattr(args, "ghsa", None)
+    if ghsa_raw is not None:
+        ghsa_arg = str(ghsa_raw).strip()
+        if not ghsa_arg:
+            raise VppError("--ghsa value must not be empty or whitespace.", exit_code=2)
         ghsa_token_env = enrich_cfg.get("ghsa_token_env") if isinstance(enrich_cfg, dict) else None
         ghsa_source_obj = GHSAEnrichmentSource(ctx, token_env_name=ghsa_token_env)
-        if str(ghsa_arg).strip().lower() == "online":
+        if ghsa_arg.lower() == "online":
             if offline_mode:
                 raise VppError("Online --ghsa mode cannot be combined with --offline.", exit_code=2)
             budget = getattr(args, "ghsa_budget", None) or enrich_cfg.get("ghsa_online_prefetch_budget") or 25
             ghsa_source_obj.preload_online_for_cves(target_cves, max_lookups=int(budget))
         else:
             ghsa_source_obj.load_offline(
-                db_path=str(ghsa_arg),
+                db_path=ghsa_arg,
                 target_cves=target_cves,
                 target_purls=target_purls or None,
                 force_reindex=bool(getattr(args, "refresh_cache", False)),
@@ -668,7 +675,14 @@ def _load_duckdb_sources(
 
     # OSV
     osv_source_obj = None
-    osv_arg = getattr(args, "osv", None) or (enrich_cfg.get("osv_source") if isinstance(enrich_cfg, dict) else None)
+    osv_raw = getattr(args, "osv", None)
+    if osv_raw is not None and not str(osv_raw).strip():
+        raise VppError("--osv path must not be empty or whitespace.", exit_code=2)
+    osv_arg = (
+        str(osv_raw).strip()
+        if osv_raw is not None
+        else (enrich_cfg.get("osv_source") if isinstance(enrich_cfg, dict) else None)
+    )
     if osv_arg:
         osv_source_obj = OSVEnrichmentSource(ctx)
         osv_source_obj.load_offline(
@@ -1055,6 +1069,18 @@ def run_scan_command(args: Any) -> int:
 
 
 def run_demo_command(args: Any) -> int:
+    if bool(getattr(args, "debug_path_policy", False)):
+        import logging
+
+        paths = AppPaths.resolve(portable=getattr(args, "portable", None))
+        demo_logger = logging.getLogger("vulnparse_pin.demo.cli")
+        if not demo_logger.handlers:
+            demo_logger.addHandler(logging.NullHandler())
+        demo_logger.propagate = False
+        pfh = build_pfh(paths, demo_logger, args)
+        print(f"\n[Path Policy]\n{pfh.describe_policy()}", file=sys.stderr)
+        return 0
+
     from vulnparse_pin.reporting import renderer as _renderer
     from vulnparse_pin.utils.enricher import load_epss, load_kev
     from vulnparse_pin.utils.exploit_enrichment_service import load_exploit_data
@@ -1679,9 +1705,10 @@ def _re_evaluate_stored_triage_assumptions(
 
 def run_diff_command(args: Any) -> int:
     args._quiet_banner = True
+    args._read_only_bootstrap = True
     re_enrich = bool(getattr(args, "re_enrich", False))
 
-    if re_enrich:
+    if re_enrich and not bool(getattr(args, "debug_path_policy", False)):
         pre_paths = AppPaths.resolve(portable=getattr(args, "portable", None))
         _verify_sqlite_caches_fail_closed(pre_paths)
 
@@ -2098,12 +2125,56 @@ def run_ui_command(args: Any) -> int:
 
 def run_export_command(args: Any) -> int:
     args._quiet_banner = True
+    args._read_only_bootstrap = True
+    args.no_nvd = True
+    args._suppress_nvd_warning = True
     runtime = initialize_runtime(args, quiet_banner=True)
     if runtime.debug_path_policy_only:
         return 0
     pfh = runtime.pfh
 
     db_path = _authorize_existing_db_path(pfh, args.db, read_only=True)
+
+    cfg_yaml = runtime.cfg_yaml if isinstance(runtime.cfg_yaml, dict) else {}
+    cfg_decisions_blk = cfg_yaml.get("decisions") if isinstance(cfg_yaml.get("decisions"), dict) else {}
+    cfg_assets_blk = cfg_yaml.get("assets") if isinstance(cfg_yaml.get("assets"), dict) else {}
+    cli_decisions_arg = getattr(args, "decisions", None)
+    cli_assets_arg = getattr(args, "assets", None)
+    cfg_decisions_path = cfg_decisions_blk.get("path") if cfg_decisions_blk else None
+    cfg_assets_path = cfg_assets_blk.get("path") if cfg_assets_blk else None
+
+    decisions_reg: Optional[DecisionsRegistry] = None
+    raw_dec_candidate = cli_decisions_arg
+    if raw_dec_candidate is None and isinstance(cfg_decisions_path, str) and cfg_decisions_path.strip():
+        expanded_dec = Path(cfg_decisions_path.strip()).expanduser()
+        if os.path.lexists(str(expanded_dec)):
+            raw_dec_candidate = expanded_dec
+    if raw_dec_candidate is not None:
+        raw_dec = Path(raw_dec_candidate)
+        try:
+            if getattr(pfh, "forbid_symlinks_read", True):
+                _check_no_symlinks_or_loops(raw_dec, label="Decisions Config")
+            dec_file = pfh.ensure_readable_file(raw_dec, label="Decisions Config")
+            decisions_reg = DecisionsRegistry.from_file(dec_file, pfh=pfh)
+        except Exception as exc:
+            raise VppError(f"Invalid decisions.yaml '{raw_dec_candidate}': {exc}", exit_code=1) from exc
+
+    raw_assets_candidate = cli_assets_arg
+    if raw_assets_candidate is None and isinstance(cfg_assets_path, str) and cfg_assets_path.strip():
+        expanded_assets = Path(cfg_assets_path.strip()).expanduser()
+        if os.path.lexists(str(expanded_assets)):
+            raw_assets_candidate = expanded_assets
+    if raw_assets_candidate is not None:
+        raw_assets = Path(raw_assets_candidate)
+        try:
+            if getattr(pfh, "forbid_symlinks_read", True):
+                _check_no_symlinks_or_loops(raw_assets, label="Assets Config")
+            asset_file = pfh.ensure_readable_file(raw_assets, label="Assets Config")
+            asset_matcher = AssetContextMatcher.from_file(asset_file, pfh=pfh)
+        except Exception as exc:
+            raise VppError(f"Invalid assets.yaml '{raw_assets_candidate}': {exc}", exit_code=1) from exc
+        if asset_matcher.inline_decisions:
+            decisions_reg = merge_decisions_registries(decisions_reg, asset_matcher.inline_decisions_registry())
 
     try:
         db_ctx = VppDatabase(db_path, read_only=True)
@@ -2124,7 +2195,7 @@ def run_export_command(args: Any) -> int:
         diff_report = None
         if len(runs) >= 2:
             try:
-                diff_report = DiffEngine(db).compare(target_run_id=run_id)
+                diff_report = DiffEngine(db, decisions_registry=decisions_reg).compare(target_run_id=run_id)
             except Exception:
                 diff_report = None
 
@@ -2243,6 +2314,10 @@ def _build_verify_pfh(args: Any) -> PermFileHandler:
 
     pfh = build_pfh(paths, silent_logger, args)
 
+    if bool(getattr(args, "debug_path_policy", False)):
+        print(f"\n[Path Policy]\n{pfh.describe_policy()}", file=sys.stderr)
+        return pfh
+
     raw_log_file = getattr(args, "log_file", None)
     custom_log_requested = bool(
         raw_log_file
@@ -2259,12 +2334,6 @@ def _build_verify_pfh(args: Any) -> PermFileHandler:
             overwrite=True,
         )
         pfh.logger = LoggerWrapper(str(run_log_path), log_level=log_level)
-
-    if bool(getattr(args, "debug_path_policy", False)):
-        if hasattr(pfh.logger, "print_info"):
-            pfh.logger.print_info(f"\n{pfh.describe_policy()}", label="Path Policy")
-        else:
-            print(f"\n[Path Policy]\n{pfh.describe_policy()}")
 
     return pfh
 
@@ -2436,105 +2505,42 @@ def run_defer_command(args: Any) -> int:
     if assumptions:
         entry["assumptions"] = assumptions
 
-    refreshed_run_id: Optional[str] = None
-    with locked_yaml_file(decisions_target, label="Decisions Config", pfh=pfh) as locked_dec_path:
-        existed_before = os.path.lexists(str(locked_dec_path))
-        orig_bytes: Optional[bytes] = None
-        if existed_before:
-            with pfh.open_for_read(locked_dec_path, mode="rb", label="Decisions Config", log=False) as fh:
-                orig_bytes = fh.read()
-
-        try:
-            saved = upsert_decision(locked_dec_path, entry, pfh=pfh, hold_lock=False)
-        except Exception as exc:
-            raise VppError(f"Failed to upsert decision: {exc}", exit_code=1) from exc
-
+    requested_run_id = getattr(args, "run_id", None)
+    try:
+        tx_result = execute_transactional_deferral(
+            DeferralTxRequest(
+                decisions_path=decisions_target,
+                entry=entry,
+                decisions_pfh=pfh,
+                ctx_pfh=pfh,
+                db_opener=(lambda: VppDatabase(db_path, read_only=False)) if db_path is not None else None,
+                requested_run_id=requested_run_id if db_path is not None else None,
+                bundle=runtime.config_bundle,
+                paths=runtime.paths,
+                logger=runtime.logger,
+                label="Decisions Config",
+                ledger_component="Triage",
+                ledger_event_type="DECISION_UPSERT",
+                lock_fn=locked_yaml_file,
+                upsert_fn=upsert_decision,
+                db_record_fn=record_deferral_db_update,
+                triage_pass_cls=TriageDecisionPass,
+                remediation_pass_cls=RemediationPass,
+                skip_passes_if_no_findings=False,
+            )
+        )
+    except VppError:
+        raise
+    except Exception as exc:
         if db_path is not None:
-            from vulnparse_pin.storage.repositories import _table_exists
+            raise VppError(
+                f"Failed to refresh triage decisions in '{db_path}': {exc}",
+                exit_code=1,
+            ) from exc
+        raise VppError(f"Failed to upsert decision: {exc}", exit_code=1) from exc
 
-            snap_rid: Optional[str] = None
-            snap_run_row = None
-            snap_tables: List[tuple[str, List[str], List[Any]]] = []
-            try:
-                reg = DecisionsRegistry.from_file(locked_dec_path, pfh=pfh)
-                with VppDatabase(db_path) as db:
-                    runs = list_runs(db)
-                    if runs:
-                        req_rid = getattr(args, "run_id", None)
-                        if req_rid:
-                            latest = next((r for r in runs if r["run_id"] == req_rid), None)
-                            if latest is None:
-                                raise ValueError(f"Run '{req_rid}' does not exist in {db_path}.")
-                        else:
-                            latest = runs[0]
-                        snap_rid = latest["run_id"]
-                        snap_run_row = db.execute(
-                            "SELECT decisions_sha256, manifest_digest FROM runs WHERE run_id = ?",
-                            [snap_rid],
-                        ).fetchone()
-                        for tbl in (
-                            "triage_decisions",
-                            "remediation_actions",
-                            "remediation_action_findings",
-                            "ledger_events",
-                        ):
-                            if _table_exists(db.conn, tbl):
-                                cur = db.execute(f"SELECT * FROM {tbl} WHERE run_id = ?", [snap_rid])
-                                snap_tables.append((tbl, [d[0] for d in cur.description], cur.fetchall()))
-                        try:
-                            v2_ctx = _build_v2_ctx(runtime.ctx, db=db, run_id=snap_rid, decisions_registry=reg)
-                            TriageDecisionPass(
-                                runtime.config_bundle.triage_policy,
-                                profile=latest.get("profile") or "default",
-                                decisions_registry=reg,
-                            ).run(v2_ctx)
-                            RemediationPass().run(v2_ctx)
-                            record_deferral_db_update(db, snap_rid, locked_dec_path, v2_ctx, saved)
-                            refreshed_run_id = snap_rid
-                        except Exception as db_exc:
-                            try:
-                                with db.transaction():
-                                    if snap_run_row is not None:
-                                        db.execute(
-                                            "UPDATE runs SET decisions_sha256 = ?, manifest_digest = ? WHERE run_id = ?",
-                                            [snap_run_row[0], snap_run_row[1], snap_rid],
-                                        )
-                                    for tbl, cols_in, rows_in in snap_tables:
-                                        if cols_in and _table_exists(db.conn, tbl):
-                                            db.execute(f"DELETE FROM {tbl} WHERE run_id = ?", [snap_rid])
-                                            if rows_in:
-                                                qmarks = ", ".join(["?"] * len(cols_in))
-                                                db.conn.executemany(
-                                                    f"INSERT INTO {tbl} ({', '.join(cols_in)}) VALUES ({qmarks})",
-                                                    rows_in,
-                                                )
-                            except Exception as rb_exc:
-                                raise RuntimeError(
-                                    f"DuckDB rollback failed after {type(db_exc).__name__} ({db_exc}): {rb_exc}"
-                                ) from db_exc
-                            raise
-            except Exception as exc:
-                # Roll back decisions.yaml atomically under lock so YAML and DuckDB never split-brain
-                yaml_rb_err: Optional[Exception] = None
-                try:
-                    if existed_before and orig_bytes is not None:
-                        atomic_write_yaml_bytes(
-                            locked_dec_path,
-                            orig_bytes,
-                            label="Decisions Config",
-                            pfh=pfh,
-                        )
-                    elif not existed_before and os.path.lexists(str(locked_dec_path)):
-                        locked_dec_path.unlink()
-                except Exception as rb_exc:
-                    yaml_rb_err = rb_exc
-                if yaml_rb_err is not None:
-                    raise VppError(
-                        f"Failed to refresh triage decisions in '{db_path}': {exc} "
-                        f"(and decisions.yaml rollback failed: {yaml_rb_err})",
-                        exit_code=1,
-                    ) from exc
-                raise VppError(f"Failed to refresh triage decisions in '{db_path}': {exc}", exit_code=1) from exc
+    saved = tx_result.decision
+    refreshed_run_id = tx_result.run_id
 
     print(
         f"[OK] Upserted decision '{saved['id']}' ({saved['status']}) for "
@@ -2738,6 +2744,7 @@ def run_intel_command(args: Any) -> int:
     action = str(getattr(args, "action", "status") or "status").lower()
     feed_sel = str(getattr(args, "feed", "all") or "all").lower()
     if action == "status":
+        args._read_only_bootstrap = True
         args.no_nvd = True
         args._suppress_nvd_warning = True
     elif (
@@ -2818,9 +2825,22 @@ def run_intel_command(args: Any) -> int:
         return 0
 
     # action == "sync"
-    if feed_sel == "ghsa" and not getattr(args, "ghsa", None):
+    ghsa_raw = getattr(args, "ghsa", None)
+    osv_raw = getattr(args, "osv", None)
+    nvd_raw = getattr(args, "nvd_source", None)
+    if ghsa_raw is not None and not str(ghsa_raw).strip():
+        raise VppError("--ghsa path must not be empty or whitespace.", exit_code=2)
+    if osv_raw is not None and not str(osv_raw).strip():
+        raise VppError("--osv path must not be empty or whitespace.", exit_code=2)
+    if nvd_raw is not None and not str(nvd_raw).strip():
+        raise VppError("--nvd path must not be empty or whitespace.", exit_code=2)
+    ghsa_arg = str(ghsa_raw).strip() if ghsa_raw is not None else ""
+    osv_arg = str(osv_raw).strip() if osv_raw is not None else ""
+    nvd_override = str(nvd_raw).strip() if nvd_raw is not None else ""
+
+    if feed_sel == "ghsa" and not ghsa_arg:
         raise VppError("'vpp intel sync --feed ghsa' requires --ghsa PATH.", exit_code=2)
-    if feed_sel == "osv" and not getattr(args, "osv", None):
+    if feed_sel == "osv" and not osv_arg:
         raise VppError("'vpp intel sync --feed osv' requires --osv PATH.", exit_code=2)
     if feed_sel == "nvd" and (bool(getattr(args, "no_nvd", False)) or runtime.nvd_cache is None):
         raise VppError("'vpp intel sync --feed nvd' cannot run when NVD is disabled (--no-nvd).", exit_code=2)
@@ -2852,7 +2872,6 @@ def run_intel_command(args: Any) -> int:
         synced.append("exploit_db")
 
     if feed_sel in ("all", "nvd") and runtime.nvd_cache is not None:
-        nvd_override = getattr(args, "nvd_source", None)
         if nvd_override:
             _load_local_nvd_into_cache(ctx, runtime.nvd_cache, Path(nvd_override))
         else:
@@ -2871,20 +2890,20 @@ def run_intel_command(args: Any) -> int:
             )
         synced.append("nvd")
 
-    if feed_sel in ("all", "ghsa") and getattr(args, "ghsa", None):
+    if feed_sel in ("all", "ghsa") and ghsa_arg:
         ghsa_src = GHSAEnrichmentSource(ctx)
-        if not ghsa_src.load_offline(db_path=str(args.ghsa), force_reindex=force):
+        if not ghsa_src.load_offline(db_path=ghsa_arg, force_reindex=force):
             raise VppError(
-                f"Failed to sync GHSA offline feed from '{args.ghsa}': source was empty, unreadable, or invalid.",
+                f"Failed to sync GHSA offline feed from '{ghsa_arg}': source was empty, unreadable, or invalid.",
                 exit_code=1,
             )
         synced.append("ghsa")
 
-    if feed_sel in ("all", "osv") and getattr(args, "osv", None):
+    if feed_sel in ("all", "osv") and osv_arg:
         osv_src = OSVEnrichmentSource(ctx)
-        if not osv_src.load_offline(db_path=str(args.osv), force_reindex=force):
+        if not osv_src.load_offline(db_path=osv_arg, force_reindex=force):
             raise VppError(
-                f"Failed to sync OSV offline feed from '{args.osv}': source was empty, unreadable, or invalid.",
+                f"Failed to sync OSV offline feed from '{osv_arg}': source was empty, unreadable, or invalid.",
                 exit_code=1,
             )
         synced.append("osv")
@@ -2905,6 +2924,10 @@ def _invoke_ml_fn(fn: Any, **candidates: Any) -> Any:
         return fn()
 
 
+def _reject_corpus_nan_constant(val: str) -> Any:
+    raise ValueError(f"Invalid non-finite JSON constant '{val}' in ML corpus.")
+
+
 def _load_ml_corpus_records(pfh: PermFileHandler, corpus_path: Optional[Path]) -> List[Dict[str, Any]]:
     if corpus_path is None:
         return []
@@ -2917,12 +2940,12 @@ def _load_ml_corpus_records(pfh: PermFileHandler, corpus_path: Optional[Path]) -
         for ln in raw.splitlines():
             s = ln.strip()
             if s:
-                obj = json.loads(s)
+                obj = json.loads(s, parse_constant=_reject_corpus_nan_constant)
                 if not isinstance(obj, dict):
                     raise ValueError("JSONL ML corpus lines must be JSON objects.")
                 records.append(obj)
         return records
-    parsed = json.loads(raw)
+    parsed = json.loads(raw, parse_constant=_reject_corpus_nan_constant)
     if isinstance(parsed, list):
         return [r for r in parsed if isinstance(r, dict)]
     if isinstance(parsed, dict) and isinstance(parsed.get("records"), list):
@@ -3015,6 +3038,9 @@ def _inspect_ml_workspace_summary(
 
 def run_ml_command(args: Any) -> int:
     args._quiet_banner = True
+    action = str(getattr(args, "action", "status") or "status").strip().lower()
+    if action == "status":
+        args._read_only_bootstrap = True
     args.no_nvd = True
     args._suppress_nvd_warning = True
     runtime = initialize_runtime(args, quiet_banner=True)
@@ -3050,8 +3076,14 @@ def run_ml_command(args: Any) -> int:
 
     action = str(getattr(args, "action", "status") or "status").strip().lower()
     pfh = runtime.pfh
-    corpus_arg = getattr(args, "corpus", None)
-    corpus_path = pfh.ensure_readable_file(corpus_arg, label="ML Corpus") if corpus_arg else None
+    corpus_arg_raw = getattr(args, "corpus", None)
+    corpus_arg = str(corpus_arg_raw).strip() if corpus_arg_raw is not None else ""
+    is_shipped_corpus = corpus_arg.lower() == "shipped"
+    corpus_path = (
+        pfh.ensure_readable_file(corpus_arg, label="ML Corpus")
+        if (corpus_arg and not is_shipped_corpus)
+        else None
+    )
     out_arg = getattr(args, "output", None)
     out_path = authorize_output_path(pfh, out_arg, label="ML Output") if out_arg else None
     model_dir_arg = getattr(args, "model_dir", None)
@@ -3059,6 +3091,16 @@ def run_ml_command(args: Any) -> int:
     model_arg_lower = model_arg.lower()
     provider_arg = str(getattr(args, "provider", "auto") or "auto").strip()
     task_arg = str(getattr(args, "task", "pre_kev_breakout") or "pre_kev_breakout").strip()
+
+    def _load_records_for_task(task_hint: str) -> List[Dict[str, Any]]:
+        if is_shipped_corpus:
+            resolver_fn = getattr(_ml_mod, "resolve_corpus_records", None)
+            if callable(resolver_fn):
+                return list(resolver_fn("shipped", task=task_hint, pfh=pfh))
+            from vulnparse_pin.ml.corpus import resolve_corpus_records as _corpus_resolve
+
+            return _corpus_resolve("shipped", task=task_hint, pfh=pfh)
+        return _load_ml_corpus_records(pfh, corpus_path)
 
     def _resolve_custom_model(raw_model: str, model_dir_path: Optional[Path]) -> tuple[Path, Any, str]:
         candidate = Path(raw_model).expanduser()
@@ -3113,16 +3155,16 @@ def run_ml_command(args: Any) -> int:
                         run_id_arg,
                     )
         elif action == "eval":
-            if corpus_path is None:
-                raise VppError("'vpp ml eval' requires --corpus PATH.", exit_code=2)
+            if not corpus_arg:
+                raise VppError("'vpp ml eval' requires --corpus PATH (or --corpus shipped).", exit_code=2)
             model_dir_path = (
                 Path(pfh.ensure_readable_dir(model_dir_arg, label="ML Model Directory"))
                 if model_dir_arg
                 else None
             )
-            records = _load_ml_corpus_records(pfh, corpus_path)
             if model_arg_lower in _ML_BUILTIN_ALIASES:
                 eval_model = "aci" if model_arg_lower in _ML_BUILTIN_ACI_ALIASES else "pre_kev"
+                records = _load_records_for_task(eval_model)
                 result = _invoke_ml_fn(
                     evaluate_ml_corpus,
                     corpus=records,
@@ -3131,6 +3173,7 @@ def run_ml_command(args: Any) -> int:
                 )
             else:
                 custom_path, _, inferred_model = _resolve_custom_model(model_arg, model_dir_path)
+                records = _load_records_for_task(inferred_model)
                 result = _invoke_ml_fn(
                     evaluate_ml_corpus,
                     corpus=records,
@@ -3139,8 +3182,8 @@ def run_ml_command(args: Any) -> int:
                     provider=provider_arg,
                 )
         elif action == "calibrate":
-            if corpus_path is None:
-                raise VppError("'vpp ml calibrate' requires --corpus PATH.", exit_code=2)
+            if not corpus_arg:
+                raise VppError("'vpp ml calibrate' requires --corpus PATH (or --corpus shipped).", exit_code=2)
             model_dir_path: Optional[Path] = None
             if model_dir_arg:
                 model_dir_path = (
@@ -3148,18 +3191,19 @@ def run_ml_command(args: Any) -> int:
                     if out_path is None
                     else Path(pfh.ensure_readable_dir(model_dir_arg, label="ML Model Directory"))
                 )
-            records = _load_ml_corpus_records(pfh, corpus_path)
             if model_arg_lower in _ML_BUILTIN_ALIASES:
+                cal_task = "aci" if model_arg_lower in _ML_BUILTIN_ACI_ALIASES else "pre_kev"
                 cal_target: Any = (
                     "aci_v3_core"
-                    if model_arg_lower in _ML_BUILTIN_ACI_ALIASES
+                    if cal_task == "aci"
                     else "pre_kev_v1_core"
                 )
                 cal_stem = str(cal_target)
             else:
-                custom_path, loaded_art, _ = _resolve_custom_model(model_arg, model_dir_path)
+                custom_path, loaded_art, cal_task = _resolve_custom_model(model_arg, model_dir_path)
                 cal_target = custom_path
                 cal_stem = str(getattr(loaded_art, "model_id", None) or custom_path.stem)
+            records = _load_records_for_task(cal_task)
             if out_path is None and model_dir_path is not None:
                 out_path = authorize_output_path(
                     pfh,
@@ -3173,8 +3217,8 @@ def run_ml_command(args: Any) -> int:
                 provider=provider_arg,
             )
         elif action == "train":
-            if corpus_path is None:
-                raise VppError("'vpp ml train' requires --corpus PATH.", exit_code=2)
+            if not corpus_arg:
+                raise VppError("'vpp ml train' requires --corpus PATH (or --corpus shipped).", exit_code=2)
             if model_dir_arg:
                 model_dir_path = authorize_output_dir(pfh, model_dir_arg, label="ML Model Directory")
                 if out_path is None:
@@ -3188,7 +3232,7 @@ def run_ml_command(args: Any) -> int:
                         model_dir_path / default_fname,
                         label="ML Output",
                     )
-            records = _load_ml_corpus_records(pfh, corpus_path)
+            records = _load_records_for_task(task_arg)
             result = train_ml_model(
                 records,
                 task=task_arg,
@@ -3210,7 +3254,27 @@ def run_ml_command(args: Any) -> int:
         if isinstance(payload, dict):
             print(f"VulnParse-Pin ML ({action}):")
             for k, v in payload.items():
-                print(f"  - {k}: {v}")
+                if action == "status" and k == "shipped_corpus" and isinstance(v, dict):
+                    if v.get("verified"):
+                        tot_b = v.get("total_bytes")
+                        bud_b = v.get("budget_bytes")
+                        mode_s = v.get("mode") or "unknown"
+                        sv = v.get("schema_version")
+                        print(
+                            f"  - shipped_corpus: verified=True mode={mode_s} "
+                            f"bytes={tot_b}/{bud_b} schema=v{sv}"
+                        )
+                        tasks_map = v.get("tasks")
+                        if isinstance(tasks_map, dict):
+                            for tname, tinfo in sorted(tasks_map.items()):
+                                if isinstance(tinfo, dict):
+                                    rcnt = tinfo.get("record_count", 0)
+                                    tsha = str(tinfo.get("sha256") or "")[:16]
+                                    print(f"    * {tname}: records={rcnt} sha256={tsha}...")
+                    else:
+                        print(f"  - shipped_corpus: verified=False error={v.get('error', 'unknown')}")
+                else:
+                    print(f"  - {k}: {v}")
         else:
             print(payload)
     return 0
@@ -3503,6 +3567,9 @@ def run_assets_command(args: Any) -> int:
     )
 
     args._quiet_banner = True
+    action = str(getattr(args, "action", "") or "").strip().lower()
+    if action == "audit":
+        args._read_only_bootstrap = True
     args.no_nvd = True
     args._suppress_nvd_warning = True
     runtime = initialize_runtime(args, quiet_banner=True)
@@ -3510,7 +3577,6 @@ def run_assets_command(args: Any) -> int:
         return 0
     pfh = runtime.pfh
 
-    action = str(getattr(args, "action", "") or "").strip().lower()
     json_output = bool(getattr(args, "json_output", False))
 
     if action == "compile":
@@ -3761,6 +3827,7 @@ def run_simulate_command(args: Any) -> int:
     from vulnparse_pin.reporting.renderer import render_simulation_markdown, render_simulator_html
 
     args._quiet_banner = True
+    args._read_only_bootstrap = True
     args.no_nvd = True
     args._suppress_nvd_warning = True
     runtime = initialize_runtime(args, quiet_banner=True)

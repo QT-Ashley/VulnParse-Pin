@@ -30,6 +30,14 @@ SERVER_BANNER = "VulnParse-Pin"
 _MAX_REQUEST_LINE_BYTES = 65536
 _ASCII_DIGITS_RE = re.compile(r"^[0-9]+$")
 _HARDENING_LOGGER = logging.getLogger("vulnparse_pin.utils.http_hardening")
+_CLIENT_DISCONNECT_ERRORS = (
+    socket.timeout,
+    TimeoutError,
+    ConnectionError,
+    BrokenPipeError,
+    ConnectionResetError,
+    ConnectionAbortedError,
+)
 
 
 def safe_finite_nonneg(value: Any, default: float = 0.0) -> float:
@@ -206,11 +214,33 @@ class HttpSecurityPolicy:
     expected_token: Optional[str]
     max_body_bytes: int = MAX_MESSAGE_BYTES
 
+    def __post_init__(self) -> None:
+        if (
+            isinstance(self.listen_port, bool)
+            or not isinstance(self.listen_port, int)
+            or self.listen_port < 0
+            or self.listen_port > 65535
+        ):
+            raise ValueError(f"Invalid HTTP listen_port {self.listen_port!r}; expected 0..65535.")
+        if (
+            isinstance(self.max_body_bytes, bool)
+            or not isinstance(self.max_body_bytes, int)
+            or self.max_body_bytes <= 0
+        ):
+            raise ValueError(f"Invalid max_body_bytes {self.max_body_bytes!r}; expected integer >= 1.")
+
     def with_listen_port(self, listen_port: int) -> "HttpSecurityPolicy":
         """Return a copy of this policy updated with a resolved ephemeral listen port."""
+        if (
+            isinstance(listen_port, bool)
+            or not isinstance(listen_port, int)
+            or listen_port < 0
+            or listen_port > 65535
+        ):
+            raise ValueError(f"Invalid HTTP port {listen_port!r}; expected 0..65535.")
         return HttpSecurityPolicy(
             bind_host=self.bind_host,
-            listen_port=int(listen_port),
+            listen_port=listen_port,
             allowed_hosts=self.allowed_hosts,
             expected_token=self.expected_token,
             max_body_bytes=self.max_body_bytes,
@@ -282,6 +312,8 @@ def build_http_security_policy(
     max_body_bytes: int = MAX_MESSAGE_BYTES,
 ) -> Tuple[str, HttpSecurityPolicy]:
     """Validate bind security fail-closed and build `(normalized_host, HttpSecurityPolicy)`."""
+    if isinstance(max_body_bytes, bool) or not isinstance(max_body_bytes, int) or max_body_bytes <= 0:
+        raise ValueError(f"Invalid max_body_bytes {max_body_bytes!r}; expected integer >= 1.")
     expected_token = validate_http_security(host=host, port=port, auth_token_env=auth_token_env)
     norm_host = normalize_host_literal(host)
     if is_loopback_host(norm_host):
@@ -290,10 +322,10 @@ def build_http_security_policy(
         allowed_hosts = {norm_host}
     policy = HttpSecurityPolicy(
         bind_host=norm_host,
-        listen_port=int(port),
+        listen_port=port,
         allowed_hosts=allowed_hosts,
         expected_token=expected_token,
-        max_body_bytes=int(max_body_bytes),
+        max_body_bytes=max_body_bytes,
     )
     return norm_host, policy
 
@@ -649,8 +681,13 @@ class HardenedLocalHttpHandlerBase(BaseHTTPRequestHandler):
             return None
         return body
 
+    def end_headers(self) -> None:
+        self._response_started = True
+        super().end_headers()
+
     def handle_one_request(self) -> None:
         self._security_checked = False
+        self._response_started = False
         try:
             self.raw_requestline = self.rfile.readline(_MAX_REQUEST_LINE_BYTES + 1)
             if len(self.raw_requestline) > _MAX_REQUEST_LINE_BYTES:
@@ -691,7 +728,26 @@ class HardenedLocalHttpHandlerBase(BaseHTTPRequestHandler):
             cmd = str(self.command or "")
             handler_fn = getattr(self, f"do_{cmd}", None) if cmd in self.allowed_methods else None
             if callable(handler_fn):
-                handler_fn()
+                try:
+                    handler_fn()
+                except _CLIENT_DISCONNECT_ERRORS:
+                    self.close_connection = True
+                    return
+                except Exception as exc:
+                    _HARDENING_LOGGER.exception("Unhandled HTTP handler error for %s: %s", cmd, exc)
+                    if not getattr(self, "_response_started", False):
+                        if hasattr(self, "_headers_buffer"):
+                            self._headers_buffer = []
+                        try:
+                            self._send_http_error(
+                                HTTPStatus.INTERNAL_SERVER_ERROR,
+                                "Internal server error.",
+                            )
+                            self.wfile.flush()
+                        except _CLIENT_DISCONNECT_ERRORS:
+                            pass
+                    self.close_connection = True
+                    return
             else:
                 if cmd in ("HEAD", "OPTIONS", "DELETE", "TRACE"):
                     if not self._reject_body_headers_on_bodyless():
@@ -703,7 +759,7 @@ class HardenedLocalHttpHandlerBase(BaseHTTPRequestHandler):
                     extra_headers={"Allow": ", ".join(self.allowed_methods)},
                 )
             self.wfile.flush()
-        except (socket.timeout, TimeoutError, BrokenPipeError, ConnectionResetError):
+        except _CLIENT_DISCONNECT_ERRORS:
             self.close_connection = True
             return
 

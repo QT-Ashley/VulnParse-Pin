@@ -31,6 +31,9 @@ _DOCKER_FROM_SHA_RE = re.compile(r"^FROM\s+\S+@sha256:[0-9a-f]{64}(?:\s+AS\s+\w+
 _HASH_RE = re.compile(r"--hash=sha256:([0-9a-f]{64})\b")
 _PIP_INSTALL_RE = re.compile(r"\bpip(?:3)?\s+install\b")
 _PY_BUILD_RE = re.compile(r"\bpython(?:3(?:\.\d+)?)?[\"']?\s+-m\s+build\b")
+_GITLAB_PY_BUILD_RE = re.compile(
+    r"""(?:python(?:3(?:\.\d+)?)?|\$\{?[A-Za-z0-9_]*PY[A-Za-z0-9_]*\}?)["']?\s+-m\s+build\b"""
+)
 _RUBY_PIP_INSTALL_RE = re.compile(
     r"""(?:["']pip(?:3)?["']\s*,\s*["']install["']|\bpip(?:3)?\s+install\b)"""
 )
@@ -66,7 +69,9 @@ REQUIRED_TRACKED_FILES = (
     ".github/workflows/docs-pages.yml",
     ".github/workflows/codeql.yml",
     ".github/workflows/scorecard.yml",
+    ".github/workflows/ml-quarterly-retrain.yml",
     ".github/dependabot.yml",
+    ".gitlab-ci.yml",
     "examples/deploy/requirements-runtime.txt",
     "fuzz/__init__.py",
     "fuzz/fuzz_parsers.py",
@@ -80,11 +85,20 @@ REQUIRED_TRACKED_FILES = (
     "plugins/vpp-mcp/plugin.json",
     "plugins/vpp-mcp/mcp_config.json",
     "plugins/vpp-mcp/.mcp.json",
+    "benchmarks/ml/harvest_corpus.py",
     "benchmarks/ml/scorecard.json",
+    "benchmarks/ml/corpus/dataset_manifest.json",
+    "benchmarks/ml/corpus/aci_train.jsonl",
+    "benchmarks/ml/corpus/aci_eval.jsonl",
+    "benchmarks/ml/corpus/pre_kev_train.jsonl",
+    "benchmarks/ml/corpus/pre_kev_eval.jsonl",
     "src/vulnparse_pin/resources/models/aci_v3_core.json",
     "src/vulnparse_pin/resources/models/aci_v3_core.json.sig.json",
     "src/vulnparse_pin/resources/models/pre_kev_v1_core.json",
     "src/vulnparse_pin/resources/models/pre_kev_v1_core.json.sig.json",
+    "src/vulnparse_pin/resources/models/corpus/corpus_manifest.json",
+    "src/vulnparse_pin/resources/models/corpus/aci_reference.jsonl",
+    "src/vulnparse_pin/resources/models/corpus/pre_kev_reference.jsonl",
 )
 
 STATIC_0644_ASSETS = (
@@ -101,10 +115,18 @@ STATIC_0644_ASSETS = (
     "plugins/vpp-mcp/mcp_config.json",
     "plugins/vpp-mcp/.mcp.json",
     "benchmarks/ml/scorecard.json",
+    "benchmarks/ml/corpus/dataset_manifest.json",
+    "benchmarks/ml/corpus/aci_train.jsonl",
+    "benchmarks/ml/corpus/aci_eval.jsonl",
+    "benchmarks/ml/corpus/pre_kev_train.jsonl",
+    "benchmarks/ml/corpus/pre_kev_eval.jsonl",
     "src/vulnparse_pin/resources/models/aci_v3_core.json",
     "src/vulnparse_pin/resources/models/aci_v3_core.json.sig.json",
     "src/vulnparse_pin/resources/models/pre_kev_v1_core.json",
     "src/vulnparse_pin/resources/models/pre_kev_v1_core.json.sig.json",
+    "src/vulnparse_pin/resources/models/corpus/corpus_manifest.json",
+    "src/vulnparse_pin/resources/models/corpus/aci_reference.jsonl",
+    "src/vulnparse_pin/resources/models/corpus/pre_kev_reference.jsonl",
 )
 
 
@@ -518,6 +540,8 @@ def _check_gate3_and_4_ignores_and_modes(repo_root: Path, version: str) -> list[
             "wheelhouse/signing.key",
             "fuzz/fuzz_parsers.py",
             "scripts/check_release_drift.py",
+            ".gitlab-ci.yml",
+            "benchmarks/ml/corpus/dataset_manifest.json",
             ".env",
         )
         for rel in must_exclude:
@@ -528,6 +552,8 @@ def _check_gate3_and_4_ignores_and_modes(repo_root: Path, version: str) -> list[
             f"wheelhouse/vulnparse_pin-{version}-py3-none-any.whl",
             "packaging/requirements-runtime.txt",
             "src/vulnparse_pin/__init__.py",
+            "src/vulnparse_pin/resources/models/corpus/corpus_manifest.json",
+            "src/vulnparse_pin/resources/models/corpus/aci_reference.jsonl",
             "pyproject.toml",
             "LICENSE",
             "NOTICE",
@@ -720,6 +746,23 @@ def check_workflow_permissions(wf_text: str, rel: str) -> list[str]:
     return issues
 
 
+def check_gitlab_ci_supply_chain(gitlab_text: str, rel: str = ".gitlab-ci.yml") -> list[str]:
+    """Audit .gitlab-ci.yml for hash-locked pip installs, --no-isolation builds, and trailing newline."""
+    issues: list[str] = []
+    if "--upgrade pip" in gitlab_text:
+        issues.append(f"Gate 5: unpinned '--upgrade pip' in {rel}")
+    if not gitlab_text.endswith("\n"):
+        issues.append(f"Gate 5: missing trailing newline in {rel}")
+    for seg in _iter_shell_segments(gitlab_text):
+        if _PIP_INSTALL_RE.search(seg):
+            if "--upgrade pip" not in seg and re.search(r"(?:--upgrade|-U)\b.*\bpip\b", seg):
+                issues.append(f"Gate 5: unpinned '--upgrade pip' in {rel}: {seg!r}")
+            issues.extend(_check_pip_install_segment(seg, rel))
+        if (_PY_BUILD_RE.search(seg) or _GITLAB_PY_BUILD_RE.search(seg)) and "--no-isolation" not in seg:
+            issues.append(f"Gate 5: isolated python -m build in {rel}: {seg!r}")
+    return issues
+
+
 def _check_gate5_ast_and_supply_chain(repo_root: Path) -> list[str]:
     issues: list[str] = []
     for py_path in _iter_repo_python_files(repo_root):
@@ -768,8 +811,8 @@ def _check_gate5_ast_and_supply_chain(repo_root: Path) -> list[str]:
 
     wf_dir = repo_root / ".github" / "workflows"
     wf_files = sorted(wf_dir.glob("*.yml")) + sorted(wf_dir.glob("*.yaml"))
-    if len(wf_files) < 6:
-        issues.append(f"Gate 5: expected >= 6 workflow files under .github/workflows/, found {len(wf_files)}")
+    if len(wf_files) < 7:
+        issues.append(f"Gate 5: expected >= 7 workflow files under .github/workflows/, found {len(wf_files)}")
 
     uses_re = re.compile(r"^\s*(?:-\s*)?uses:\s*([^\s#]+)")
     for wf_path in wf_files:
@@ -801,6 +844,11 @@ def _check_gate5_ast_and_supply_chain(repo_root: Path) -> list[str]:
                 issues.extend(_check_pip_install_segment(seg, rel))
             if _PY_BUILD_RE.search(seg) and "--no-isolation" not in seg:
                 issues.append(f"Gate 5: isolated python -m build in {rel}: {seg!r}")
+
+    gitlab_rel = ".gitlab-ci.yml"
+    gitlab_path = repo_root / gitlab_rel
+    if gitlab_path.is_file():
+        issues.extend(check_gitlab_ci_supply_chain(gitlab_path.read_text(encoding="utf-8"), gitlab_rel))
     return issues
 
 

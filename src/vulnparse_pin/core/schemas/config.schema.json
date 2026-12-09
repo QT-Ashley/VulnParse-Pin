@@ -24,6 +24,7 @@
       "enum": [
         "legacy_oal",
         "bod_26_04",
+        "bod-26-04",
         "ssvc",
         "oal",
         "default",

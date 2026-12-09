@@ -146,8 +146,11 @@ def _score_components_from_policy(
 
     max_raw_risk = float(policy_values["max_raw_risk"])
     max_op_risk = float(policy_values["max_op_risk"])
-    score = (raw / max_raw_risk) * max_op_risk
-    score = max(0.0, min(score, max_op_risk))
+    if math.isfinite(max_raw_risk) and max_raw_risk > 0.0 and math.isfinite(max_op_risk):
+        score = (raw / max_raw_risk) * max_op_risk
+        score = max(0.0, min(score, max_op_risk))
+    else:
+        score = 0.0
 
     if raw >= float(policy_values["band_critical"]):
         band = "Critical"
@@ -530,10 +533,15 @@ class ScoringPass(Pass):
         if not math.isfinite(raw) or raw <= 0.0:
             return None
 
-        score = (raw / self.policy.max_raw_risk) * self.policy.max_op_risk
-        if not math.isfinite(score):
-            return None
-        score = max(0.0, min(score, self.policy.max_op_risk))
+        max_raw_risk = float(self.policy.max_raw_risk)
+        max_op_risk = float(self.policy.max_op_risk)
+        if math.isfinite(max_raw_risk) and max_raw_risk > 0.0 and math.isfinite(max_op_risk):
+            score = (raw / max_raw_risk) * max_op_risk
+            if not math.isfinite(score):
+                return None
+            score = max(0.0, min(score, max_op_risk))
+        else:
+            score = 0.0
         band = self._band(raw)
         return {
             "cve_id": cve_id,
@@ -981,8 +989,13 @@ class ScoringPass(Pass):
         else:
             nmap_component = 0.0
 
-        score = (raw / pol.max_raw_risk) * pol.max_op_risk
-        score = max(0.0, min(score, pol.max_op_risk))
+        max_raw_risk = float(pol.max_raw_risk)
+        max_op_risk = float(pol.max_op_risk)
+        if math.isfinite(max_raw_risk) and max_raw_risk > 0.0 and math.isfinite(max_op_risk):
+            score = (raw / max_raw_risk) * max_op_risk
+            score = max(0.0, min(score, max_op_risk))
+        else:
+            score = 0.0
         band = self._band(raw)
         score_trace = _finalize_score_trace(
             attrs,
@@ -1105,7 +1118,7 @@ def _epss_v5_points(
 ) -> float:
     """Strictly monotonic piecewise-linear EPSS v5 scoring function."""
     _ = epss_percentile  # Kept in signature for trace/caller symmetry; monotonicity is over epss_score.
-    if epss_score is None:
+    if epss_score is None or isinstance(epss_score, bool):
         return 0.0
     try:
         raw = float(epss_score)
@@ -1295,11 +1308,19 @@ class ScoringV3Pass(Pass):
         from vulnparse_pin.ml.aci_model import OFFENSIVE_ACI_LABELS
 
         ml_caps: Dict[str, float] = {}
+        negated_invalid = False
         if ml_caps_json and ml_caps_json != "{}":
             try:
                 parsed_c = json.loads(ml_caps_json)
                 if isinstance(parsed_c, dict):
-                    ml_caps = {str(k): float(v) for k, v in parsed_c.items()}
+                    for raw_k, raw_v in parsed_c.items():
+                        key = str(raw_k)
+                        fv = _safe_float(raw_v)
+                        if fv is None:
+                            if key == "negated_false_positive":
+                                negated_invalid = True
+                            continue
+                        ml_caps[key] = max(0.0, min(1.0, fv))
             except Exception:
                 ml_caps = {}
 
@@ -1312,21 +1333,28 @@ class ScoringV3Pass(Pass):
             except Exception:
                 ml_attrs = []
 
-        negated_prob = float(ml_caps.get("negated_false_positive", 0.0) or 0.0)
+        negated_prob = ml_caps.get("negated_false_positive", 0.0)
+        negated_guarded = bool(negated_invalid or negated_prob >= 0.50)
+        offensive_labels = tuple(cap for cap in OFFENSIVE_ACI_LABELS if cap != "negated_false_positive")
         max_off_prob = max(
-            (float(ml_caps.get(cap, 0.0) or 0.0) for cap in OFFENSIVE_ACI_LABELS),
+            (ml_caps[cap] for cap in offensive_labels if cap in ml_caps),
             default=0.0,
         )
-        max_uplift = max(0.0, float(getattr(ml_pol, "max_aci_uplift", 1.25) or 0.0))
+        raw_max_uplift = _safe_float(getattr(ml_pol, "max_aci_uplift", 1.25))
+        max_uplift = max(0.0, raw_max_uplift if raw_max_uplift is not None else 0.0)
 
         applied_uplift = 0.0
-        if mode == "active" and ml_caps and negated_prob < 0.50 and max_off_prob >= 0.60:
+        if mode == "active" and ml_caps and not negated_guarded and max_off_prob >= 0.60:
             candidate = ((max_off_prob - 0.50) / 0.50) * max_uplift
             applied_uplift = round(min(max_uplift, max(0.0, candidate)), 4)
 
         ml_conf_val = _safe_float(ml_confidence)
         if ml_conf_val is None and ml_caps:
-            ml_conf_val = round(max(ml_caps.values(), default=0.0), 4)
+            non_neg_vals = [
+                v for k, v in ml_caps.items()
+                if k != "negated_false_positive"
+            ]
+            ml_conf_val = round(max(non_neg_vals, default=0.0), 4)
 
         payload: Dict[str, Any] = {
             "ml_mode": mode,
@@ -1337,7 +1365,7 @@ class ScoringV3Pass(Pass):
             "ml_attributions": ml_attrs,
             "applied_uplift": applied_uplift,
             "max_aci_uplift": max_uplift,
-            "negated_guarded": bool(negated_prob >= 0.50),
+            "negated_guarded": negated_guarded,
         }
         if ml_model_sha256:
             payload["model_sha256"] = ml_model_sha256
@@ -2709,6 +2737,24 @@ class ScoringV3Pass(Pass):
         raw_sum = 0.0
         op_sum = 0.0
 
+        derived_ctx = getattr(scan, "derived", None)
+        aci_res = None
+        if derived_ctx is not None and hasattr(derived_ctx, "get"):
+            aci_res = (
+                derived_ctx.get("ACI@3.0")
+                or derived_ctx.get("ACI@2.0")
+                or derived_ctx.get("ACI@1.0")
+            )
+        if isinstance(aci_res, dict):
+            aci_data = aci_res.get("data", aci_res)
+        else:
+            aci_data = getattr(aci_res, "data", None) if aci_res is not None else None
+        aci_map: Dict[str, Any] = (
+            aci_data.get("finding_semantics") or {}
+            if isinstance(aci_data, dict)
+            else {}
+        )
+
         for asset in scan.assets:
             aid = str(getattr(asset, "asset_id", None) or getattr(asset, "ip_address", None) or "SENTINEL:AssetID_Missing")
             assets_by_id[aid] = asset
@@ -2730,15 +2776,57 @@ class ScoringV3Pass(Pass):
                 sig_rel = self.policy.signal_reliability.weight_for(
                     det_mode, ingestion_confidence=ing_conf, explicit_reliability=exp_rel
                 )
-                caps = tuple(str(c) for c in (getattr(f, "aci_capabilities", None) or ()))
-                chains = tuple(str(c) for c in (getattr(f, "aci_chains", None) or ()))
+                f_caps = tuple(str(c) for c in (getattr(f, "aci_capabilities", None) or ()) if c)
+                f_chains = tuple(str(c) for c in (getattr(f, "aci_chains", None) or ()) if c)
+                aci_item = aci_map.get(fid) if isinstance(aci_map, dict) else None
+                if isinstance(aci_item, dict):
+                    d_caps = tuple(str(c) for c in (aci_item.get("capabilities") or ()) if c)
+                    d_chains = tuple(
+                        str(c)
+                        for c in (aci_item.get("chain_candidates") or aci_item.get("chains") or ())
+                        if c
+                    )
+                elif aci_item is not None:
+                    d_caps = tuple(str(c) for c in (getattr(aci_item, "capabilities", None) or ()) if c)
+                    d_chains = tuple(
+                        str(c)
+                        for c in (
+                            getattr(aci_item, "chain_candidates", None)
+                            or getattr(aci_item, "chains", None)
+                            or ()
+                        )
+                        if c
+                    )
+                else:
+                    d_caps = ()
+                    d_chains = ()
+                caps = tuple(dict.fromkeys(d_caps + f_caps)) if d_caps else f_caps
+                chains = tuple(dict.fromkeys(d_chains + f_chains)) if d_chains else f_chains
                 heur_exp = bool(getattr(f, "heuristic_exploit_mention", False) or getattr(f, "exploit_available", False))
                 ver_exp = bool(getattr(f, "verified_exploit", False))
                 in_kev = bool(getattr(f, "cisa_kev", False) or getattr(f, "in_kev", False))
                 scanner_cvss = _safe_float(getattr(f, "cvss_score", None))
                 scanner_vec = getattr(f, "cvss_vector", None)
 
-                if aci_ml_model is not None:
+                has_derived_ml = isinstance(aci_item, dict) and (
+                    "ml_capabilities_json" in aci_item or "ml_capabilities" in aci_item
+                )
+                if ml_pol.mode != "off" and has_derived_ml:
+                    raw_ml_caps = aci_item.get("ml_capabilities_json")
+                    if raw_ml_caps is None and aci_item.get("ml_capabilities") is not None:
+                        raw_ml_caps = json.dumps(aci_item["ml_capabilities"], sort_keys=True, ensure_ascii=True)
+                    raw_ml_attr = aci_item.get("ml_attributions_json")
+                    if raw_ml_attr is None and aci_item.get("ml_attributions") is not None:
+                        raw_ml_attr = json.dumps(aci_item["ml_attributions"], ensure_ascii=True)
+                    ml_overlay = self._evaluate_ml_aci_overlay(
+                        ml_pol,
+                        ml_caps_json=str(raw_ml_caps) if raw_ml_caps is not None else None,
+                        ml_attr_json=str(raw_ml_attr) if raw_ml_attr is not None else None,
+                        ml_confidence=aci_item.get("ml_confidence"),
+                        ml_model_id=aci_item.get("ml_model_id"),
+                        ml_model_sha256=aci_item.get("ml_model_sha256"),
+                    )
+                elif aci_ml_model is not None:
                     pred_ml = aci_ml_model.predict_finding(
                         title=str(getattr(f, "title", None) or ""),
                         description=str(getattr(f, "description", None) or ""),

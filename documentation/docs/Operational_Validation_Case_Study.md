@@ -10,11 +10,11 @@ This case study walks through an end-to-end, 100% offline **6-scanner validation
 
 - **6 Real Scanners Unified Offline:** Ingested live outputs from **Trivy**, **Grype**, **OpenGrep SAST**, **Nuclei**, **Nmap**, and **Greenbone/OpenVAS** across **5 targets** in RFC 5737 documentation space (`198.51.100.0/24`): **3 managed assets** and **2 unmanaged Shadow IT hosts**.
 - **Noise Collapsed Automatically:** Compressed **259 raw scanner evidence rows** into **242 Wave 1** and **243 Wave 2 deduplicated findings** (`161` CVE threats + `82` live exposures/weaknesses) and grouped them into just **14 Minimum Patch Set actions** (`Remediation@1.0`).
-- **2 Rebuilds Clear 100% of CISA KEVs:** Applying just **2 container image rebuilds** resolves **135 findings**, clears **all 4 CISA KEV exposures (`4 -> 0`)**, clears **both Pre-KEV alerts (`2 -> 0`)**, and cuts total operational risk by **54.9%** (`54.91%`).
-- **Top 3 Rebuilds Eliminate 95.8% of Total Operational Risk:** Adding the third ranked container rebuild resolves **232 of 243 findings** (`95.5%` of the entire backlog) and reduces total operational risk from `1251.84` down to `52.60` (**95.8%** reduction).
+- **2 Rebuilds Clear 100% of CISA KEVs:** Applying just **2 container image rebuilds** resolves **135 findings**, clears **all 4 CISA KEV exposures (`4 -> 0`)**, clears **both Pre-KEV alerts (`2 -> 0`)**, and cuts total operational risk by **55.2%** (`55.18%`).
+- **Top 3 Rebuilds Eliminate 95.8% of Total Operational Risk:** Adding the third ranked container rebuild resolves **232 of 243 findings** (`95.5%` of the entire backlog) and reduces total operational risk from `1241.97` down to `52.16` (**95.8%** reduction).
 - **Stale Waivers Caught Before an Audit:** Between Wave 1 and Wave 2, **2 previously deferred findings** on `CVE-2021-33503` violated their safety assumptions (`in_kev: false`, `max_epss: 0.05`) and triggered `vpp diff --fail-on stale-assumption` to halt with exit code **`2`**.
 - **Pre-KEV Early Warning & SAST Signal Guardrails:** Surfaced **2 Pre-KEV breakout alerts** on `CVE-2023-43804` before KEV listing, fused **OpenVAS + Nuclei + Nmap** detections onto Shadow IT host `198.51.100.99` with zero duplicate asset rows, and applied the **`0.55` static SAST guardrail** across **3 static findings** (capping **2** at `P2`/`60-day` while allowing **1** ML-corroborated exposed shell-injection path at `P1`/`14-day`).
-- **Cryptographic Audit Proof Offline:** Sealed the Wave 2 run with a hash-chained `RunManifest` digest (`sha256:33282135a7bade45490ebc75be2a2edfb1164ef33d684285284738fae3ab1202`) that passed `vpp verify` cleanly (`PASS`) with zero external network calls.
+- **Cryptographic Audit Proof Offline:** Sealed the Wave 2 run with a hash-chained `RunManifest` digest (`sha256:5b647e2e2e4437da972a1e4c578e1449d1426fe1a8d6ddf0e635a8c0b0fed549`) that passed `vpp verify` cleanly (`PASS`) with zero external network calls.
 
 ---
 
@@ -92,13 +92,13 @@ Instead of handing engineering teams **243 separate vulnerability tickets**, `Re
 
 | Rank | Action Type | Recommended Action | Findings Resolved | KEVs | P1s | Pre-KEVs | Risk Reduced | Cumulative Share |
 | :---: | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **#1** | `rebuild_image` | Rebuild and redeploy image `app/edge-api` (`rem_6669fca5a4b5`) | 117 | 3 | 16 | 1 | 610.92 | **48.8%** |
-| **#2** | `rebuild_image` | Rebuild and redeploy image `app/internal-svc` (`rem_93e0e7f60740`) | 18 | 1 | 1 | 1 | 76.48 | **54.9%** |
-| **#3** | `rebuild_image` | Rebuild and redeploy image `app/juice-shop` (`rem_8b17be4b4d76`) | 97 | 0 | 8 | 0 | 511.85 | **95.8%** |
+| **#1** | `rebuild_image` | Rebuild and redeploy image `app/edge-api` (`rem_6669fca5a4b5`) | 117 | 3 | 16 | 1 | 609.01 | **49.0%** |
+| **#2** | `rebuild_image` | Rebuild and redeploy image `app/internal-svc` (`rem_93e0e7f60740`) | 18 | 1 | 1 | 1 | 76.31 | **55.2%** |
+| **#3** | `rebuild_image` | Rebuild and redeploy image `app/juice-shop` (`rem_8b17be4b4d76`) | 97 | 0 | 8 | 0 | 504.48 | **95.8%** |
 | **#4** | `fix_code_location` | Fix `CWE-306` in `http://198.51.100.99:8888/admin/console` (`rem_8aa55a6f73ef`) | 1 | 0 | 1 | 0 | 10.00 | 96.6% |
-| **#5** | `fix_code_location` | Fix `CWE-78` in `app/edge-api/vuln_handlers.py` (`rem_eed00286729f`) | 1 | 0 | 1 | 0 | 5.36 | 97.0% |
-| **#6** | `fix_code_location` | Fix `CWE-89` in `app/edge-api/vuln_handlers.py` (`rem_a2f918d0c718`) | 1 | 0 | 0 | 0 | 4.94 | 97.4% |
-| **#7** | `fix_code_location` | Fix `CWE-798` in `app/edge-api/vuln_handlers.py` (`rem_32fa37ff8bcd`) | 1 | 0 | 0 | 0 | 4.36 | 97.8% |
+| **#5** | `fix_code_location` | Fix `CWE-78` in `app/edge-api/vuln_handlers.py` (`rem_eed00286729f`) | 1 | 0 | 1 | 0 | 5.37 | 97.0% |
+| **#6** | `fix_code_location` | Fix `CWE-89` in `app/edge-api/vuln_handlers.py` (`rem_a2f918d0c718`) | 1 | 0 | 0 | 0 | 5.06 | 97.4% |
+| **#7** | `fix_code_location` | Fix `CWE-798` in `app/edge-api/vuln_handlers.py` (`rem_32fa37ff8bcd`) | 1 | 0 | 0 | 0 | 4.12 | 97.8% |
 | **#8** | `remediate_service` | Remediate `tcp/8888`: Disable HTTP `TRACE` and `TRACK` methods (`rem_f204d704a3d1`) | 1 | 0 | 0 | 0 | 6.36 | 98.3% |
 
 *(Actions #9 through #14 address the remaining individual service and OS hardening items on the two Shadow IT hosts, bringing cumulative risk coverage to 100.0%.)*
@@ -109,9 +109,9 @@ During sprint planning or a Quarterly Business Review (QBR), leaders can compare
 
 | Scenario | Command Goal | Actions Selected | Findings Resolved | KEVs Remaining | Pre-KEVs Remaining | P1s Remaining | Operational Risk |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
-| **Wave 2 Baseline** | — | 0 | 0 of 243 | 4 | 2 | 27 | `1251.84` (0.0% cut) |
-| **Clear All KEVs** | `--goal clear-kev` | **2** (`app/edge-api`, `app/internal-svc`) | **135** (`108` left) | **0** | **0** | 10 | `564.44` (**54.9% cut**) |
-| **Top 3 Rebuilds** | `--top 3` | **3** (adds `app/juice-shop`) | **232** (`11` left) | **0** | **0** | **2** | `52.60` (**95.8% cut**) |
+| **Wave 2 Baseline** | — | 0 | 0 of 243 | 4 | 2 | 27 | `1241.97` (0.0% cut) |
+| **Clear All KEVs** | `--goal clear-kev` | **2** (`app/edge-api`, `app/internal-svc`) | **135** (`108` left) | **0** | **0** | 10 | `556.65` (**55.2% cut**) |
+| **Top 3 Rebuilds** | `--top 3` | **3** (adds `app/juice-shop`) | **232** (`11` left) | **0** | **0** | **2** | `52.16` (**95.8% cut**) |
 
 ---
 
@@ -121,7 +121,7 @@ During sprint planning or a Quarterly Business Review (QBR), leaders can compare
 In Wave 1, the team recorded a temporary deferral (`dec-lab-urllib3-dos-defer`) for `CVE-2021-33503` in `urllib3`, backed by two explicit safety assumptions: `in_kev: false` and `max_epss: 0.05`. By Wave 2, real-world threat intelligence shifted: `CVE-2021-33503` entered the CISA KEV catalog and its EPSS probability jumped from `0.012` to `0.42` (96th percentile). VulnParse-Pin automatically invalidated **both** affected assets (`edge-api.example.invalid` and `internal-svc.example.invalid`), marked them `deferred_invalidated`, escalated their priority from `P3` to `P1`, and exited `vpp diff --fail-on stale-assumption` with CI code **`2`**.
 
 ### 2. Pre-KEV Breakout Early Warning (`CVE-2023-43804`)
-Most teams only react after a vulnerability hits CISA KEV. For `CVE-2023-43804` (`in_kev: false`), EPSS jumped `+0.560` in 7 days (`+0.605` in 30 days, `epss_slope: 0.138111`), reaching an EPSS score of `0.62` (98.5th percentile) and a `pre_kev_score` of `0.9663`. VulnParse-Pin raised **2 Pre-KEV breakout alerts** (`edge-api` at `P1` and `internal-svc` at `P2`) so engineering teams patch before mass exploitation starts.
+Most teams only react after a vulnerability hits CISA KEV. For `CVE-2023-43804` (`in_kev: false`), EPSS jumped `+0.560` in 7 days (`+0.605` in 30 days, `epss_slope: 0.138111`), reaching an EPSS score of `0.62` (98.5th percentile) and a `pre_kev_score` of `0.9704`. VulnParse-Pin raised **2 Pre-KEV breakout alerts** (`edge-api` at `P1` and `internal-svc` at `P2`) so engineering teams patch before mass exploitation starts.
 
 ### 3. SAST Confidence Guardrail (`app/edge-api/vuln_handlers.py`)
 Static code analyzers routinely emit high-severity alerts without proof that a route is reachable at runtime. VulnParse-Pin assigns `static_sast` findings a `0.55` signal reliability and caps uncorroborated static warnings at `P2` (`60-day`), keeping the `P1` queue focused on real emergencies:

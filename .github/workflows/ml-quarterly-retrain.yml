@@ -1,0 +1,458 @@
+name: Quarterly ML Corpus Refresh & Retrain
+
+on:
+  schedule:
+    - cron: "0 7 1 1,4,7,10 *"
+  workflow_dispatch: {}
+
+permissions: {}
+
+concurrency:
+  group: ml-quarterly-retrain
+  cancel-in-progress: false
+
+jobs:
+  harvest-train-and-verify:
+    name: Harvest Corpus, Retrain & Verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: "3.12"
+
+      - name: Install system test dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends groff-base gnupg zstd rpm createrepo-c
+
+      - name: Install project and test/UI/MCP/SBOM dependencies in clean venv
+        run: |
+          set -euo pipefail
+          # Hash-locked dependency closure for .[dev,ui,mcp,sbom] + isolated local wheel build
+          python -m venv /tmp/ci-venv
+          /tmp/ci-venv/bin/pip install --no-cache-dir --require-hashes --only-binary=:all: -r packaging/requirements-ci.txt
+          rm -rf /tmp/ci-self-dist
+          /tmp/ci-venv/bin/python -m build --no-isolation --wheel --outdir /tmp/ci-self-dist
+          rm -rf build ./*.egg-info src/*.egg-info
+          /tmp/ci-venv/bin/python - <<'PY'
+          import hashlib
+          from pathlib import Path
+
+          wheels = sorted(Path("/tmp/ci-self-dist").glob("vulnparse_pin-*.whl"))
+          if len(wheels) != 1:
+              raise SystemExit(f"Expected 1 wheel in /tmp/ci-self-dist, found: {wheels}")
+          wheel = wheels[0].resolve()
+          digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
+          Path("/tmp/ci-self-wheel.txt").write_text(
+              f"{wheel} --hash=sha256:{digest}\n", encoding="utf-8"
+          )
+          PY
+          /tmp/ci-venv/bin/pip install --no-cache-dir --no-index --no-deps --require-hashes -r /tmp/ci-self-wheel.txt
+          /tmp/ci-venv/bin/pip check
+
+      - name: Harvest corpus, retrain models, regenerate showcase, and verify
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/ml-refresh-bundle
+          mkdir -p /tmp/ml-refresh-bundle
+          /tmp/ci-venv/bin/python benchmarks/ml/harvest_corpus.py --online --summary-out /tmp/ml-refresh-bundle/refresh_summary.json
+          /tmp/ci-venv/bin/python benchmarks/ml/train_models.py
+
+          # Rebuild and reinstall local wheel so showcase regeneration and pytest exercise the refreshed bundled models/corpus
+          rm -rf /tmp/ci-self-dist
+          /tmp/ci-venv/bin/python -m build --no-isolation --wheel --outdir /tmp/ci-self-dist
+          rm -rf build ./*.egg-info src/*.egg-info
+          /tmp/ci-venv/bin/python - <<'PY'
+          import hashlib
+          from pathlib import Path
+
+          wheels = sorted(Path("/tmp/ci-self-dist").glob("vulnparse_pin-*.whl"))
+          if len(wheels) != 1:
+              raise SystemExit(f"Expected 1 wheel in /tmp/ci-self-dist, found: {wheels}")
+          wheel = wheels[0].resolve()
+          digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
+          Path("/tmp/ci-self-wheel.txt").write_text(
+              f"{wheel} --hash=sha256:{digest}\n", encoding="utf-8"
+          )
+          PY
+          /tmp/ci-venv/bin/pip install --no-cache-dir --no-index --no-deps --force-reinstall --require-hashes -r /tmp/ci-self-wheel.txt
+          /tmp/ci-venv/bin/pip check
+
+          /tmp/ci-venv/bin/python scripts/generate_validation_showcase.py
+          /tmp/ci-venv/bin/python scripts/check_release_drift.py
+          GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 /tmp/ci-venv/bin/pytest -q
+
+      - name: Stage refreshed ML artifacts for PR job
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          mkdir -p \
+            /tmp/ml-refresh-bundle/benchmarks/ml/corpus \
+            /tmp/ml-refresh-bundle/src/vulnparse_pin/resources/models/corpus \
+            /tmp/ml-refresh-bundle/examples/validation-reports
+          cp -a benchmarks/ml/corpus/*.json benchmarks/ml/corpus/*.jsonl /tmp/ml-refresh-bundle/benchmarks/ml/corpus/
+          cp -a benchmarks/ml/scorecard.json /tmp/ml-refresh-bundle/benchmarks/ml/scorecard.json
+          cp -a src/vulnparse_pin/resources/models/*.json /tmp/ml-refresh-bundle/src/vulnparse_pin/resources/models/
+          cp -a src/vulnparse_pin/resources/models/corpus/*.json src/vulnparse_pin/resources/models/corpus/*.jsonl /tmp/ml-refresh-bundle/src/vulnparse_pin/resources/models/corpus/
+          cp -a examples/validation-reports/*.md examples/validation-reports/*.json examples/validation-reports/*.html /tmp/ml-refresh-bundle/examples/validation-reports/
+          test -f /tmp/ml-refresh-bundle/refresh_summary.json
+
+      - name: Upload verified ML refresh bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ml-quarterly-refresh-bundle
+          path: /tmp/ml-refresh-bundle
+          if-no-files-found: error
+          retention-days: 14
+
+  open-quarterly-refresh-pr:
+    name: Open Quarterly ML Refresh PR
+    needs: harvest-train-and-verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Checkout commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Download verified ML refresh bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ml-quarterly-refresh-bundle
+          path: /tmp/ml-refresh-bundle
+
+      - name: Apply allowlisted refresh bundle, normalize modes, and re-run drift gate
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          import shutil
+          import uuid
+          from pathlib import Path
+
+          bundle_root = Path("/tmp/ml-refresh-bundle").resolve()
+          repo_root = Path.cwd().resolve()
+
+          def ensure_no_symlink_ancestors(path: Path, stop_root: Path) -> None:
+              cur = path
+              while cur != stop_root:
+                  if cur.is_symlink():
+                      raise SystemExit(f"Refusing symlink ancestor path: {cur}")
+                  if cur.parent == cur:
+                      break
+                  cur = cur.parent
+
+          def validate_copy_pair(src: Path, dst: Path) -> tuple[Path, Path]:
+              if src.is_symlink() or not src.is_file():
+                  raise SystemExit(f"Refusing non-regular or symlink bundle entry: {src}")
+              src_resolved = src.resolve()
+              if not src_resolved.is_relative_to(bundle_root):
+                  raise SystemExit(f"Bundle path escape rejected: {src}")
+              if dst.is_symlink():
+                  raise SystemExit(f"Refusing symlink destination path: {dst}")
+              ensure_no_symlink_ancestors(dst.parent, repo_root)
+              dst_parent = dst.parent.resolve()
+              if not dst_parent.is_relative_to(repo_root):
+                  raise SystemExit(f"Destination path escape rejected: {dst}")
+              return src_resolved, dst
+
+          def atomic_copy_0644(src_resolved: Path, dst: Path) -> None:
+              tmp_path = dst.parent / f".{dst.name}.vpp-sync-{os.getpid()}-{uuid.uuid4().hex[:12]}.tmp"
+              fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+              closed = False
+              try:
+                  with os.fdopen(fd, "wb") as out_fh:
+                      closed = True
+                      with src_resolved.open("rb") as in_fh:
+                          shutil.copyfileobj(in_fh, out_fh)
+                  os.chmod(tmp_path, 0o644)
+                  os.replace(tmp_path, dst)
+              except BaseException:
+                  if not closed:
+                      os.close(fd)
+                  try:
+                      tmp_path.unlink()
+                  except OSError:
+                      pass
+                  raise
+
+          planned_dirs: list[Path] = []
+          planned_copies: list[tuple[Path, Path]] = []
+          planned_prunes: list[Path] = []
+
+          # Phase A: Validate ALL bundle inputs and destination paths before mutating any file on disk.
+          sc_src, sc_dst = validate_copy_pair(
+              bundle_root / "benchmarks/ml/scorecard.json",
+              repo_root / "benchmarks/ml/scorecard.json",
+          )
+          planned_dirs.append(sc_dst.parent)
+          planned_copies.append((sc_src, sc_dst))
+
+          dir_specs = (
+              ("benchmarks/ml/corpus", {".json", ".jsonl"}),
+              ("src/vulnparse_pin/resources/models", {".json"}),
+              ("src/vulnparse_pin/resources/models/corpus", {".json", ".jsonl"}),
+              ("examples/validation-reports", {".md", ".json", ".html"}),
+          )
+          for rel_dir, allowed_exts in dir_specs:
+              src_dir = bundle_root / rel_dir
+              dst_dir = repo_root / rel_dir
+              if src_dir.is_symlink() or not src_dir.is_dir():
+                  raise SystemExit(f"Missing allowlisted bundle directory: {rel_dir}")
+              if not src_dir.resolve().is_relative_to(bundle_root):
+                  raise SystemExit(f"Bundle directory escape rejected: {rel_dir}")
+              if dst_dir.is_symlink():
+                  raise SystemExit(f"Refusing symlink destination directory: {dst_dir}")
+              ensure_no_symlink_ancestors(dst_dir, repo_root)
+              if dst_dir.exists() and not dst_dir.is_dir():
+                  raise SystemExit(f"Destination path is not a directory: {dst_dir}")
+              if not dst_dir.resolve().is_relative_to(repo_root):
+                  raise SystemExit(f"Destination directory escape rejected: {dst_dir}")
+
+              planned_dirs.append(dst_dir)
+              copied_names: set[str] = set()
+              for entry in sorted(src_dir.iterdir()):
+                  if entry.is_dir():
+                      if rel_dir == "src/vulnparse_pin/resources/models" and entry.name == "corpus":
+                          continue
+                      raise SystemExit(f"Unexpected nested directory in bundle: {entry}")
+                  if entry.is_symlink() or not entry.is_file():
+                      raise SystemExit(f"Refusing non-regular bundle entry: {entry}")
+                  if entry.suffix.lower() not in allowed_exts:
+                      raise SystemExit(f"Disallowed file extension in bundle {rel_dir}: {entry.name}")
+                  planned_copies.append(validate_copy_pair(entry, dst_dir / entry.name))
+                  copied_names.add(entry.name)
+              if not copied_names:
+                  raise SystemExit(f"No allowlisted files found in bundle directory: {rel_dir}")
+
+              if dst_dir.exists():
+                  for existing in sorted(dst_dir.iterdir()):
+                      if existing.is_symlink():
+                          raise SystemExit(f"Refusing symlink in destination directory: {existing}")
+                      if existing.is_dir():
+                          continue
+                      if existing.suffix.lower() not in allowed_exts:
+                          continue
+                      if existing.name not in copied_names:
+                          if not existing.resolve().is_relative_to(repo_root):
+                              raise SystemExit(f"Refusing prune outside repository root: {existing}")
+                          planned_prunes.append(existing)
+
+          # Phase B: Execute planned directory setup, atomic 0o644 replacements, and stale allowlisted prunes.
+          for target_dir in planned_dirs:
+              target_dir.mkdir(parents=True, exist_ok=True)
+              os.chmod(target_dir, 0o755)
+          for src_resolved, dst_path in planned_copies:
+              atomic_copy_0644(src_resolved, dst_path)
+          for stale_path in planned_prunes:
+              stale_path.unlink()
+          print("[+] Allowlisted ML refresh bundle applied atomically with 0o644 permissions.")
+          PY
+          python3 scripts/check_release_drift.py
+
+      - name: Push quarterly refresh branch and open or update PR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CURRENT_REF: ${{ github.ref }}
+          TARGET_BASE_BRANCH: main
+          REFRESH_BRANCH: chore/ml-quarterly-refresh
+        run: |
+          set -euo pipefail
+          set +x
+          if [ "${CURRENT_REF}" != "refs/heads/${TARGET_BASE_BRANCH}" ]; then
+            echo "Skipping PR creation on non-main ref; verified refresh bundle remains available as workflow artifact."
+            exit 0
+          fi
+
+          changed="$(git status --porcelain -- \
+            benchmarks/ml/corpus \
+            benchmarks/ml/scorecard.json \
+            src/vulnparse_pin/resources/models \
+            examples/validation-reports)"
+          if [ -z "${changed}" ]; then
+            echo "No ML corpus or model changes detected; skipping PR creation."
+            exit 0
+          fi
+
+          case "${GITHUB_SERVER_URL}" in
+            https://*) ;;
+            *)
+              echo "ERROR: GITHUB_SERVER_URL must use https://" >&2
+              exit 1
+              ;;
+          esac
+          case "${GITHUB_SERVER_URL}" in
+            *@*)
+              echo "ERROR: GITHUB_SERVER_URL must not embed credentials (@)" >&2
+              exit 1
+              ;;
+          esac
+
+          git_cfg="$(mktemp)"
+          pr_body_file="$(mktemp)"
+          cleanup() {
+            rm -f "${git_cfg}" "${pr_body_file}"
+          }
+          trap cleanup EXIT
+          chmod 0600 "${git_cfg}" "${pr_body_file}"
+
+          python3 - "${pr_body_file}" <<'PY'
+          import json
+          import re
+          import sys
+          from pathlib import Path
+
+          def clean_cell(val: object, limit: int = 120) -> str:
+              text = str(val)
+              text = re.sub(r"(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)", "", text)
+              text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", text)
+              text = re.sub(r"\x9b[0-?]*[ -/]*[@-~]", "", text)
+              text = re.sub(r"\x1b[@-Z\\-_]", "", text)
+              text = re.sub(r"[\r\n\t]+", " ", text)
+              text = re.sub(r"[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]", "", text)
+              text = text.strip()[:limit]
+              return (
+                  text.replace("&", "&amp;")
+                  .replace("<", "&lt;")
+                  .replace(">", "&gt;")
+                  .replace("\\", "&#92;")
+                  .replace("|", "&#124;")
+                  .replace("`", "&#96;")
+                  .replace("[", "&#91;")
+                  .replace("]", "&#93;")
+              )
+
+          out_path = Path(sys.argv[1])
+          scorecard_path = Path("benchmarks/ml/scorecard.json")
+          summary_path = Path("/tmp/ml-refresh-bundle/refresh_summary.json")
+
+          lines = [
+              "## Quarterly ML Corpus Refresh & Model Retrain",
+              "",
+              "Automated scheduled refresh generated by `.github/workflows/ml-quarterly-retrain.yml`.",
+              "All harvested corpus manifests, retrained core models, validation showcase artifacts, release drift gates, and the full pytest suite passed before this PR was opened.",
+              "",
+          ]
+
+          if summary_path.is_file():
+              summary = json.loads(summary_path.read_text(encoding="utf-8"))
+              if isinstance(summary, dict):
+                  scalar_rows = []
+                  for k, v in sorted(summary.items()):
+                      if isinstance(v, (str, int, float, bool)):
+                          scalar_rows.append((k, v))
+                      elif isinstance(v, dict):
+                          for sub_k, sub_v in sorted(v.items()):
+                              if isinstance(sub_v, (str, int, float, bool)):
+                                  scalar_rows.append((f"{k}.{sub_k}", sub_v))
+                  if scalar_rows:
+                      lines.extend([
+                          "### Harvest Summary",
+                          "",
+                          "| Field | Value |",
+                          "| :--- | :--- |",
+                      ])
+                      for k, v in scalar_rows[:40]:
+                          lines.append(f"| {clean_cell(k, 60)} | {clean_cell(v, 120)} |")
+                      lines.append("")
+
+          if scorecard_path.is_file():
+              sc = json.loads(scorecard_path.read_text(encoding="utf-8"))
+              models = sc.get("models") if isinstance(sc, dict) else {}
+              if isinstance(models, dict) and models:
+                  lines.extend([
+                      "### Model Scorecard Verification",
+                      "",
+                      "| Model | Version | Size (bytes) | ROC-AUC | PR-AUC | ECE | SHA-256 |",
+                      "| :--- | :--- | ---: | ---: | ---: | ---: | :--- |",
+                  ])
+                  for model_id, meta in sorted(models.items()):
+                      if not isinstance(meta, dict):
+                          continue
+                      roc = meta.get("macro_roc_auc", meta.get("roc_auc", "n/a"))
+                      pr_auc = meta.get("macro_pr_auc", meta.get("pr_auc", "n/a"))
+                      ece = meta.get("macro_ece", meta.get("ece", "n/a"))
+                      lines.append(
+                          f"| {clean_cell(model_id, 40)} "
+                          f"| {clean_cell(meta.get('version', 'n/a'), 20)} "
+                          f"| {clean_cell(meta.get('size_bytes', 'n/a'), 20)} "
+                          f"| {clean_cell(roc, 20)} "
+                          f"| {clean_cell(pr_auc, 20)} "
+                          f"| {clean_cell(ece, 20)} "
+                          f"| {clean_cell(meta.get('sha256', 'n/a'), 80)} |"
+                      )
+                  lines.append("")
+
+          lines.extend([
+              "### Verification Gates Passed",
+              "",
+              "- `benchmarks/ml/harvest_corpus.py --online`",
+              "- `benchmarks/ml/train_models.py`",
+              "- `scripts/generate_validation_showcase.py`",
+              "- `scripts/check_release_drift.py`",
+              "- `pytest -q`",
+              "",
+          ])
+          out_path.write_text("\n".join(lines), encoding="utf-8")
+          PY
+
+          auth_b64="$(printf 'x-access-token:%s' "${GH_TOKEN}" | base64 | tr -d '\r\n')"
+          server_origin="$(printf '%s' "${GITHUB_SERVER_URL}" | sed -E 's#^(https://[^/]+).*#\1/#')"
+          git config --file "${git_cfg}" "http.${server_origin}.extraHeader" "Authorization: Basic ${auth_b64}"
+          git config --file "${git_cfg}" user.name "github-actions[bot]"
+          git config --file "${git_cfg}" user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config --file "${git_cfg}" commit.gpgsign false
+          export GIT_CONFIG_GLOBAL="${git_cfg}"
+          export GIT_CONFIG_NOSYSTEM=1
+          export GIT_TERMINAL_PROMPT=0
+          unset auth_b64
+
+          git checkout -B "${REFRESH_BRANCH}"
+          git add -- \
+            benchmarks/ml/corpus \
+            benchmarks/ml/scorecard.json \
+            src/vulnparse_pin/resources/models \
+            examples/validation-reports
+          if git diff --cached --quiet; then
+            echo "No ML corpus or model changes detected; skipping PR creation."
+            exit 0
+          fi
+
+          git commit -m "chore(ml): quarterly ML corpus refresh and model retrain"
+          git push --force origin "HEAD:refs/heads/${REFRESH_BRANCH}"
+
+          existing_pr="$(gh pr list \
+            --repo "${GITHUB_REPOSITORY}" \
+            --head "${REFRESH_BRANCH}" \
+            --base "${TARGET_BASE_BRANCH}" \
+            --state open \
+            --json number \
+            --jq '.[0].number // empty')"
+
+          if [[ "${existing_pr}" =~ ^[0-9]+$ ]]; then
+            gh pr edit "${existing_pr}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "chore(ml): quarterly ML corpus refresh and model retrain" \
+              --body-file "${pr_body_file}"
+          else
+            gh pr create \
+              --repo "${GITHUB_REPOSITORY}" \
+              --base "${TARGET_BASE_BRANCH}" \
+              --head "${REFRESH_BRANCH}" \
+              --title "chore(ml): quarterly ML corpus refresh and model retrain" \
+              --body-file "${pr_body_file}"
+          fi

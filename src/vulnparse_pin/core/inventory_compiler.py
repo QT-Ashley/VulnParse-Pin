@@ -279,6 +279,8 @@ _CANONICAL_CSV_FIELD_SET = frozenset(_CANONICAL_CSV_ALIASES.keys())
 
 
 def _reject_nul_path(path: Union[Path, str], *, label: str) -> Path:
+    if path is None:
+        raise ValueError(f"{label} path must not be None.")
     raw_str = str(path)
     if "\x00" in raw_str:
         raise ValueError(f"{label} contains forbidden NUL byte.")
@@ -2178,6 +2180,9 @@ def _rule_exact_keys(rule: Dict[str, Any]) -> Dict[str, Set[str]]:
         "cidr": set(),
         "host": set(),
         "host_ip": set(),
+        "uri": set(),
+        "image": set(),
+        "repo": set(),
     }
     rid = _clean_str(rule.get("id"))
     if rid:
@@ -2228,6 +2233,53 @@ def _rule_exact_keys(rule: Dict[str, Any]) -> Dict[str, Set[str]]:
             nh = normalize_hostname_value(ch)
             if nh:
                 keys["host"].add(nh)
+
+    for uri in rule.get("uris") or ():
+        cu = _clean_str(uri)
+        if not cu or _is_glob_pattern(cu):
+            continue
+        try:
+            nu = normalize_target_uri(cu)
+        except ValueError:
+            nu = None
+        if nu and not _is_glob_pattern(nu):
+            keys["uri"].add(nu)
+
+    for img in rule.get("images") or ():
+        ci = _clean_str(img)
+        if not ci or _is_glob_pattern(ci):
+            continue
+        try:
+            ni = normalize_image_or_repo(ci)
+        except ValueError:
+            ni = None
+        if ni and not _is_glob_pattern(ni):
+            keys["image"].add(ni)
+
+    # Index non-glob repos ONLY when the rule has no narrower host/host_ip/cidr/uri/image selectors
+    # so distinct microservices sharing a monorepo never collide during merge.
+    has_narrower_selectors = bool(
+        keys["host"]
+        or keys["host_ip"]
+        or keys["cidr"]
+        or keys["uri"]
+        or keys["image"]
+        or any(_clean_str(x) for x in (rule.get("hostnames") or ()))
+        or any(_clean_str(x) for x in (rule.get("cidrs") or ()))
+        or any(_clean_str(x) for x in (rule.get("uris") or ()))
+        or any(_clean_str(x) for x in (rule.get("images") or ()))
+    )
+    if not has_narrower_selectors:
+        for repo in rule.get("repos") or ():
+            cr = _clean_str(repo)
+            if not cr or _is_glob_pattern(cr):
+                continue
+            try:
+                nr = normalize_image_or_repo(cr)
+            except ValueError:
+                nr = None
+            if nr and not _is_glob_pattern(nr):
+                keys["repo"].add(nr)
 
     return keys
 
@@ -2293,6 +2345,9 @@ def merge_compiled_rules(
     cidr_index: Dict[str, int] = {}
     host_index: Dict[str, int] = {}
     host_ip_index: Dict[str, int] = {}
+    uri_index: Dict[str, int] = {}
+    image_index: Dict[str, int] = {}
+    repo_index: Dict[str, int] = {}
     all_indexes: Dict[str, Dict[str, int]] = {
         "id": id_index,
         "asset_id": asset_id_index,
@@ -2300,6 +2355,9 @@ def merge_compiled_rules(
         "cidr": cidr_index,
         "host": host_index,
         "host_ip": host_ip_index,
+        "uri": uri_index,
+        "image": image_index,
+        "repo": repo_index,
     }
     rule_keys_cache: Dict[int, Dict[str, Set[str]]] = {}
 
@@ -2369,6 +2427,21 @@ def merge_compiled_rules(
             for k in inc_keys["host"]:
                 if k in host_index:
                     match_idx = host_index[k]
+                    break
+        if match_idx is None:
+            for k in inc_keys["uri"]:
+                if k in uri_index:
+                    match_idx = uri_index[k]
+                    break
+        if match_idx is None:
+            for k in inc_keys["image"]:
+                if k in image_index:
+                    match_idx = image_index[k]
+                    break
+        if match_idx is None:
+            for k in inc_keys["repo"]:
+                if k in repo_index:
+                    match_idx = repo_index[k]
                     break
 
         if match_idx is None:

@@ -55,6 +55,10 @@ _MAX_PENDING_RESULTS = 4096
 _MAX_JSON_NESTING_DEPTH = 512
 
 
+def _reject_nan_constant(constant: str) -> Any:
+    raise ValueError(f"Failed to parse SARIF JSON: invalid non-standard JSON constant {constant!r}")
+
+
 def _assert_max_json_depth(val: Any, max_depth: int = _MAX_JSON_NESTING_DEPTH) -> None:
     """Iteratively reject pathologically deep JSON structures without hitting CPython recursion limits."""
     if not isinstance(val, (dict, list)):
@@ -207,7 +211,7 @@ class _FastSarifStreamReader:
         self._pos = 0
         self._eof = False
         self._started = False
-        self._decoder = json.JSONDecoder()
+        self._decoder = json.JSONDecoder(parse_constant=_reject_nan_constant)
 
     def _fill(self) -> bool:
         if self._eof:

@@ -161,7 +161,7 @@ def _resolve_duckdb_conn(db_obj: Any) -> Any:
 
 
 def _safe_float(val: Any, default: float = 0.0) -> float:
-    if val is None or val == "":
+    if val is None or val == "" or isinstance(val, bool):
         return default
     try:
         f = float(val)
@@ -172,13 +172,15 @@ def _safe_float(val: Any, default: float = 0.0) -> float:
     return max(0.0, f)
 
 
-def _safe_int(val: Any) -> Optional[int]:
-    if val is None or val == "":
-        return None
+def _safe_int(val: Any, default: Optional[int] = None) -> Optional[int]:
+    if val is None or val == "" or isinstance(val, bool):
+        return default
+    if isinstance(val, float) and not math.isfinite(val):
+        return default
     try:
         return int(val)
-    except (TypeError, ValueError):
-        return None
+    except (TypeError, ValueError, OverflowError):
+        return default
 
 
 def _json_loads_safe(raw: Any, default: Any) -> Any:
@@ -1587,10 +1589,10 @@ class RemediationPass(Pass):
                     op_score = _safe_float(getattr(sf, "operational_score", None), 0.0)
                     trace = getattr(sf, "score_trace", None) or {}
                 else:
-                    op_score = _safe_float(
-                        getattr(f, "operational_score", None) or getattr(f, "risk_score", None),
-                        0.0,
-                    )
+                    raw_op = getattr(f, "operational_score", None)
+                    if raw_op is None:
+                        raw_op = getattr(f, "risk_score", None)
+                    op_score = _safe_float(raw_op, 0.0)
                     trace = getattr(f, "score_trace", None) or {}
 
                 cves = list(getattr(f, "cves", None) or ())

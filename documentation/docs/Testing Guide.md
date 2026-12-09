@@ -44,6 +44,12 @@ pip install -e ".[dev,ui]"
 - `tests/test_phase1_v212_mcp_ui_pkg_gates.py`: Regression checks for `--workspace-root` read confinement, multi-tier `P1`/`P1B` and `decision_status` filtering, workbench pagination and `Diff & Drift` selector state, Homebrew Formula hash-locked builds, and `check_release_drift.py` pre-release/supply-chain gates
 - `tests/test_phase2_v212_ergonomics_and_cleanup.py`: Regression checks for CLI help/flag symmetry (`--allow-symlinks-read`, `--overlay-mode`, `vpp ui --assets`), unified offline/HTTPS feed-override policy, centralized parser CVSS/IP helpers, version-tolerant pass resolution, and clean deprecated v1 JSON parser errors
 - `tests/test_shared_deferral_and_http_hardening.py`: Unit and adversarial tests for the shared transactional deferral engine (`deferral_tx.py`) and local HTTP security base (`http_hardening.py`) across `vpp mcp`, `vpp gui`, and `vpp ui`
+- `tests/test_r2_phase1_slice_a_gates.py`: Round 2 verification for OCI image normalization, `inventory_compiler` `--merge` indexing, `vpp defer` / `vpp export` parity, `config.schema.json` `bod-26-04` support, empty `--ghsa`/`--osv`/`--nvd` exit `2` enforcement, `--debug-path-policy` and read-only subcommand fallbacks, and `generate_cli_assets.py` path-option detection
+- `tests/test_r2_phase1_enrichment_parsers_gates.py`: Round 2 verification for zero-header ZIP bomb defense, OSV orphan index pruning, atomic `0o600` `.sig.json` / spool permissions, CSV `field_size_limit` restoration + `seekable()` guard, and non-bool finite float checks across SARIF/Nuclei/OpenVAS/webhook/canonical JSON
+- `tests/test_r2_phase1_ml_gates.py`: Round 2 verification for unconditional primary `onnx_sha256` pinning and in-memory ONNX loading, colon-free text feature namespace isolation, `offensive_confidence` vs classifier `confidence`, and finite float guards across ML models
+- `tests/test_r2_phase1_passes_gates.py`: Round 2 verification for SSVC prefix stripping (`signal:`/`capability:`/`chain:`) and `"ACI@3.0"` lookups plus finite float enforcement across scoring, triage, remediation, and CVE selection
+- `tests/test_r2_phase1_storage_ui_gates.py`: Round 2 verification for `VppDatabase.query_findings_page` `decision_status` forwarding, DuckDB commit umask hardening, `--workspace-root` YAML defaulting, UI run-switch sequence guards, `build_simulator_snapshot` zero-finding/100%-waived assets + `static-simulator` controls, and TUI `DeferralModal` defaults/expiry/labeling
+- `tests/test_ml_quarterly_corpus_and_pipeline.py`: End-to-end verification for the shipped ML reference corpus (`src/vulnparse_pin/ml/corpus.py`, `resources/models/corpus/`, `--corpus shipped`), offline corpus harvester (`benchmarks/ml/harvest_corpus.py`), deterministic retrain/quality gates (`benchmarks/ml/train_models.py`), and quarterly GitHub/GitLab ML refresh workflows
 
 ### Core v2.0 DuckDB, Pipeline, CLI & TUI Suites
 
@@ -117,6 +123,12 @@ pytest tests/test_xxe_hardening.py tests/test_streaming_parsers.py tests/test_fu
 
 ```bash
 pytest tests/test_phase1_v212_cli_core_gates.py tests/test_phase1_v212_engine_storage_gates.py tests/test_phase1_v212_mcp_ui_pkg_gates.py tests/test_phase2_v212_ergonomics_and_cleanup.py tests/test_shared_deferral_and_http_hardening.py -v
+```
+
+### Round 2 hardening & quarterly ML corpus/pipeline suites
+
+```bash
+pytest tests/test_r2_phase1_slice_a_gates.py tests/test_r2_phase1_enrichment_parsers_gates.py tests/test_r2_phase1_ml_gates.py tests/test_r2_phase1_passes_gates.py tests/test_r2_phase1_storage_ui_gates.py tests/test_ml_quarterly_corpus_and_pipeline.py -v
 ```
 
 ### Coverage-Guided Parser Fuzzing (`fuzz/`)

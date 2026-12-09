@@ -20,8 +20,8 @@ Introduce an **Explainable Offline ML Seam** (`src/vulnparse_pin/ml/`) integrate
 
 1. **Signed Distilled Core Models (`src/vulnparse_pin/ml/registry.py`, `distilled.py`, `resources/models/`)**:
    - Package compact (`< 2 MB`, enforced `MAX_MODEL_ARTIFACT_BYTES = 2 * 1024 * 1024`) pure-Python JSON artifacts verified fail-closed before load:
-     - `aci_v3_core.json` (`115,696` bytes, 9 calibrated linear models covering `remote_execution`, `command_execution`, `auth_bypass`, `sql_injection`, `privilege_escalation`, `initial_access`, `deserialization`, `ssrf`, and `negated_false_positive`).
-     - `pre_kev_v1_core.json` (`3,353` bytes, calibrated EPSS-velocity + exploit-momentum Pre-KEV breakout predictor).
+     - `aci_v3_core.json` (`116,257` bytes, 9 calibrated linear models covering `remote_execution`, `command_execution`, `auth_bypass`, `sql_injection`, `privilege_escalation`, `initial_access`, `deserialization`, `ssrf`, and `negated_false_positive`).
+     - `pre_kev_v1_core.json` (`9,858` bytes, calibrated EPSS-velocity + exploit-momentum Pre-KEV breakout predictor).
    - Every model ships a detached `.sig.json` verified via SHA-256 digest and optional HMAC-SHA256 using `VP_MODEL_HMAC_KEY` (`MODEL_HMAC_ENV`), symlink/world-writable checks (`_read_verified_regular_bytes`), and strict NaN/Infinity JSON rejection.
    - Optional `[ml]` extra (`onnxruntime>=1.20.0`, MIT) is supported via `provider: auto | core | onnx` alongside `MAX_ONNX_ARTIFACT_BYTES = 64 MiB`; core pure-Python execution remains 100% functional without native ONNX binaries.
    - Optional `[ml-train]` extra (`scikit-learn>=1.5.0`, BSD-3-Clause) supports external training/export, with a clean pure-Python regularized logistic + Platt scaler fallback in `benchmarks/ml/train_models.py` and `calibration.py`.
@@ -50,7 +50,7 @@ Introduce an **Explainable Offline ML Seam** (`src/vulnparse_pin/ml/`) integrate
 ## Consequences
 
 **Positive:**
-1. Explainable top-K token/feature contributions (`score_trace["ml_aci"]["ml_attributions"]`) and Platt-calibrated probabilities fit inside `< 120 KB` of core JSON artifacts with zero runtime network dependencies.
+1. Explainable top-K token/feature contributions (`score_trace["ml_aci"]["ml_attributions"]`) and Platt-calibrated probabilities fit inside `< 130 KB` (`126,115` bytes) of core JSON artifacts with zero runtime network dependencies.
 2. Existing `v2.0.x` CI thresholds remain untouched by default (`ml.mode: shadow`).
 3. Every scan seals exact `model_ids` and `sha256:` `model_hashes` into `RunManifest` for audit defense.
 

@@ -56,6 +56,8 @@ FINDINGS_BOARD.md
 !plugins/vpp-mcp/mcp_config.json
 !plugins/vpp-mcp/.mcp.json
 !benchmarks/ml/scorecard.json
+!benchmarks/ml/corpus/
+!benchmarks/ml/corpus/**
 
 # Sensitive keys, signatures, env files, runtime DBs & built package artifacts (ordered after all ! negations)
 .env
@@ -73,3 +75,5 @@ FINDINGS_BOARD.md
 *.whl
 packaging/**/__pycache__/
 packaging/**/*.py[cod]
+benchmarks/ml/corpus/**/__pycache__/
+benchmarks/ml/corpus/**/*.py[cod]

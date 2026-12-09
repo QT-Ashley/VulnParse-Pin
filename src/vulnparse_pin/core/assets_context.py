@@ -976,6 +976,8 @@ def locked_yaml_file(
     config file, creating non-symlink parent directories first and never leaking
     file descriptors or falling through unlocked on error.
     """
+    if path is None:
+        raise ValueError(f"{label} path must not be None.")
     raw_str = str(path)
     if "\x00" in raw_str or not raw_str.strip():
         raise ValueError(f"{label} path must be a non-empty string without NUL bytes.")
@@ -1056,6 +1058,8 @@ def atomic_write_yaml_bytes(
     Atomically write `data` to `path` via a unique sibling temp file (`O_EXCL | O_NOFOLLOW`),
     `os.fsync`, `fchmod`, and `os.replace`, honoring `PermFileHandler` policies when supplied.
     """
+    if path is None:
+        raise ValueError(f"{label} path must not be None.")
     raw_str = str(path)
     if "\x00" in raw_str or not raw_str.strip():
         raise ValueError(f"{label} path must be a non-empty string without NUL bytes.")

@@ -11,10 +11,10 @@ import re
 import threading
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
-from vulnparse_pin.ml.calibration import evaluate_calibration, fit_platt_scaler, sigmoid
+from vulnparse_pin.ml.calibration import _require_finite_float, evaluate_calibration, fit_platt_scaler, sigmoid
 from vulnparse_pin.ml.registry import LoadedModelArtifact
 
-_TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9_./:-]*")
+_TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9_\-\./]{1,47}")
 _NEGATION_CUES = frozenset({
     "not",
     "no",
@@ -43,6 +43,26 @@ _NEGATION_BOUNDARY_RE = re.compile(r"[.;!?\n]")
 _NEGATION_WINDOW = 4
 
 
+def _coerce_binary_label(raw: Any, *, label_name: str) -> int:
+    """Coerce a binary training/eval label while preserving bools and rejecting NaN/Inf."""
+    if raw is None:
+        return 0
+    if isinstance(raw, bool):
+        return 1 if raw else 0
+    if isinstance(raw, (int, float)):
+        fval = float(raw)
+        if not math.isfinite(fval):
+            raise ValueError(f"Non-finite label value for '{label_name}': {raw!r}.")
+        return 1 if fval > 0.0 else 0
+    raise ValueError(f"Invalid label value for '{label_name}': {raw!r}.")
+
+
+def _require_positive_int(val: Any, *, name: str) -> int:
+    if isinstance(val, bool) or not isinstance(val, int) or val < 1:
+        raise ValueError(f"{name} must be a positive integer, got {val!r}.")
+    return val
+
+
 def extract_sparse_features(
     text: str = "",
     *,
@@ -69,27 +89,26 @@ def extract_sparse_features(
             prev_tok: Optional[str] = None
             prev_neg = False
             for tok in raw_tokens:
-                clean = tok.replace("'", "")
-                is_cue = clean in _NEGATION_CUES
+                is_cue = tok in _NEGATION_CUES
                 if is_cue:
                     neg_remaining = _NEGATION_WINDOW
-                    feats[clean] = 1.0
-                    prev_tok = clean
+                    feats[tok] = 1.0
+                    prev_tok = tok
                     prev_neg = True
                     continue
 
                 is_neg = neg_remaining > 0
                 if is_neg:
-                    feats[f"neg:{clean}"] = 1.0
+                    feats[f"neg:{tok}"] = 1.0
                     neg_remaining -= 1
                 else:
-                    feats[clean] = 1.0
+                    feats[tok] = 1.0
 
                 if prev_tok is not None:
                     bg_prefix = "neg_bg:" if (is_neg or prev_neg) else "bg:"
-                    feats[f"{bg_prefix}{prev_tok}_{clean}"] = 1.0
+                    feats[f"{bg_prefix}{prev_tok}_{tok}"] = 1.0
 
-                prev_tok = clean
+                prev_tok = tok
                 prev_neg = is_neg
 
     for stok in structured_tokens:
@@ -99,11 +118,8 @@ def extract_sparse_features(
 
     if numeric_features:
         for key, val in numeric_features.items():
-            try:
-                fval = float(val)
-            except (TypeError, ValueError):
-                continue
-            if math.isnan(fval) or math.isinf(fval) or abs(fval) < 1e-12:
+            fval = _require_finite_float(val, name=f"numeric_features[{key!r}]")
+            if abs(fval) < 1e-12:
                 continue
             feats[f"num:{key}"] = fval
 
@@ -161,29 +177,51 @@ class DistilledLinearModel:
         self.model_id: str = artifact.model_id
         self.version: str = artifact.version
         self.task: str = artifact.task
-        self.labels: Tuple[str, ...] = tuple(str(lbl) for lbl in (payload.get("labels") or ()))
-        if not self.labels:
+        raw_labels = payload.get("labels")
+        if not isinstance(raw_labels, (list, tuple)) or not raw_labels:
             raise ValueError(f"Model '{self.model_id}' is missing 'labels'.")
+        clean_labels: List[str] = []
+        for idx, lbl in enumerate(raw_labels):
+            if not isinstance(lbl, str) or not lbl.strip():
+                raise ValueError(f"Model '{self.model_id}' label at index {idx} must be a non-empty string.")
+            clean_labels.append(lbl)
+        self.labels: Tuple[str, ...] = tuple(clean_labels)
 
         raw_models = payload.get("models")
-        if not isinstance(raw_models, dict):
+        if not isinstance(raw_models, Mapping):
             raise ValueError(f"Model '{self.model_id}' is missing 'models' weight table.")
+
+        label_specs_list: List[Tuple[str, float, float, float, Dict[str, float]]] = []
+        for lbl in self.labels:
+            spec = raw_models.get(lbl)
+            if not isinstance(spec, Mapping):
+                raise ValueError(f"Model '{self.model_id}' is missing valid weight spec for label '{lbl}'.")
+            bias_val = _require_finite_float(spec.get("bias", 0.0), name=f"models[{lbl!r}].bias")
+            if "platt" in spec:
+                raw_platt = spec["platt"]
+                if not isinstance(raw_platt, Mapping):
+                    raise ValueError(f"Model '{self.model_id}' platt block for '{lbl}' must be a mapping.")
+                platt_a = _require_finite_float(raw_platt.get("a", 1.0), name=f"models[{lbl!r}].platt.a")
+                platt_b = _require_finite_float(raw_platt.get("b", 0.0), name=f"models[{lbl!r}].platt.b")
+            else:
+                platt_a = 1.0
+                platt_b = 0.0
+            if "weights" in spec:
+                raw_weights = spec["weights"]
+                if not isinstance(raw_weights, Mapping):
+                    raise ValueError(f"Model '{self.model_id}' weights for '{lbl}' must be a mapping.")
+                weights_dict: Dict[str, float] = {}
+                for wk, wv in raw_weights.items():
+                    if not isinstance(wk, str) or not wk:
+                        raise ValueError(f"Model '{self.model_id}' weight key for '{lbl}' must be a non-empty string.")
+                    weights_dict[wk] = _require_finite_float(wv, name=f"models[{lbl!r}].weights[{wk!r}]")
+            else:
+                weights_dict = {}
+            label_specs_list.append((lbl, bias_val, platt_a, platt_b, weights_dict))
 
         self._label_specs: Tuple[
             Tuple[str, float, float, float, Dict[str, float]], ...
-        ] = tuple(
-            (
-                lbl,
-                float((raw_models.get(lbl) or {}).get("bias", 0.0)),
-                float(((raw_models.get(lbl) or {}).get("platt") or {}).get("a", 1.0)),
-                float(((raw_models.get(lbl) or {}).get("platt") or {}).get("b", 0.0)),
-                {
-                    str(k): float(v)
-                    for k, v in ((raw_models.get(lbl) or {}).get("weights") or {}).items()
-                },
-            )
-            for lbl in self.labels
-        )
+        ] = tuple(label_specs_list)
         self._num_labels = len(self._label_specs)
         self._base_logits: Tuple[float, ...] = tuple(spec[1] for spec in self._label_specs)
         self._platt_params: Tuple[Tuple[float, float], ...] = tuple(
@@ -230,7 +268,15 @@ class DistilledLinearModel:
         self._bigram_keys: frozenset[Tuple[str, str]] = frozenset(self._bigram_index)
         self._bigram_first_tokens: frozenset[str] = frozenset(pair[0] for pair in self._bigram_keys)
         self._bigram_second_tokens: frozenset[str] = frozenset(pair[1] for pair in self._bigram_keys)
-        self._onnx_vocab: Tuple[str, ...] = tuple(str(f) for f in (payload.get("onnx_vocab") or ()))
+        raw_onnx_vocab = payload.get("onnx_vocab")
+        if raw_onnx_vocab is not None:
+            if not isinstance(raw_onnx_vocab, (list, tuple)) or not all(
+                isinstance(f, str) and f for f in raw_onnx_vocab
+            ):
+                raise ValueError(f"Model '{self.model_id}' field 'onnx_vocab' must be a sequence of non-empty strings.")
+            self._onnx_vocab: Tuple[str, ...] = tuple(raw_onnx_vocab)
+        else:
+            self._onnx_vocab = ()
         self._onnx_vocab_index: Dict[str, int] = {f: idx for idx, f in enumerate(self._onnx_vocab)}
         self._cache_lock = threading.RLock()
         self._prob_cache: Dict[str, Dict[str, float]] = {}
@@ -246,16 +292,21 @@ class DistilledLinearModel:
         for k, v in feats.items():
             idx = idx_map.get(k)
             if idx is not None:
-                vec[idx] = float(v)
+                vec[idx] = _require_finite_float(v, name=f"features[{k!r}]")
         input_name = session.get_inputs()[0].name
         outputs = session.run(None, {input_name: [vec]})
         if not outputs:
             return None
         row = outputs[0][0]
-        return {
-            lbl: round(min(max(float(row[i]), 0.0), 1.0), 6)
-            for i, lbl in enumerate(self.labels)
-        }
+        if len(row) < len(self.labels):
+            raise ValueError(
+                f"ONNX session returned {len(row)} outputs for {len(self.labels)} labels."
+            )
+        out: Dict[str, float] = {}
+        for i, lbl in enumerate(self.labels):
+            val = _require_finite_float(row[i], name=f"onnx_output[{lbl!r}]")
+            out[lbl] = round(min(max(val, 0.0), 1.0), 6)
+        return out
 
     def predict_features(
         self,
@@ -265,16 +316,22 @@ class DistilledLinearModel:
         include_attributions: bool = True,
     ) -> Tuple[Dict[str, float], Dict[str, List[Dict[str, Any]]]]:
         """Evaluate calibrated probabilities and top-K signed attributions from sparse features."""
+        if isinstance(top_k, bool):
+            raise ValueError(f"top_k must be an integer, got {top_k!r}.")
+        clean_feats: Dict[str, float] = {
+            str(fname): _require_finite_float(fval, name=f"features[{fname!r}]")
+            for fname, fval in feats.items()
+        }
         probs: Dict[str, float] = {}
         attributions: Dict[str, List[Dict[str, Any]]] = {}
 
-        onnx_probs = self._predict_onnx_probs(dict(feats)) if self.artifact.onnx_session is not None else None
+        onnx_probs = self._predict_onnx_probs(clean_feats) if self.artifact.onnx_session is not None else None
         k_lim = max(1, int(top_k))
 
         for lbl, bias, platt_a, platt_b, weights in self._label_specs:
             logit_z = bias
             contribs: List[Tuple[float, str]] = []
-            for fname, fval in feats.items():
+            for fname, fval in clean_feats.items():
                 w = weights.get(fname)
                 if w is not None:
                     c = w * fval
@@ -283,6 +340,9 @@ class DistilledLinearModel:
                         scaled_c = platt_a * c
                         if abs(scaled_c) > 1e-9:
                             contribs.append((scaled_c, fname))
+
+            if not math.isfinite(logit_z):
+                raise ValueError(f"Non-finite logit computed for label '{lbl}': {logit_z!r}.")
 
             if onnx_probs is not None and lbl in onnx_probs:
                 probs[lbl] = onnx_probs[lbl]
@@ -316,6 +376,11 @@ class DistilledLinearModel:
         include_attributions: bool = True,
     ) -> Tuple[Dict[str, float], Dict[str, List[Dict[str, Any]]]]:
         """Deduplicated signature evaluator with bounded thread-safe memoization."""
+        if isinstance(top_k, bool):
+            raise ValueError(f"top_k must be an integer, got {top_k!r}.")
+        if numeric_features:
+            for key, val in numeric_features.items():
+                _require_finite_float(val, name=f"numeric_features[{key!r}]")
         k_lim = max(1, int(top_k))
         inc_attr = bool(include_attributions)
         cache_key = (signature_key, k_lim, inc_attr)
@@ -351,13 +416,79 @@ class DistilledLinearModel:
         *,
         top_k: int = 5,
         include_attributions: bool = False,
+        numeric_features: Optional[Sequence[Optional[Mapping[str, float]]]] = None,
+        structured_tokens: Optional[Sequence[Sequence[str]]] = None,
     ) -> List[Dict[str, float]]:
         """
         High-throughput batch signature scoring deduplicated by signature string
         and matched-vocabulary signature (<50ms for 10k distinct signatures).
+        Supports optional per-signature `numeric_features` (`num:`) and `structured_tokens`
+        (`tag:`), and delegates to `onnx_session` whenever loaded.
         """
+        if isinstance(top_k, bool):
+            raise ValueError(f"top_k must be an integer, got {top_k!r}.")
         k_lim = max(1, int(top_k))
         inc_attr = bool(include_attributions)
+
+        if numeric_features is not None or structured_tokens is not None:
+            sig_list = list(signatures)
+            if numeric_features is not None and len(numeric_features) != len(sig_list):
+                raise ValueError(
+                    f"numeric_features length ({len(numeric_features)}) must match signatures length ({len(sig_list)})."
+                )
+            if structured_tokens is not None and len(structured_tokens) != len(sig_list):
+                raise ValueError(
+                    f"structured_tokens length ({len(structured_tokens)}) must match signatures length ({len(sig_list)})."
+                )
+            extra_results: List[Dict[str, float]] = []
+            for idx_s, sig in enumerate(sig_list):
+                nf = numeric_features[idx_s] if numeric_features is not None else None
+                st = structured_tokens[idx_s] if structured_tokens is not None else ()
+                feats = extract_sparse_features(
+                    sig,
+                    numeric_features=nf,
+                    structured_tokens=st,
+                )
+                probs, _ = self.predict_features(
+                    feats,
+                    top_k=k_lim,
+                    include_attributions=inc_attr,
+                )
+                extra_results.append(probs)
+            return extra_results
+
+        if self.artifact.onnx_session is not None:
+            onnx_results: List[Dict[str, float]] = []
+            with self._cache_lock:
+                prob_cache = self._prob_cache
+                sig_cache = self._sig_cache
+                prob_rem = 100_000 - len(prob_cache)
+                sig_rem = 100_000 - len(sig_cache)
+                for sig in signatures:
+                    if not inc_attr:
+                        hit_p = prob_cache.get(sig)
+                        if hit_p is not None:
+                            onnx_results.append(hit_p)
+                            continue
+                    else:
+                        hit_s = sig_cache.get((sig, k_lim, True))
+                        if hit_s is not None:
+                            onnx_results.append(hit_s[0])
+                            continue
+                    feats = extract_text_only_features_fast(sig)
+                    probs, attrs = self.predict_features(
+                        feats,
+                        top_k=k_lim,
+                        include_attributions=inc_attr,
+                    )
+                    if inc_attr and sig_rem > 0:
+                        sig_cache[(sig, k_lim, True)] = (probs, attrs)
+                        sig_rem -= 1
+                    if prob_rem > 0 and sig not in prob_cache:
+                        prob_cache[sig] = probs
+                        prob_rem -= 1
+                    onnx_results.append(probs)
+            return onnx_results
         with self._cache_lock:
             prob_cache = self._prob_cache
             prob_get = prob_cache.get
@@ -580,11 +711,17 @@ def _train_binary_l2_logistic_pure(
     n = len(feature_dicts)
     if n == 0 or n != len(y_true):
         raise ValueError("feature_dicts and y_true must be non-empty sequences of equal length.")
+    l2_reg = _require_finite_float(l2_reg, name="l2_reg")
+    if l2_reg < 0.0:
+        raise ValueError(f"l2_reg must be >= 0.0, got {l2_reg!r}.")
+    max_iter = _require_positive_int(max_iter, name="max_iter")
+    max_features = _require_positive_int(max_features, name="max_features")
 
-    ys = [1.0 if int(y) > 0 else 0.0 for y in y_true]
+    ys = [float(_coerce_binary_label(y, label_name="y_true")) for y in y_true]
     df_counts: Dict[str, int] = {}
     for fd in feature_dicts:
-        for fname in fd:
+        for fname, fval in fd.items():
+            _require_finite_float(fval, name=f"feature[{fname!r}]")
             df_counts[fname] = df_counts.get(fname, 0) + 1
 
     # Keep deterministic sorted vocabulary bounded by max_features
@@ -595,7 +732,7 @@ def _train_binary_l2_logistic_pure(
 
     indexed_rows: List[Tuple[List[Tuple[int, float]], float]] = []
     for fd, y_val in zip(feature_dicts, ys):
-        pairs = [(vocab_idx[k], float(v)) for k, v in fd.items() if k in vocab_idx]
+        pairs = [(vocab_idx[k], _require_finite_float(v, name=f"feature[{k!r}]")) for k, v in fd.items() if k in vocab_idx]
         indexed_rows.append((pairs, y_val))
 
     w = [0.0] * d
@@ -664,16 +801,26 @@ def _train_binary_l2_logistic_sklearn(
     from sklearn.feature_extraction import DictVectorizer
     from sklearn.linear_model import LogisticRegression
 
+    l2_reg = _require_finite_float(l2_reg, name="l2_reg")
+    if l2_reg < 0.0:
+        raise ValueError(f"l2_reg must be >= 0.0, got {l2_reg!r}.")
+    max_iter = _require_positive_int(max_iter, name="max_iter")
+    max_features = _require_positive_int(max_features, name="max_features")
+
     df_counts: Dict[str, int] = {}
     for fd in feature_dicts:
-        for fname in fd:
+        for fname, fval in fd.items():
+            _require_finite_float(fval, name=f"feature[{fname!r}]")
             df_counts[fname] = df_counts.get(fname, 0) + 1
     keep = {fname for fname, _ in sorted(df_counts.items(), key=lambda item: (-item[1], item[0]))[:max_features]}
-    filtered = [{k: v for k, v in fd.items() if k in keep} for fd in feature_dicts]
+    filtered = [
+        {k: _require_finite_float(v, name=f"feature[{k!r}]") for k, v in fd.items() if k in keep}
+        for fd in feature_dicts
+    ]
 
     vec = DictVectorizer(sparse=True)
     x_mat = vec.fit_transform(filtered)
-    ys = [1 if int(y) > 0 else 0 for y in y_true]
+    ys = [_coerce_binary_label(y, label_name="y_true") for y in y_true]
     c_val = 1.0 / max(l2_reg * float(len(ys)), 1e-6)
     clf = LogisticRegression(C=c_val, max_iter=max_iter, solver="lbfgs", random_state=42)
     clf.fit(x_mat, ys)
@@ -709,6 +856,15 @@ def train_sparse_multilabel_model(
     if norm_backend not in {"auto", "pure_python", "sklearn"}:
         raise ValueError(f"Unsupported training backend '{backend}'.")
 
+    l2_reg = _require_finite_float(l2_reg, name="l2_reg")
+    if l2_reg < 0.0:
+        raise ValueError(f"l2_reg must be >= 0.0, got {l2_reg!r}.")
+    max_iter = _require_positive_int(max_iter, name="max_iter")
+    max_features_per_label = _require_positive_int(max_features_per_label, name="max_features_per_label")
+    calibration_split = _require_finite_float(calibration_split, name="calibration_split")
+    if calibration_split <= 0.0 or calibration_split >= 1.0:
+        raise ValueError(f"calibration_split must be in (0.0, 1.0), got {calibration_split!r}.")
+
     use_sklearn = False
     if norm_backend in {"auto", "sklearn"}:
         try:
@@ -727,7 +883,12 @@ def train_sparse_multilabel_model(
     feats_all: List[Dict[str, float]] = []
     for rec in records:
         if "features" in rec and isinstance(rec["features"], Mapping):
-            feats_all.append({str(k): float(v) for k, v in rec["features"].items()})
+            feats_all.append(
+                {
+                    str(k): _require_finite_float(v, name=f"record.features[{k!r}]")
+                    for k, v in rec["features"].items()
+                }
+            )
         else:
             feats_all.append(
                 extract_sparse_features(
@@ -749,8 +910,20 @@ def train_sparse_multilabel_model(
     metrics_by_label: Dict[str, Any] = {}
 
     for lbl in labels:
-        y_train = [1 if bool((rec.get("labels") or {}).get(lbl, False)) else 0 for rec in train_recs]
-        y_cal = [1 if bool((rec.get("labels") or {}).get(lbl, False)) else 0 for rec in cal_recs]
+        y_train: List[int] = []
+        for rec in train_recs:
+            raw_lbls = rec.get("labels")
+            if raw_lbls is not None and not isinstance(raw_lbls, Mapping):
+                raise ValueError(f"Record 'labels' must be a mapping, got {type(raw_lbls).__name__}.")
+            raw_y = raw_lbls.get(lbl, False) if isinstance(raw_lbls, Mapping) else False
+            y_train.append(_coerce_binary_label(raw_y, label_name=str(lbl)))
+        y_cal: List[int] = []
+        for rec in cal_recs:
+            raw_lbls = rec.get("labels")
+            if raw_lbls is not None and not isinstance(raw_lbls, Mapping):
+                raise ValueError(f"Record 'labels' must be a mapping, got {type(raw_lbls).__name__}.")
+            raw_y = raw_lbls.get(lbl, False) if isinstance(raw_lbls, Mapping) else False
+            y_cal.append(_coerce_binary_label(raw_y, label_name=str(lbl)))
 
         if len(set(y_train)) < 2:
             bias = 0.0

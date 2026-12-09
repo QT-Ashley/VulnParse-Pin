@@ -1,6 +1,6 @@
 # ML Calibration and Benchmarks
 
-VulnParse-Pin `v2.1.0` introduces **Explainable Offline ML** across two signed, sub-200 KB distilled core models under `src/vulnparse_pin/resources/models/`:
+VulnParse-Pin `v2.1.1` provides **Explainable Offline ML** across two signed, sub-200 KB distilled core models under `src/vulnparse_pin/resources/models/`:
 
 - **`aci_v3_core` (`ACI@3.0`):** Calibrated 9-label linear text + structured-tag + numeric-primitive classifier predicting attack capabilities and false-positive negation cues, emitting signed top-K per-feature attributions inside `score_trace["ml_aci"]`.
 - **`pre_kev_v1_core` (`Pre-KEV@1.0`):** Calibrated logistic + Platt-scaled breakout predictor consuming 7-day / 30-day EPSS deltas, trailing log-odds OLS velocity slope (`epss_slope`), CVSS normalization, and exploit-momentum signals.
@@ -17,8 +17,8 @@ Evaluated reproducibly offline via `benchmarks/ml/train_models.py` using stratif
 
 | Model ID | Version | Artifact Path | Size (Bytes) | SHA-256 Digest |
 | :--- | :---: | :--- | ---: | :--- |
-| `aci_v3_core` | `3.0.0` | `src/vulnparse_pin/resources/models/aci_v3_core.json` | `115,696` | `sha256:fa5073bd390b1b7e2f5b20a483ff8c02ef3a37cb4af8f1e9bf15e022f4f6cd2e` |
-| `pre_kev_v1_core` | `1.0.0` | `src/vulnparse_pin/resources/models/pre_kev_v1_core.json` | `3,353` | `sha256:ed6befe9bb65155728b6933c46776fadf219bd76fc61da9e0068c6ee2e1cc40c` |
+| `aci_v3_core` | `3.0.0` | `src/vulnparse_pin/resources/models/aci_v3_core.json` | `116,257` | `sha256:93db4f760245654877454eeb2a9545d478768b7b70c73c7ea2ec096f623cafae` |
+| `pre_kev_v1_core` | `1.0.0` | `src/vulnparse_pin/resources/models/pre_kev_v1_core.json` | `9,858` | `sha256:e93becc88432de8c3c2dbba22870bad5a2fb30b909d73407f9aaf23700fff785` |
 
 Both artifacts stay well under the `2 MiB` (`2,097,152` bytes) fail-closed core model cap (`MAX_MODEL_ARTIFACT_BYTES`) and ship paired with `.sig.json` verification manifests.
 
@@ -26,25 +26,33 @@ Both artifacts stay well under the `2 MiB` (`2,097,152` bytes) fail-closed core 
 
 | Model | Train | Calibration | Eval Holdout | ROC-AUC | PR-AUC | Brier Score | ECE (10-bin) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `aci_v3_core` (Macro) | `544` | `136` | `255` | `1.0` | `1.0` | `0.002554` | `0.021553` |
-| `pre_kev_v1_core` (`pre_kev`) | `480` | `120` | `250` | `1.0` | `1.0` | `0.001087` | `0.020575` |
+| `aci_v3_core` (Macro) | `498` | `124` | `206` | `0.999946` | `0.99991` | `0.005091` | `0.022749` |
+| `pre_kev_v1_core` (`pre_kev`) | `436` | `109` | `182` | `1.0` | `1.0` | `0.001426` | `0.02897` |
 
 > [!NOTE]
-> These reference metrics are measured on the open, reproducible synthetic/corpus holdout split in `benchmarks/ml/train_models.py` (`training_backend: pure_python`, `100` positive / `150` negative Pre-KEV holdout samples). Because real-world scanner phrasing and historical EPSS distributions vary across organizations, treat the bundled scorecard as a reproducible calibration baseline and re-evaluate against your own labeled corpus using `vpp ml eval` / `vpp ml calibrate`.
+> These reference metrics are measured on the reproducible offline corpus holdout split under `benchmarks/ml/corpus/` (`corpus_mode: "offline"`, `corpus_manifest_sha256: 3032bc00be8619c7ea42e96e82c81250c364d34fdaf4cf34139153e37ee1366b`, harvested via `benchmarks/ml/harvest_corpus.py`, `training_backend: pure_python`, `73` positive / `109` negative Pre-KEV holdout samples). Because real-world scanner phrasing and historical EPSS distributions vary across organizations, treat the bundled scorecard as a reproducible calibration baseline and re-evaluate against your own labeled corpus using `vpp ml eval` / `vpp ml calibrate`.
 
-### `aci_v3_core` Per-Label Breakdown (`eval_samples = 255`)
+### `aci_v3_core` Per-Label Breakdown (`eval_samples = 206`)
 
 | Capability Label | Positives | Negatives | ROC-AUC | PR-AUC | Brier Score | ECE |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `auth_bypass` | `33` | `222` | `1.0` | `1.0` | `0.002201` | `0.020918` |
-| `command_execution` | `33` | `222` | `1.0` | `1.0` | `0.002624` | `0.021614` |
-| `deserialization` | `15` | `240` | `1.0` | `1.0` | `0.004031` | `0.021389` |
-| `initial_access` | `93` | `162` | `1.0` | `1.0` | `0.002385` | `0.026233` |
-| `negated_false_positive` | `67` | `188` | `1.0` | `1.0` | `0.002421` | `0.023269` |
-| `privilege_escalation` | `16` | `239` | `1.0` | `1.0` | `0.001774` | `0.016173` |
-| `remote_execution` | `65` | `190` | `1.0` | `1.0` | `0.004539` | `0.032265` |
-| `sql_injection` | `17` | `238` | `1.0` | `1.0` | `0.002254` | `0.018893` |
-| `ssrf` | `15` | `240` | `1.0` | `1.0` | `0.000754` | `0.013222` |
+| `auth_bypass` | `28` | `178` | `1.0` | `1.0` | `0.002349` | `0.019014` |
+| `command_execution` | `26` | `180` | `1.0` | `1.0` | `0.006407` | `0.025242` |
+| `deserialization` | `14` | `192` | `1.0` | `1.0` | `0.00245` | `0.014713` |
+| `initial_access` | `85` | `121` | `0.999514` | `0.999193` | `0.01996` | `0.046879` |
+| `negated_false_positive` | `50` | `156` | `1.0` | `1.0` | `0.002313` | `0.0239` |
+| `privilege_escalation` | `16` | `190` | `1.0` | `1.0` | `0.001733` | `0.014196` |
+| `remote_execution` | `55` | `151` | `1.0` | `1.0` | `0.009216` | `0.035202` |
+| `sql_injection` | `13` | `193` | `1.0` | `1.0` | `0.000743` | `0.013682` |
+| `ssrf` | `14` | `192` | `1.0` | `1.0` | `0.000646` | `0.011912` |
+
+### Shipped Reference Corpus (`src/vulnparse_pin/resources/models/corpus/`)
+
+To let operators verify model behavior and calibration offline without assembling external datasets first, VulnParse-Pin bundles a compact verified reference corpus inside `src/vulnparse_pin/resources/models/corpus/` (`src/vulnparse_pin/ml/corpus.py`):
+
+- **Total Size Budget:** `170,889` bytes across manifest and JSONL data (strictly under the `250 KiB` / `256,000`-byte `MAX_SHIPPED_CORPUS_BYTES` cap).
+- **Contents:** `110` ACI capability reference records (`aci_reference.jsonl`, `103,711` bytes) and `96` Pre-KEV reference records (`pre_kev_reference.jsonl`, `65,398` bytes; `48` positive / `48` negative).
+- **Manifest Verification:** Verified fail-closed against `corpus_manifest.json` (SHA-256 `10bdac303dc7d8b412d80129cde96552c718c25987604d4817dc53e96f9b1141`), enforcing regular non-symlink/non-world-writable files, exact byte counts, and sanitized feature namespaces.
 
 ---
 
@@ -63,15 +71,19 @@ Both artifacts stay well under the `2 MiB` (`2,097,152` bytes) fail-closed core 
 
 ## Enterprise Calibration & Training Workflow (`vpp ml`)
 
-Inspect bundled models, active runtime mode (`off` / `shadow` / `active`), and signature health:
+Inspect bundled models, active runtime mode (`off` / `shadow` / `active`), `shipped_corpus` telemetry, and signature health:
 
 ```bash
 vpp ml status --json
 ```
 
-Evaluate a bundled or custom model against your organization's labeled JSON/JSONL corpus:
+Evaluate a bundled or custom model against the shipped reference corpus or your organization's labeled JSON/JSONL corpus:
 
 ```bash
+# Built-in verified reference corpus
+vpp ml eval --model aci --corpus shipped --json
+
+# Custom labeled JSON/JSONL holdout file
 vpp ml eval --model aci --corpus holdout_aci.jsonl --json
 ```
 
@@ -94,3 +106,17 @@ vpp demo --no-ui --ml-mode active --output-dir out_active
 ```
 
 When distributing custom signed models to air-gapped enclaves, set `VP_MODEL_HMAC_KEY` during signing and runtime verification so tampered artifacts or unverified `.sig.json` sidecars fail closed with `ModelIntegrityError`.
+
+---
+
+## Quarterly CI ML Refresh
+
+To keep bundled weights current against emerging threat phrasing and EPSS momentum without compromising determinism or supply-chain security, VulnParse-Pin automates quarterly corpus harvesting and retraining across both GitHub Actions and self-hosted GitLab CI:
+
+- **GitHub Actions (`.github/workflows/ml-quarterly-retrain.yml`):** Runs on schedule (`0 7 1 1,4,7,10 *`) or manual `workflow_dispatch`.
+- **GitLab CI (`.gitlab-ci.yml`, `ml:quarterly-harvest-train` in `ml-refresh`):** Runs on scheduled triggers when `VPP_QUARTERLY_ML_REFRESH == "true"`, or manually on `main` and `release/*` branches.
+- **Harvested Public Feeds (`benchmarks/ml/harvest_corpus.py --online`):** Pulls **CISA KEV**, **FIRST EPSS** (current API plus historical pre-KEV `.csv.gz` snapshots), **NVD 2.0** (`.json.gz` verified against `.meta` SHA-256), and **Exploit-DB CSV** over HTTPS with strict host allowlisting, DNS/SSRF validation, and streaming size/expansion guards.
+- **Deterministic Retraining & Gates (`benchmarks/ml/train_models.py`):** Rebuilds `aci_v3_core.json`, `pre_kev_v1_core.json`, and `benchmarks/ml/scorecard.json` using the pure-Python trainer, enforcing hard quality regression gates, `< 200 KB` core model caps, `250 KiB` shipped-corpus caps, `0o644` packaged permissions, `scripts/generate_validation_showcase.py`, `scripts/check_release_drift.py`, and the full `pytest` suite.
+- **Automated PR / MR Submission:**
+  - **GitHub:** Stages allowlisted ML/showcase outputs via a two-job least-privilege split and opens or updates a PR on `chore/ml-quarterly-refresh` (requires repository setting **"Allow GitHub Actions to create and approve pull requests"** enabled under *Settings -> Actions -> General*).
+  - **GitLab:** Pushes `chore/ml-quarterly-refresh` and opens or updates a Merge Request when `$GITLAB_ML_MR_TOKEN` is configured (skipping MR creation cleanly while retaining artifacts if unset).

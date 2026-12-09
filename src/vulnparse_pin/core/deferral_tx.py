@@ -126,6 +126,8 @@ def acquire_decisions_lock(
     lock_fn: Optional[Callable[..., ContextManager[Path]]] = None,
 ) -> Iterator[Path]:
     """Acquire an exclusive, fail-closed file lock for `decisions.yaml` routed through PFH."""
+    if path is None:
+        raise ValueError(f"{label} path must not be None.")
     raw_str = str(path)
     if "\x00" in raw_str or not raw_str.strip():
         raise ValueError(f"{label} path must be a non-empty string without NUL bytes.")
@@ -165,6 +167,8 @@ def _safe_unlink_non_symlink(
     label: str,
 ) -> None:
     """Unlink a newly created file only after PFH + `os.lstat` / `fstatat` confirm non-symlink regular file."""
+    if path is None:
+        raise ValueError(f"{label} path must not be None.")
     raw_path = Path(path)
     if not os.path.lexists(str(raw_path)):
         return

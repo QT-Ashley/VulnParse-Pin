@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 import re
 from typing import Any, Dict, Iterator, List, Optional, Tuple, TYPE_CHECKING
@@ -261,7 +262,10 @@ class OpenVASXMLParser(BaseParser):
         else:
             tags_str = ""
             title = self._safe_text(result.findtext("name")) or "SENTINEL:No_Title_Found"
-            cvss_score = raw_sev_score if raw_sev_score is not None else 0.0
+            if raw_sev_score is not None and math.isfinite(raw_sev_score):
+                cvss_score = max(0.0, min(10.0, raw_sev_score))
+            else:
+                cvss_score = 0.0
             solution = self._safe_text(result.findtext("solution")) or ""
             plugin_output = ""
             cves = []
@@ -286,7 +290,12 @@ class OpenVASXMLParser(BaseParser):
             detection_mode = "uncredentialed_banner"
             credentialed = False
 
-        if cvss_score is None and raw_sev_score is not None and 0.0 <= raw_sev_score <= 10.0:
+        if (
+            cvss_score is None
+            and raw_sev_score is not None
+            and math.isfinite(raw_sev_score)
+            and 0.0 <= raw_sev_score <= 10.0
+        ):
             cvss_score = raw_sev_score
 
         severity = normalize_severity(raw_threat, cvss_score)

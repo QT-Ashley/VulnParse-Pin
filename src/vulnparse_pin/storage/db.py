@@ -290,27 +290,41 @@ class VppDatabase:
         return self.conn.execute(query, parameters)
 
     @contextmanager
-    def transaction(self) -> Iterator[duckdb.DuckDBPyConnection]:
-        conn = self.conn
-        if isinstance(self.db_path, Path) and not self.read_only:
+    def _private_umask_if_writable(self) -> Iterator[None]:
+        """Temporarily enforce 0o177 umask under `_UMASK_LOCK` for writable file-backed DB operations."""
+        if os.name == "posix" and isinstance(self.db_path, Path) and not self.read_only:
             with _UMASK_LOCK:
                 prev_umask = os.umask(0o177)
                 try:
-                    conn.execute("BEGIN TRANSACTION")
+                    yield
                 finally:
                     os.umask(prev_umask)
         else:
+            yield
+
+    @contextmanager
+    def transaction(self) -> Iterator[duckdb.DuckDBPyConnection]:
+        conn = self.conn
+        with self._private_umask_if_writable():
             conn.execute("BEGIN TRANSACTION")
         try:
             yield conn
         except Exception:
             try:
-                conn.execute("ROLLBACK")
+                with self._private_umask_if_writable():
+                    conn.execute("ROLLBACK")
             except Exception:
                 pass
+            if isinstance(self.db_path, Path) and not self.read_only:
+                try:
+                    _chmod_0600_if_exists(self.db_path)
+                    _chmod_0600_if_exists(Path(f"{self.db_path}.wal"))
+                except OSError:
+                    pass
             raise
         else:
-            conn.execute("COMMIT")
+            with self._private_umask_if_writable():
+                conn.execute("COMMIT")
             if isinstance(self.db_path, Path) and not self.read_only:
                 _chmod_0600_if_exists(self.db_path)
                 _chmod_0600_if_exists(Path(f"{self.db_path}.wal"))
@@ -318,7 +332,8 @@ class VppDatabase:
     def close(self) -> None:
         if not self._closed:
             try:
-                self._conn.close()
+                with self._private_umask_if_writable():
+                    self._conn.close()
             finally:
                 self._closed = True
                 if isinstance(self.db_path, Path) and not self.read_only:
@@ -364,6 +379,7 @@ class VppDatabase:
         in_kev: Optional[bool] = None,
         pre_kev: Optional[bool] = None,
         inventory_status: Optional[str] = None,
+        decision_status: Optional[str] = None,
         search: Optional[str] = None,
         limit: int = 100,
         offset: int = 0,
@@ -379,6 +395,7 @@ class VppDatabase:
             in_kev=in_kev,
             pre_kev=pre_kev,
             inventory_status=inventory_status,
+            decision_status=decision_status,
             search=search,
             limit=limit,
             offset=offset,

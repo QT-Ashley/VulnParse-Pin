@@ -455,8 +455,8 @@ class PermFileHandler:
         """
         Safe wrapper around open() for reading.
         """
-        if any(c in mode for c in ("w", "a", "+")):
-            raise ValueError("open_for_read() must not be used with write/append mode.")
+        if not isinstance(mode, str) or any(c in mode for c in ("w", "a", "x", "+")) or "r" not in mode:
+            raise ValueError("open_for_read() must not be used with write/append/create mode.")
 
         p = self.ensure_readable_file(path, label=label, log=log)
 

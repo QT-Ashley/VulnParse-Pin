@@ -643,10 +643,24 @@ def _validate_scan_args(parser: argparse.ArgumentParser, args: argparse.Namespac
 
     if args.ghsa is not None:
         ghsa_value = str(args.ghsa).strip()
-        if not ghsa_value or ghsa_value.lower() == "online":
+        if not ghsa_value:
+            parser.error(
+                "--ghsa value must not be empty or whitespace "
+                "(omit the value for online mode, or pass 'online' or an existing path)."
+            )
+        if ghsa_value.lower() == "online":
             args.ghsa = "online"
         else:
-            args.ghsa = valid_existing_path(ghsa_value)
+            try:
+                args.ghsa = valid_existing_path(ghsa_value)
+            except argparse.ArgumentTypeError as exc:
+                parser.error(f"--ghsa: {exc}")
+
+    if args.osv is not None and not str(args.osv).strip():
+        parser.error("--osv path must not be empty or whitespace.")
+
+    if args.nvd_source is not None and not str(args.nvd_source).strip():
+        parser.error("--nvd/--nvd-source path must not be empty or whitespace.")
 
     if args.ghsa_budget is not None and args.ghsa_budget < 1:
         parser.error("--ghsa-budget must be a positive integer.")
@@ -753,6 +767,8 @@ def build_parser(prog: str = "vpp") -> tuple[argparse.ArgumentParser, dict[str, 
     export_p.add_argument("--db", default=".vpp.db", metavar="PATH", help="DuckDB workspace path.")
     export_p.add_argument("--run-id", default=None, metavar="ID", help="Target run_id (defaults to latest run).")
     export_p.add_argument("--finding-id", default=None, metavar="ID", help="Optional single finding_id for dossier export.")
+    export_p.add_argument("--assets", type=valid_input_file, default=None, metavar="PATH", help="Optional assets.yaml for inline decisions during diff-aware exports.")
+    export_p.add_argument("--decisions", type=valid_input_file, default=None, metavar="PATH", help="Optional decisions.yaml for deferral/assumption evaluation during diff-aware exports.")
     export_p.add_argument(
         "--format",
         required=True,
@@ -997,6 +1013,12 @@ def _validate_export_args(parser: argparse.ArgumentParser, args: argparse.Namesp
 def _validate_intel_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
     if getattr(args, "debug_path_policy", False):
         return
+    if getattr(args, "ghsa", None) is not None and not str(args.ghsa).strip():
+        parser.error("--ghsa path must not be empty or whitespace.")
+    if getattr(args, "osv", None) is not None and not str(args.osv).strip():
+        parser.error("--osv path must not be empty or whitespace.")
+    if getattr(args, "nvd_source", None) is not None and not str(args.nvd_source).strip():
+        parser.error("--nvd path must not be empty or whitespace.")
     if getattr(args, "json_output", False) and args.action != "status":
         parser.error("--json is only supported with 'vpp intel status'.")
     if getattr(args, "years", None) is not None:
