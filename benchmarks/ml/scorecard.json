@@ -1,120 +1,124 @@
 {
-  "generated_at_utc": "2026-11-30T22:54:56.078190Z",
+  "corpus_manifest_sha256": "3032bc00be8619c7ea42e96e82c81250c364d34fdaf4cf34139153e37ee1366b",
+  "corpus_mode": "offline",
+  "generated_at_utc": "2026-12-08T05:59:34.655366Z",
   "models": {
     "aci_v3_core": {
       "artifact_path": "src/vulnparse_pin/resources/models/aci_v3_core.json",
-      "calibration_samples": 136,
-      "eval_samples": 255,
-      "macro_brier_score": 0.002554,
-      "macro_ece": 0.021553,
-      "macro_pr_auc": 1.0,
-      "macro_roc_auc": 1.0,
+      "calibration_samples": 124,
+      "eval_samples": 206,
+      "macro_brier_score": 0.005091,
+      "macro_ece": 0.022749,
+      "macro_pr_auc": 0.99991,
+      "macro_roc_auc": 0.999946,
       "model_id": "aci_v3_core",
       "per_label": {
         "auth_bypass": {
-          "brier_score": 0.002201,
-          "ece": 0.020918,
-          "negative_count": 222,
-          "positive_count": 33,
+          "brier_score": 0.002349,
+          "ece": 0.019014,
+          "negative_count": 178,
+          "positive_count": 28,
           "pr_auc": 1.0,
           "roc_auc": 1.0,
-          "sample_count": 255
+          "sample_count": 206
         },
         "command_execution": {
-          "brier_score": 0.002624,
-          "ece": 0.021614,
-          "negative_count": 222,
-          "positive_count": 33,
+          "brier_score": 0.006407,
+          "ece": 0.025242,
+          "negative_count": 180,
+          "positive_count": 26,
           "pr_auc": 1.0,
           "roc_auc": 1.0,
-          "sample_count": 255
+          "sample_count": 206
         },
         "deserialization": {
-          "brier_score": 0.004031,
-          "ece": 0.021389,
-          "negative_count": 240,
-          "positive_count": 15,
+          "brier_score": 0.00245,
+          "ece": 0.014713,
+          "negative_count": 192,
+          "positive_count": 14,
           "pr_auc": 1.0,
           "roc_auc": 1.0,
-          "sample_count": 255
+          "sample_count": 206
         },
         "initial_access": {
-          "brier_score": 0.002385,
-          "ece": 0.026233,
-          "negative_count": 162,
-          "positive_count": 93,
-          "pr_auc": 1.0,
-          "roc_auc": 1.0,
-          "sample_count": 255
+          "brier_score": 0.01996,
+          "ece": 0.046879,
+          "negative_count": 121,
+          "positive_count": 85,
+          "pr_auc": 0.999193,
+          "roc_auc": 0.999514,
+          "sample_count": 206
         },
         "negated_false_positive": {
-          "brier_score": 0.002421,
-          "ece": 0.023269,
-          "negative_count": 188,
-          "positive_count": 67,
+          "brier_score": 0.002313,
+          "ece": 0.0239,
+          "negative_count": 156,
+          "positive_count": 50,
           "pr_auc": 1.0,
           "roc_auc": 1.0,
-          "sample_count": 255
+          "sample_count": 206
         },
         "privilege_escalation": {
-          "brier_score": 0.001774,
-          "ece": 0.016173,
-          "negative_count": 239,
+          "brier_score": 0.001733,
+          "ece": 0.014196,
+          "negative_count": 190,
           "positive_count": 16,
           "pr_auc": 1.0,
           "roc_auc": 1.0,
-          "sample_count": 255
+          "sample_count": 206
         },
         "remote_execution": {
-          "brier_score": 0.004539,
-          "ece": 0.032265,
-          "negative_count": 190,
-          "positive_count": 65,
+          "brier_score": 0.009216,
+          "ece": 0.035202,
+          "negative_count": 151,
+          "positive_count": 55,
           "pr_auc": 1.0,
           "roc_auc": 1.0,
-          "sample_count": 255
+          "sample_count": 206
         },
         "sql_injection": {
-          "brier_score": 0.002254,
-          "ece": 0.018893,
-          "negative_count": 238,
-          "positive_count": 17,
+          "brier_score": 0.000743,
+          "ece": 0.013682,
+          "negative_count": 193,
+          "positive_count": 13,
           "pr_auc": 1.0,
           "roc_auc": 1.0,
-          "sample_count": 255
+          "sample_count": 206
         },
         "ssrf": {
-          "brier_score": 0.000754,
-          "ece": 0.013222,
-          "negative_count": 240,
-          "positive_count": 15,
+          "brier_score": 0.000646,
+          "ece": 0.011912,
+          "negative_count": 192,
+          "positive_count": 14,
           "pr_auc": 1.0,
           "roc_auc": 1.0,
-          "sample_count": 255
+          "sample_count": 206
         }
       },
-      "sha256": "sha256:fa5073bd390b1b7e2f5b20a483ff8c02ef3a37cb4af8f1e9bf15e022f4f6cd2e",
-      "size_bytes": 115696,
-      "train_samples": 544,
+      "sha256": "sha256:93db4f760245654877454eeb2a9545d478768b7b70c73c7ea2ec096f623cafae",
+      "size_bytes": 116257,
+      "train_samples": 498,
       "version": "3.0.0"
     },
     "pre_kev_v1_core": {
       "artifact_path": "src/vulnparse_pin/resources/models/pre_kev_v1_core.json",
-      "brier_score": 0.001087,
-      "calibration_samples": 120,
-      "ece": 0.020575,
-      "eval_samples": 250,
+      "brier_score": 0.001426,
+      "calibration_samples": 109,
+      "ece": 0.02897,
+      "eval_samples": 182,
       "model_id": "pre_kev_v1_core",
-      "negative_count": 150,
-      "positive_count": 100,
+      "negative_count": 109,
+      "positive_count": 73,
       "pr_auc": 1.0,
       "roc_auc": 1.0,
-      "sha256": "sha256:ed6befe9bb65155728b6933c46776fadf219bd76fc61da9e0068c6ee2e1cc40c",
-      "size_bytes": 3353,
-      "train_samples": 480,
+      "sha256": "sha256:e93becc88432de8c3c2dbba22870bad5a2fb30b909d73407f9aaf23700fff785",
+      "size_bytes": 9858,
+      "train_samples": 436,
       "version": "1.0.0"
     }
   },
   "schema_version": 1,
+  "shipped_corpus_bytes": 170889,
+  "shipped_corpus_manifest_sha256": "10bdac303dc7d8b412d80129cde96552c718c25987604d4817dc53e96f9b1141",
   "training_backend": "pure_python"
 }

@@ -19,8 +19,14 @@ from vulnparse_pin.core.passes.types import (
     TopNPassOutput
 )
 from vulnparse_pin.core.passes.TopN.TN_triage_semantics import TNTriageConfig, ParsedPredicate
-from vulnparse_pin.core.passes.TopN.workers import _rank_findings_chunk_worker, _topn_asset_chunk_worker
-from vulnparse_pin.core.passes.TopN.workers import _is_private_ip, _is_public_ip
+from vulnparse_pin.core.passes.TopN.workers import (
+    _is_private_ip,
+    _is_private_ip_no_public_ports,
+    _is_public_ip,
+    _predicate_matches_worker,
+    _rank_findings_chunk_worker,
+    _topn_asset_chunk_worker,
+)
 
 if TYPE_CHECKING:
     from vulnparse_pin.core.classes.dataclass import RunContext, ScanResult
@@ -1428,26 +1434,20 @@ class TopNPass(Pass):
         normalized_text_blob: str,
         text_terms: set[str],
     ) -> bool:
-        _ = finding_text_blob
-        name = pred.name
-
-        if name == "ip_is_public":
-            return _is_public_ip(ip)
-        if name == "ip_is_private":
-            return _is_private_ip(ip)
-        if name == "any_port_in_public_list":
-            return any(p in self.cfg.inference.public_service_ports_set for p in ports_set)
-        if name == "port_in":
-            return any(p in ports_set for p in pred.ports)
-        if name == "hostname_contains_any":
-            return any(tok in hostname for tok in pred.tokens)
-        if name == "finding_text_contains_any":
-            min_hits = int(self.cfg.inference.finding_text_min_token_matches)
-            return _count_finding_text_token_hits(pred.tokens, normalized_text_blob, text_terms) >= min_hits
-        if name == "criticality_is":
-            return criticality in pred.tokens
-
-        return False
+        return _predicate_matches_worker(
+            pred_name=pred.name,
+            pred_ports=pred.ports,
+            pred_tokens=pred.tokens,
+            ip=ip,
+            hostname=hostname,
+            criticality=criticality,
+            ports_set=ports_set,
+            public_service_ports_set=self.cfg.inference.public_service_ports_set,
+            finding_text_blob=finding_text_blob,
+            normalized_text_blob=normalized_text_blob,
+            text_terms=text_terms,
+            finding_text_min_token_matches=int(self.cfg.inference.finding_text_min_token_matches),
+        )
 
 
 # -------------------------------------------

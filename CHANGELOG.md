@@ -18,6 +18,79 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.1.2] - 2026-12-08 SSDLC Security Hardening, Shipped ML Corpus, Quarterly Retraining & Contributor Standards
+
+### Added
+
+- **SSDLC Contributor Standards & PR/MR Templates (`CONTRIBUTING.md`, `.github/PULL_REQUEST_TEMPLATE.md`, `.gitlab/merge_request_templates/Default.md`)**: Documented plain-English SSDLC engineering requirements—fail-closed security invariants, anti-relaxation rules, the 4-pillar test standard, Python 3.11+ AST parity, hash-locked lockfiles, and `scripts/check_release_drift.py`—paired with matching GitHub Pull Request and GitLab Merge Request checklists.
+
+- **Glama MCP Quality & Maintenance Badge (`README.md`, `plugins/vpp-mcp/README.md`)**: Added the Glama MCP server score badge (`badges/score.svg`) to the project README and `vpp-mcp` plugin README so operators and IDE users can inspect live MCP server quality and maintenance status at a glance.
+- **Shared Transactional Deferral Engine & Hardened HTTP Base (`src/vulnparse_pin/core/deferral_tx.py`, `src/vulnparse_pin/utils/http_hardening.py`)**: Extracted unified transactional deferral execution (`execute_transactional_deferral`) and local HTTP security enforcement (`BoundedThreadingHTTPServer`, `HardenedLocalHttpHandlerBase`, `HttpSecurityPolicy`) so `vpp mcp`, `vpp gui`, and `vpp ui` share the exact same atomic YAML + DuckDB rollback and local HTTP protections instead of maintaining duplicate code.
+- **Shipped ML Reference Corpus & Quarterly Automated Refresh (`src/vulnparse_pin/resources/models/corpus/`, `src/vulnparse_pin/ml/corpus.py`, `benchmarks/ml/`, `.github/workflows/ml-quarterly-retrain.yml`, `.gitlab-ci.yml`)**:
+  - Bundled a compact, verified reference dataset (`170,889` bytes under the `250 KiB` / `256,000`-byte cap; `110` ACI and `96` Pre-KEV records) inside the package so teams can verify and calibrate ML models offline out of the box using `--corpus shipped` on `vpp ml eval|calibrate|train` and inspect `shipped_corpus` health in `vpp ml status`.
+  - Added an offline-reproducible public threat-intel corpus harvester (`benchmarks/ml/harvest_corpus.py`), deterministic pure-Python retraining with hard quality, size, and permission gates (`benchmarks/ml/train_models.py`, updated `benchmarks/ml/scorecard.json`), a quarterly GitHub Actions retraining PR workflow (`.github/workflows/ml-quarterly-retrain.yml`), and a self-hosted GitLab CI/CD and scheduled quarterly ML Merge Request pipeline (`.gitlab-ci.yml`).
+- **Round 2 Verification Suites (`tests/test_r2_phase1_*_gates.py`, `tests/test_ml_quarterly_corpus_and_pipeline.py`)**: Added 6 regression and contract suites covering core CLI/storage/UI hardening, enrichment and parser safety, ML integrity, pipeline passes, and the shipped ML corpus and quarterly refresh pipelines.
+
+### Changed
+
+- **CLI Ergonomics, Validation & Help Output (`src/vulnparse_pin/cli/args.py`, `src/vulnparse_pin/cli/commands.py`, `src/vulnparse_pin/app/bootstrap.py`)**:
+  - Updated `--allow-symlinks-read` help output to accurately display `(default: disabled)` so operators know symlink reads are blocked by default.
+  - Made `vpp scan --overlay-mode` and `--presentation` validation symmetric and clearer when `--overlay-mode` is passed without `--presentation`.
+  - Added `--assets PATH` support to `vpp ui` (alongside external `--db` and `--decisions` path authorization through `PermFileHandler`) so TUI sessions can inspect inline asset rules and external workspaces safely.
+  - Simplified runtime initialization in `initialize_runtime()` to invoke `paths.ensure_dirs()` once cleanly, and allowed `export_to_csv()` (`src/vulnparse_pin/utils/csv_exporter.py`) to accept both `str` and `Path` destinations.
+- **Centralized Parser Helpers, Reporting Pass Resolution & Deprecation Guard (`src/vulnparse_pin/parsers/`, `src/vulnparse_pin/utils/markdown_report.py`, `src/vulnparse_pin/utils/webhook_delivery.py`, `src/vulnparse_pin/utils/normalizer.py`)**:
+  - Centralized CVSS vector normalization and IP-address helpers in `src/vulnparse_pin/parsers/base_parser.py` for reuse across parsers, and made `coerce_list()` default handling immutable.
+  - Updated Markdown reporting (`markdown_report.py`) and webhook delivery (`webhook_delivery.py`) to resolve derived pass results version-tolerantly (`Scoring@3.0`/`2.0`/`1.0` and `TopN@3.0`/`2.0`/`1.0`).
+  - Updated deprecated `v1` JSON parser stubs (`nessus_parser.py`, `openvas_parser.py`) to fail cleanly with an explicit `RuntimeError` directing callers to supported streaming XML/SARIF/JSONL/CSV parsers.
+- **Shared Deferral Flow, Export Parity, Read-Only Fallbacks, TUI & Simulator Ergonomics (`vpp defer`, `vpp export`, `vpp ui`, `build_simulator_snapshot`)**:
+  - `vpp defer` now delegates directly to the shared transactional deferral engine (`core/deferral_tx.py:execute_transactional_deferral()`) so CLI, MCP, GUI, and TUI deferrals follow one consistent rollback path.
+  - `vpp export` now accepts `--assets` and `--decisions` and passes the merged `decisions_registry` to `DiffEngine`, matching MCP and GUI export behavior.
+  - `--debug-path-policy` now exits cleanly before performing filesystem writes, and read-only subcommands (`export`, `diff`, `simulate`, `verify`, `assets audit`, `intel status`, `ml status`) fall back to packaged defaults with stderr warnings on read-only directories while still failing closed on symlinks or corrupt configs.
+  - TUI `DeferralModal` (`vpp ui`) adds optional assumption fields with posture-safe `auto` defaults, strict future UTC expiry validation, and `"inline assets.yaml"` labeling when `--decisions` is unset.
+  - `build_simulator_snapshot` now includes zero-finding and 100%-waived assets with sanitized metadata, while `static-simulator` mode hides or disables live-only controls.
+
+### Fixed
+
+- **CLI Subcommand Reliability (`vpp ml`, `vpp intel sync`, `vpp diff`)**:
+  - `vpp ml` now supports custom signed `--model` artifact paths (verified via `.sig.json`), `--model-dir` for discovering signed artifacts (`status`) or placing trained/calibrated outputs (`train`/`calibrate`), and read-only `--db` / `--run-id` telemetry in `vpp ml status` (failing closed if an explicit `--db` or `--run-id` is missing).
+  - `vpp intel sync` now fails closed with clear errors when `--feed ghsa` or `--feed osv` omits `--ghsa` or `--osv`, when `--feed nvd` is combined with `--no-nvd`, or when an offline GHSA/OSV source fails to load, and `GHSAEnrichmentSource.load_offline()` now discovers lowercase/flat `*.json` advisory snapshots (such as `ghsa_demo.json` and `ghsa_urllib3.json`, refreshing the sanitized validation showcase `CVE-2023-43804` `pre_kev_score` from `0.9542` to `0.9704`) while rejecting empty or non-advisory JSON directories.
+  - `vpp diff --fail-on p1|p2` now catches non-implicit invalidated deferrals whose active target tier reaches `P1` (or `P1`/`P2` for `p2`) even when suppressed in the baseline run, and `resolve_run_ids()` rejects implicit baseline resolution when `target_run_id` is the oldest recorded run lacking a preceding baseline (preventing inverted newest-to-oldest diffs while preserving explicit same-run zero-delta comparisons).
+- **DuckDB Storage, Enrichment Caches, Scoring & Triage Parity (`src/vulnparse_pin/storage/`, `src/vulnparse_pin/utils/`, `src/vulnparse_pin/core/`)**:
+  - Fixed DuckDB re-ingestion of existing assets with zero new findings and deduplicated batches before `ON CONFLICT DO UPDATE` so multi-scanner re-ingests never hit duplicate-key errors.
+  - Fixed `FeedSpec.ttl_hours` property recursion (`src/vulnparse_pin/core/classes/dataclass.py`) and made `FeedCacheManager.is_fresh()` fail closed on naive or future-dated timestamps.
+  - Added thread-safe SQLite/signature locking in `NVDFeedCache` so concurrent lookups/writes cannot race cache verification.
+  - Added `NaN`/`Inf` rejection and `_memo_lock` thread safety in `ScoringPass` (plus `risk_score` consistency in `ScoringV3Pass`), parity between sequential and worker evaluation of `ip_is_private_no_public_ports` in `TopNPass`, and finite-number validation across triage semantics, calibration metrics, and Pre-KEV scoring.
+- **Parsers, Reports, Workbench UI & Drift Gate (`src/vulnparse_pin/parsers/`, `src/vulnparse_pin/reporting/`, `src/vulnparse_pin/ui/`, `src/vulnparse_pin/mcp/`, `scripts/check_release_drift.py`)**:
+  - Fixed `BaseParser._smart_chunk_lines()` handling of oversized first lines and whitespace, added the `"openvas:No_SigID"` fallback when OpenVAS OIDs are absent, and added a fail-closed per-host pending buffer cap in `QualysXMLParser`.
+  - Split percentage vs. ratio formatting into explicit `_fmt_pct` and `_fmt_ratio_pct` helpers so reports display accurate percentages without double-scaling.
+  - Fixed TUI (`vpp ui`) `#remediation-table` row highlighting and unavailable-state handling, and updated the shared 7-tab workbench (`ui_app.py`) with `Prev`/`Next` Findings pagination (`100` per page), `P1`+`P1B` priority filter alignment, and preserved `Diff & Drift` run selectors across reloads.
+  - Enforced strict `-rcN` pre-release changelog parity in `scripts/check_release_drift.py` (rejecting stable headings or compare links when `__version__` is a pre-release).
+- **Identity, Schema, Workbench, SSVC & Parser Reliability (`core/id.py`, `inventory_compiler.py`, `config.schema.json`, `storage/`, `ui_app.py`, `parsers/`)**:
+  - Updated OCI image normalization (`core/id.py`) to preserve single-segment digest references (`nginx@sha256:...`) and strip URL userinfo idempotently; `inventory_compiler.py` now indexes normalized non-glob `uris`, `images`, and `repos` during `--merge`.
+  - Updated `config.schema.json` `profile` enum to accept canonical `"bod-26-04"`, wired `VppDatabase.query_findings_page()` to forward `decision_status`, and defaulted unconfigured YAML paths inside `workspace_root` when `--workspace-root` is set.
+  - Reset run-scoped arrays on workbench UI run switches using a monotonic sequence guard, updated SSVC lookups to strip `signal:`/`capability:`/`chain:` prefixes and resolve `"ACI@3.0"`, and restored CSV `field_size_limit` cleanly alongside a `seekable()` guard.
+
+### Security
+
+- **Filesystem, Symlink & Permission Hardening (`src/vulnparse_pin/io/pfhandler.py`, `src/vulnparse_pin/core/apppaths.py`, `src/vulnparse_pin/core/config_source.py`, `src/vulnparse_pin/core/assets_context.py`)**:
+  - Updated `PermFileHandler` to raise `FilePathError` consistently on symlink loops (`ELOOP`) and enforce `stat.S_ISREG` regular-file checks (blocking FIFOs and device nodes) even when `--allow-symlinks-read` is enabled.
+  - Hardened `AppPaths.ensure_dirs()` and `ConfigSource.ensure_files()` with symlink-component rejection and atomic `0o600` file creation under restricted umask.
+  - Fixed `atomic_write_yaml_bytes()` so an explicit `file_mode=0o000` is preserved rather than coerced to `0o600`.
+- **Threat-Intel Policy, Redirects & Path Traversal Guards (`src/vulnparse_pin/app/io_resolution.py`, `src/vulnparse_pin/utils/feed_cache.py`)**:
+  - Unified offline and HTTPS feed-override URL validation (`validate_feed_override_url_policy`) across v1 and v2 CLI paths so `--offline` consistently rejects remote HTTP/HTTPS feed overrides.
+  - Added strict GHSA advisory ID path-traversal validation, `allow_redirects=False` enforcement, and cross-origin redirect header stripping (`Authorization`, `Cookie`, etc.) in `feed_cache.py`.
+- **Workspace Confinement, Pre-Dispatch HTTP Security & Webhook Authorization (`src/vulnparse_pin/mcp/`, `src/vulnparse_pin/ui/gui_server.py`, `src/vulnparse_pin/utils/http_hardening.py`, `src/vulnparse_pin/app/output.py`)**:
+  - Configured `--workspace-root` in both `vpp mcp` and `vpp gui` to enable read confinement by default (`enforce_root_read=True`), confining file reads and writes strictly to `[workspace_root]`.
+  - Moved `_enforce_security()` pre-dispatch validation ahead of method routing across all HTTP verbs in `HardenedLocalHttpHandlerBase`, returning uniform JSON `405`/`503` responses with `Server: VulnParse-Pin` (suppressing default server banners).
+  - Authorized `--output-runmanifest` paths through `PermFileHandler` before webhook delivery so invalid or disallowed manifest paths fail closed before outbound requests are sent.
+- **Supply-Chain & Homebrew Source-Build Hardening (`MANIFEST.in`, `packaging/Formula/vulnparse-pin.rb.tmpl`, `scripts/check_release_drift.py`)**:
+  - Bundled `packaging/requirements-build.txt` and `packaging/requirements-ui.txt` in `MANIFEST.in` and updated the Homebrew Formula template to run hash-locked `--no-isolation` wheel builds, `--require-hashes --only-binary=:all:` dependency installs, and SHA-256-pinned `--no-index --no-deps` local wheel installation during source fallback builds.
+  - Expanded Gate 5 in `scripts/check_release_drift.py` to audit Homebrew Formula and `packaging/*.py` supply-chain commands plus top-level workflow `permissions:` blocks across `.github/workflows/*.yml`.
+- **CLI Input Validation, ML Integrity, Enrichment & Storage Umask Hardening (`cli/args.py`, `ml/`, `utils/`, `parsers/`, `storage/`, `packaging/generate_cli_assets.py`)**:
+  - Empty or whitespace-only values for `--ghsa`, `--osv`, and `--nvd`/`--nvd-source` now fail closed with exit code `2`; `packaging/generate_cli_assets.py` tightens `_is_path_option` detection.
+  - Enforced unconditional primary `onnx_sha256` pinning and in-memory ONNX byte loading in `ml/registry.py`, colon-free text feature namespace isolation in `ml/distilled.py`, `offensive_confidence` separation alongside classifier `confidence`, and non-bool finite float checks across ML, scoring, triage, remediation, CVE selection, webhooks, canonical JSON, SARIF, Nuclei, and OpenVAS.
+  - Added zero-header ZIP bomb protection and OSV orphan index pruning, plus atomic `0o600` `.sig.json`, webhook spool, and DuckDB commit umask hardening.
+
 ## [2.1.1] - 2026-12-05 Supply-Chain Hash Locking, Parser Fuzzing, RPM 4.18+ Signing & Security Hardening
 
 ### Added
@@ -576,7 +649,8 @@ Incident Response, forensics, and compliance teams can now rely on the RunManife
 - Fixed downstream scoring/reporting usage of asset identity to avoid relying on finding-level IDs.
 - Resolved various unused import and unused variable issues in parser modules.
 
-[Unreleased]: https://github.com/QT-Ashley/VulnParse-Pin/compare/v2.1.1...HEAD
+[Unreleased]: https://github.com/QT-Ashley/VulnParse-Pin/compare/v2.1.2...HEAD
+[2.1.2]: https://github.com/QT-Ashley/VulnParse-Pin/compare/v2.1.1...v2.1.2
 [2.1.1]: https://github.com/QT-Ashley/VulnParse-Pin/compare/v2.1.0...v2.1.1
 [2.1.0]: https://github.com/QT-Ashley/VulnParse-Pin/compare/v2.0.1...v2.1.0
 [2.0.1]: https://github.com/QT-Ashley/VulnParse-Pin/compare/v2.0.0...v2.0.1

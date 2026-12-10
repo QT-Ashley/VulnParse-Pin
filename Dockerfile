@@ -2,14 +2,14 @@
 # Portable Source-Built Container Image for VulnParse-Pin (Apache-2.0)
 #
 # Build directly from this repository checkout:
-#   docker build -t vulnparse-pin:2.1.1 .
-#   docker build --build-arg EXTRAS="" -t vulnparse-pin:2.1.1-headless .
+#   docker build -t vulnparse-pin:2.1.2 .
+#   docker build --build-arg EXTRAS="" -t vulnparse-pin:2.1.2-headless .
 #
 # Run offline demo with read-only rootfs, dropped capabilities, and mounted workspace/cache:
 #   docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges:true \
 #     --tmpfs /tmp:rw,noexec,nosuid \
 #     -v "$PWD:/work" -v "vpp-cache:/cache" \
-#     vulnparse-pin:2.1.1 demo --no-ui --output-dir /work/vpp_demo_output --db /work/.vpp-demo.db
+#     vulnparse-pin:2.1.2 demo --no-ui --output-dir /work/vpp_demo_output --db /work/.vpp-demo.db
 
 # --- Stage 1: Build virtual environment and install VulnParse-Pin from source ---
 FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS builder
@@ -151,7 +151,7 @@ PY
 # --- Stage 2: Minimal non-root runtime compatible with --read-only rootfs ---
 FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS runtime
 
-ARG VPP_VERSION="2.1.1"
+ARG VPP_VERSION="2.1.2"
 
 LABEL org.opencontainers.image.title="VulnParse-Pin" \
       org.opencontainers.image.description="Audit-defensible vulnerability triage, BOD 26-04 SSVC decisioning, and multi-scanner normalization engine (vpp)." \

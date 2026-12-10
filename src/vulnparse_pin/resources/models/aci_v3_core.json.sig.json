@@ -1,9 +1,9 @@
 {
-  "digest": "fa5073bd390b1b7e2f5b20a483ff8c02ef3a37cb4af8f1e9bf15e022f4f6cd2e",
+  "digest": "93db4f760245654877454eeb2a9545d478768b7b70c73c7ea2ec096f623cafae",
   "mode": "sha256",
   "model_id": "aci_v3_core",
   "schema": 1,
-  "signature": "fa5073bd390b1b7e2f5b20a483ff8c02ef3a37cb4af8f1e9bf15e022f4f6cd2e",
-  "updated_at": "2026-11-30T22:54:55.715934Z",
+  "signature": "93db4f760245654877454eeb2a9545d478768b7b70c73c7ea2ec096f623cafae",
+  "updated_at": "2026-12-08T05:59:34.316242Z",
   "version": "3.0.0"
 }

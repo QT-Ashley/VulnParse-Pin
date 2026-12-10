@@ -1,6 +1,6 @@
 # Troubleshooting
 
-This guide helps diagnose and resolve common runtime, permission, cache, CLI, HTTP workbench, and TUI issues in VulnParse-Pin **v2.1.1**.
+This guide helps diagnose and resolve common runtime, permission, cache, CLI, HTTP workbench, and TUI issues in VulnParse-Pin **v2.1.2**.
 
 ## Fast Triage Flow
 
@@ -11,7 +11,7 @@ This guide helps diagnose and resolve common runtime, permission, cache, CLI, HT
 
 ---
 
-## v2.1.1 Common Issues & Fixes
+## v2.1.2 Common Issues & Fixes
 
 ### 1. DuckDB `.vpp.db` Symlink or Permission (`0o600` / `0o700`) Errors
 
@@ -29,10 +29,11 @@ This guide helps diagnose and resolve common runtime, permission, cache, CLI, HT
 ### 2. Read-Only `$HOME` or `XDG_DATA_HOME` Errors (`--portable`)
 
 **Symptoms:**
-- `PermissionError` or path policy errors when running `vpp scan`, `vpp diff`, `vpp export`, or `vpp intel` in containers (`--read-only` rootfs), restricted CI runners, or systemd services where `$HOME` / `~/.local/share` is non-writable.
+- `PermissionError` or path policy errors when running write-capable commands such as `vpp scan`, `vpp demo`, `vpp defer`, `vpp intel sync`, or `vpp ml calibrate`/`train` in containers (`--read-only` rootfs), restricted CI runners, or systemd services where `$HOME` / `~/.local/share` is non-writable.
 
-**Fixes:**
-- Pass `--portable` (`-P`) or set `VULNPARSE_PIN_PORTABLE=1` and run inside a writable working directory so VulnParse-Pin writes configs, caches, and logs under `./data`.
+**Behavior & Fixes:**
+- **Read-only subcommands automatically fall back:** `vpp export`, `vpp diff`, `vpp simulate`, `vpp verify`, `vpp assets audit`, `vpp intel status`, and `vpp ml status` automatically fall back to packaged default configs and stderr logging when `$HOME` or `XDG_DATA_HOME` is read-only (while still failing closed if any existing config file is a symlink or contains corrupt YAML/JSON).
+- **Write-capable commands (`scan`, `demo`, `defer`, `intel sync`, `ml calibrate`/`train`):** Pass `--portable` (`-P`) or set `VULNPARSE_PIN_PORTABLE=1` inside a writable working directory so VulnParse-Pin writes configs, caches, and logs under `./data`.
 - Alternatively, mount a writable volume and set `HOME=/work` or `XDG_DATA_HOME=/work/xdg`.
 - Note: `vpp verify <runmanifest.json>` is **strictly read-only by default** and does not write to `$HOME` or `XDG_DATA_HOME` unless you explicitly pass a custom `--log-file`.
 

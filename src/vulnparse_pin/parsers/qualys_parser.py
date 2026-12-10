@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import ipaddress
 from pathlib import Path
 import re
 from typing import Any, Dict, Iterable, Iterator, List, Optional, TYPE_CHECKING
@@ -21,6 +20,8 @@ from vulnparse_pin.parsers.base_parser import (
     extract_cves_from_text,
     extract_cwes_from_text,
     extract_ghsas_from_text,
+    is_ip_address,
+    normalize_cvss_vector,
     normalize_severity,
     safe_excerpt,
 )
@@ -30,6 +31,7 @@ if TYPE_CHECKING:
     from vulnparse_pin.core.classes.dataclass import RunContext
 
 
+_MAX_HOST_ITEM_BUFFER = 50_000
 _QUALYS_ROOT_TAGS = frozenset(
     {"SCAN", "SCAN_REPORT", "ASSET_DATA_REPORT", "HOST_LIST_VM_DETECTION_OUTPUT"}
 )
@@ -88,21 +90,7 @@ _SCAN_DATE_TAGS = frozenset(
 _SCAN_NAME_TAGS = frozenset({"TITLE", "SCAN_TITLE", "NAME"})
 
 
-def _normalize_cvss_vector(raw: Optional[str]) -> Optional[str]:
-    if raw is None:
-        return None
-    s = str(raw).strip()
-    if not s or s.startswith("SENTINEL:"):
-        return None
-    if len(s) >= 2 and s[0] == "(" and s[-1] == ")":
-        s = s[1:-1].strip()
-    if "#" in s:
-        prefix, rest = s.split("#", 1)
-        if prefix.upper().startswith("CVSS"):
-            s = rest.strip()
-    if len(s) >= 2 and s[0] == "(" and s[-1] == ")":
-        s = s[1:-1].strip()
-    return s or None
+_normalize_cvss_vector = normalize_cvss_vector
 
 
 def _norm_qid(raw: Optional[str]) -> Optional[str]:
@@ -135,14 +123,7 @@ def _first_text_by_local(root, names: Iterable[str]) -> Optional[str]:
     return None
 
 
-def _is_ip(value: str) -> bool:
-    if not value:
-        return False
-    try:
-        ipaddress.ip_address(value.strip())
-        return True
-    except ValueError:
-        return False
+_is_ip = is_ip_address
 
 
 class QualysXMLParser(BaseParser):
@@ -481,6 +462,11 @@ class QualysXMLParser(BaseParser):
                                         yield batch
                                         batch = []
                                 else:
+                                    if len(pending_vulns) >= _MAX_HOST_ITEM_BUFFER:
+                                        raise ValueError(
+                                            f"Qualys XML host pending vulnerabilities exceed safety limit "
+                                            f"({_MAX_HOST_ITEM_BUFFER}) before host identity (IP/FQDN) was observed."
+                                        )
                                     pending_vulns.append(raw_vuln)
         except (OSError, etree.XMLSyntaxError) as exc:
             raise ValueError(f"Failed to parse XML: {exc}") from exc

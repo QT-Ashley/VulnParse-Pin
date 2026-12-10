@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-import ipaddress
+import math
 from pathlib import Path
 import re
 from typing import Any, Dict, Iterator, List, Optional, Tuple, TYPE_CHECKING
@@ -20,6 +20,8 @@ from vulnparse_pin.parsers.base_parser import (
     extract_cves_from_text,
     extract_cwes_from_text,
     extract_ghsas_from_text,
+    is_ip_address,
+    normalize_cvss_vector,
     normalize_severity,
     safe_excerpt,
 )
@@ -37,31 +39,8 @@ _GVM_ROOT_TAGS = frozenset(
 )
 
 
-def _normalize_cvss_vector(raw: Optional[str]) -> Optional[str]:
-    if raw is None:
-        return None
-    s = str(raw).strip()
-    if not s or s.startswith("SENTINEL:"):
-        return None
-    if len(s) >= 2 and s[0] == "(" and s[-1] == ")":
-        s = s[1:-1].strip()
-    if "#" in s:
-        prefix, rest = s.split("#", 1)
-        if prefix.upper().startswith("CVSS"):
-            s = rest.strip()
-    if len(s) >= 2 and s[0] == "(" and s[-1] == ")":
-        s = s[1:-1].strip()
-    return s or None
-
-
-def _is_ip(value: str) -> bool:
-    if not value:
-        return False
-    try:
-        ipaddress.ip_address(value.strip())
-        return True
-    except ValueError:
-        return False
+_normalize_cvss_vector = normalize_cvss_vector
+_is_ip = is_ip_address
 
 
 class OpenVASXMLParser(BaseParser):
@@ -283,7 +262,10 @@ class OpenVASXMLParser(BaseParser):
         else:
             tags_str = ""
             title = self._safe_text(result.findtext("name")) or "SENTINEL:No_Title_Found"
-            cvss_score = raw_sev_score if raw_sev_score is not None else 0.0
+            if raw_sev_score is not None and math.isfinite(raw_sev_score):
+                cvss_score = max(0.0, min(10.0, raw_sev_score))
+            else:
+                cvss_score = 0.0
             solution = self._safe_text(result.findtext("solution")) or ""
             plugin_output = ""
             cves = []
@@ -308,7 +290,12 @@ class OpenVASXMLParser(BaseParser):
             detection_mode = "uncredentialed_banner"
             credentialed = False
 
-        if cvss_score is None and raw_sev_score is not None and 0.0 <= raw_sev_score <= 10.0:
+        if (
+            cvss_score is None
+            and raw_sev_score is not None
+            and math.isfinite(raw_sev_score)
+            and 0.0 <= raw_sev_score <= 10.0
+        ):
             cvss_score = raw_sev_score
 
         severity = normalize_severity(raw_threat, cvss_score)
@@ -334,7 +321,7 @@ class OpenVASXMLParser(BaseParser):
             fidelity_tier = "low"
             ingestion_confidence = 0.50
 
-        scanner_sig = f"openvas:{oid}" if oid != "SENTINEL:No_OID" else "No_SigID"
+        scanner_sig = f"openvas:{oid}" if oid != "SENTINEL:No_OID" else "openvas:No_SigID"
 
         return {
             "ip_address": ip_address,

@@ -160,7 +160,7 @@ Ranked package upgrades, container image rebuilds, service fixes, and code chang
 | Rank | Action ID | Type | Title | Target Key | Findings | Assets | KEV | P1 | Pre-KEV | Risk Reduced | Cum. Share |
 |------|-----------|------|-------|------------|----------|--------|-----|----|---------|--------------|------------|
 {% for ra in remediation_actions %}
-| {{ ra.rank }} | {{ ra.action_id | md_escape }} | {{ ra.action_type | md_escape }} | {{ ra.title | md_escape }} | {{ ra.target_key | md_escape }} | {{ ra.finding_count }} | {{ ra.asset_count }} | {{ ra.kev_count }} | {{ ra.p1_count }} | {{ ra.pre_kev_count }} | {{ ra.operational_risk_reduced | fmt_score }} | {{ ra.cumulative_risk_share | fmt_pct }} |
+| {{ ra.rank }} | {{ ra.action_id | md_escape }} | {{ ra.action_type | md_escape }} | {{ ra.title | md_escape }} | {{ ra.target_key | md_escape }} | {{ ra.finding_count }} | {{ ra.asset_count }} | {{ ra.kev_count }} | {{ ra.p1_count }} | {{ ra.pre_kev_count }} | {{ ra.operational_risk_reduced | fmt_score }} | {{ ra.cumulative_risk_share | fmt_ratio_pct }} |
 {% endfor %}
 
 {% endif %}

@@ -15,8 +15,9 @@ import json
 import os
 from pathlib import Path
 import stat
-from typing import Any, Dict, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
+from vulnparse_pin.ml.calibration import _require_finite_float
 from vulnparse_pin.storage.db import _check_no_symlinks_or_loops, open_for_write_non_pfh
 
 MAX_MODEL_ARTIFACT_BYTES = 2 * 1024 * 1024  # Strictly < 2 MB
@@ -26,13 +27,25 @@ MODEL_HMAC_ENV = "VP_MODEL_HMAC_KEY"
 VALID_PROVIDERS = frozenset({"auto", "core", "onnx"})
 
 _BUILTIN_MODEL_MAP: Dict[str, str] = {
+    "aci": "aci_v3_core.json",
     "aci_v3_core": "aci_v3_core.json",
     "aci_v3": "aci_v3_core.json",
     "aci@3.0": "aci_v3_core.json",
+    "pre_kev": "pre_kev_v1_core.json",
+    "pre-kev": "pre_kev_v1_core.json",
     "pre_kev_v1_core": "pre_kev_v1_core.json",
     "pre_kev_v1": "pre_kev_v1_core.json",
     "pre_kev@1.0": "pre_kev_v1_core.json",
 }
+
+BUILTIN_MODEL_CLI_ALIASES = frozenset(_BUILTIN_MODEL_MAP.keys())
+
+
+def is_builtin_model_alias(model_id_or_path: Union[str, Path]) -> bool:
+    """Return True if the supplied identifier matches a built-in model alias."""
+    if isinstance(model_id_or_path, Path):
+        return False
+    return str(model_id_or_path or "").strip().lower() in BUILTIN_MODEL_CLI_ALIASES
 
 
 class ModelIntegrityError(ValueError):
@@ -187,9 +200,16 @@ def _verify_signature_payload(
     secret: Optional[bytes],
     label: str,
 ) -> str:
-    mode = str(sig_data.get("mode", "")).strip().lower()
-    expected_digest = str(sig_data.get("digest", "")).strip().lower()
-    expected_sig = str(sig_data.get("signature", "")).strip().lower()
+    raw_mode = sig_data.get("mode")
+    raw_digest = sig_data.get("digest")
+    raw_sig = sig_data.get("signature")
+    if not isinstance(raw_mode, str) or not isinstance(raw_digest, str) or not isinstance(raw_sig, str):
+        raise ModelIntegrityError(
+            f"{label} signature fields 'mode', 'digest', and 'signature' must be strings."
+        )
+    mode = raw_mode.strip().lower()
+    expected_digest = raw_digest.strip().lower()
+    expected_sig = raw_sig.strip().lower()
 
     if not expected_digest or not hmac.compare_digest(expected_digest, current_digest):
         raise ModelIntegrityError(f"{label} SHA-256 digest mismatch.")
@@ -212,6 +232,111 @@ def _verify_signature_payload(
     if not expected_sig or not hmac.compare_digest(expected_sig, current_sig):
         raise ModelIntegrityError(f"{label} signature verification failed.")
     return mode
+
+
+def _validate_model_payload_schema(
+    payload: Dict[str, Any],
+    *,
+    model_path: Path,
+    require_weights: bool = True,
+) -> Tuple[str, str, str]:
+    raw_model_id = payload.get("model_id")
+    if not isinstance(raw_model_id, str) or not raw_model_id.strip():
+        raise ModelIntegrityError(
+            f"ML model artifact '{model_path}' requires non-empty string 'model_id'."
+        )
+    raw_version = payload.get("version")
+    if not isinstance(raw_version, str) or not raw_version.strip():
+        raise ModelIntegrityError(
+            f"ML model artifact '{model_path}' requires non-empty string 'version'."
+        )
+    raw_task = payload.get("task")
+    if not isinstance(raw_task, str) or not raw_task.strip():
+        raise ModelIntegrityError(
+            f"ML model artifact '{model_path}' requires non-empty string 'task'."
+        )
+
+    if "schema_version" in payload and payload["schema_version"] is not None:
+        sv = payload["schema_version"]
+        if isinstance(sv, bool) or not isinstance(sv, int):
+            raise ModelIntegrityError(
+                f"ML model artifact '{model_path}' field 'schema_version' must be an integer."
+            )
+
+    raw_labels = payload.get("labels")
+    raw_models = payload.get("models")
+    if require_weights or raw_labels is not None or raw_models is not None:
+        if not isinstance(raw_labels, list) or not raw_labels:
+            raise ModelIntegrityError(
+                f"ML model artifact '{model_path}' requires a non-empty list of string 'labels'."
+            )
+        labels_clean: List[str] = []
+        for idx, lbl in enumerate(raw_labels):
+            if not isinstance(lbl, str) or not lbl.strip():
+                raise ModelIntegrityError(
+                    f"ML model artifact '{model_path}' label at index {idx} must be a non-empty string."
+                )
+            labels_clean.append(lbl)
+
+        if not isinstance(raw_models, dict):
+            raise ModelIntegrityError(
+                f"ML model artifact '{model_path}' requires dict 'models'."
+            )
+        for lbl in labels_clean:
+            if lbl not in raw_models:
+                raise ModelIntegrityError(
+                    f"ML model artifact '{model_path}' is missing weight spec for label '{lbl}'."
+                )
+        for lbl, spec in raw_models.items():
+            if not isinstance(lbl, str) or not lbl.strip():
+                raise ModelIntegrityError(
+                    f"ML model artifact '{model_path}' has invalid model label key {lbl!r}."
+                )
+            if not isinstance(spec, dict):
+                raise ModelIntegrityError(
+                    f"ML model artifact '{model_path}' spec for label '{lbl}' must be an object."
+                )
+            if "bias" in spec:
+                try:
+                    _require_finite_float(spec["bias"], name=f"models[{lbl!r}].bias")
+                except ValueError as exc:
+                    raise ModelIntegrityError(str(exc)) from exc
+            if "platt" in spec:
+                platt = spec["platt"]
+                if not isinstance(platt, dict):
+                    raise ModelIntegrityError(
+                        f"ML model artifact '{model_path}' platt block for '{lbl}' must be an object."
+                    )
+                for pkey in ("a", "b"):
+                    if pkey in platt:
+                        try:
+                            _require_finite_float(platt[pkey], name=f"models[{lbl!r}].platt.{pkey}")
+                        except ValueError as exc:
+                            raise ModelIntegrityError(str(exc)) from exc
+            if "weights" in spec:
+                weights = spec["weights"]
+                if not isinstance(weights, dict):
+                    raise ModelIntegrityError(
+                        f"ML model artifact '{model_path}' weights for '{lbl}' must be an object."
+                    )
+                for wk, wv in weights.items():
+                    if not isinstance(wk, str) or not wk:
+                        raise ModelIntegrityError(
+                            f"ML model artifact '{model_path}' weight key in '{lbl}' must be a non-empty string."
+                        )
+                    try:
+                        _require_finite_float(wv, name=f"models[{lbl!r}].weights[{wk!r}]")
+                    except ValueError as exc:
+                        raise ModelIntegrityError(str(exc)) from exc
+
+    if "onnx_vocab" in payload and payload["onnx_vocab"] is not None:
+        ov = payload["onnx_vocab"]
+        if not isinstance(ov, list) or not all(isinstance(x, str) and x for x in ov):
+            raise ModelIntegrityError(
+                f"ML model artifact '{model_path}' field 'onnx_vocab' must be a list of non-empty strings."
+            )
+
+    return raw_model_id.strip(), raw_version.strip(), raw_task.strip()
 
 
 def _load_optional_onnx_session(
@@ -246,8 +371,16 @@ def _load_optional_onnx_session(
     if onnx_path is not None:
         candidate_onnx = Path(onnx_path)
     else:
-        raw_ref = sig_payload.get("onnx_path") or model_payload.get("onnx_path")
-        if isinstance(raw_ref, str) and raw_ref.strip():
+        raw_ref = (
+            sig_payload["onnx_path"]
+            if "onnx_path" in sig_payload and sig_payload["onnx_path"] is not None
+            else model_payload.get("onnx_path")
+        )
+        if raw_ref is not None:
+            if not isinstance(raw_ref, str) or not raw_ref.strip():
+                raise ModelIntegrityError(
+                    "Companion onnx_path inside model metadata must be a non-empty relative string."
+                )
             ref_p = Path(raw_ref.strip())
             if ref_p.is_absolute():
                 raise ModelIntegrityError("Companion onnx_path inside model metadata must be relative.")
@@ -275,14 +408,32 @@ def _load_optional_onnx_session(
     onnx_digest = hashlib.sha256(onnx_bytes).hexdigest()
 
     onnx_sig_path = Path(f"{candidate_onnx}.sig.json")
-    expected_onnx_sha = str(sig_payload.get("onnx_sha256") or "").strip().lower()
+    raw_expected_onnx_sha = sig_payload.get("onnx_sha256")
+    if "onnx_sha256" in sig_payload and raw_expected_onnx_sha is not None:
+        if not isinstance(raw_expected_onnx_sha, str) or not raw_expected_onnx_sha.strip():
+            raise ModelIntegrityError("Primary model signature 'onnx_sha256' must be a non-empty string.")
+        expected_onnx_sha = raw_expected_onnx_sha.strip().lower()
+    else:
+        expected_onnx_sha = ""
+
+    verified = False
+    # Enforce primary signature's onnx_sha256 UNCONDITIONALLY whenever present,
+    # even when a companion .onnx.sig.json sidecar also exists and validates.
+    if expected_onnx_sha:
+        if not hmac.compare_digest(expected_onnx_sha, onnx_digest):
+            raise ModelIntegrityError("ONNX companion SHA-256 digest mismatch.")
+        verified = True
+
     if os.path.lexists(str(onnx_sig_path)):
         sig_raw, _ = _read_verified_regular_bytes(
             onnx_sig_path,
             max_bytes=MAX_SIGNATURE_ARTIFACT_BYTES,
             label="ONNX Model Signature",
         )
-        onnx_sig_data = json.loads(sig_raw.decode("utf-8"), parse_constant=_reject_nan_constant)
+        try:
+            onnx_sig_data = json.loads(sig_raw.decode("utf-8"), parse_constant=_reject_nan_constant)
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+            raise ModelIntegrityError(f"Invalid ONNX signature JSON '{onnx_sig_path}': {exc}") from exc
         if not isinstance(onnx_sig_data, dict):
             raise ModelIntegrityError("ONNX signature payload must be a JSON object.")
         _verify_signature_payload(
@@ -291,20 +442,20 @@ def _load_optional_onnx_session(
             secret=secret,
             label="ONNX Model Artifact",
         )
-    elif expected_onnx_sha:
-        if not hmac.compare_digest(expected_onnx_sha, onnx_digest):
-            raise ModelIntegrityError("ONNX companion SHA-256 digest mismatch.")
-    elif provider == "onnx":
-        raise ModelIntegrityError(
-            f"ONNX companion model '{candidate_onnx.name}' lacks a valid signature or onnx_sha256."
-        )
-    else:
+        verified = True
+
+    if not verified:
+        if provider == "onnx":
+            raise ModelIntegrityError(
+                f"ONNX companion model '{candidate_onnx.name}' lacks a valid signature or onnx_sha256."
+            )
         return "core", None, None, None
 
     if not ort_available:
         return "core", None, None, None
 
-    session = ort_mod.InferenceSession(str(candidate_onnx), providers=["CPUExecutionProvider"])
+    # Pass verified in-memory bytes to InferenceSession to eliminate post-hash TOCTOU re-open.
+    session = ort_mod.InferenceSession(onnx_bytes, providers=["CPUExecutionProvider"])
     return "onnx", session, candidate_onnx, f"sha256:{onnx_digest}"
 
 
@@ -366,9 +517,11 @@ def load_signed_model(
         if not isinstance(payload, dict):
             raise ModelIntegrityError(f"ML model artifact '{model_path}' must be a JSON object.")
 
-        model_id = str(payload.get("model_id") or model_path.stem).strip()
-        version = str(payload.get("version") or "1.0").strip()
-        task = str(payload.get("task") or "").strip()
+        model_id, version, task = _validate_model_payload_schema(
+            payload,
+            model_path=model_path,
+            require_weights=True,
+        )
         if expected_task is not None and task != expected_task:
             raise ModelIntegrityError(
                 f"ML model '{model_id}' task '{task}' does not match expected task '{expected_task}'."
@@ -412,6 +565,11 @@ def write_signed_model_artifact(
     if not isinstance(payload, dict):
         raise ValueError("Model payload must be a JSON-serializable dict.")
     target = Path(path)
+    model_id, version, _ = _validate_model_payload_schema(
+        payload,
+        model_path=target,
+        require_weights=False,
+    )
     serialized = json.dumps(payload, indent=2, sort_keys=True, allow_nan=False, ensure_ascii=True) + "\n"
     encoded = serialized.encode("utf-8")
     if len(encoded) >= MAX_MODEL_ARTIFACT_BYTES:
@@ -429,8 +587,8 @@ def write_signed_model_artifact(
 
     sig_payload: Dict[str, Any] = {
         "schema": 1,
-        "model_id": str(payload.get("model_id") or target.stem),
-        "version": str(payload.get("version") or "1.0"),
+        "model_id": model_id,
+        "version": version,
         "mode": sig_mode,
         "digest": digest,
         "signature": sig_value,
@@ -439,17 +597,30 @@ def write_signed_model_artifact(
 
     if onnx_path is not None:
         onnx_p = Path(onnx_path)
+        try:
+            _check_no_symlinks_or_loops(target, label="ML Model Artifact")
+            _check_no_symlinks_or_loops(onnx_p, label="ONNX Model Artifact")
+        except ValueError as exc:
+            raise ModelIntegrityError(str(exc)) from exc
+        target_dir_resolved = target.parent.resolve()
+        onnx_resolved = onnx_p.resolve()
+        try:
+            rel_onnx = onnx_resolved.relative_to(target_dir_resolved)
+        except ValueError as exc:
+            raise ValueError(
+                f"Companion ONNX artifact '{onnx_p}' must reside within model directory '{target.parent}'."
+            ) from exc
+        if not rel_onnx.parts or rel_onnx.parts == (".",) or ".." in rel_onnx.parts:
+            raise ValueError(
+                f"Companion ONNX artifact '{onnx_p}' must be a relative file path inside '{target.parent}'."
+            )
         onnx_bytes, _ = _read_verified_regular_bytes(
             onnx_p,
             max_bytes=MAX_ONNX_ARTIFACT_BYTES,
             label="ONNX Model Artifact",
         )
         onnx_digest = hashlib.sha256(onnx_bytes).hexdigest()
-        try:
-            rel_onnx = onnx_p.resolve().relative_to(target.resolve().parent)
-            sig_payload["onnx_path"] = rel_onnx.as_posix()
-        except ValueError:
-            pass
+        sig_payload["onnx_path"] = rel_onnx.as_posix()
         sig_payload["onnx_sha256"] = onnx_digest
 
     sig_path = Path(f"{target}.sig.json")
@@ -474,3 +645,55 @@ def write_signed_model_artifact(
         fh.write(sig_text)
 
     return target
+
+
+def discover_signed_models_in_dir(
+    model_dir: Union[str, Path],
+    *,
+    provider: str = "auto",
+    hmac_key: Optional[Union[str, bytes]] = None,
+    pfh: Optional[Any] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Validate and list signed ML model JSON artifacts inside `model_dir`,
+    skipping `.sig.json` sidecars and recording integrity status per artifact.
+    """
+    target_dir = Path(model_dir).expanduser()
+    if pfh is not None:
+        target_dir = Path(pfh.ensure_readable_dir(target_dir, label="ML Model Directory"))
+    else:
+        _check_no_symlinks_or_loops(target_dir, label="ML Model Directory")
+        if not target_dir.is_dir():
+            raise FileNotFoundError(f"ML model directory does not exist: {target_dir}")
+
+    discovered: List[Dict[str, Any]] = []
+    for entry in sorted(target_dir.iterdir()):
+        if not entry.name.endswith(".json") or entry.name.endswith(".sig.json"):
+            continue
+        try:
+            if pfh is not None:
+                entry = Path(pfh.ensure_readable_file(entry, label="ML Model Artifact", log=False))
+            loaded = load_signed_model(entry, provider=provider, hmac_key=hmac_key)
+            discovered.append(
+                {
+                    "model_id": loaded.model_id,
+                    "version": loaded.version,
+                    "task": loaded.task,
+                    "path": str(loaded.path),
+                    "sha256": loaded.sha256,
+                    "size_bytes": loaded.size_bytes,
+                    "signature_valid": True,
+                    "signature_mode": loaded.signature_mode,
+                    "provider": loaded.provider,
+                }
+            )
+        except Exception as exc:
+            discovered.append(
+                {
+                    "model_id": entry.stem,
+                    "path": str(entry),
+                    "signature_valid": False,
+                    "error": str(exc),
+                }
+            )
+    return discovered

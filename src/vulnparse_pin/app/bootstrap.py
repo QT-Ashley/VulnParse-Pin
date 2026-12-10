@@ -5,17 +5,22 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import errno
+import json
+import logging
+import os
 from pathlib import Path
+import sys
 from typing import Any, Optional
 
 from vulnparse_pin import __version__
-from vulnparse_pin.core.apppaths import AppPaths, ensure_user_configs, load_config
-from vulnparse_pin.core.classes.dataclass import FeedSpec, RunContext, Services, WebhookEndpointConfig, WebhookRuntimeConfig
+from vulnparse_pin.core.apppaths import AppPaths, _assert_no_symlink_components
+from vulnparse_pin.core.classes.dataclass import FeedCachePolicy, FeedSpec, RunContext, Services, WebhookEndpointConfig, WebhookRuntimeConfig
 from vulnparse_pin.core.classes.execution_manifest import LedgerService
 from vulnparse_pin.core.classes.pass_classes import PassRunner
 from vulnparse_pin.core.classes.scoring_pol import ScoringPolicyV1
 from vulnparse_pin.core.config_projector import ConfigProjector, RuntimeConfigBundle
-from vulnparse_pin.core.config_source import ConfigSource
+from vulnparse_pin.core.config_source import ConfigFileSet, ConfigSource, RawConfigPayloads
 from vulnparse_pin.core.config_validator import ConfigValidator
 from vulnparse_pin.core.passes.ACI.aci_pass import AttackCapabilityInferencePass
 from vulnparse_pin.core.passes.Nmap.nmap_adapter_pass import NmapAdapterPass
@@ -24,11 +29,11 @@ from vulnparse_pin.core.passes.Summary.summary_pass import SummaryConfig, Summar
 from vulnparse_pin.core.passes.TopN.TN_triage_config import TriageConfigLoadResult, load_tn_config
 from vulnparse_pin.core.passes.TopN.topn_pass import TopNPass
 from vulnparse_pin.core.schema_detector import SchemaDetector
-from vulnparse_pin.io.pfhandler import PermFileHandler
+from vulnparse_pin.io.pfhandler import FilePathError, FilePermissionError, PermFileHandler
 from vulnparse_pin.parsers import PARSER_SPECS
 from vulnparse_pin.utils.banner import print_banner
 from vulnparse_pin.utils.feed_cache import FeedCacheManager
-from vulnparse_pin.utils.logger import LoggerWrapper
+from vulnparse_pin.utils.logger import ConsoleFormatter, LoggerWrapper, VulnParseRecordFilter
 from vulnparse_pin.utils.nvdcacher import NVDFeedCache, nvd_policy_from_config
 
 from vulnparse_pin.app.runtime_helpers import _require, build_feed_cache_policy, build_run_log, load_score_policy
@@ -130,6 +135,161 @@ def _build_webhook_runtime_config(cfg_yaml: dict, args: Any) -> WebhookRuntimeCo
     )
 
 
+class _StderrOnlyLogger:
+    """Stderr-only logger matching LoggerWrapper API without touching the filesystem."""
+
+    def __init__(self, log_level: str = "INFO") -> None:
+        self.logall = logging.getLogger("vulnparse.stderr_only")
+        self.log_file = logging.getLogger("vulnparse.stderr_only.file")
+        self.logall.handlers.clear()
+        self.log_file.handlers.clear()
+
+        level = getattr(logging, str(log_level or "INFO").upper(), logging.INFO)
+        self.logall.setLevel(level)
+        self.logall.propagate = False
+        self.log_file.setLevel(logging.DEBUG)
+        self.log_file.propagate = False
+
+        console_handler = logging.StreamHandler(sys.stderr)
+        console_handler.setLevel(level)
+        console_handler.setFormatter(ConsoleFormatter())
+        console_handler.addFilter(VulnParseRecordFilter(default_label=""))
+        self.logall.addHandler(console_handler)
+        self.log_file.addHandler(logging.NullHandler())
+
+    def debug(self, msg: str, *args: Any, **kwargs: Any) -> None:
+        self.log_file.debug(msg, *args, **kwargs)
+
+    def info(self, msg: str, *args: Any, **kwargs: Any) -> None:
+        self.log_file.info(msg, *args, **kwargs)
+
+    def warning(self, msg: str, *args: Any, **kwargs: Any) -> None:
+        self.log_file.warning(msg, *args, **kwargs)
+
+    def error(self, msg: str, *args: Any, **kwargs: Any) -> None:
+        self.log_file.error(msg, *args, **kwargs)
+
+    def exception(self, msg: str, *args: Any, **kwargs: Any) -> None:
+        self.log_file.exception(msg, *args, **kwargs)
+
+    def success(self, msg: str, *args: Any, **kwargs: Any) -> None:
+        self.log_file.success(msg, *args, **kwargs)
+
+    def phase(self, phase: str) -> None:
+        pstr = f"======= {phase.upper()} ======="
+        self.logall.info(pstr, extra={"label": "PHASE"})
+
+    def print_info(self, msg: str, label: Optional[str] = None) -> None:
+        self.logall.info(msg, extra={"label": label} if label else {})
+
+    def print_success(self, msg: str, label: Optional[str] = None) -> None:
+        self.logall.success(msg, extra={"label": label} if label else {})
+
+    def print_warning(self, msg: str, label: Optional[str] = None) -> None:
+        self.logall.warning(msg, extra={"label": label} if label else {})
+
+    def print_error(self, msg: str, label: Optional[str] = None) -> None:
+        self.logall.error(msg, extra={"label": label} if label else {})
+
+    def print_debug(self, msg: str, label: Optional[str] = None) -> None:
+        self.logall.debug(msg, extra={"label": label} if label else {})
+
+
+def _is_readonly_subcommand(args: Any) -> bool:
+    """Return True for read-only CLI subcommands allowed to fall back to packaged defaults + stderr logging."""
+    explicit = getattr(args, "_read_only_bootstrap", None)
+    if explicit is not None:
+        return bool(explicit)
+    cmd = str(getattr(args, "command", "") or "").strip().lower()
+    action = str(getattr(args, "action", "") or "").strip().lower()
+    if cmd in {"export", "diff", "simulate", "verify"}:
+        return True
+    if cmd == "assets" and action == "audit":
+        return True
+    if cmd == "intel" and action == "status":
+        return True
+    if cmd == "ml" and action == "status":
+        return True
+    return False
+
+
+def _is_ro_fs_error(exc: BaseException | None) -> bool:
+    """Return True strictly for read-only/permission OS errors (PermissionError, EACCES, EROFS)."""
+    if exc is None:
+        return False
+    if isinstance(exc, PermissionError):
+        return True
+    if isinstance(exc, OSError) and exc.errno in (errno.EACCES, errno.EROFS):
+        return True
+    return False
+
+
+def _is_pfh_ro_write_error(exc: BaseException) -> bool:
+    """Return True when a PFH write check failed solely due to read-only/EACCES/EROFS permissions, never symlinks."""
+    if isinstance(exc, FilePermissionError):
+        return True
+    if isinstance(exc, FilePathError):
+        return _is_ro_fs_error(exc.__cause__)
+    return _is_ro_fs_error(exc)
+
+
+def _read_readonly_payloads_with_fallback(ctx: RunContext, files: ConfigFileSet) -> RawConfigPayloads:
+    """
+    Read any pre-existing on-disk config files via PFH (failing closed on symlinks or corrupt YAML/JSON)
+    and fall back to packaged defaults ONLY for files that do not exist on disk.
+    """
+    from ruamel.yaml import YAML
+    from ruamel.yaml.error import YAMLError
+
+    defaults = ConfigSource.load_packaged_defaults()
+    yaml_loader = YAML(typ="safe", pure=True)
+
+    _assert_no_symlink_components(files.global_yaml, label="Config file (config.yaml)")
+    if os.path.lexists(str(files.global_yaml)):
+        try:
+            with ctx.pfh.open_for_read(files.global_yaml, mode="r", label="Global Config (YAML)") as r:
+                cfg_yaml = yaml_loader.load(r)
+        except (TypeError, ValueError, YAMLError) as e:
+            raise RuntimeError("Could not parse yaml file.") from e
+        if not isinstance(cfg_yaml, dict):
+            raise RuntimeError("Global config must be an object/mapping at top-level.")
+        ConfigSource._reject_nonfinite(cfg_yaml, path="config.yaml")
+    else:
+        cfg_yaml = defaults.global_config
+
+    _assert_no_symlink_components(files.scoring_json, label="Config file (scoring.json)")
+    if os.path.lexists(str(files.scoring_json)):
+        try:
+            with ctx.pfh.open_for_read(files.scoring_json, mode="r", label="Scoring Config (JSON)") as r:
+                cfg_json = json.load(r, parse_constant=ConfigSource._reject_json_constant)
+        except (json.JSONDecodeError, TypeError, ValueError) as e:
+            raise RuntimeError("Could not load json config file.") from e
+        if not isinstance(cfg_json, dict):
+            raise RuntimeError("Scoring config must be an object at top-level.")
+        ConfigSource._reject_nonfinite(cfg_json, path="scoring.json")
+    else:
+        cfg_json = defaults.scoring_config
+
+    _assert_no_symlink_components(files.topn_json, label="Config file (tn_triage.json)")
+    if os.path.lexists(str(files.topn_json)):
+        try:
+            with ctx.pfh.open_for_read(files.topn_json, mode="r", label="TopN Config (JSON)") as r:
+                cfg_topn = json.load(r, parse_constant=ConfigSource._reject_json_constant)
+        except (json.JSONDecodeError, TypeError, ValueError) as e:
+            raise RuntimeError("Could not load json config file.") from e
+        if not isinstance(cfg_topn, dict):
+            raise RuntimeError("TopN config must be an object at top-level.")
+        ConfigSource._reject_nonfinite(cfg_topn, path="tn_triage.json")
+    else:
+        cfg_topn = defaults.topn_config
+
+    return RawConfigPayloads(
+        global_config=cfg_yaml,
+        scoring_config=cfg_json,
+        topn_config=cfg_topn,
+    )
+
+
 def initialize_runtime(
     args: Any,
     *,
@@ -137,16 +297,83 @@ def initialize_runtime(
     paths_override: Optional[AppPaths] = None,
 ) -> RuntimeBootstrapState:
     paths = paths_override or AppPaths.resolve(portable=getattr(args, "portable", None))
-    paths.ensure_dirs()
+    log_level = str(getattr(args, "log_level", "INFO") or "INFO")
+    debug_only = bool(getattr(args, "debug_path_policy", False))
+
+    FEED_SPECS = {
+        "epss": FeedSpec(key="epss", filename="epss_cache.csv", label="EPSS"),
+        "kev": FeedSpec(key="kev", filename="kev_cache.json", label="CISA KEV"),
+        "exploit_db": FeedSpec(key="exploit_db", filename="files_exploit.csv", label="Exploit-DB"),
+    }
+
+    if debug_only:
+        logger: Any = _StderrOnlyLogger(log_level=log_level)
+        pfh = build_pfh(paths, logger, args)
+        logger.print_info(f"\n{pfh.describe_policy()}", label="Path Policy")
+        ctx = RunContext(paths=paths, pfh=pfh, logger=logger, services=None)
+        feed_cache = FeedCacheManager(
+            cache_dir=paths.cache_dir,
+            pfh=pfh,
+            logger=logger,
+            specs=FEED_SPECS,
+            policy=FeedCachePolicy(default_ttl_hours=24, ttl_hours={}),
+            nvd_feeds_dir=paths.nvd_feeds_dir,
+        )
+        return RuntimeBootstrapState(
+            paths=paths,
+            pfh=pfh,
+            ctx=ctx,
+            logger=logger,
+            cfg_yaml={},
+            scoring_cfg={},
+            topn_cfg={},
+            cfg_yaml_path=paths.config_path_yaml(),
+            cfg_score_path=paths.config_path_scoring(),
+            cfg_topn_path=paths.config_path_topn(),
+            nvd_cache=None,
+            nvd_status="Disabled (--debug-path-policy)",
+            nvdpol_start_y=2002,
+            nvdpol_end_y=datetime.now(timezone.utc).year,
+            feed_cache=feed_cache,
+            detector=SchemaDetector(PARSER_SPECS),
+            passesList=[],
+            passOrchestrator=PassRunner([]),
+            config_bundle=None,
+            debug_path_policy_only=True,
+        )
+
+    is_readonly = _is_readonly_subcommand(args)
+    config_degraded = False
+    try:
+        files = ConfigSource.ensure_files(paths)
+    except OSError as exc:
+        if not (is_readonly and _is_ro_fs_error(exc)):
+            raise
+        config_degraded = True
+        files = ConfigFileSet(
+            global_yaml=paths.config_path_yaml(),
+            scoring_json=paths.config_path_scoring(),
+            topn_json=paths.config_path_topn(),
+        )
+    cfg_yaml_path = files.global_yaml
+    cfg_score_path = files.scoring_json
+    cfg_topn_path = files.topn_json
 
     suppress_banner = bool(quiet_banner) if quiet_banner is not None else bool(getattr(args, "_quiet_banner", False))
     if not suppress_banner:
         print_banner()
 
-    log_level = str(getattr(args, "log_level", "INFO") or "INFO")
     bootstrap_log = paths.log_dir / "bootstrap.log"
-    logwrap = LoggerWrapper(str(bootstrap_log), log_level=log_level)
-    logger = logwrap
+    if bool(getattr(args, "forbid_symlinks_write", True)):
+        _assert_no_symlink_components(bootstrap_log, label="Bootstrap Log File")
+    log_degraded = False
+    try:
+        logger = LoggerWrapper(str(bootstrap_log), log_level=log_level)
+    except OSError as exc:
+        if not (is_readonly and _is_ro_fs_error(exc)):
+            raise
+        log_degraded = True
+        logger = _StderrOnlyLogger(log_level=log_level)
     if not suppress_banner:
         logger.print_info("Starting up VulnParse-Pin...", f"VulnParse-Pin {__version__}")
 
@@ -159,9 +386,10 @@ def initialize_runtime(
         services=None,
     )
 
-    cfg_yaml_path, cfg_score_path, cfg_topn_path = ensure_user_configs(paths)
-    files = ConfigSource.ensure_files(paths)
-    payloads = ConfigSource.read_payloads(ctx, files)
+    if config_degraded:
+        payloads = _read_readonly_payloads_with_fallback(ctx, files)
+    else:
+        payloads = ConfigSource.read_payloads(ctx, files)
     validation = ConfigValidator.validate(ctx, payloads)
     config_bundle = ConfigProjector.project(validation)
     cfg_yaml = config_bundle.global_config
@@ -193,21 +421,42 @@ def initialize_runtime(
 
     feed_policy = build_feed_cache_policy(cfg_yaml)
 
-    FEED_SPECS = {
-        "epss": FeedSpec(key="epss", filename="epss_cache.csv", label="EPSS"),
-        "kev": FeedSpec(key="kev", filename="kev_cache.json", label="CISA KEV"),
-        "exploit_db": FeedSpec(key="exploit_db", filename="files_exploit.csv", label="Exploit-DB"),
-    }
-
-    feed_cache = FeedCacheManager.from_ctx(ctx, specs=FEED_SPECS, policy=feed_policy)
+    if bool(getattr(args, "forbid_symlinks_write", True)):
+        _assert_no_symlink_components(paths.cache_dir, label="Cache Directory")
+    try:
+        feed_cache = FeedCacheManager.from_ctx(ctx, specs=FEED_SPECS, policy=feed_policy)
+    except OSError as exc:
+        if not (is_readonly and _is_ro_fs_error(exc)):
+            raise
+        feed_cache = FeedCacheManager(
+            cache_dir=paths.cache_dir,
+            pfh=pfh,
+            logger=logger,
+            specs=FEED_SPECS,
+            policy=feed_policy,
+            nvd_feeds_dir=paths.nvd_feeds_dir,
+        )
 
     # Load NVD Policy
     nvd_policy = nvd_policy_from_config(cfg_yaml)
     nvdpol_start_y = nvd_policy["start_year"]
     nvdpol_end_y = nvd_policy["end_year"]
     if not bool(getattr(args, "no_nvd", False)):
-        nvd_cache = NVDFeedCache(ctx)
-        nvd_status = "Enabled"
+        try:
+            nvd_cache = NVDFeedCache(ctx)
+            nvd_status = "Enabled"
+        except (FilePermissionError, FilePathError, OSError) as exc:
+            err_lower = str(exc).lower()
+            is_security_reject = (
+                "symlink" in err_lower
+                or "non-regular" in err_lower
+                or "world-writable" in err_lower
+            )
+            if is_readonly and not is_security_reject and _is_pfh_ro_write_error(exc):
+                nvd_cache = None
+                nvd_status = "Disabled (read-only cache)"
+            else:
+                raise
     else:
         nvd_cache = None
         nvd_status = "Disabled (--no-nvd)"
@@ -233,26 +482,29 @@ def initialize_runtime(
 
     log_file_arg = str(getattr(args, "log_file", "vulnparse_pin.log") or "vulnparse_pin.log")
     run_log_name = build_run_log(log_file_arg)
-    run_log_path = pfh.ensure_writable_file(
-        paths.log_dir / Path(run_log_name).name,
-        label="Run Log File",
-        create_parents=True,
-        overwrite=True,
-    )
-
-    logwrap = LoggerWrapper(str(run_log_path), log_level=log_level)
-    logger = logwrap
+    run_log_candidate = paths.log_dir / Path(run_log_name).name
+    if bool(getattr(args, "forbid_symlinks_write", True)):
+        _assert_no_symlink_components(run_log_candidate, label="Run Log File")
+    if not log_degraded:
+        try:
+            run_log_path = pfh.ensure_writable_file(
+                run_log_candidate,
+                label="Run Log File",
+                create_parents=True,
+                overwrite=True,
+            )
+            logger = LoggerWrapper(str(run_log_path), log_level=log_level)
+        except (FilePermissionError, FilePathError, OSError) as exc:
+            if not (is_readonly and _is_pfh_ro_write_error(exc)):
+                raise
+            logger = _StderrOnlyLogger(log_level=log_level)
 
     pfh.logger = logger
     ctx = RunContext(paths=paths, pfh=pfh, logger=logger, services=services)
 
     detector = SchemaDetector(PARSER_SPECS)
 
-    debug_only = bool(getattr(args, "debug_path_policy", False))
-    if debug_only:
-        logger.print_info(f"\n{pfh.describe_policy()}", label="Path Policy")
-
-    if not suppress_banner and not debug_only:
+    if not suppress_banner:
         logger.phase("Initialization")
         logger.print_info(f"Using config: {cfg_yaml_path.name}", label="Global Config")
         logger.print_info(f"Using scoring config: {cfg_score_path.name}", label="Scoring Weight Config")

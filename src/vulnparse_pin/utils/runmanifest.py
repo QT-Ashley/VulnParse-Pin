@@ -41,7 +41,7 @@ def _sha256_text(text: str) -> str:
 
 
 def _canonical_json(value: Any) -> str:
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
 
 
 def _utc_now_z() -> str:
@@ -1401,16 +1401,16 @@ def write_runmanifest(ctx, manifest: Dict[str, Any], output_path: Union[Path, st
 
     if ctx is None:
         with open_for_write_non_pfh(out_p, label="RunManifest output", encoding="utf-8") as f:
-            json.dump(manifest, f, indent=2)
+            json.dump(manifest, f, indent=2, allow_nan=False)
             f.write("\n")
         return
 
     if hasattr(ctx, "open_for_write"):
         with ctx.open_for_write(out_p, mode="w", encoding="utf-8", label="RunManifest Output") as f:
-            json.dump(manifest, f, indent=2)
+            json.dump(manifest, f, indent=2, allow_nan=False)
             f.write("\n")
         return
 
     with ctx.pfh.open_for_write(out_p, mode="w", encoding="utf-8", label="RunManifest Output") as f:
-        json.dump(manifest, f, indent=2)
+        json.dump(manifest, f, indent=2, allow_nan=False)
         f.write("\n")

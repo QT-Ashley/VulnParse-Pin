@@ -1,0 +1,1156 @@
+# ==============================================================================
+# VulnParse-Pin Self-Hosted GitLab CI/CD & Zero-Split-Brain Release Rehearsal
+# ==============================================================================
+# Aligned with VulnParse-Pin v2.1.1+ hash-locked supply chain closures:
+#   - Every pip install enforces `--require-hashes --only-binary=:all:` (or
+#     `--no-index --no-deps --require-hashes` for dynamically hashed local wheels)
+#     and every `python -m build` passes `--no-isolation`.
+#   - Default untagged Linux runner runs syntax/drift gates (`check_release_drift.py`),
+#     hash-locked MkDocs strict build, Python 3.11-3.14 test + SBOM/PEP 639 matrix
+#     (including real `rpm` + `createrepo-c` tests), `--no-isolation` dist build,
+#     native .deb/.rpm build + Ubuntu/Rocky smoke, ephemeral-GPG APT/RPM signing,
+#     and Linux Homebrew bottle + Ruby formula syntax checks.
+#   - Dedicated serialized `docker` DinD runner (`limit = 1`, no host socket)
+#     runs `--read-only` rootfs container smoke tests for root and offline
+#     wheelhouse `examples/deploy/Dockerfile` plus optional manual QEMU `arm64`.
+#   - `mirror:github` pushes protected `main` / `v*` refs to GitHub ONLY after
+#     every GitLab CI & release rehearsal gate passes.
+# ==============================================================================
+
+stages:
+  - lint-and-sast
+  - test-matrix
+  - build-dist
+  - release-rehearsal
+  - release-gitlab
+  - mirror
+  - ml-refresh
+
+variables:
+  GIT_DEPTH: "0"
+  GIT_STRATEGY: "clone"
+  FF_DISABLE_UMASK_FOR_DOCKER_EXECUTOR: "true"
+  PIP_CACHE_DIR: "${CI_PROJECT_DIR}/.cache/pip"
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+  PYTHON_312_SLIM_IMAGE: "python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016"
+
+workflow:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "schedule" || $CI_PIPELINE_SOURCE == "api"'
+    - if: '$CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS'
+      when: never
+    - if: '$CI_COMMIT_BRANCH'
+    - if: '$CI_COMMIT_TAG'
+
+.rehearsal_rules:
+  rules:
+    - if: '$CI_COMMIT_TAG =~ /^v/'
+    - if: '$CI_COMMIT_BRANCH =~ /^(release|pre-release|hotfix)\//'
+    - if: '$CI_COMMIT_BRANCH == "setup_gitlab_cicd" || $CI_MERGE_REQUEST_SOURCE_BRANCH_NAME == "setup_gitlab_cicd"'
+    - if: '$CI_PIPELINE_SOURCE == "schedule" || $CI_PIPELINE_SOURCE == "web"'
+    - changes:
+        - packaging/**/*
+        - Dockerfile
+        - .dockerignore
+        - examples/deploy/**/*
+        - .gitlab-ci.yml
+        - pyproject.toml
+        - scripts/check_release_drift.py
+    - when: manual
+      allow_failure: true
+
+# ==============================================================================
+# Stage 1: lint-and-sast
+# ==============================================================================
+
+gate:syntax-and-drift:
+  stage: lint-and-sast
+  image: python:3.11-bookworm
+  interruptible: true
+  script:
+    - |
+      python3 - <<'PY'
+      import ast
+      import os
+      import re
+      import stat
+      import subprocess
+      from pathlib import Path
+
+      # 1. PEP 701 lowest-supported Python 3.11 syntax parity check
+      checked = 0
+      for root in ("src", "scripts", "packaging", "tests", "fuzz"):
+          root_path = Path(root)
+          if not root_path.is_dir():
+              continue
+          for py_file in sorted(root_path.rglob("*.py")):
+              source = py_file.read_text(encoding="utf-8")
+              ast.parse(source, filename=str(py_file), feature_version=(3, 11))
+              checked += 1
+      print(f"[+] Python 3.11 AST syntax check passed across {checked} file(s).")
+
+      # 2. Verify tracked files are world-readable and never group/world-writable (0o644/0o755)
+      tracked = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
+      bad_modes = []
+      for rel in tracked:
+          p = Path(rel)
+          if not p.is_file() or p.is_symlink():
+              continue
+          mode = stat.S_IMODE(os.lstat(p).st_mode)
+          if (mode & 0o044) == 0 or (mode & 0o022) != 0:
+              bad_modes.append(f"{rel} ({oct(mode)})")
+      if bad_modes:
+          raise SystemExit(f"Tracked files with unexpected POSIX modes (expected 0o644/0o755): {bad_modes[:20]}")
+      print(f"[+] Tracked asset permission check passed ({len(tracked)} files, all 0o644/0o755).")
+
+      # 3. Verify __version__ and release tag alignment
+      init_text = Path("src/vulnparse_pin/__init__.py").read_text(encoding="utf-8")
+      m = re.search(r'__version__\s*=\s*"([^"]+)"', init_text)
+      if not m:
+          raise SystemExit("Could not find __version__ in src/vulnparse_pin/__init__.py")
+      pkg_ver = m.group(1)
+      commit_tag = os.environ.get("CI_COMMIT_TAG", "")
+      if commit_tag.startswith("v") and commit_tag[1:] != pkg_ver:
+          raise SystemExit(f"Tag version mismatch: tag={commit_tag[1:]} vs __version__={pkg_ver}")
+      print(f"[+] Version alignment OK (__version__={pkg_ver}).")
+      PY
+    - python3 scripts/check_release_drift.py
+    - |
+      set -eu
+      for shfile in $(git ls-files '*.sh'); do
+        echo "[+] Checking shell syntax: ${shfile}"
+        bash -n "${shfile}"
+      done
+
+docs:strict:
+  stage: lint-and-sast
+  image: ${PYTHON_312_SLIM_IMAGE}
+  interruptible: true
+  script:
+    - |
+      set -eu
+      python -m venv /tmp/docs-venv
+      /tmp/docs-venv/bin/pip install --no-cache-dir --require-hashes --only-binary=:all: -r packaging/requirements-docs.txt
+      /tmp/docs-venv/bin/mkdocs build --strict -f documentation/mkdocs.yml
+  artifacts:
+    name: "vpp-docs-${CI_COMMIT_SHORT_SHA}"
+    paths:
+      - site/
+    expire_in: 7 days
+
+# ==============================================================================
+# Stage 2: test-matrix
+# ==============================================================================
+
+test:python:
+  stage: test-matrix
+  image: "python:${PYTHON_VERSION}-bookworm"
+  interruptible: true
+  parallel:
+    matrix:
+      - PYTHON_VERSION: ["3.11", "3.12", "3.13", "3.14"]
+  script:
+    - |
+      set -euo pipefail
+      apt-get update -qq
+      apt-get install -y --no-install-recommends groff-base gnupg gnupg2 zstd rpm createrepo-c
+      [ -x /usr/bin/gpg2 ] || ln -s /usr/bin/gpg /usr/bin/gpg2
+      rm -rf /var/lib/apt/lists/*
+    - |
+      set -euo pipefail
+      python -m venv /tmp/ci-venv
+      /tmp/ci-venv/bin/pip install --no-cache-dir --require-hashes --only-binary=:all: -r packaging/requirements-ci.txt
+      rm -rf /tmp/ci-self-dist
+      /tmp/ci-venv/bin/python -m build --no-isolation --wheel --outdir /tmp/ci-self-dist
+      rm -rf build ./*.egg-info src/*.egg-info
+      /tmp/ci-venv/bin/python - <<'PY'
+      import hashlib
+      from pathlib import Path
+
+      wheels = sorted(Path("/tmp/ci-self-dist").glob("vulnparse_pin-*.whl"))
+      if len(wheels) != 1:
+          raise SystemExit(f"Expected 1 wheel in /tmp/ci-self-dist, found: {wheels}")
+      wheel = wheels[0].resolve()
+      digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
+      Path("/tmp/ci-self-wheel.txt").write_text(f"{wheel} --hash=sha256:{digest}\n", encoding="utf-8")
+      PY
+      /tmp/ci-venv/bin/pip install --no-cache-dir --no-index --no-deps --require-hashes -r /tmp/ci-self-wheel.txt
+      /tmp/ci-venv/bin/pip check
+      GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 /tmp/ci-venv/bin/pytest -q
+    - |
+      set -euo pipefail
+      rm -rf dist build ./*.egg-info src/*.egg-info
+      /tmp/ci-venv/bin/python -m build --no-isolation --wheel
+      python -m venv /tmp/sbom-venv
+      /tmp/sbom-venv/bin/pip install --no-cache-dir --require-hashes --only-binary=:all: -r packaging/requirements-sbom.txt
+      python -m venv /tmp/ci-runtime-venv
+      /tmp/ci-runtime-venv/bin/pip install --no-cache-dir --require-hashes --only-binary=:all: -r packaging/requirements-runtime.txt
+      shopt -s nullglob
+      wheels=(dist/*.whl)
+      if (( ${#wheels[@]} != 1 )); then
+        echo "Expected exactly 1 wheel in dist/, found: ${wheels[*]}" >&2
+        exit 1
+      fi
+      /tmp/ci-venv/bin/python - "${wheels[0]}" <<'PY'
+      import hashlib
+      import sys
+      from pathlib import Path
+
+      wheel = Path(sys.argv[1]).resolve()
+      digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
+      Path("/tmp/ci-rt-wheel.txt").write_text(f"{wheel} --hash=sha256:{digest}\n", encoding="utf-8")
+      PY
+      /tmp/ci-runtime-venv/bin/pip install --no-cache-dir --no-index --no-deps --require-hashes -r /tmp/ci-rt-wheel.txt
+      /tmp/ci-runtime-venv/bin/pip check
+      /tmp/sbom-venv/bin/cyclonedx-py environment /tmp/ci-runtime-venv/bin/python --of JSON > /tmp/ci-sbom.json
+    - |
+      /tmp/ci-venv/bin/python - <<'PY'
+      import json
+      import re
+      import zipfile
+      from pathlib import Path
+
+      forbidden_source_re = re.compile(r"(agpl|affero|gnu general public|gnu affero)", re.IGNORECASE)
+      forbidden_license_re = re.compile(r"(agpl|lgpl|gpl|affero)", re.IGNORECASE)
+
+      for path in sorted(Path("src/vulnparse_pin").rglob("*")):
+          if not path.is_file():
+              continue
+          try:
+              text = path.read_text(encoding="utf-8")
+          except UnicodeDecodeError:
+              continue
+          if forbidden_source_re.search(text):
+              raise SystemExit(f"Forbidden copyleft reference found in source: {path}")
+
+      for path in sorted(Path("tests").rglob("*.py")):
+          header = "\n".join(path.read_text(encoding="utf-8").splitlines()[:15])
+          if forbidden_source_re.search(header):
+              raise SystemExit(f"Forbidden copyleft license header found in test: {path}")
+
+      wheels = list(Path("dist").glob("*.whl"))
+      if len(wheels) != 1:
+          raise SystemExit(f"Expected exactly 1 wheel in dist/, found: {wheels}")
+
+      with zipfile.ZipFile(wheels[0]) as zf:
+          names = zf.namelist()
+          metadata_files = [n for n in names if n.endswith(".dist-info/METADATA")]
+          if len(metadata_files) != 1:
+              raise SystemExit(f"Expected 1 METADATA in wheel, found: {metadata_files}")
+          metadata = zf.read(metadata_files[0]).decode("utf-8")
+          metadata_headers = re.split(r"\r?\n\r?\n", metadata, maxsplit=1)[0]
+          metadata_lines = metadata_headers.splitlines()
+
+          if "License-Expression: Apache-2.0" not in metadata_lines:
+              raise SystemExit("Wheel METADATA missing 'License-Expression: Apache-2.0'")
+          for req_file in ("LICENSE", "NOTICE"):
+              if f"License-File: {req_file}" not in metadata_lines:
+                  raise SystemExit(f"Wheel METADATA missing 'License-File: {req_file}'")
+              if not any(n.endswith(f".dist-info/licenses/{req_file}") for n in names):
+                  raise SystemExit(f"Wheel missing .dist-info/licenses/{req_file}")
+          if not any(n.endswith("vulnparse_pin/py.typed") for n in names):
+              raise SystemExit("Wheel missing vulnparse_pin/py.typed")
+          if forbidden_license_re.search(metadata_headers):
+              raise SystemExit("Forbidden copyleft license text found in wheel METADATA")
+
+      sbom = json.loads(Path("/tmp/ci-sbom.json").read_text(encoding="utf-8"))
+      components = list(sbom.get("components", []))
+      root_comp = sbom.get("metadata", {}).get("component")
+      if root_comp:
+          components.append(root_comp)
+      if not components:
+          raise SystemExit("Generated SBOM contains zero components")
+
+      saw_vpp = False
+      saw_mcp = False
+      for comp in components:
+          name = comp.get("name", "")
+          serialized = json.dumps(comp.get("licenses", []))
+          if forbidden_license_re.search(serialized):
+              raise SystemExit(f"Forbidden copyleft license in SBOM component {name}: {serialized}")
+          if name.lower() == "vulnparse-pin":
+              saw_vpp = True
+              if "Apache-2.0" not in serialized:
+                  raise SystemExit(f"Expected Apache-2.0 for VulnParse-Pin, got: {serialized}")
+          if name.lower() == "mcp":
+              saw_mcp = True
+
+      if not saw_vpp:
+          raise SystemExit("VulnParse-Pin component missing from generated SBOM")
+      if not saw_mcp:
+          raise SystemExit("Optional extra [mcp] missing from generated SBOM")
+      print("[+] PEP 639, wheel, source, and SBOM license checks passed.")
+      PY
+
+# ==============================================================================
+# Stage 3: build-dist
+# ==============================================================================
+
+build:python-dist:
+  stage: build-dist
+  image: python:3.14-bookworm
+  interruptible: true
+  script:
+    - |
+      set -euo pipefail
+      apt-get update -qq
+      apt-get install -y --no-install-recommends gnupg
+      rm -rf /var/lib/apt/lists/*
+    - |
+      set -euo pipefail
+      python -m venv /tmp/build-venv
+      /tmp/build-venv/bin/pip install --no-cache-dir --require-hashes --only-binary=:all: -r packaging/requirements-build.txt
+      rm -rf dist build ./*.egg-info src/*.egg-info
+      /tmp/build-venv/bin/python -m build --no-isolation --sdist --wheel
+    - |
+      set -euo pipefail
+      python -m venv /tmp/sbom-venv
+      /tmp/sbom-venv/bin/pip install --no-cache-dir --require-hashes --only-binary=:all: -r packaging/requirements-sbom.txt
+      python -m venv /tmp/rt-venv
+      /tmp/rt-venv/bin/pip install --no-cache-dir --require-hashes --only-binary=:all: -r packaging/requirements-runtime.txt
+      shopt -s nullglob
+      wheels=(dist/*.whl)
+      if (( ${#wheels[@]} != 1 )); then
+        echo "Expected 1 wheel in dist/, found: ${wheels[*]}" >&2
+        exit 1
+      fi
+      /tmp/build-venv/bin/python - "${wheels[0]}" <<'PY'
+      import hashlib
+      import sys
+      from pathlib import Path
+
+      wheel = Path(sys.argv[1]).resolve()
+      digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
+      Path("/tmp/dist-rt-wheel.txt").write_text(f"{wheel} --hash=sha256:{digest}\n", encoding="utf-8")
+      PY
+      /tmp/rt-venv/bin/pip install --no-cache-dir --no-index --no-deps --require-hashes -r /tmp/dist-rt-wheel.txt
+      /tmp/rt-venv/bin/pip check
+      /tmp/sbom-venv/bin/cyclonedx-py environment /tmp/rt-venv/bin/python --of JSON > dist/vulnparse-pin-sbom.json
+    - |
+      set -euo pipefail
+      cd dist
+      find . -maxdepth 1 -type f ! -name "SHA256SUMS" ! -name "*.asc" -printf '%f\n' | LC_ALL=C sort | xargs sha256sum > SHA256SUMS
+      sha256sum -c SHA256SUMS
+
+      # Ephemeral GPG checksum signing & verification dry-run
+      GNUPGHOME="$(mktemp -d)"
+      chmod 700 "${GNUPGHOME}"
+      export GNUPGHOME
+      trap 'gpgconf --kill gpg-agent >/dev/null 2>&1 || true; rm -rf "${GNUPGHOME}"' EXIT
+      cat > "${GNUPGHOME}/key.batch" <<'EOF'
+      %no-protection
+      Key-Type: RSA
+      Key-Length: 3072
+      Name-Real: VulnParse-Pin CI Ephemeral Rehearsal
+      Name-Email: ci-rehearsal@gitlab.local
+      Expire-Date: 1d
+      %commit
+      EOF
+      gpg --batch --gen-key "${GNUPGHOME}/key.batch"
+      gpg --batch --yes --digest-algo SHA256 --armor --detach-sign SHA256SUMS
+      test -s SHA256SUMS.asc
+      gpg --batch --verify SHA256SUMS.asc SHA256SUMS
+      ls -lh
+  artifacts:
+    name: "vpp-dist-${CI_COMMIT_SHORT_SHA}"
+    paths:
+      - dist/
+    expire_in: 14 days
+
+# ==============================================================================
+# Stage 4: release-rehearsal (Zero-Split-Brain Non-Prod Replica)
+# ==============================================================================
+
+rehearsal:linux-pkg-amd64:
+  stage: release-rehearsal
+  image: python:3.12-bookworm
+  extends: .rehearsal_rules
+  needs:
+    - job: build:python-dist
+      artifacts: true
+  script:
+    - |
+      set -euo pipefail
+      shopt -s nullglob
+      wheels=(dist/*.whl)
+      if (( ${#wheels[@]} != 1 )); then
+        echo "Expected 1 wheel in dist/, found: ${wheels[*]}" >&2
+        exit 1
+      fi
+      RELEASE_VERSION="$(python3 -c 'import re, pathlib; print(re.search(r"__version__\s*=\s*\"([^\"]+)\"", pathlib.Path("src/vulnparse_pin/__init__.py").read_text()).group(1))')"
+      mkdir -p linux-out
+      python3 packaging/build_linux_pkg.py \
+        --wheel "${wheels[0]}" \
+        --version "${RELEASE_VERSION}" \
+        --arch amd64 \
+        --out-dir linux-out
+      ls -lh linux-out/
+  artifacts:
+    name: "vpp-linux-amd64-${CI_COMMIT_SHORT_SHA}"
+    paths:
+      - linux-out/*.deb
+      - linux-out/*.rpm
+    expire_in: 14 days
+
+rehearsal:smoke-deb-amd64:
+  stage: release-rehearsal
+  image: ubuntu:22.04@sha256:b000e69a50ff940390233025e7a337fb8469b509e2334fa4d018ac30f3e18cdb
+  extends: .rehearsal_rules
+  needs:
+    - job: rehearsal:linux-pkg-amd64
+      artifacts: true
+  script:
+    - |
+      set -euo pipefail
+      shopt -s nullglob
+      debs=(linux-out/*.deb)
+      if (( ${#debs[@]} != 1 )); then
+        echo "Expected 1 .deb in linux-out/, found: ${debs[*]}" >&2
+        exit 1
+      fi
+      RELEASE_VERSION="$(sed -n 's/^__version__ *= *"\([^"]*\)"/\1/p' src/vulnparse_pin/__init__.py)"
+      dpkg -i "${debs[0]}"
+      vpp --version | grep -F "${RELEASE_VERSION}"
+      vulnparse-pin --version | grep -F "${RELEASE_VERSION}"
+      vpp demo --no-ui --output-dir /tmp/demo_out --db /tmp/demo.db
+      vpp verify /tmp/demo_out/runmanifest.json
+      /opt/vulnparse-pin/venv/bin/python3 -c "import textual"
+      bash -n /usr/share/bash-completion/completions/vpp
+
+rehearsal:smoke-rpm-amd64:
+  stage: release-rehearsal
+  image: rockylinux:9@sha256:03303863808e9cd79f0c58c833db3e5f9cde9f2abe16804a267b05dc54af86e4
+  extends: .rehearsal_rules
+  needs:
+    - job: rehearsal:linux-pkg-amd64
+      artifacts: true
+  script:
+    - |
+      set -euo pipefail
+      shopt -s nullglob
+      rpms=(linux-out/*.rpm)
+      if (( ${#rpms[@]} != 1 )); then
+        echo "Expected 1 .rpm in linux-out/, found: ${rpms[*]}" >&2
+        exit 1
+      fi
+      RELEASE_VERSION="$(sed -n 's/^__version__ *= *"\([^"]*\)"/\1/p' src/vulnparse_pin/__init__.py)"
+      rpm -Uvh "${rpms[0]}"
+      vpp --version | grep -F "${RELEASE_VERSION}"
+      vulnparse-pin --version | grep -F "${RELEASE_VERSION}"
+      vpp demo --no-ui --output-dir /tmp/demo_out --db /tmp/demo.db
+      vpp verify /tmp/demo_out/runmanifest.json
+      /opt/vulnparse-pin/venv/bin/python3 -c "import textual"
+      bash -n /usr/share/bash-completion/completions/vpp
+
+rehearsal:apt-rpm-repo-signing:
+  stage: release-rehearsal
+  image: ubuntu:24.04
+  extends: .rehearsal_rules
+  needs:
+    - job: rehearsal:linux-pkg-amd64
+      artifacts: true
+  script:
+    - |
+      set -euo pipefail
+      export DEBIAN_FRONTEND=noninteractive
+      apt-get update -qq
+      apt-get install -y --no-install-recommends python3 gnupg gnupg2 createrepo-c rpm zstd
+      [ -x /usr/bin/gpg2 ] || ln -s /usr/bin/gpg /usr/bin/gpg2
+      rm -rf /var/lib/apt/lists/*
+    - |
+      set -euo pipefail
+      TMP_GPG="$(mktemp -d)"
+      VERIFY_GPG="$(mktemp -d)"
+      VERIFY_RPMDB="$(mktemp -d)"
+      chmod 700 "${TMP_GPG}" "${VERIFY_GPG}"
+      trap 'GNUPGHOME="${TMP_GPG}" gpgconf --kill gpg-agent >/dev/null 2>&1 || true; rm -rf "${TMP_GPG}" "${VERIFY_GPG}" "${VERIFY_RPMDB}"' EXIT
+
+      EPHEMERAL_PASS="vpp-ephemeral-ci-${CI_JOB_ID}"
+      cat > "${TMP_GPG}/gen.batch" <<EOF
+      Key-Type: RSA
+      Key-Length: 3072
+      Name-Real: VulnParse-Pin Repo Rehearsal
+      Name-Email: repo-rehearsal@gitlab.local
+      Passphrase: ${EPHEMERAL_PASS}
+      Expire-Date: 1d
+      %commit
+      EOF
+      GNUPGHOME="${TMP_GPG}" gpg --batch --pinentry-mode loopback --gen-key "${TMP_GPG}/gen.batch"
+      GPG_PRIVATE_KEY="$(GNUPGHOME="${TMP_GPG}" gpg --batch --yes --pinentry-mode loopback --passphrase "${EPHEMERAL_PASS}" --armor --export-secret-keys)"
+      export GPG_PRIVATE_KEY
+      export GPG_PASSPHRASE="${EPHEMERAL_PASS}"
+
+      python3 packaging/build_pkg_repos.py \
+        --deb-dir linux-out \
+        --rpm-dir linux-out \
+        --out-dir repo-out \
+        --sign-rpms
+
+      # Verify APT InRelease, Release.gpg, RPM repomd.xml.asc, and signed RPM packages
+      GNUPGHOME="${VERIFY_GPG}" gpg --batch --import repo-out/gpg.key
+      GNUPGHOME="${VERIFY_GPG}" gpg --batch --verify repo-out/apt/dists/stable/InRelease
+      GNUPGHOME="${VERIFY_GPG}" gpg --batch --verify repo-out/apt/dists/stable/Release.gpg repo-out/apt/dists/stable/Release
+      GNUPGHOME="${VERIFY_GPG}" gpg --batch --verify repo-out/rpm/repodata/repomd.xml.asc repo-out/rpm/repodata/repomd.xml
+      rpmkeys --dbpath "${VERIFY_RPMDB}" --import repo-out/gpg.key
+      for rpm_file in repo-out/rpm/packages/*.rpm; do
+        out="$(rpmkeys --dbpath "${VERIFY_RPMDB}" -Kv "${rpm_file}" 2>&1)"
+        printf '%s\n' "${out}"
+        if printf '%s\n' "${out}" | grep -qE '(NOT OK|NOKEY|MISSING KEYS|BAD)'; then
+          echo "ERROR: rpmkeys rejected ${rpm_file}" >&2
+          exit 1
+        fi
+      done
+      echo "[+] Ephemeral-GPG APT & RPM repository signing and verification passed."
+  artifacts:
+    name: "vpp-pkg-repos-${CI_COMMIT_SHORT_SHA}"
+    paths:
+      - repo-out/
+    expire_in: 7 days
+
+rehearsal:homebrew-linux-formula:
+  stage: release-rehearsal
+  image: python:3.12-bookworm
+  extends: .rehearsal_rules
+  needs:
+    - job: build:python-dist
+      artifacts: true
+  script:
+    - |
+      set -euo pipefail
+      apt-get update -qq
+      apt-get install -y --no-install-recommends ruby groff-base
+      rm -rf /var/lib/apt/lists/*
+    - |
+      set -euo pipefail
+      shopt -s nullglob
+      wheels=(dist/*.whl)
+      sdists=(dist/*.tar.gz)
+      if (( ${#wheels[@]} != 1 || ${#sdists[@]} != 1 )); then
+        echo "Expected 1 wheel and 1 sdist in dist/" >&2
+        exit 1
+      fi
+      RELEASE_VERSION="$(python3 -c 'import re, pathlib; print(re.search(r"__version__\s*=\s*\"([^\"]+)\"", pathlib.Path("src/vulnparse_pin/__init__.py").read_text()).group(1))')"
+      PY312="$(command -v python3.12)"
+
+      BOTTLE_VENV="$(mktemp -d)"
+      STAGE_LIBEXEC="$(mktemp -d)"
+      STAGE_ASSETS="$(mktemp -d)"
+      SMOKE_DIR="$(mktemp -d)"
+      trap 'rm -rf "${BOTTLE_VENV}" "${STAGE_LIBEXEC}" "${STAGE_ASSETS}" "${SMOKE_DIR}"' EXIT
+
+      "${PY312}" -m venv "${BOTTLE_VENV}"
+      mkdir -p "${STAGE_LIBEXEC}/site-packages" bottle-out bottle-meta rendered-formula
+      WHEEL_REQ_LINE="$("${PY312}" -c "import hashlib, pathlib, sys; p = pathlib.Path(sys.argv[1]).resolve(); print(f'{p} --hash=sha256:{hashlib.sha256(p.read_bytes()).hexdigest()}')" "${wheels[0]}")"
+      cat packaging/requirements-ui.txt > "${BOTTLE_VENV}/bottle-reqs.txt"
+      printf '\n%s\n' "${WHEEL_REQ_LINE}" >> "${BOTTLE_VENV}/bottle-reqs.txt"
+      "${BOTTLE_VENV}/bin/python" -m pip install --no-cache-dir --target "${STAGE_LIBEXEC}/site-packages" --require-hashes --only-binary=:all: -r "${BOTTLE_VENV}/bottle-reqs.txt"
+      "${PY312}" packaging/generate_cli_assets.py --out-dir "${STAGE_ASSETS}" --version "${RELEASE_VERSION}"
+      "${PY312}" packaging/build_homebrew_bottle.py build \
+        --version "${RELEASE_VERSION}" \
+        --bottle-tag x86_64_linux \
+        --libexec-dir "${STAGE_LIBEXEC}" \
+        --cli-assets-dir "${STAGE_ASSETS}" \
+        --out-dir bottle-out \
+        --metadata-out bottle-meta/bottle-x86_64_linux.json
+
+      BOTTLE_TAR="bottle-out/vulnparse-pin--${RELEASE_VERSION}.x86_64_linux.bottle.tar.gz"
+      tar -xzf "${BOTTLE_TAR}" -C "${SMOKE_DIR}"
+      BOTTLE_BIN="${SMOKE_DIR}/vulnparse-pin/${RELEASE_VERSION}/bin"
+      "${BOTTLE_BIN}/vpp" --version | grep -F "${RELEASE_VERSION}"
+      "${BOTTLE_BIN}/vulnparse-pin" --version | grep -F "${RELEASE_VERSION}"
+      "${BOTTLE_BIN}/vpp" demo --no-ui --output-dir "${SMOKE_DIR}/demo_out" --db "${SMOKE_DIR}/demo.db"
+      "${BOTTLE_BIN}/vpp" verify "${SMOKE_DIR}/demo_out/runmanifest.json"
+      PYTHONPATH="${SMOKE_DIR}/vulnparse-pin/${RELEASE_VERSION}/libexec/site-packages" "${PY312}" -c "import textual"
+
+      SDIST_NAME="$(basename "${sdists[0]}")"
+      SDIST_SHA256="$(sha256sum "${sdists[0]}" | awk '{print $1}')"
+      SDIST_URL="https://github.com/QT-Ashley/VulnParse-Pin/releases/download/v${RELEASE_VERSION}/${SDIST_NAME}"
+      "${PY312}" packaging/build_homebrew_bottle.py render-formula \
+        --version "${RELEASE_VERSION}" \
+        --sdist-url "${SDIST_URL}" \
+        --sdist-sha256 "${SDIST_SHA256}" \
+        --bottle-metadata-dir bottle-meta \
+        --out rendered-formula/vulnparse-pin.rb
+      ruby -c rendered-formula/vulnparse-pin.rb
+  artifacts:
+    name: "vpp-homebrew-linux-${CI_COMMIT_SHORT_SHA}"
+    paths:
+      - bottle-out/*.bottle.tar.gz
+      - bottle-meta/*.json
+      - rendered-formula/vulnparse-pin.rb
+    expire_in: 7 days
+
+rehearsal:container-readonly-smoke:
+  stage: release-rehearsal
+  image: docker:27-cli
+  tags:
+    - docker
+  resource_group: nas-heavy-dind
+  extends: .rehearsal_rules
+  needs:
+    - job: build:python-dist
+      artifacts: true
+  after_script:
+    - rm -rf "${CI_PROJECT_DIR}/.ci-scratch"
+  script:
+    - |
+      set -eu
+      for i in $(seq 1 30); do
+        if docker info >/dev/null 2>&1; then
+          break
+        fi
+        sleep 1
+      done
+      docker info >/dev/null
+
+      RELEASE_VERSION="$(sed -n 's/^__version__ *= *"\([^"]*\)"/\1/p' src/vulnparse_pin/__init__.py)"
+
+      # DinD pitfall guard: keep bind-mounted scratch dirs under CI_PROJECT_DIR (/builds)
+      # which is shared between job and docker:27-dind service containers (never /tmp).
+      SCRATCH="${CI_PROJECT_DIR}/.ci-scratch"
+      rm -rf "${SCRATCH}"
+      mkdir -p "${SCRATCH}/work" "${SCRATCH}/cache/data" "${SCRATCH}/cache/config" "${SCRATCH}/cache/xdg"
+      mkdir -p "${SCRATCH}/deploy-work" "${SCRATCH}/deploy-cache/data" "${SCRATCH}/deploy-cache/config" "${SCRATCH}/deploy-cache/xdg"
+      mkdir -p "${SCRATCH}/deploy-ctx/wheelhouse"
+      chown -R 10001:10001 "${SCRATCH}/work" "${SCRATCH}/cache" "${SCRATCH}/deploy-work" "${SCRATCH}/deploy-cache"
+
+      echo "[+] 1. Building and --read-only smoke-testing root Dockerfile (v${RELEASE_VERSION})..."
+      docker build -t "vpp-smoke:${RELEASE_VERSION}" --build-arg "VPP_VERSION=${RELEASE_VERSION}" .
+      docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges:true \
+        --tmpfs /tmp:rw,noexec,nosuid \
+        -v "${SCRATCH}/work:/work" \
+        -v "${SCRATCH}/cache:/cache" \
+        "vpp-smoke:${RELEASE_VERSION}" --version | grep -Fx "vpp ${RELEASE_VERSION}"
+      docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges:true \
+        --tmpfs /tmp:rw,noexec,nosuid \
+        -v "${SCRATCH}/work:/work" \
+        -v "${SCRATCH}/cache:/cache" \
+        "vpp-smoke:${RELEASE_VERSION}" demo --no-ui --output-dir /work/demo_out --db /work/.vpp-demo.db
+      docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges:true \
+        --tmpfs /tmp:rw,noexec,nosuid \
+        -v "${SCRATCH}/work:/work:ro" \
+        -v "${SCRATCH}/cache:/cache" \
+        "vpp-smoke:${RELEASE_VERSION}" verify /work/demo_out/runmanifest.json
+
+      echo "[+] 2. Building offline wheelhouse examples/deploy/Dockerfile (v${RELEASE_VERSION})..."
+      WHEEL_PATH=""
+      for w in dist/vulnparse_pin-*.whl; do
+        if [ -f "${w}" ]; then
+          if [ -n "${WHEEL_PATH}" ]; then
+            echo "ERROR: Expected exactly 1 wheel in dist/" >&2
+            exit 1
+          fi
+          WHEEL_PATH="${w}"
+        fi
+      done
+      if [ -z "${WHEEL_PATH}" ]; then
+        echo "ERROR: No vulnparse_pin-*.whl found in dist/" >&2
+        exit 1
+      fi
+      WHEEL_SHA256="$(sha256sum "${WHEEL_PATH}" | awk '{print $1}')"
+      cp examples/deploy/Dockerfile "${SCRATCH}/deploy-ctx/Dockerfile"
+      cp examples/deploy/requirements-runtime.txt "${SCRATCH}/deploy-ctx/requirements-runtime.txt"
+      cp "${WHEEL_PATH}" "${SCRATCH}/deploy-ctx/wheelhouse/"
+      docker run --rm \
+        -v "${SCRATCH}/deploy-ctx:/ctx" \
+        "${PYTHON_312_SLIM_IMAGE}" \
+        python -m pip download --require-hashes --only-binary=:all: \
+          --dest /ctx/wheelhouse \
+          -r /ctx/requirements-runtime.txt
+
+      docker build \
+        -t "vpp-deploy-smoke:${RELEASE_VERSION}" \
+        --build-arg "VPP_PYPI_VERSION=${RELEASE_VERSION}" \
+        --build-arg "VPP_PYPI_SHA256=${WHEEL_SHA256}" \
+        --build-arg "PIP_NO_INDEX=1" \
+        --build-arg "PIP_FIND_LINKS=/wheels" \
+        -f "${SCRATCH}/deploy-ctx/Dockerfile" \
+        "${SCRATCH}/deploy-ctx"
+      docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges:true \
+        --tmpfs /tmp:rw,noexec,nosuid \
+        -v "${SCRATCH}/deploy-work:/work" \
+        -v "${SCRATCH}/deploy-cache:/cache" \
+        "vpp-deploy-smoke:${RELEASE_VERSION}" --version | grep -Fx "vpp ${RELEASE_VERSION}"
+      docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges:true \
+        --tmpfs /tmp:rw,noexec,nosuid \
+        -v "${SCRATCH}/deploy-work:/work" \
+        -v "${SCRATCH}/deploy-cache:/cache" \
+        "vpp-deploy-smoke:${RELEASE_VERSION}" demo --no-ui --output-dir /work/demo_out --db /work/.vpp-demo.db
+      docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges:true \
+        --tmpfs /tmp:rw,noexec,nosuid \
+        -v "${SCRATCH}/deploy-work:/work:ro" \
+        -v "${SCRATCH}/deploy-cache:/cache" \
+        "vpp-deploy-smoke:${RELEASE_VERSION}" verify /work/demo_out/runmanifest.json
+      echo "[+] Root and offline wheelhouse deploy Dockerfile --read-only smoke tests passed."
+
+rehearsal:arm64-multiarch:
+  stage: release-rehearsal
+  image: docker:27-cli
+  tags:
+    - docker
+  resource_group: nas-heavy-dind
+  needs:
+    - job: build:python-dist
+      artifacts: true
+  rules:
+    - when: manual
+      allow_failure: true
+  after_script:
+    - rm -rf "${CI_PROJECT_DIR}/.ci-scratch-arm64"
+  script:
+    - |
+      set -eu
+      for i in $(seq 1 30); do
+        if docker info >/dev/null 2>&1; then
+          break
+        fi
+        sleep 1
+      done
+      docker run --privileged --rm tonistiigi/binfmt --install arm64
+      RELEASE_VERSION="$(sed -n 's/^__version__ *= *"\([^"]*\)"/\1/p' src/vulnparse_pin/__init__.py)"
+      mkdir -p "${CI_PROJECT_DIR}/.ci-scratch-arm64/linux-out"
+      docker run --rm --platform linux/arm64 \
+        -e "RELEASE_VERSION=${RELEASE_VERSION}" \
+        -v "${CI_PROJECT_DIR}:/src" \
+        -w /src \
+        python:3.12-bookworm bash -euo pipefail -c '
+          shopt -s nullglob
+          wheels=(dist/*.whl)
+          python3 packaging/build_linux_pkg.py \
+            --wheel "${wheels[0]}" \
+            --version "${RELEASE_VERSION}" \
+            --arch arm64 \
+            --out-dir .ci-scratch-arm64/linux-out
+        '
+      docker run --rm --platform linux/arm64 \
+        -e "RELEASE_VERSION=${RELEASE_VERSION}" \
+        -v "${CI_PROJECT_DIR}/.ci-scratch-arm64/linux-out:/pkgs:ro" \
+        ubuntu:22.04@sha256:b000e69a50ff940390233025e7a337fb8469b509e2334fa4d018ac30f3e18cdb bash -euo pipefail -c '
+          dpkg -i /pkgs/*.deb
+          vpp --version | grep -F "${RELEASE_VERSION}"
+          vpp demo --no-ui --output-dir /tmp/demo_out --db /tmp/demo.db
+          vpp verify /tmp/demo_out/runmanifest.json
+        '
+      docker run --rm --platform linux/arm64 \
+        -e "RELEASE_VERSION=${RELEASE_VERSION}" \
+        -v "${CI_PROJECT_DIR}/.ci-scratch-arm64/linux-out:/pkgs:ro" \
+        rockylinux:9@sha256:03303863808e9cd79f0c58c833db3e5f9cde9f2abe16804a267b05dc54af86e4 bash -euo pipefail -c '
+          rpm -Uvh /pkgs/*.rpm
+          vpp --version | grep -F "${RELEASE_VERSION}"
+          vpp demo --no-ui --output-dir /tmp/demo_out --db /tmp/demo.db
+          vpp verify /tmp/demo_out/runmanifest.json
+        '
+
+# ==============================================================================
+# Stage 5: release-gitlab
+# ==============================================================================
+
+release:gitlab-packages:
+  stage: release-gitlab
+  image: registry.gitlab.com/gitlab-org/release-cli:v0.15.0
+  needs:
+    - job: build:python-dist
+      artifacts: true
+    - job: rehearsal:linux-pkg-amd64
+      artifacts: true
+  rules:
+    - if: '$CI_COMMIT_TAG =~ /^v/'
+  script:
+    - |
+      set -eu
+      apk add --no-cache curl jq
+      export SSL_CERT_FILE="${CI_SERVER_TLS_CA_FILE:-/etc/ssl/certs/ca-certificates.crt}"
+      PACKAGE_VERSION="${CI_COMMIT_TAG#v}"
+      PACKAGE_REGISTRY_URL="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/vulnparse-pin/${PACKAGE_VERSION}"
+      set --
+      for file in dist/* linux-out/*; do
+        [ -f "${file}" ] || continue
+        fname="$(basename "${file}")"
+        pkg_url="${PACKAGE_REGISTRY_URL}/${fname}"
+        echo "[+] Uploading ${fname} to GitLab Generic Package Registry..."
+        curl --fail --silent --show-error \
+          --cacert "${SSL_CERT_FILE}" \
+          --header "JOB-TOKEN: ${CI_JOB_TOKEN}" \
+          --upload-file "${file}" \
+          "${pkg_url}"
+        link_json="$(jq -nc --arg name "${fname}" --arg url "${pkg_url}" --arg filepath "/${fname}" \
+          '{name: $name, url: $url, filepath: $filepath, link_type: "package"}')"
+        set -- "$@" --assets-link "${link_json}"
+      done
+      if [ "$#" -eq 0 ]; then
+        echo "ERROR: No release artifacts found to publish." >&2
+        exit 1
+      fi
+      release-cli create \
+        --name "VulnParse-Pin ${CI_COMMIT_TAG}" \
+        --tag-name "${CI_COMMIT_TAG}" \
+        --ref "${CI_COMMIT_SHA}" \
+        --description "VulnParse-Pin ${CI_COMMIT_TAG} Python distributions, Linux packages, CycloneDX SBOM, and signed SHA256SUMS." \
+        "$@"
+
+# ==============================================================================
+# Stage 6: mirror (CI-Gated GitHub Push Mirror)
+# ==============================================================================
+
+mirror:github:
+  stage: mirror
+  image: alpine/git:v2.45.0
+  variables:
+    GIT_DEPTH: "0"
+    GIT_TERMINAL_PROMPT: "0"
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main" && $CI_COMMIT_REF_PROTECTED == "true" && $GITHUB_MIRROR_URL && $GITHUB_MIRROR_TOKEN'
+      when: on_success
+    - if: '$CI_COMMIT_TAG =~ /^v/ && $CI_COMMIT_REF_PROTECTED == "true" && $GITHUB_MIRROR_URL && $GITHUB_MIRROR_TOKEN'
+      when: manual
+      allow_failure: false
+  script:
+    - |
+      set -eu
+      set +x
+      case "${GITHUB_MIRROR_URL}" in
+        https://*) ;;
+        *)
+          echo "ERROR: GITHUB_MIRROR_URL must use https://" >&2
+          exit 1
+          ;;
+      esac
+      case "${GITHUB_MIRROR_URL}" in
+        *@*)
+          echo "ERROR: GITHUB_MIRROR_URL must not embed credentials (@)" >&2
+          exit 1
+          ;;
+      esac
+      auth_b64="$(printf 'x-access-token:%s' "${GITHUB_MIRROR_TOKEN}" | base64 | tr -d '\r\n')"
+      git_cfg="$(mktemp)"
+      cleanup() {
+        rm -f "${git_cfg}"
+      }
+      trap cleanup EXIT
+      chmod 0600 "${git_cfg}"
+      mirror_origin="$(printf '%s' "${GITHUB_MIRROR_URL}" | sed -E 's#^(https://[^/]+).*#\1/#')"
+      git config --file "${git_cfg}" "http.${mirror_origin}.extraHeader" "Authorization: Basic ${auth_b64}"
+      export GIT_CONFIG_GLOBAL="${git_cfg}"
+      unset auth_b64
+      if [ -n "${CI_COMMIT_TAG:-}" ]; then
+        echo "[+] Mirroring validated protected tag ${CI_COMMIT_TAG} to GitHub..."
+        git fetch origin "refs/tags/${CI_COMMIT_TAG}:refs/tags/${CI_COMMIT_TAG}" --quiet || true
+        git push "${GITHUB_MIRROR_URL}" "refs/tags/${CI_COMMIT_TAG}:refs/tags/${CI_COMMIT_TAG}"
+      elif [ -n "${CI_COMMIT_BRANCH:-}" ]; then
+        echo "[+] Mirroring validated protected branch ${CI_COMMIT_BRANCH} to GitHub..."
+        git push "${GITHUB_MIRROR_URL}" "HEAD:refs/heads/${CI_COMMIT_BRANCH}"
+      else
+        echo "ERROR: Neither CI_COMMIT_BRANCH nor CI_COMMIT_TAG is set." >&2
+        exit 1
+      fi
+
+# ==============================================================================
+# Stage 7: ml-refresh (Scheduled Quarterly ML Corpus Harvest, Retrain & MR)
+# ==============================================================================
+
+ml:quarterly-harvest-train:
+  stage: ml-refresh
+  image: ${PYTHON_312_SLIM_IMAGE}
+  resource_group: ml-quarterly-refresh
+  needs: []
+  variables:
+    GIT_TERMINAL_PROMPT: "0"
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule" && $VPP_QUARTERLY_ML_REFRESH == "true"'
+      when: on_success
+    - if: '$CI_COMMIT_BRANCH == "main" || $CI_COMMIT_BRANCH =~ /^release\//'
+      when: manual
+      allow_failure: true
+  script:
+    - |
+      set -euo pipefail
+      export DEBIAN_FRONTEND=noninteractive
+      apt-get update -qq
+      apt-get install -y --no-install-recommends groff-base gnupg zstd rpm createrepo-c git curl ca-certificates
+      apt-get install -y --no-install-recommends gnupg2 || true
+      [ -x /usr/bin/gpg2 ] || ln -s /usr/bin/gpg /usr/bin/gpg2
+      rm -rf /var/lib/apt/lists/*
+    - |
+      set -euo pipefail
+      python -m venv /tmp/ci-venv
+      /tmp/ci-venv/bin/pip install --no-cache-dir --require-hashes --only-binary=:all: -r packaging/requirements-ci.txt
+      rm -rf /tmp/ci-self-dist
+      /tmp/ci-venv/bin/python -m build --no-isolation --wheel --outdir /tmp/ci-self-dist
+      rm -rf build ./*.egg-info src/*.egg-info
+      /tmp/ci-venv/bin/python - <<'PY'
+      import hashlib
+      from pathlib import Path
+
+      wheels = sorted(Path("/tmp/ci-self-dist").glob("vulnparse_pin-*.whl"))
+      if len(wheels) != 1:
+          raise SystemExit(f"Expected 1 wheel in /tmp/ci-self-dist, found: {wheels}")
+      wheel = wheels[0].resolve()
+      digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
+      Path("/tmp/ci-self-wheel.txt").write_text(f"{wheel} --hash=sha256:{digest}\n", encoding="utf-8")
+      PY
+      /tmp/ci-venv/bin/pip install --no-cache-dir --no-index --no-deps --require-hashes -r /tmp/ci-self-wheel.txt
+      /tmp/ci-venv/bin/pip check
+    - |
+      set -euo pipefail
+      rm -rf /tmp/ml-refresh-bundle
+      mkdir -p /tmp/ml-refresh-bundle
+      /tmp/ci-venv/bin/python benchmarks/ml/harvest_corpus.py --online --summary-out /tmp/ml-refresh-bundle/refresh_summary.json
+      /tmp/ci-venv/bin/python benchmarks/ml/train_models.py
+
+      # Rebuild and reinstall local wheel so showcase regeneration and pytest exercise the refreshed bundled models/corpus
+      rm -rf /tmp/ci-self-dist
+      /tmp/ci-venv/bin/python -m build --no-isolation --wheel --outdir /tmp/ci-self-dist
+      rm -rf build ./*.egg-info src/*.egg-info
+      /tmp/ci-venv/bin/python - <<'PY'
+      import hashlib
+      from pathlib import Path
+
+      wheels = sorted(Path("/tmp/ci-self-dist").glob("vulnparse_pin-*.whl"))
+      if len(wheels) != 1:
+          raise SystemExit(f"Expected 1 wheel in /tmp/ci-self-dist, found: {wheels}")
+      wheel = wheels[0].resolve()
+      digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
+      Path("/tmp/ci-self-wheel.txt").write_text(f"{wheel} --hash=sha256:{digest}\n", encoding="utf-8")
+      PY
+      /tmp/ci-venv/bin/pip install --no-cache-dir --no-index --no-deps --force-reinstall --require-hashes -r /tmp/ci-self-wheel.txt
+      /tmp/ci-venv/bin/pip check
+
+      /tmp/ci-venv/bin/python scripts/generate_validation_showcase.py
+      /tmp/ci-venv/bin/python scripts/check_release_drift.py
+      GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 /tmp/ci-venv/bin/pytest -q
+    - |
+      set -euo pipefail
+      set +x
+      default_branch="${CI_DEFAULT_BRANCH:-main}"
+      changed="$(git status --porcelain -- \
+        benchmarks/ml/corpus \
+        benchmarks/ml/scorecard.json \
+        src/vulnparse_pin/resources/models \
+        examples/validation-reports)"
+      if [ "${CI_COMMIT_BRANCH:-}" != "${default_branch}" ]; then
+        echo "Skipping GitLab MR creation on non-default branch; verified refresh artifacts remain archived for 30 days."
+      elif [ -z "${changed}" ]; then
+        echo "No ML corpus or model changes detected; skipping GitLab MR creation."
+      elif [ -z "${GITLAB_ML_MR_TOKEN:-}" ]; then
+        echo "ML corpus or model changes detected, but GITLAB_ML_MR_TOKEN is unset; skipping automated MR creation."
+      else
+        export SSL_CERT_FILE="${CI_SERVER_TLS_CA_FILE:-/etc/ssl/certs/ca-certificates.crt}"
+        push_url="${CI_PROJECT_URL}.git"
+        case "${push_url}" in
+          https://*) ;;
+          *)
+            echo "ERROR: CI_PROJECT_URL must use https://" >&2
+            exit 1
+            ;;
+        esac
+        case "${push_url}" in
+          *@*)
+            echo "ERROR: push_url must not embed credentials (@)" >&2
+            exit 1
+            ;;
+        esac
+
+        git_cfg="$(mktemp)"
+        cleanup() {
+          rm -f "${git_cfg}"
+        }
+        trap cleanup EXIT
+        chmod 0600 "${git_cfg}"
+
+        auth_b64="$(printf 'oauth2:%s' "${GITLAB_ML_MR_TOKEN}" | base64 | tr -d '\r\n')"
+        gitlab_origin="$(printf '%s' "${push_url}" | sed -E 's#^(https://[^/]+).*#\1/#')"
+        git config --file "${git_cfg}" "http.${gitlab_origin}.extraHeader" "Authorization: Basic ${auth_b64}"
+        if [ -n "${CI_SERVER_TLS_CA_FILE:-}" ] && [ -f "${CI_SERVER_TLS_CA_FILE}" ]; then
+          git config --file "${git_cfg}" http.sslCAInfo "${CI_SERVER_TLS_CA_FILE}"
+        fi
+        git config --file "${git_cfg}" user.name "VulnParse-Pin ML Refresh Bot"
+        git config --file "${git_cfg}" user.email "ml-refresh-bot@gitlab.local"
+        git config --file "${git_cfg}" commit.gpgsign false
+        export GIT_CONFIG_GLOBAL="${git_cfg}"
+        export GIT_CONFIG_NOSYSTEM=1
+        export GIT_TERMINAL_PROMPT=0
+        unset auth_b64
+
+        refresh_branch="chore/ml-quarterly-refresh"
+        git checkout -B "${refresh_branch}"
+        git add -- \
+          benchmarks/ml/corpus \
+          benchmarks/ml/scorecard.json \
+          src/vulnparse_pin/resources/models \
+          examples/validation-reports
+        if git diff --cached --quiet; then
+          echo "No staged ML corpus or model changes detected; skipping GitLab MR creation."
+        else
+          git commit -m "chore(ml): quarterly ML corpus refresh and model retrain"
+          git push --force "${push_url}" "HEAD:refs/heads/${refresh_branch}"
+          /tmp/ci-venv/bin/python - <<'PY'
+      import json
+      import os
+      import re
+      import ssl
+      from pathlib import Path
+      from urllib import parse, request
+
+      def clean_cell(val: object, limit: int = 120) -> str:
+          text = str(val)
+          text = re.sub(r"(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)", "", text)
+          text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", text)
+          text = re.sub(r"\x9b[0-?]*[ -/]*[@-~]", "", text)
+          text = re.sub(r"\x1b[@-Z\\-_]", "", text)
+          text = re.sub(r"[\r\n\t]+", " ", text)
+          text = re.sub(r"[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]", "", text)
+          text = text.strip()[:limit]
+          return (
+              text.replace("&", "&amp;")
+              .replace("<", "&lt;")
+              .replace(">", "&gt;")
+              .replace("\\", "&#92;")
+              .replace("|", "&#124;")
+              .replace("`", "&#96;")
+              .replace("[", "&#91;")
+              .replace("]", "&#93;")
+          )
+
+      api_v4 = os.environ.get("CI_API_V4_URL", "").rstrip("/")
+      project_id = os.environ.get("CI_PROJECT_ID", "").strip()
+      target_branch = os.environ.get("CI_DEFAULT_BRANCH", "main").strip() or "main"
+      source_branch = "chore/ml-quarterly-refresh"
+      mr_auth = os.environ.get("GITLAB_ML_MR_TOKEN", "")
+      ca_file = os.environ.get("SSL_CERT_FILE", "/etc/ssl/certs/ca-certificates.crt")
+
+      if not api_v4.startswith("https://"):
+          raise SystemExit("CI_API_V4_URL must use https://")
+      if not re.fullmatch(r"[0-9]+", project_id):
+          raise SystemExit(f"Invalid numeric CI_PROJECT_ID: {project_id!r}")
+      if not mr_auth:
+          raise SystemExit("GITLAB_ML_MR_TOKEN is required to open Merge Request")
+
+      ssl_ctx = ssl.create_default_context(cafile=ca_file) if Path(ca_file).is_file() else ssl.create_default_context()
+
+      lines = [
+          "## Quarterly ML Corpus Refresh & Model Retrain",
+          "",
+          "Automated scheduled refresh generated by GitLab CI (`ml:quarterly-harvest-train`).",
+          "All harvested corpus manifests, retrained core models, validation showcase artifacts, release drift gates, and the full pytest suite passed before this Merge Request was opened.",
+          "",
+      ]
+
+      summary_path = Path("/tmp/ml-refresh-bundle/refresh_summary.json")
+      if summary_path.is_file():
+          summary = json.loads(summary_path.read_text(encoding="utf-8"))
+          if isinstance(summary, dict):
+              scalar_rows = []
+              for k, v in sorted(summary.items()):
+                  if isinstance(v, (str, int, float, bool)):
+                      scalar_rows.append((k, v))
+                  elif isinstance(v, dict):
+                      for sub_k, sub_v in sorted(v.items()):
+                          if isinstance(sub_v, (str, int, float, bool)):
+                              scalar_rows.append((f"{k}.{sub_k}", sub_v))
+              if scalar_rows:
+                  lines.extend([
+                      "### Harvest Summary",
+                      "",
+                      "| Field | Value |",
+                      "| :--- | :--- |",
+                  ])
+                  for k, v in scalar_rows[:40]:
+                      lines.append(f"| {clean_cell(k, 60)} | {clean_cell(v, 120)} |")
+                  lines.append("")
+
+      scorecard_path = Path("benchmarks/ml/scorecard.json")
+      if scorecard_path.is_file():
+          sc = json.loads(scorecard_path.read_text(encoding="utf-8"))
+          models = sc.get("models") if isinstance(sc, dict) else {}
+          if isinstance(models, dict) and models:
+              lines.extend([
+                  "### Model Scorecard Verification",
+                  "",
+                  "| Model | Version | Size (bytes) | ROC-AUC | PR-AUC | ECE | SHA-256 |",
+                  "| :--- | :--- | ---: | ---: | ---: | ---: | :--- |",
+              ])
+              for model_id, meta in sorted(models.items()):
+                  if not isinstance(meta, dict):
+                      continue
+                  roc = meta.get("macro_roc_auc", meta.get("roc_auc", "n/a"))
+                  pr_auc = meta.get("macro_pr_auc", meta.get("pr_auc", "n/a"))
+                  ece = meta.get("macro_ece", meta.get("ece", "n/a"))
+                  lines.append(
+                      f"| {clean_cell(model_id, 40)} "
+                      f"| {clean_cell(meta.get('version', 'n/a'), 20)} "
+                      f"| {clean_cell(meta.get('size_bytes', 'n/a'), 20)} "
+                      f"| {clean_cell(roc, 20)} "
+                      f"| {clean_cell(pr_auc, 20)} "
+                      f"| {clean_cell(ece, 20)} "
+                      f"| {clean_cell(meta.get('sha256', 'n/a'), 80)} |"
+                  )
+              lines.append("")
+
+      lines.extend([
+          "### Verification Gates Passed",
+          "",
+          "- `benchmarks/ml/harvest_corpus.py --online`",
+          "- `benchmarks/ml/train_models.py`",
+          "- `scripts/generate_validation_showcase.py`",
+          "- `scripts/check_release_drift.py`",
+          "- `pytest -q`",
+          "",
+      ])
+
+      mr_title = "chore(ml): quarterly ML corpus refresh and model retrain"
+      mr_description = "\n".join(lines)
+      base_url = f"{api_v4}/projects/{project_id}/merge_requests"
+      headers = {
+          "PRIVATE-TOKEN": mr_auth,
+          "Content-Type": "application/json",
+          "Accept": "application/json",
+      }
+
+      query = parse.urlencode({
+          "state": "opened",
+          "source_branch": source_branch,
+          "target_branch": target_branch,
+      })
+      list_req = request.Request(f"{base_url}?{query}", headers=headers, method="GET")
+      with request.urlopen(list_req, context=ssl_ctx, timeout=30) as resp:
+          existing = json.loads(resp.read().decode("utf-8"))
+
+      if isinstance(existing, list) and existing:
+          iid = int(existing[0]["iid"])
+          payload = json.dumps({"title": mr_title, "description": mr_description}).encode("utf-8")
+          upd_req = request.Request(f"{base_url}/{iid}", data=payload, headers=headers, method="PUT")
+          with request.urlopen(upd_req, context=ssl_ctx, timeout=30) as resp:
+              mr_obj = json.loads(resp.read().decode("utf-8"))
+          print(f"[+] Updated GitLab Merge Request !{iid}: {mr_obj.get('web_url', '')}")
+      else:
+          payload = json.dumps({
+              "source_branch": source_branch,
+              "target_branch": target_branch,
+              "title": mr_title,
+              "description": mr_description,
+              "remove_source_branch": True,
+          }).encode("utf-8")
+          crt_req = request.Request(base_url, data=payload, headers=headers, method="POST")
+          with request.urlopen(crt_req, context=ssl_ctx, timeout=30) as resp:
+              mr_obj = json.loads(resp.read().decode("utf-8"))
+          print(f"[+] Created GitLab Merge Request !{mr_obj.get('iid', '')}: {mr_obj.get('web_url', '')}")
+      PY
+        fi
+      fi
+    - |
+      set -euo pipefail
+      mkdir -p ml-refresh-out
+      cp /tmp/ml-refresh-bundle/refresh_summary.json ml-refresh-out/refresh_summary.json
+  artifacts:
+    name: "vpp-ml-refresh-${CI_COMMIT_SHORT_SHA}"
+    paths:
+      - benchmarks/ml/corpus/
+      - benchmarks/ml/scorecard.json
+      - src/vulnparse_pin/resources/models/
+      - examples/validation-reports/
+      - ml-refresh-out/refresh_summary.json
+    exclude:
+      - "**/__pycache__/**"
+      - "**/*.py[cod]"
+    expire_in: 30 days

@@ -71,6 +71,8 @@ vulnparse_pin = [
     "resources/*.json",
     "resources/*.xml",
     "resources/models/*.json",
+    "resources/models/corpus/*.json",
+    "resources/models/corpus/*.jsonl",
     "resources/demo/*.nessus",
     "resources/demo/*.sarif",
     "resources/demo/*.jsonl",

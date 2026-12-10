@@ -7,6 +7,7 @@ import hmac
 from io import BytesIO
 import math
 from pathlib import Path
+import secrets
 import sqlite3
 import stat
 from datetime import datetime, timezone
@@ -199,24 +200,53 @@ class _SignedSQLiteFeedCache:
             "updated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
             "schema": 1,
         }
-        sig_path = self.ctx.pfh.ensure_writable_file(
-            self._sqlite_sig_path,
-            label=f"{self._label} Signature",
-            create_parents=True,
-            overwrite=True,
+        assert_sqlite_regular_non_symlink(self._sqlite_sig_path, label=f"{self._label} Signature")
+        sig_path = Path(
+            self.ctx.pfh.ensure_writable_file(
+                self._sqlite_sig_path,
+                label=f"{self._label} Signature",
+                create_parents=True,
+                overwrite=True,
+            )
         )
-        with self.ctx.pfh.open_for_write(
-            sig_path,
-            mode="w",
-            encoding="utf-8",
-            label=f"{self._label} Signature",
-        ) as f:
-            json.dump(payload, f, indent=2)
-        if os.name != "nt":
+        assert_sqlite_regular_non_symlink(sig_path, label=f"{self._label} Signature")
+        serialized = json.dumps(payload, indent=2, allow_nan=False)
+        if os.name == "posix":
+            tmp_path = sig_path.with_name(f".{sig_path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp")
+            open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+            if hasattr(os, "O_NOFOLLOW"):
+                open_flags |= os.O_NOFOLLOW
+            fd = os.open(str(tmp_path), open_flags, 0o600)
             try:
-                os.chmod(sig_path, 0o600)
-            except OSError:
-                pass
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    raise PermissionError(f"Refusing non-regular {self._label} Signature temp file: {tmp_path}")
+                if hasattr(os, "fchmod"):
+                    os.fchmod(fd, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    fd = -1
+                    f.write(serialized)
+                    f.flush()
+                os.replace(str(tmp_path), str(sig_path))
+            except Exception:
+                if fd >= 0:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                try:
+                    os.unlink(str(tmp_path))
+                except OSError:
+                    pass
+                raise
+        else:
+            with self.ctx.pfh.open_for_write(
+                sig_path,
+                mode="w",
+                encoding="utf-8",
+                label=f"{self._label} Signature",
+            ) as f:
+                f.write(serialized)
 
     def _verify_signature(self) -> bool:
         if not self._sqlite_enabled or not self._sqlite_path:
@@ -860,16 +890,42 @@ def load_epss(
     if src_path.exists():
         ctx.logger.print_info(f"Importing local EPSS source {ctx.pfh.format_for_log(src_path)}", label="EPSS Loader")
 
+        is_gz = src_path.suffix.lower().endswith(".gz")
+        raw_limit = MAX_REMOTE_FEED_BYTES if is_gz else MAX_DECOMPRESSED_FEED_BYTES
+        raw_chunks: List[bytes] = []
+        raw_total = 0
         with ctx.pfh.open_for_read(src_path, mode="rb", label="Local EPSS Source") as r:
-            raw = r.read()
+            try:
+                st_size = os.fstat(r.fileno()).st_size
+            except (AttributeError, OSError, ValueError):
+                st_size = None
+            if st_size is not None and st_size > raw_limit:
+                raise RuntimeError(
+                    f"Local EPSS source exceeds configured size limit. "
+                    f"Size={st_size} bytes, limit={raw_limit} bytes."
+                )
+            while True:
+                to_read = min(1024 * 1024, (raw_limit - raw_total) + 1)
+                chunk = r.read(to_read)
+                if not chunk:
+                    break
+                raw_total += len(chunk)
+                if raw_total > raw_limit:
+                    raise RuntimeError(
+                        f"Local EPSS source exceeds configured size limit. "
+                        f"Read={raw_total} bytes, limit={raw_limit} bytes."
+                    )
+                raw_chunks.append(chunk)
+        raw = b"".join(raw_chunks)
 
-        if src_path.suffix.lower().endswith(".gz"):
+        if is_gz:
             try:
                 chunks = []
                 total_decomp = 0
                 with gzip.GzipFile(fileobj=BytesIO(raw), mode="rb") as gz:
                     while True:
-                        c = gz.read(1024 * 1024)
+                        read_sz = min(1024 * 1024, (MAX_DECOMPRESSED_FEED_BYTES - total_decomp) + 1)
+                        c = gz.read(read_sz)
                         if not c:
                             break
                         total_decomp += len(c)
@@ -924,7 +980,7 @@ def load_epss(
             validated=False,
             checksum_src="Local",
             extra_meta={
-                "content-encoding": content_encoding,
+                "content_encoding": content_encoding,
                 "stored_as": "csv",
                 "source_type": "local",
             },
@@ -1467,25 +1523,25 @@ def _normalize_confidence_policy(policy: Optional[Dict[str, Any]]) -> Dict[str, 
         merged["model_version"] = model_version.strip()
 
     max_score = policy.get("max_score")
-    if isinstance(max_score, int):
+    if isinstance(max_score, int) and not isinstance(max_score, bool):
         merged["max_score"] = max(0, min(100, max_score))
 
     base_scanner = policy.get("base_scanner")
-    if isinstance(base_scanner, int):
+    if isinstance(base_scanner, int) and not isinstance(base_scanner, bool):
         merged["base_scanner"] = max(0, min(100, base_scanner))
 
     weights = policy.get("weights")
     if isinstance(weights, dict):
         for key in ("nvd", "kev", "epss", "exploitdb", "ghsa", "osv"):
             val = weights.get(key)
-            if isinstance(val, int):
+            if isinstance(val, int) and not isinstance(val, bool):
                 merged["weights"][key] = max(0, min(100, val))
 
     ghsa_signals = policy.get("ghsa_signals")
     if isinstance(ghsa_signals, dict):
         for key in ("advisory_confidence_bonus", "max_advisory_confidence_bonus", "exploit_signal_confidence_bonus"):
             val = ghsa_signals.get(key)
-            if isinstance(val, int):
+            if isinstance(val, int) and not isinstance(val, bool):
                 merged["ghsa_signals"][key] = max(0, min(100, val))
         exploit_signal = ghsa_signals.get("exploit_signal_on_high_severity")
         if isinstance(exploit_signal, bool):
@@ -1540,6 +1596,14 @@ def _ghsa_max_severity(advisories: List[Dict[str, Any]]) -> Optional[str]:
     return best
 
 
+def _coerce_policy_int(val: Any, default: int) -> int:
+    if isinstance(val, bool):
+        return default
+    if isinstance(val, int):
+        return val
+    return default
+
+
 def _score_confidence_from_sources(
     sources: List[str],
     policy: Dict[str, Any],
@@ -1551,33 +1615,33 @@ def _score_confidence_from_sources(
     total = 0
 
     if "scanner" in sources:
-        base = int(policy.get("base_scanner", DEFAULT_ENRICHMENT_CONFIDENCE_POLICY["base_scanner"]))
+        base = _coerce_policy_int(policy.get("base_scanner"), int(DEFAULT_ENRICHMENT_CONFIDENCE_POLICY["base_scanner"]))
         evidence["base_scanner"] = base
         total += base
 
     weights = policy.get("weights", {})
     for src in ("nvd", "kev", "epss", "exploitdb", "ghsa", "osv"):
         if src in sources:
-            weight = int(weights.get(src, 0)) if isinstance(weights, dict) else 0
+            weight = _coerce_policy_int(weights.get(src), 0) if isinstance(weights, dict) else 0
             evidence[src] = weight
             total += weight
 
     ghsa_signals = policy.get("ghsa_signals", {})
     if "ghsa" in sources and ghsa_advisory_count > 0 and isinstance(ghsa_signals, dict):
-        bonus_each = int(ghsa_signals.get("advisory_confidence_bonus", 0))
-        bonus_cap = int(ghsa_signals.get("max_advisory_confidence_bonus", 0))
+        bonus_each = _coerce_policy_int(ghsa_signals.get("advisory_confidence_bonus"), 0)
+        bonus_cap = _coerce_policy_int(ghsa_signals.get("max_advisory_confidence_bonus"), 0)
         ghsa_bonus = max(0, min(bonus_cap, ghsa_advisory_count * max(0, bonus_each)))
         if ghsa_bonus > 0:
             evidence["ghsa_bonus"] = ghsa_bonus
             total += ghsa_bonus
 
     if ghsa_exploit_signal and isinstance(ghsa_signals, dict):
-        exploit_bonus = max(0, int(ghsa_signals.get("exploit_signal_confidence_bonus", 0)))
+        exploit_bonus = max(0, _coerce_policy_int(ghsa_signals.get("exploit_signal_confidence_bonus"), 0))
         if exploit_bonus > 0:
             evidence["ghsa_exploit_signal"] = exploit_bonus
             total += exploit_bonus
 
-    max_score = int(policy.get("max_score", 100))
+    max_score = _coerce_policy_int(policy.get("max_score"), 100)
     final_score = min(max_score, max(0, total))
     evidence["max_score"] = max_score
     evidence["final"] = final_score
@@ -1759,12 +1823,14 @@ def _extract_advisory_cvss(advisories: Optional[List[Dict[str, Any]]]) -> Tuple[
                     _consider(item.get("vector_string") or item.get("vectorString"), item.get("score"))
         cvss_obj = adv.get("cvss")
         if isinstance(cvss_obj, dict):
-            _consider(cvss_obj.get("vector_string") or cvss_obj.get("vectorString"), cvss_obj.get("score") or cvss_obj.get("baseScore"))
+            cvss_score_raw = cvss_obj.get("score") if cvss_obj.get("score") is not None else cvss_obj.get("baseScore")
+            _consider(cvss_obj.get("vector_string") or cvss_obj.get("vectorString"), cvss_score_raw)
         _consider(adv.get("cvss_vector"), adv.get("cvss_score"))
         db_spec = adv.get("database_specific")
         if isinstance(db_spec, dict) and isinstance(db_spec.get("cvss"), dict):
             db_cvss = db_spec["cvss"]
-            _consider(db_cvss.get("vectorString") or db_cvss.get("vector_string"), db_cvss.get("score") or db_cvss.get("baseScore"))
+            db_score_raw = db_cvss.get("score") if db_cvss.get("score") is not None else db_cvss.get("baseScore")
+            _consider(db_cvss.get("vectorString") or db_cvss.get("vector_string"), db_score_raw)
 
     return best
 
@@ -2287,6 +2353,7 @@ def enrich_scan_results(
                         matched.append(advisory)
 
                 if matched:
+                    enrichment_attempted = True
                     any_ghsa_hit = True
                     ghsa_advisory_count += len(matched)
                     ghsa_exploit_signal = ghsa_exploit_signal or _ghsa_high_severity_exploit_signal(matched)
@@ -2309,6 +2376,7 @@ def enrich_scan_results(
                             seen_osv_ids.add(aid)
                         osv_matched.append(advisory)
                 if osv_matched:
+                    enrichment_attempted = True
                     any_osv_hit = True
                     _merge_ghsa_references(finding, osv_matched)
 
@@ -2316,7 +2384,7 @@ def enrich_scan_results(
                 run_stats.cvss_vectors_assigned += 1
                 run_stats.cvss_vectors_validated += 1
 
-            cvss = finding.cvss_score or -1.0
+            cvss = finding.cvss_score if finding.cvss_score is not None else -1.0
             if cvss == 0.0 and (finding.exploit_available or finding.severity in ["Critical", "High"]):
                 baseline_risk_count += 1
 
@@ -2324,13 +2392,19 @@ def enrich_scan_results(
             finding.risk_score = None
             finding.risk_band = None
 
-            finding.enriched = enrichment_attempted and (
-                any_kev_hit or
-                any_epss_hit or
-                any_ghsa_hit or
-                any_osv_hit or
-                bool(getattr(finding, "verified_exploit", False)) or
-                bool(finding.exploit_available)
+            finding.enriched = (
+                any_nvd_hit
+                or any_ghsa_hit
+                or any_osv_hit
+                or (
+                    enrichment_attempted
+                    and (
+                        any_kev_hit
+                        or any_epss_hit
+                        or bool(getattr(finding, "verified_exploit", False))
+                        or bool(finding.exploit_available)
+                    )
+                )
             )
 
             _apply_enrichment_metadata(

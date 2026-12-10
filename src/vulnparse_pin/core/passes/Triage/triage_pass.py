@@ -114,14 +114,34 @@ def _norm_cwe(val: Any) -> Optional[str]:
     return f"CWE-{int(m.group(1))}"
 
 
+_ACI_EVIDENCE_PREFIXES: Tuple[str, ...] = ("signal:", "capability:", "chain:")
+
+
+def _normalize_aci_token(val: Any) -> str:
+    norm = str(val).strip().lower()
+    for prefix in _ACI_EVIDENCE_PREFIXES:
+        if norm.startswith(prefix):
+            return norm[len(prefix):].strip()
+    return norm
+
+
+def _is_valid_finite_number(val: Any) -> bool:
+    if val is None or isinstance(val, bool):
+        return False
+    try:
+        return math.isfinite(float(val))
+    except (TypeError, ValueError):
+        return False
+
+
 def _norm_prob(val: Any) -> float:
-    if val is None:
+    if val is None or isinstance(val, bool):
         return 0.0
     try:
         f = float(val)
     except (TypeError, ValueError):
         return 0.0
-    if math.isnan(f) or math.isinf(f):
+    if not math.isfinite(f):
         return 0.0
     if f > 1.0:
         f = f / 100.0
@@ -129,13 +149,13 @@ def _norm_prob(val: Any) -> float:
 
 
 def _norm_float(val: Any, default: float = 0.0) -> float:
-    if val is None:
+    if val is None or isinstance(val, bool):
         return default
     try:
         f = float(val)
     except (TypeError, ValueError):
         return default
-    if math.isnan(f) or math.isinf(f):
+    if not math.isfinite(f):
         return default
     return f
 
@@ -229,8 +249,18 @@ def _compute_ssvc_inputs(
     aci_capabilities: Sequence[str],
     matched_tokens: Sequence[str],
 ) -> Dict[str, Any]:
-    caps_set = {str(c).strip().lower() for c in aci_capabilities if c}
-    toks_set = {str(t).strip().lower() for t in matched_tokens if t}
+    caps_set = {_normalize_aci_token(c) for c in aci_capabilities if c}
+    caps_set.discard("")
+    toks_set: Set[str] = set()
+    for raw_tok in matched_tokens:
+        if not raw_tok:
+            continue
+        raw_low = str(raw_tok).strip().lower()
+        norm_tok = _normalize_aci_token(raw_low)
+        if norm_tok:
+            toks_set.add(norm_tok)
+            if raw_low.startswith("capability:"):
+                caps_set.add(norm_tok)
 
     publicly_exposed = bool(internet_facing)
 
@@ -330,7 +360,8 @@ def _evaluate_bod_26_04_decision(
     if p1_3day or p1_14day:
         sast_cap_enabled = bool(policy.static_sast_p1_cap) if policy is not None else True
         if detection_mode == "static_sast" and sast_cap_enabled:
-            caps_set = {str(c).strip().lower() for c in aci_capabilities if c}
+            caps_set = {_normalize_aci_token(c) for c in aci_capabilities if c}
+            caps_set.discard("")
             high_impact_aci = bool(caps_set & _HIGH_IMPACT_ACI_CAPS) or bool(aci_chains)
             corroborated = _is_high_conf_sast_corroborated(
                 internet_facing=exposed,
@@ -386,7 +417,8 @@ def _evaluate_default_decision(
     scanner_sigs: Sequence[str] = (),
     scanner_severity: Optional[str],
 ) -> Tuple[str, str, str, str, Optional[int], List[str], bool]:
-    caps_set = {str(c).strip().lower() for c in aci_capabilities if c}
+    caps_set = {_normalize_aci_token(c) for c in aci_capabilities if c}
+    caps_set.discard("")
     high_impact_aci = bool(caps_set & _HIGH_IMPACT_ACI_CAPS) or bool(aci_chains)
     reasons: List[str] = []
 
@@ -981,6 +1013,9 @@ class TriageDecisionPass(Pass):
                                 if capped:
                                     sast_capped_count += 1
 
+                            raw_epss = trace.get("epss_score")
+                            raw_epss_pct = trace.get("epss_percentile")
+                            raw_cvss = trace.get("cvss_score")
                             dec_status, dec_id, dec_state, dec_notes = _reconcile_decision_registry(
                                 registry,
                                 asset_context={
@@ -1003,10 +1038,10 @@ class TriageDecisionPass(Pass):
                                     "rule_ids": list(scanner_sigs),
                                     "vuln_id": finding_id,
                                     "in_kev": in_kev,
-                                    "epss_score": epss if trace.get("epss_score") is not None else None,
-                                    "epss_percentile": epss_pct if trace.get("epss_percentile") is not None else None,
+                                    "epss_score": epss if _is_valid_finite_number(raw_epss) else raw_epss,
+                                    "epss_percentile": epss_pct if _is_valid_finite_number(raw_epss_pct) else raw_epss_pct,
                                     "internet_facing": internet_facing,
-                                    "cvss_score": cvss_score_val if trace.get("cvss_score") is not None else None,
+                                    "cvss_score": cvss_score_val if _is_valid_finite_number(raw_cvss) else raw_cvss,
                                 },
                                 now_utc=self._now_utc,
                             )
@@ -1121,7 +1156,11 @@ class TriageDecisionPass(Pass):
         profile = self._resolve_profile(ctx, None, None)
         registry = self._resolve_decisions_registry(ctx)
         scoring_res = scan.derived.get("Scoring@3.0") or scan.derived.get("Scoring@2.0")
-        aci_res = scan.derived.get("ACI@2.0") or scan.derived.get("ACI@1.0")
+        aci_res = (
+            scan.derived.get("ACI@3.0")
+            or scan.derived.get("ACI@2.0")
+            or scan.derived.get("ACI@1.0")
+        )
         scored_map = (scoring_res.data or {}).get("scored_findings", {}) if scoring_res else {}
         aci_map = (aci_res.data or {}).get("finding_semantics", {}) if aci_res else {}
 
@@ -1146,7 +1185,11 @@ class TriageDecisionPass(Pass):
                 op_score = _norm_float(sf.get("operational_score") if isinstance(sf, dict) else getattr(f, "operational_score", 0.0))
                 caps = tuple(aci_item.get("capabilities") or ()) if isinstance(aci_item, dict) else tuple(getattr(aci_item, "capabilities", ()) or ())
                 chains = tuple(aci_item.get("chain_candidates") or ()) if isinstance(aci_item, dict) else tuple(getattr(aci_item, "chain_candidates", ()) or ())
-                tokens = tuple(aci_item.get("evidence") or ()) if isinstance(aci_item, dict) else ()
+                if isinstance(aci_item, dict):
+                    raw_tokens = tuple(aci_item.get("matched_tokens") or ()) + tuple(aci_item.get("evidence") or ())
+                else:
+                    raw_tokens = tuple(getattr(aci_item, "matched_tokens", ()) or ()) + tuple(getattr(aci_item, "evidence", ()) or ())
+                tokens = tuple(dict.fromkeys(str(t) for t in raw_tokens if t))
 
                 in_kev = bool(trace.get("in_kev", getattr(f, "cisa_kev", False)))
                 ver_exp = bool(trace.get("verified_exploit", getattr(f, "verified_exploit", False)))
@@ -1220,6 +1263,11 @@ class TriageDecisionPass(Pass):
                     if capped:
                         sast_capped += 1
 
+                raw_epss = trace.get("epss_score", getattr(f, "epss_score", None))
+                raw_epss_pct = trace.get("epss_percentile", getattr(f, "epss_percentile", None))
+                raw_cvss = trace.get("cvss_score")
+                if raw_cvss is None:
+                    raw_cvss = getattr(f, "cvss_score", None)
                 dec_status, dec_id, _, dec_notes = _reconcile_decision_registry(
                     registry,
                     asset_context={
@@ -1237,10 +1285,10 @@ class TriageDecisionPass(Pass):
                         "rule_ids": list(scanner_sigs),
                         "vuln_id": fid,
                         "in_kev": in_kev,
-                        "epss_score": epss if trace.get("epss_score") is not None else None,
-                        "epss_percentile": epss_pct if trace.get("epss_percentile") is not None else None,
+                        "epss_score": epss if _is_valid_finite_number(raw_epss) else raw_epss,
+                        "epss_percentile": epss_pct if _is_valid_finite_number(raw_epss_pct) else raw_epss_pct,
                         "internet_facing": facing,
-                        "cvss_score": trace.get("cvss_score"),
+                        "cvss_score": _norm_float(raw_cvss, 0.0) if _is_valid_finite_number(raw_cvss) else raw_cvss,
                     },
                     now_utc=self._now_utc,
                 )

@@ -60,30 +60,32 @@ def _score_signal_components_from_policy_values(
     raw = 0.0
     reasons: List[str] = []
 
-    if cvss is not None:
+    if cvss is not None and not isinstance(cvss, bool):
         try:
             c = float(cvss)
-            raw += c
-            reasons.append(f"cvss={c:.2f}")
+            if math.isfinite(c):
+                raw += c
+                reasons.append(f"cvss={c:.2f}")
         except (TypeError, ValueError):
             pass
 
-    if epss is not None:
+    if epss is not None and not isinstance(epss, bool):
         try:
             e = float(epss)
-            e = min(max(e, float(policy_values["epss_min"])), float(policy_values["epss_max"]))
-            e_scaled = e * float(policy_values["epss_scale"])
+            if math.isfinite(e):
+                e = min(max(e, float(policy_values["epss_min"])), float(policy_values["epss_max"]))
+                e_scaled = e * float(policy_values["epss_scale"])
 
-            mult = 1.0
-            if e >= 0.70:
-                mult = float(policy_values["w_epss_high"])
-                reasons.append(f"epss_high*{policy_values['w_epss_high']:g}")
-            elif e >= 0.40:
-                mult = float(policy_values["w_epss_medium"])
-                reasons.append(f"epss_medium*{policy_values['w_epss_medium']:g}")
+                mult = 1.0
+                if e >= 0.70:
+                    mult = float(policy_values["w_epss_high"])
+                    reasons.append(f"epss_high*{policy_values['w_epss_high']:g}")
+                elif e >= 0.40:
+                    mult = float(policy_values["w_epss_medium"])
+                    reasons.append(f"epss_medium*{policy_values['w_epss_medium']:g}")
 
-            raw += e_scaled * mult
-            reasons.append(f"epss={e:.5f}({e_scaled:.2f})")
+                raw += e_scaled * mult
+                reasons.append(f"epss={e:.5f}({e_scaled:.2f})")
         except (TypeError, ValueError):
             pass
 
@@ -114,9 +116,13 @@ def _score_components_from_policy(
         return None
 
     if whole_cve_raw is not None:
+        if isinstance(whole_cve_raw, bool):
+            return None
         try:
             raw = float(whole_cve_raw)
         except (TypeError, ValueError):
+            return None
+        if not math.isfinite(raw):
             return None
         reasons = list(attrs.get("whole_cve_reason_parts") or ["Whole-of-CVEs Aggregated"])
     else:
@@ -127,6 +133,8 @@ def _score_components_from_policy(
             epss=epss,
             policy_values=policy_values,
         )
+        if not reasons or not math.isfinite(raw):
+            return None
 
     if nmap_open_port:
         nmap_bonus = float(policy_values.get("nmap_port_bonus", 0.0))
@@ -138,8 +146,11 @@ def _score_components_from_policy(
 
     max_raw_risk = float(policy_values["max_raw_risk"])
     max_op_risk = float(policy_values["max_op_risk"])
-    score = (raw / max_raw_risk) * max_op_risk
-    score = max(0.0, min(score, max_op_risk))
+    if math.isfinite(max_raw_risk) and max_raw_risk > 0.0 and math.isfinite(max_op_risk):
+        score = (raw / max_raw_risk) * max_op_risk
+        score = max(0.0, min(score, max_op_risk))
+    else:
+        score = 0.0
 
     if raw >= float(policy_values["band_critical"]):
         band = "Critical"
@@ -505,10 +516,10 @@ class ScoringPass(Pass):
         if not cve_id:
             return None
 
-        cvss = record.get("resolved_cvss_score")
+        cvss = _safe_float(record.get("resolved_cvss_score"))
         if cvss is None:
-            cvss = record.get("scanner_cvss_score")
-        epss = record.get("epss_score")
+            cvss = _safe_float(record.get("scanner_cvss_score"))
+        epss = _safe_float(record.get("epss_score"))
         kev = bool(record.get("cisa_kev", False))
         exploit = bool(record.get("exploit_available", False))
 
@@ -519,11 +530,18 @@ class ScoringPass(Pass):
             epss=epss,
             policy_values=self._policy_values(),
         )
-        if raw <= 0.0:
+        if not math.isfinite(raw) or raw <= 0.0:
             return None
 
-        score = (raw / self.policy.max_raw_risk) * self.policy.max_op_risk
-        score = max(0.0, min(score, self.policy.max_op_risk))
+        max_raw_risk = float(self.policy.max_raw_risk)
+        max_op_risk = float(self.policy.max_op_risk)
+        if math.isfinite(max_raw_risk) and max_raw_risk > 0.0 and math.isfinite(max_op_risk):
+            score = (raw / max_raw_risk) * max_op_risk
+            if not math.isfinite(score):
+                return None
+            score = max(0.0, min(score, max_op_risk))
+        else:
+            score = 0.0
         band = self._band(raw)
         return {
             "cve_id": cve_id,
@@ -882,13 +900,15 @@ class ScoringPass(Pass):
             return self._score_one_cached(f, asset_id, attrs)
 
         signature = self._score_signature(attrs)
-        cached = score_memo.get(signature)
+        with self._memo_lock:
+            has_cached = signature in score_memo
+            cached = score_memo.get(signature) if has_cached else None
 
-        if cached is None and signature not in score_memo:
+        if not has_cached:
             computed = self._calculate_score_components(attrs)
             with self._memo_lock:
                 score_memo[signature] = computed
-            cached = computed
+                cached = computed
 
         if cached is None:
             return None
@@ -907,11 +927,17 @@ class ScoringPass(Pass):
 
     def _score_signature(self, attrs: Dict[str, Any]) -> Tuple[bool, bool, Any, Any, bool]:
         """Build deterministic memoization key from cached scoring inputs."""
+        cvss = attrs.get("cvss", None)
+        epss = attrs.get("epss", None)
+        if isinstance(cvss, bool) or (isinstance(cvss, float) and not math.isfinite(cvss)):
+            cvss = None
+        if isinstance(epss, bool) or (isinstance(epss, float) and not math.isfinite(epss)):
+            epss = None
         return (
             bool(attrs.get("kev", False)),
             bool(attrs.get("exploit", False)),
-            attrs.get("cvss", None),
-            attrs.get("epss", None),
+            cvss,
+            epss,
             bool(attrs.get("nmap_open_port", False)),
         )
 
@@ -934,9 +960,13 @@ class ScoringPass(Pass):
             return None
 
         if whole_cve_raw is not None:
+            if isinstance(whole_cve_raw, bool):
+                return None
             try:
                 raw = float(whole_cve_raw)
             except (TypeError, ValueError):
+                return None
+            if not math.isfinite(raw):
                 return None
             reasons = list(attrs.get("whole_cve_reason_parts") or ["Whole-of-CVEs Aggregated"])
         else:
@@ -947,6 +977,8 @@ class ScoringPass(Pass):
                 epss=epss,
                 policy_values=self._policy_values(),
             )
+            if not reasons or not math.isfinite(raw):
+                return None
 
         # NMAP Component
         if nmap_open_port:
@@ -957,8 +989,13 @@ class ScoringPass(Pass):
         else:
             nmap_component = 0.0
 
-        score = (raw / pol.max_raw_risk) * pol.max_op_risk
-        score = max(0.0, min(score, pol.max_op_risk))
+        max_raw_risk = float(pol.max_raw_risk)
+        max_op_risk = float(pol.max_op_risk)
+        if math.isfinite(max_raw_risk) and max_raw_risk > 0.0 and math.isfinite(max_op_risk):
+            score = (raw / max_raw_risk) * max_op_risk
+            score = max(0.0, min(score, max_op_risk))
+        else:
+            score = 0.0
         band = self._band(raw)
         score_trace = _finalize_score_trace(
             attrs,
@@ -1054,13 +1091,13 @@ def _norm_cwe(val: Any) -> Optional[str]:
 
 
 def _safe_float(val: Any) -> Optional[float]:
-    if val is None:
+    if val is None or isinstance(val, bool):
         return None
     try:
         f = float(val)
     except (TypeError, ValueError):
         return None
-    if math.isnan(f) or math.isinf(f):
+    if not math.isfinite(f):
         return None
     return f
 
@@ -1081,7 +1118,7 @@ def _epss_v5_points(
 ) -> float:
     """Strictly monotonic piecewise-linear EPSS v5 scoring function."""
     _ = epss_percentile  # Kept in signature for trace/caller symmetry; monotonicity is over epss_score.
-    if epss_score is None:
+    if epss_score is None or isinstance(epss_score, bool):
         return 0.0
     try:
         raw = float(epss_score)
@@ -1271,11 +1308,19 @@ class ScoringV3Pass(Pass):
         from vulnparse_pin.ml.aci_model import OFFENSIVE_ACI_LABELS
 
         ml_caps: Dict[str, float] = {}
+        negated_invalid = False
         if ml_caps_json and ml_caps_json != "{}":
             try:
                 parsed_c = json.loads(ml_caps_json)
                 if isinstance(parsed_c, dict):
-                    ml_caps = {str(k): float(v) for k, v in parsed_c.items()}
+                    for raw_k, raw_v in parsed_c.items():
+                        key = str(raw_k)
+                        fv = _safe_float(raw_v)
+                        if fv is None:
+                            if key == "negated_false_positive":
+                                negated_invalid = True
+                            continue
+                        ml_caps[key] = max(0.0, min(1.0, fv))
             except Exception:
                 ml_caps = {}
 
@@ -1288,21 +1333,28 @@ class ScoringV3Pass(Pass):
             except Exception:
                 ml_attrs = []
 
-        negated_prob = float(ml_caps.get("negated_false_positive", 0.0) or 0.0)
+        negated_prob = ml_caps.get("negated_false_positive", 0.0)
+        negated_guarded = bool(negated_invalid or negated_prob >= 0.50)
+        offensive_labels = tuple(cap for cap in OFFENSIVE_ACI_LABELS if cap != "negated_false_positive")
         max_off_prob = max(
-            (float(ml_caps.get(cap, 0.0) or 0.0) for cap in OFFENSIVE_ACI_LABELS),
+            (ml_caps[cap] for cap in offensive_labels if cap in ml_caps),
             default=0.0,
         )
-        max_uplift = max(0.0, float(getattr(ml_pol, "max_aci_uplift", 1.25) or 0.0))
+        raw_max_uplift = _safe_float(getattr(ml_pol, "max_aci_uplift", 1.25))
+        max_uplift = max(0.0, raw_max_uplift if raw_max_uplift is not None else 0.0)
 
         applied_uplift = 0.0
-        if mode == "active" and ml_caps and negated_prob < 0.50 and max_off_prob >= 0.60:
+        if mode == "active" and ml_caps and not negated_guarded and max_off_prob >= 0.60:
             candidate = ((max_off_prob - 0.50) / 0.50) * max_uplift
             applied_uplift = round(min(max_uplift, max(0.0, candidate)), 4)
 
         ml_conf_val = _safe_float(ml_confidence)
         if ml_conf_val is None and ml_caps:
-            ml_conf_val = round(max(ml_caps.values(), default=0.0), 4)
+            non_neg_vals = [
+                v for k, v in ml_caps.items()
+                if k != "negated_false_positive"
+            ]
+            ml_conf_val = round(max(non_neg_vals, default=0.0), 4)
 
         payload: Dict[str, Any] = {
             "ml_mode": mode,
@@ -1313,7 +1365,7 @@ class ScoringV3Pass(Pass):
             "ml_attributions": ml_attrs,
             "applied_uplift": applied_uplift,
             "max_aci_uplift": max_uplift,
-            "negated_guarded": bool(negated_prob >= 0.50),
+            "negated_guarded": negated_guarded,
         }
         if ml_model_sha256:
             payload["model_sha256"] = ml_model_sha256
@@ -2685,6 +2737,24 @@ class ScoringV3Pass(Pass):
         raw_sum = 0.0
         op_sum = 0.0
 
+        derived_ctx = getattr(scan, "derived", None)
+        aci_res = None
+        if derived_ctx is not None and hasattr(derived_ctx, "get"):
+            aci_res = (
+                derived_ctx.get("ACI@3.0")
+                or derived_ctx.get("ACI@2.0")
+                or derived_ctx.get("ACI@1.0")
+            )
+        if isinstance(aci_res, dict):
+            aci_data = aci_res.get("data", aci_res)
+        else:
+            aci_data = getattr(aci_res, "data", None) if aci_res is not None else None
+        aci_map: Dict[str, Any] = (
+            aci_data.get("finding_semantics") or {}
+            if isinstance(aci_data, dict)
+            else {}
+        )
+
         for asset in scan.assets:
             aid = str(getattr(asset, "asset_id", None) or getattr(asset, "ip_address", None) or "SENTINEL:AssetID_Missing")
             assets_by_id[aid] = asset
@@ -2706,15 +2776,57 @@ class ScoringV3Pass(Pass):
                 sig_rel = self.policy.signal_reliability.weight_for(
                     det_mode, ingestion_confidence=ing_conf, explicit_reliability=exp_rel
                 )
-                caps = tuple(str(c) for c in (getattr(f, "aci_capabilities", None) or ()))
-                chains = tuple(str(c) for c in (getattr(f, "aci_chains", None) or ()))
+                f_caps = tuple(str(c) for c in (getattr(f, "aci_capabilities", None) or ()) if c)
+                f_chains = tuple(str(c) for c in (getattr(f, "aci_chains", None) or ()) if c)
+                aci_item = aci_map.get(fid) if isinstance(aci_map, dict) else None
+                if isinstance(aci_item, dict):
+                    d_caps = tuple(str(c) for c in (aci_item.get("capabilities") or ()) if c)
+                    d_chains = tuple(
+                        str(c)
+                        for c in (aci_item.get("chain_candidates") or aci_item.get("chains") or ())
+                        if c
+                    )
+                elif aci_item is not None:
+                    d_caps = tuple(str(c) for c in (getattr(aci_item, "capabilities", None) or ()) if c)
+                    d_chains = tuple(
+                        str(c)
+                        for c in (
+                            getattr(aci_item, "chain_candidates", None)
+                            or getattr(aci_item, "chains", None)
+                            or ()
+                        )
+                        if c
+                    )
+                else:
+                    d_caps = ()
+                    d_chains = ()
+                caps = tuple(dict.fromkeys(d_caps + f_caps)) if d_caps else f_caps
+                chains = tuple(dict.fromkeys(d_chains + f_chains)) if d_chains else f_chains
                 heur_exp = bool(getattr(f, "heuristic_exploit_mention", False) or getattr(f, "exploit_available", False))
                 ver_exp = bool(getattr(f, "verified_exploit", False))
                 in_kev = bool(getattr(f, "cisa_kev", False) or getattr(f, "in_kev", False))
                 scanner_cvss = _safe_float(getattr(f, "cvss_score", None))
                 scanner_vec = getattr(f, "cvss_vector", None)
 
-                if aci_ml_model is not None:
+                has_derived_ml = isinstance(aci_item, dict) and (
+                    "ml_capabilities_json" in aci_item or "ml_capabilities" in aci_item
+                )
+                if ml_pol.mode != "off" and has_derived_ml:
+                    raw_ml_caps = aci_item.get("ml_capabilities_json")
+                    if raw_ml_caps is None and aci_item.get("ml_capabilities") is not None:
+                        raw_ml_caps = json.dumps(aci_item["ml_capabilities"], sort_keys=True, ensure_ascii=True)
+                    raw_ml_attr = aci_item.get("ml_attributions_json")
+                    if raw_ml_attr is None and aci_item.get("ml_attributions") is not None:
+                        raw_ml_attr = json.dumps(aci_item["ml_attributions"], ensure_ascii=True)
+                    ml_overlay = self._evaluate_ml_aci_overlay(
+                        ml_pol,
+                        ml_caps_json=str(raw_ml_caps) if raw_ml_caps is not None else None,
+                        ml_attr_json=str(raw_ml_attr) if raw_ml_attr is not None else None,
+                        ml_confidence=aci_item.get("ml_confidence"),
+                        ml_model_id=aci_item.get("ml_model_id"),
+                        ml_model_sha256=aci_item.get("ml_model_sha256"),
+                    )
+                elif aci_ml_model is not None:
                     pred_ml = aci_ml_model.predict_finding(
                         title=str(getattr(f, "title", None) or ""),
                         description=str(getattr(f, "description", None) or ""),
@@ -2813,6 +2925,7 @@ class ScoringV3Pass(Pass):
                 scored_findings[fid] = sf
                 f.raw_risk_score = raw_s
                 f.operational_score = op_s
+                f.risk_score = op_s
                 f.risk_band = band
                 f.score_trace = trace
                 raw_sum += raw_s

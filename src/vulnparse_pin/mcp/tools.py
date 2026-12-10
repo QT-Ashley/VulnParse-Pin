@@ -34,18 +34,15 @@ from vulnparse_pin.core.apppaths import AppPaths
 from vulnparse_pin.core.assets_context import (
     AssetContextMatcher,
     DecisionsRegistry,
-    atomic_write_yaml_bytes,
-    locked_yaml_file,
     make_deterministic_decision_id,
     merge_decisions_registries,
-    upsert_decision,
 )
 from vulnparse_pin.core.classes.dataclass import RunContext, Services
-from vulnparse_pin.core.classes.decision_reasons import DecisionReasonCodes
 from vulnparse_pin.core.classes.execution_manifest import LedgerService
 from vulnparse_pin.core.config_projector import ConfigProjector, RuntimeConfigBundle
 from vulnparse_pin.core.config_source import ConfigFileSet, ConfigSource
 from vulnparse_pin.core.config_validator import ConfigValidator
+from vulnparse_pin.core.deferral_tx import DeferralTxRequest, execute_transactional_deferral
 from vulnparse_pin.core.diff_engine import DiffEngine, evaluate_fail_gate
 from vulnparse_pin.core.passes.Remediation.remediation_pass import RemediationPass
 from vulnparse_pin.core.passes.Triage.triage_pass import TriageDecisionPass
@@ -64,6 +61,7 @@ from vulnparse_pin.storage.repositories import (
     query_findings_page,
     query_remediation_actions,
 )
+from vulnparse_pin.utils.http_hardening import safe_finite_nonneg
 from vulnparse_pin.utils.runmanifest import verify_runmanifest_file
 
 _ALLOWED_STATUSES = frozenset({"deferred", "accepted", "mitigated"})
@@ -103,7 +101,7 @@ class McpServerConfig:
     portable: bool = False
     forbid_symlinks_read: bool = True
     forbid_symlinks_write: bool = True
-    enforce_root_read: bool = False
+    enforce_root_read: Optional[bool] = None
     enforce_root_write: bool = True
 
 
@@ -193,6 +191,60 @@ def _validate_mcp_config_path(path: Path, *, label: str, forbid_symlinks: bool, 
     return expanded.resolve()
 
 
+class _ExactTargetPermFileHandler(PermFileHandler):
+    """PermFileHandler restricted strictly to an exact set of startup-configured file paths."""
+
+    def __init__(self, targets: Sequence[Path], *, base_pfh: PermFileHandler) -> None:
+        exact = frozenset(Path(t).expanduser().resolve() for t in targets)
+        parents = list(dict.fromkeys(p.parent for p in exact))
+        super().__init__(
+            logger=base_pfh.logger,
+            root_dir=parents[0] if parents else None,
+            allowed_roots=parents,
+            max_log_path_chars=base_pfh.max_log_path_chars,
+            hide_home=base_pfh.hide_home,
+            forbid_symlinks_read=base_pfh.forbid_symlinks_read,
+            forbid_symlinks_write=base_pfh.forbid_symlinks_write,
+            enforce_roots_on_read=True,
+            enforce_roots_on_write=True,
+            file_mode=base_pfh.file_mode,
+            dir_mode=base_pfh.dir_mode,
+        )
+        self._exact_targets = exact
+
+    def _assert_exact_target(self, path: Any, label: str) -> None:
+        norm = self.normalize(path)
+        if norm not in self._exact_targets:
+            raise FilePathError(
+                f"{label.capitalize()} is not an authorized startup target: "
+                f"{self.format_for_log(norm, relativize=False)}"
+            )
+
+    def ensure_readable_file(self, path: Any, *, label: str = "file", log: bool = True) -> Path:
+        self._assert_not_forbidden_symlink(path, label, op="read")
+        self._assert_exact_target(path, label)
+        return super().ensure_readable_file(path, label=label, log=log)
+
+    def ensure_writable_file(
+        self,
+        path: Any,
+        *,
+        label: str = "output file",
+        create_parents: bool = True,
+        overwrite: bool = True,
+        log: bool = True,
+    ) -> Path:
+        self._assert_not_forbidden_symlink(path, label, op="write")
+        self._assert_exact_target(path, label)
+        return super().ensure_writable_file(
+            path,
+            label=label,
+            create_parents=create_parents,
+            overwrite=overwrite,
+            log=log,
+        )
+
+
 def _build_mcp_pfh(config: McpServerConfig) -> PermFileHandler:
     if config.pfh is not None:
         return config.pfh
@@ -202,30 +254,39 @@ def _build_mcp_pfh(config: McpServerConfig) -> PermFileHandler:
         config.db_path, label="DuckDB Workspace", forbid_symlinks=forbid_sym, must_not_be_dir=True
     )
     db_parent = db_resolved.parent
-    roots: List[Path] = []
+    ws_resolved: Optional[Path] = None
     if config.workspace_root is not None:
         ws_resolved = _validate_mcp_config_path(
             config.workspace_root, label="Workspace Root", forbid_symlinks=forbid_sym
         )
-        roots.append(ws_resolved)
-    roots.append(db_parent)
+    assets_resolved: Optional[Path] = None
     if config.assets_path is not None:
         assets_resolved = _validate_mcp_config_path(
             config.assets_path, label="Assets Config", forbid_symlinks=forbid_sym, must_not_be_dir=True
         )
-        roots.append(assets_resolved.parent)
+    decisions_resolved: Optional[Path] = None
     if config.decisions_path is not None:
         decisions_resolved = _validate_mcp_config_path(
             config.decisions_path, label="Decisions Config", forbid_symlinks=forbid_sym, must_not_be_dir=True
         )
-        roots.append(decisions_resolved.parent)
-    if config.portable:
-        roots.append(Path.cwd().resolve())
 
-    dedup_roots: List[Path] = []
-    for root in roots:
-        if root not in dedup_roots:
-            dedup_roots.append(root)
+    effective_enforce_read = (
+        config.workspace_root is not None
+        if config.enforce_root_read is None
+        else bool(config.enforce_root_read)
+    )
+
+    if ws_resolved is not None:
+        dedup_roots: List[Path] = [ws_resolved]
+    else:
+        roots: List[Path] = [db_parent]
+        if assets_resolved is not None:
+            roots.append(assets_resolved.parent)
+        if decisions_resolved is not None:
+            roots.append(decisions_resolved.parent)
+        if config.portable:
+            roots.append(Path.cwd().resolve())
+        dedup_roots = list(dict.fromkeys(roots))
 
     root_dir = dedup_roots[0]
     return PermFileHandler(
@@ -236,7 +297,7 @@ def _build_mcp_pfh(config: McpServerConfig) -> PermFileHandler:
         hide_home=True,
         forbid_symlinks_read=config.forbid_symlinks_read,
         forbid_symlinks_write=config.forbid_symlinks_write,
-        enforce_roots_on_read=config.enforce_root_read,
+        enforce_roots_on_read=effective_enforce_read,
         enforce_roots_on_write=config.enforce_root_write,
         file_mode=0o600,
         dir_mode=0o700,
@@ -370,16 +431,7 @@ def _normalize_assumptions(raw_assumptions: Any) -> Dict[str, Any]:
     return collected
 
 
-def _safe_finite_nonneg(val: Any) -> float:
-    if val is None or isinstance(val, bool):
-        return 0.0
-    try:
-        num = float(val)
-    except (TypeError, ValueError):
-        return 0.0
-    if not math.isfinite(num):
-        return 0.0
-    return max(0.0, num)
+_safe_finite_nonneg = safe_finite_nonneg
 
 
 def _safe_int(val: Any, default: int = 0) -> int:
@@ -722,12 +774,37 @@ class McpToolDispatcher:
     def __init__(self, config: McpServerConfig) -> None:
         self.config = config
         self.pfh = _build_mcp_pfh(config)
+        db_resolved = config.db_path.expanduser().resolve()
+        self._db_pfh: PermFileHandler = _ExactTargetPermFileHandler(
+            [db_resolved, Path(f"{db_resolved}.wal")],
+            base_pfh=self.pfh,
+        )
+        self._assets_pfh: Optional[_ExactTargetPermFileHandler] = (
+            _ExactTargetPermFileHandler([config.assets_path.expanduser().resolve()], base_pfh=self.pfh)
+            if config.assets_path is not None
+            else None
+        )
+        self._decisions_pfh: Optional[_ExactTargetPermFileHandler] = (
+            _ExactTargetPermFileHandler([config.decisions_path.expanduser().resolve()], base_pfh=self.pfh)
+            if config.decisions_path is not None
+            else None
+        )
         self._exec_lock = threading.RLock()
         self._tools: Dict[str, McpToolSpec] = {}
         self._validators: Dict[str, Draft202012Validator] = {}
         self._register_tools()
         for tname, tspec in self._tools.items():
             self._validators[tname] = Draft202012Validator(tspec.input_schema)
+
+    def _pfh_for_assets(self, path: Path) -> PermFileHandler:
+        if self._assets_pfh is not None and self._assets_pfh.normalize(path) in self._assets_pfh._exact_targets:
+            return self._assets_pfh
+        return self.pfh
+
+    def _pfh_for_decisions(self, path: Path) -> PermFileHandler:
+        if self._decisions_pfh is not None and self._decisions_pfh.normalize(path) in self._decisions_pfh._exact_targets:
+            return self._decisions_pfh
+        return self.pfh
 
     def list_tools(self) -> List[Dict[str, Any]]:
         return [
@@ -839,14 +916,44 @@ class McpToolDispatcher:
     def _open_db_ro(self) -> VppDatabase:
         db_path = self.config.db_path.expanduser()
         _validate_duckdb_paths(db_path)
-        checked = self.pfh.ensure_readable_file(db_path, label="DuckDB Workspace", log=False)
+        checked = self._db_pfh.ensure_readable_file(db_path, label="DuckDB Workspace", log=False)
         return VppDatabase(checked, read_only=True)
 
     def _open_db_rw(self) -> VppDatabase:
         db_path = self.config.db_path.expanduser()
         _validate_duckdb_paths(db_path)
-        checked = self.pfh.ensure_writable_file(db_path, label="DuckDB Workspace", create_parents=True, overwrite=True, log=False)
+        checked = self._db_pfh.ensure_writable_file(
+            db_path, label="DuckDB Workspace", create_parents=True, overwrite=True, log=False
+        )
         return VppDatabase(checked, read_only=False)
+
+    def _default_config_dir(self) -> Path:
+        if self.config.workspace_root is not None:
+            return Path(self.config.workspace_root).expanduser()
+        return Path(self.config.db_path).expanduser().parent
+
+    def _resolve_default_decisions_path(self) -> Path:
+        if self.config.decisions_path is not None:
+            return Path(self.config.decisions_path).expanduser()
+        return self._default_config_dir() / "decisions.yaml"
+
+    def _resolve_existing_decisions_path(self) -> Optional[Path]:
+        if self.config.decisions_path is not None:
+            candidate = Path(self.config.decisions_path).expanduser()
+            return candidate if os.path.lexists(str(candidate)) else None
+        if self.config.workspace_root is not None:
+            candidate = Path(self.config.workspace_root).expanduser() / "decisions.yaml"
+            return candidate if os.path.lexists(str(candidate)) else None
+        return None
+
+    def _resolve_existing_assets_path(self) -> Optional[Path]:
+        if self.config.assets_path is not None:
+            candidate = Path(self.config.assets_path).expanduser()
+            return candidate if os.path.lexists(str(candidate)) else None
+        if self.config.workspace_root is not None:
+            candidate = Path(self.config.workspace_root).expanduser() / "assets.yaml"
+            return candidate if os.path.lexists(str(candidate)) else None
+        return None
 
     def _load_effective_decisions_registry(
         self,
@@ -856,25 +963,37 @@ class McpToolDispatcher:
     ) -> Optional[DecisionsRegistry]:
         """Load decisions.yaml (when present) merged with inline assets.yaml waivers."""
         file_reg: Optional[DecisionsRegistry] = None
-        raw_dec = decisions_file if decisions_file is not None else self.config.decisions_path
+        raw_dec = decisions_file if decisions_file is not None else self._resolve_existing_decisions_path()
         if raw_dec is not None and os.path.lexists(str(raw_dec)):
-            checked_dec = self.pfh.ensure_readable_file(raw_dec, label="Decisions Config")
-            file_reg = DecisionsRegistry.from_file(checked_dec, pfh=self.pfh)
+            dec_pfh = self._pfh_for_decisions(raw_dec)
+            checked_dec = dec_pfh.ensure_readable_file(raw_dec, label="Decisions Config")
+            file_reg = DecisionsRegistry.from_file(checked_dec, pfh=dec_pfh)
 
         inline_reg: Optional[DecisionsRegistry] = None
         if asset_matcher is not None:
             if asset_matcher.inline_decisions:
                 inline_reg = asset_matcher.inline_decisions_registry()
-        elif self.config.assets_path is not None and os.path.lexists(str(self.config.assets_path)):
-            assets_file = self.pfh.ensure_readable_file(self.config.assets_path, label="Assets Config")
-            matcher = AssetContextMatcher.from_file(assets_file, pfh=self.pfh)
-            if matcher.inline_decisions:
-                inline_reg = matcher.inline_decisions_registry()
+        else:
+            raw_assets = self._resolve_existing_assets_path()
+            if raw_assets is not None and os.path.lexists(str(raw_assets)):
+                assets_pfh = self._pfh_for_assets(raw_assets)
+                assets_file = assets_pfh.ensure_readable_file(raw_assets, label="Assets Config")
+                matcher = AssetContextMatcher.from_file(assets_file, pfh=assets_pfh)
+                if matcher.inline_decisions:
+                    inline_reg = matcher.inline_decisions_registry()
 
         return merge_decisions_registries(file_reg, inline_reg)
 
-    def _copy_file_to_temp_secure(self, src_path: Path, dst_path: Path, *, label: str) -> None:
-        with self.pfh.open_for_read(src_path, mode="rb", label=label, log=False) as src:
+    def _copy_file_to_temp_secure(
+        self,
+        src_path: Path,
+        dst_path: Path,
+        *,
+        label: str,
+        pfh: Optional[PermFileHandler] = None,
+    ) -> None:
+        active_pfh = pfh if pfh is not None else self.pfh
+        with active_pfh.open_for_read(src_path, mode="rb", label=label, log=False) as src:
             dst_fd = os.open(
                 str(dst_path),
                 os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
@@ -1188,10 +1307,12 @@ class McpToolDispatcher:
 
         eff_reg = self._load_effective_decisions_registry()
         decisions_sha: Optional[str] = None
-        if self.config.decisions_path is not None and os.path.lexists(str(self.config.decisions_path)):
-            dec_file = self.pfh.ensure_readable_file(self.config.decisions_path, label="Decisions Config")
+        raw_dec_for_sha = self._resolve_existing_decisions_path()
+        if raw_dec_for_sha is not None and os.path.lexists(str(raw_dec_for_sha)):
+            dec_pfh = self._pfh_for_decisions(raw_dec_for_sha)
+            dec_file = dec_pfh.ensure_readable_file(raw_dec_for_sha, label="Decisions Config")
             digest_h = sha256()
-            with self.pfh.open_for_read(dec_file, mode="rb", label="Decisions Config", log=False) as fh:
+            with dec_pfh.open_for_read(dec_file, mode="rb", label="Decisions Config", log=False) as fh:
                 for chunk in iter(lambda: fh.read(1024 * 1024), b""):
                     digest_h.update(chunk)
             decisions_sha = f"sha256:{digest_h.hexdigest()}"
@@ -1220,15 +1341,17 @@ class McpToolDispatcher:
 
             raw_db = self.config.db_path.expanduser()
             _validate_duckdb_paths(raw_db)
-            db_checked = self.pfh.ensure_readable_file(raw_db, label="DuckDB Workspace", log=False)
+            db_checked = self._db_pfh.ensure_readable_file(raw_db, label="DuckDB Workspace", log=False)
             with tempfile.TemporaryDirectory(prefix="vpp-mcp-diff-") as tmp_str:
                 tmp_dir = Path(tmp_str)
                 tmp_db = tmp_dir / db_checked.name
-                self._copy_file_to_temp_secure(db_checked, tmp_db, label="DuckDB Workspace")
+                self._copy_file_to_temp_secure(db_checked, tmp_db, label="DuckDB Workspace", pfh=self._db_pfh)
                 wal_path = Path(f"{db_checked}.wal")
                 if os.path.lexists(str(wal_path)):
                     _check_no_symlinks_or_loops(wal_path, label="DuckDB WAL sidecar")
-                    self._copy_file_to_temp_secure(wal_path, tmp_dir / wal_path.name, label="DuckDB WAL sidecar")
+                    self._copy_file_to_temp_secure(
+                        wal_path, tmp_dir / wal_path.name, label="DuckDB WAL sidecar", pfh=self._db_pfh
+                    )
 
                 with VppDatabase(tmp_db, read_only=False) as db:
                     base_id, target_src_id = resolve_re_enrich_run_ids(db, base_run_id, target_run_id)
@@ -1315,9 +1438,25 @@ class McpToolDispatcher:
                         "exploit_db": FeedSpec(key="exploit_db", filename="files_exploit.csv", label="Exploit-DB"),
                     }
                     feed_policy = build_feed_cache_policy(bundle.global_config)
+                    cache_roots = list(
+                        dict.fromkeys([paths.cache_dir.expanduser().resolve(), paths.nvd_feeds_dir.expanduser().resolve()])
+                    )
+                    cache_pfh = PermFileHandler(
+                        logger=_build_silent_mcp_logger(),
+                        root_dir=cache_roots[0],
+                        allowed_roots=cache_roots,
+                        max_log_path_chars=80,
+                        hide_home=True,
+                        forbid_symlinks_read=self.config.forbid_symlinks_read,
+                        forbid_symlinks_write=True,
+                        enforce_roots_on_read=True,
+                        enforce_roots_on_write=True,
+                        file_mode=self.pfh.file_mode,
+                        dir_mode=self.pfh.dir_mode,
+                    )
                     feed_cache = FeedCacheManager(
                         cache_dir=paths.cache_dir,
-                        pfh=self.pfh,
+                        pfh=cache_pfh,
                         logger=feed_logger,
                         specs=feed_specs,
                         policy=feed_policy,
@@ -1333,7 +1472,7 @@ class McpToolDispatcher:
                     )
                     v2_ctx = RunContext(
                         paths=paths,
-                        pfh=self.pfh,
+                        pfh=cache_pfh,
                         logger=feed_logger,
                         services=services,
                         db=db,
@@ -1347,7 +1486,7 @@ class McpToolDispatcher:
                     kev_local_present = False
                     if os.path.lexists(str(kev_cache_path)):
                         feed_cache.verify_feed_checksum_ro("kev")
-                        with self.pfh.open_for_read(kev_cache_path, mode="rb", label="Local KEV Cache", log=False) as fh:
+                        with cache_pfh.open_for_read(kev_cache_path, mode="rb", label="Local KEV Cache", log=False) as fh:
                             raw_kev = fh.read()
                         parsed_kev = json.loads(raw_kev.decode("utf-8"))
                         if not isinstance(parsed_kev, dict):
@@ -1369,7 +1508,7 @@ class McpToolDispatcher:
                     if os.path.lexists(str(epss_cache_path)):
                         feed_cache.verify_feed_checksum_ro("epss")
                         epss_sha = feed_cache.compute_checksum("epss")
-                        with self.pfh.open_for_read(
+                        with cache_pfh.open_for_read(
                             epss_cache_path, mode="r", encoding="utf-8", label="EPSS Cache (.csv)", log=False
                         ) as fh:
                             epss_data, _ = _parse_epss_csv_stream(fh, target_cves=cves or None)
@@ -1732,7 +1871,7 @@ class McpToolDispatcher:
             log_file="vulnparse_pin.log",
             forbid_symlinks_read=self.config.forbid_symlinks_read,
             forbid_symlinks_write=self.config.forbid_symlinks_write,
-            enforce_root_read=self.config.enforce_root_read,
+            enforce_root_read=self.pfh.enforce_roots_on_read,
             enforce_root_write=self.config.enforce_root_write,
             file_mode=0o600,
             dir_mode=0o700,
@@ -1767,14 +1906,22 @@ class McpToolDispatcher:
 
         asset_matcher: Optional[AssetContextMatcher] = None
         assets_sha: Optional[str] = None
-        if self.config.assets_path is not None:
-            asset_file = self.pfh.ensure_readable_file(self.config.assets_path, label="Assets Config")
-            asset_matcher = AssetContextMatcher.from_file(asset_file, pfh=self.pfh)
+        raw_assets_scan = (
+            Path(self.config.assets_path).expanduser()
+            if self.config.assets_path is not None
+            else self._resolve_existing_assets_path()
+        )
+        if raw_assets_scan is not None:
+            assets_pfh = self._pfh_for_assets(raw_assets_scan)
+            asset_file = assets_pfh.ensure_readable_file(raw_assets_scan, label="Assets Config")
+            asset_matcher = AssetContextMatcher.from_file(asset_file, pfh=assets_pfh)
             assets_sha = _stream_file_sha256(asset_file)
 
         decisions_sha: Optional[str] = None
-        if self.config.decisions_path is not None and os.path.lexists(str(self.config.decisions_path)):
-            dec_file = self.pfh.ensure_readable_file(self.config.decisions_path, label="Decisions Config")
+        raw_dec_scan = self._resolve_existing_decisions_path()
+        if raw_dec_scan is not None and os.path.lexists(str(raw_dec_scan)):
+            dec_pfh = self._pfh_for_decisions(raw_dec_scan)
+            dec_file = dec_pfh.ensure_readable_file(raw_dec_scan, label="Decisions Config")
             decisions_sha = _stream_file_sha256(dec_file)
         decisions_reg = self._load_effective_decisions_registry(asset_matcher=asset_matcher)
 
@@ -1878,8 +2025,9 @@ class McpToolDispatcher:
         expires_str, _ = _parse_future_iso_expiry(expires_at)
         assumptions = _normalize_assumptions(raw_assumptions)
 
-        decisions_raw = self.config.decisions_path or (self.config.db_path.expanduser().parent / "decisions.yaml")
-        decisions_target = self.pfh.ensure_writable_file(
+        decisions_raw = self._resolve_default_decisions_path()
+        dec_pfh = self._pfh_for_decisions(decisions_raw)
+        decisions_target = dec_pfh.ensure_writable_file(
             decisions_raw,
             label="Decisions Config",
             create_parents=True,
@@ -1902,160 +2050,50 @@ class McpToolDispatcher:
             "assumptions": assumptions,
         }
 
-        target_run_id: Optional[str] = None
-        ledger_appended = 0
-        with locked_yaml_file(decisions_target, label="Decisions Config", pfh=self.pfh) as locked_decisions:
-            existed_before = os.path.lexists(str(locked_decisions))
-            orig_bytes: Optional[bytes] = None
-            if existed_before:
-                with self.pfh.open_for_read(locked_decisions, mode="rb", label="Decisions Config", log=False) as fh:
-                    orig_bytes = fh.read()
+        def _load_inline_decisions() -> Optional[DecisionsRegistry]:
+            raw_assets = self._resolve_existing_assets_path()
+            if raw_assets is not None and os.path.lexists(str(raw_assets)):
+                assets_pfh = self._pfh_for_assets(raw_assets)
+                assets_file = assets_pfh.ensure_readable_file(raw_assets, label="Assets Config")
+                matcher = AssetContextMatcher.from_file(assets_file, pfh=assets_pfh)
+                if matcher.inline_decisions:
+                    return matcher.inline_decisions_registry()
+            return None
 
-            with self._open_db_rw() as db:
-                runs = list_runs(db)
-                run_meta: Dict[str, Any] = {}
-                if runs:
-                    target_run_id, run_meta, _ = _resolve_run_id(db, requested_run)
-                elif requested_run is not None and str(requested_run).strip():
-                    raise ValueError(f"Run '{requested_run}' does not exist in workspace.")
+        tx_result = execute_transactional_deferral(
+            DeferralTxRequest(
+                decisions_path=decisions_target,
+                entry=entry,
+                decisions_pfh=dec_pfh,
+                ctx_pfh=self.pfh,
+                db_opener=self._open_db_rw,
+                requested_run_id=requested_run,
+                bundle=bundle,
+                paths=paths,
+                inline_decisions_loader=_load_inline_decisions,
+                logger=_build_silent_mcp_logger(),
+                label="Decisions Config",
+                ledger_component="MCP",
+                ledger_event_type="MCP_DEFERRAL_PROPOSED",
+                ledger_reason_text=lambda saved_dec: (
+                    f"MCP proposed {saved_dec['status']} decision '{saved_dec['id']}' for "
+                    f"{saved_dec['cve_or_rule_id']} on '{saved_dec['asset_pattern']}' "
+                    f"(owner={saved_dec['owner']})."
+                ),
+                ledger_append_fn=_append_rechained_ledger_events_to_db,
+                triage_pass_cls=TriageDecisionPass,
+                remediation_pass_cls=RemediationPass,
+            )
+        )
 
-                snap_run_row = None
-                snap_td_cols: List[str] = []
-                snap_td_rows: List[Any] = []
-                snap_ra_cols: List[str] = []
-                snap_ra_rows: List[Any] = []
-                snap_raf_cols: List[str] = []
-                snap_raf_rows: List[Any] = []
-                snap_le_cols: List[str] = []
-                snap_le_rows: List[Any] = []
-                if runs and target_run_id is not None:
-                    snap_run_row = db.execute(
-                        "SELECT decisions_sha256, manifest_digest FROM runs WHERE run_id = ?",
-                        [target_run_id],
-                    ).fetchone()
-                    for tbl, cols_out, rows_out in (
-                        ("triage_decisions", snap_td_cols, snap_td_rows),
-                        ("remediation_actions", snap_ra_cols, snap_ra_rows),
-                        ("remediation_action_findings", snap_raf_cols, snap_raf_rows),
-                        ("ledger_events", snap_le_cols, snap_le_rows),
-                    ):
-                        if _table_exists(db.conn, tbl):
-                            cur = db.execute(f"SELECT * FROM {tbl} WHERE run_id = ?", [target_run_id])
-                            cols_out.extend([d[0] for d in cur.description])
-                            rows_out.extend(cur.fetchall())
-
-                saved = upsert_decision(locked_decisions, entry, pfh=self.pfh, hold_lock=False)
-                try:
-                    eff_reg = self._load_effective_decisions_registry(decisions_file=locked_decisions)
-                    digest_h = sha256()
-                    with self.pfh.open_for_read(locked_decisions, mode="rb", label="Decisions Config", log=False) as fh:
-                        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
-                            digest_h.update(chunk)
-                    decisions_sha256 = f"sha256:{digest_h.hexdigest()}"
-
-                    if runs and target_run_id is not None:
-                        db.execute(
-                            "UPDATE runs SET decisions_sha256 = ?, manifest_digest = NULL WHERE run_id = ?",
-                            [decisions_sha256, target_run_id],
-                        )
-                        ledger = LedgerService()
-                        services = Services(
-                            db=db,
-                            run_id=target_run_id,
-                            decisions_registry=eff_reg,
-                            ledger=ledger,
-                        )
-                        ctx = RunContext(
-                            paths=paths,
-                            pfh=self.pfh,
-                            logger=_build_silent_mcp_logger(),
-                            services=services,
-                            db=db,
-                            run_id=target_run_id,
-                            decisions_registry=eff_reg,
-                        )
-                        f_count = db.execute("SELECT COUNT(*) FROM findings WHERE run_id = ?", [target_run_id]).fetchone()[0]
-                        if int(f_count or 0) > 0:
-                            TriageDecisionPass(
-                                bundle.triage_policy,
-                                profile=run_meta.get("profile") or "default",
-                                decisions_registry=eff_reg,
-                            ).run(ctx)
-                            RemediationPass().run(ctx)
-                        ledger.append_event(
-                            component="MCP",
-                            event_type="MCP_DEFERRAL_PROPOSED",
-                            subject_ref=f"decision:{saved['id']}",
-                            reason_code=DecisionReasonCodes.PASS_EXECUTION_COMPLETED,
-                            reason_text=(
-                                f"MCP proposed {saved['status']} decision '{saved['id']}' for "
-                                f"{saved['cve_or_rule_id']} on '{saved['asset_pattern']}' (owner={saved['owner']})."
-                            ),
-                            evidence={
-                                "decision_id": saved["id"],
-                                "status": saved["status"],
-                                "cve_or_rule_id": saved["cve_or_rule_id"],
-                                "asset_pattern": saved["asset_pattern"],
-                                "owner": saved["owner"],
-                                "expires_at": saved.get("expires_at"),
-                                "assumptions": saved.get("assumptions"),
-                                "decisions_sha256": decisions_sha256,
-                            },
-                        )
-                        ledger_appended = _append_rechained_ledger_events_to_db(db, target_run_id, ctx)
-                except Exception as orig_exc:
-                    # Roll back both DuckDB run state (transactionally) and decisions.yaml (atomically)
-                    rollback_errors: List[str] = []
-                    if runs and target_run_id is not None:
-                        try:
-                            with db.transaction():
-                                if snap_run_row is not None:
-                                    db.execute(
-                                        "UPDATE runs SET decisions_sha256 = ?, manifest_digest = ? WHERE run_id = ?",
-                                        [snap_run_row[0], snap_run_row[1], target_run_id],
-                                    )
-                                for tbl, cols_in, rows_in in (
-                                    ("triage_decisions", snap_td_cols, snap_td_rows),
-                                    ("remediation_actions", snap_ra_cols, snap_ra_rows),
-                                    ("remediation_action_findings", snap_raf_cols, snap_raf_rows),
-                                    ("ledger_events", snap_le_cols, snap_le_rows),
-                                ):
-                                    if cols_in and _table_exists(db.conn, tbl):
-                                        db.execute(f"DELETE FROM {tbl} WHERE run_id = ?", [target_run_id])
-                                        if rows_in:
-                                            qmarks = ", ".join(["?"] * len(cols_in))
-                                            col_list = ", ".join(cols_in)
-                                            db.conn.executemany(
-                                                f"INSERT INTO {tbl} ({col_list}) VALUES ({qmarks})",
-                                                rows_in,
-                                            )
-                        except Exception as db_rb_exc:
-                            rollback_errors.append(f"DuckDB rollback failed: {db_rb_exc}")
-                    try:
-                        if existed_before and orig_bytes is not None:
-                            atomic_write_yaml_bytes(
-                                locked_decisions,
-                                orig_bytes,
-                                label="Decisions Config",
-                                pfh=self.pfh,
-                            )
-                        elif not existed_before and os.path.lexists(str(locked_decisions)):
-                            locked_decisions.unlink()
-                    except Exception as yaml_rb_exc:
-                        rollback_errors.append(f"YAML rollback failed: {yaml_rb_exc}")
-                    if rollback_errors:
-                        raise RuntimeError(
-                            f"Deferral failed ({orig_exc}) and rollback encountered error(s): {'; '.join(rollback_errors)}"
-                        ) from orig_exc
-                    raise
-
+        saved = tx_result.decision
         structured = {
             "decision": saved,
             "decisions_path": str(decisions_target),
-            "decisions_sha256": decisions_sha256,
-            "run_id": target_run_id,
+            "decisions_sha256": tx_result.decisions_sha256,
+            "run_id": tx_result.run_id,
             "ledger_event_type": "MCP_DEFERRAL_PROPOSED",
-            "ledger_events_appended": ledger_appended,
+            "ledger_events_appended": tx_result.ledger_events_appended,
         }
         return _tool_result(
             f"Recorded {saved['status']} '{saved['id']}' for {saved['cve_or_rule_id']} "
@@ -2089,9 +2127,12 @@ class McpToolDispatcher:
         with self._open_db_ro() as db:
             run_id, _, runs = _resolve_run_id(db, args.get("run_id"))
             diff_report = None
-            if len(runs) >= 2:
+            if fmt in ("dossier-md", "dossier-html", "roadmap-md", "roadmap-html") and len(runs) >= 2:
+                eff_reg = self._load_effective_decisions_registry()
                 try:
-                    diff_report = DiffEngine(db).compare(target_run_id=run_id, persist=False)
+                    diff_report = DiffEngine(db, decisions_registry=eff_reg).compare(
+                        target_run_id=run_id, persist=False
+                    )
                 except Exception:
                     diff_report = None
 

@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import csv
 import io
-import ipaddress
 from pathlib import Path
 import re
 import sys
@@ -19,6 +18,8 @@ from vulnparse_pin.parsers.base_parser import (
     extract_cves_from_text,
     extract_cwes_from_text,
     extract_ghsas_from_text,
+    is_ip_address,
+    normalize_cvss_vector,
     normalize_severity,
     safe_excerpt,
 )
@@ -143,31 +144,8 @@ _MAX_CSV_FIELD_BYTES = min(32 * 1024 * 1024, sys.maxsize)
 _CREDENTIALED_RE = re.compile(r"Credentialed checks\s*:\s*yes\b", re.IGNORECASE)
 
 
-def _normalize_cvss_vector(raw: Optional[str]) -> Optional[str]:
-    if raw is None:
-        return None
-    s = str(raw).strip()
-    if not s or s.startswith("SENTINEL:"):
-        return None
-    if len(s) >= 2 and s[0] == "(" and s[-1] == ")":
-        s = s[1:-1].strip()
-    if "#" in s:
-        prefix, rest = s.split("#", 1)
-        if prefix.upper().startswith("CVSS"):
-            s = rest.strip()
-    if len(s) >= 2 and s[0] == "(" and s[-1] == ")":
-        s = s[1:-1].strip()
-    return s or None
-
-
-def _is_ip(value: str) -> bool:
-    if not value:
-        return False
-    try:
-        ipaddress.ip_address(value.strip())
-        return True
-    except ValueError:
-        return False
+_normalize_cvss_vector = normalize_cvss_vector
+_is_ip = is_ip_address
 
 
 class NessusCSVParser(BaseParser):
@@ -269,195 +247,222 @@ class NessusCSVParser(BaseParser):
         path = self._validate_filepath_and_size()
         return self._stream_batches(path, batch_size)
 
+    @staticmethod
+    def _iter_prefixed_raw_lines(prefix: bytes, rest_stream: Any) -> Iterator[bytes]:
+        buf = io.BytesIO(prefix)
+        lines = buf.readlines()
+        if not lines:
+            yield from rest_stream
+            return
+        if lines[-1].endswith(b"\n"):
+            yield from lines
+            yield from rest_stream
+            return
+        yield from lines[:-1]
+        rest_iter = iter(rest_stream)
+        first_rest = next(rest_iter, b"")
+        if isinstance(first_rest, str):
+            first_rest = first_rest.encode("utf-8")
+        yield lines[-1] + first_rest
+        yield from rest_iter
+
     def _stream_batches(self, path: Path, batch_size: int) -> Iterator[List[Dict[str, Any]]]:
         batch: List[Dict[str, Any]] = []
         dropped_rows = 0
         malformed_rows = 0
 
-        csv.field_size_limit(_MAX_CSV_FIELD_BYTES)
-        with self._open_read(path, self.ctx, mode="rb", label="Nessus CSV") as handle:
-            raw_sample = handle.read(16384)
-            if b"\x00" in raw_sample:
-                raise ValueError("Nessus CSV parsing failed: binary NUL byte detected.")
-            if raw_sample.startswith(b"\xef\xbb\xbf"):
-                raw_sample = raw_sample[3:]
-            try:
-                sample_clean = raw_sample.decode("utf-8")
-            except UnicodeDecodeError:
-                sample_clean = raw_sample.decode("cp1252", errors="replace")
-            if not sample_clean.strip():
-                raise ValueError("Nessus CSV parsing failed: empty file.")
-            try:
-                dialect = csv.Sniffer().sniff(sample_clean[:4096], delimiters=",;\t|")
-            except csv.Error:
+        prev_field_limit = csv.field_size_limit(_MAX_CSV_FIELD_BYTES)
+        try:
+            with self._open_read(path, self.ctx, mode="rb", label="Nessus CSV") as handle:
+                orig_sample = handle.read(16384)
+                raw_sample = orig_sample
+                if b"\x00" in raw_sample:
+                    raise ValueError("Nessus CSV parsing failed: binary NUL byte detected.")
+                if raw_sample.startswith(b"\xef\xbb\xbf"):
+                    raw_sample = raw_sample[3:]
                 try:
-                    dialect = csv.Sniffer().sniff(sample_clean, delimiters=",;\t|")
+                    sample_clean = raw_sample.decode("utf-8")
+                except UnicodeDecodeError:
+                    sample_clean = raw_sample.decode("cp1252", errors="replace")
+                if not sample_clean.strip():
+                    raise ValueError("Nessus CSV parsing failed: empty file.")
+                try:
+                    dialect = csv.Sniffer().sniff(sample_clean[:4096], delimiters=",;\t|")
                 except csv.Error:
-                    dialect = csv.excel
-            handle.seek(0)
-            reader = csv.reader(self._iter_csv_text_lines(handle), dialect=dialect)
+                    try:
+                        dialect = csv.Sniffer().sniff(sample_clean, delimiters=",;\t|")
+                    except csv.Error:
+                        dialect = csv.excel
+                if callable(getattr(handle, "seekable", None)) and handle.seekable():
+                    handle.seek(0)
+                    line_source: Any = handle
+                else:
+                    line_source = self._iter_prefixed_raw_lines(orig_sample, handle)
+                reader = csv.reader(self._iter_csv_text_lines(line_source), dialect=dialect)
 
-            try:
-                header_row = next(reader, None)
-            except csv.Error as exc:
-                raise ValueError(f"Nessus CSV parsing failed: {exc}") from exc
-            if not header_row:
-                raise ValueError("Nessus CSV parsing failed: missing header row.")
+                try:
+                    header_row = next(reader, None)
+                except csv.Error as exc:
+                    raise ValueError(f"Nessus CSV parsing failed: {exc}") from exc
+                if not header_row:
+                    raise ValueError("Nessus CSV parsing failed: missing header row.")
 
-            header_row[0] = header_row[0].lstrip("\ufeff")
-            header_len = len(header_row)
-            norm_to_idx = self._build_header_index_map(header_row)
+                header_row[0] = header_row[0].lstrip("\ufeff")
+                header_len = len(header_row)
+                norm_to_idx = self._build_header_index_map(header_row)
 
-            if not self._resolve_indices(norm_to_idx, _TITLE_ALIASES):
-                raise ValueError("Nessus CSV parsing failed: no recognized vulnerability title column.")
-            if not self._resolve_indices(norm_to_idx, (*_SEVERITY_ALIASES, *_CVSS_SCORE_ALIASES)):
-                raise ValueError("Nessus CSV parsing failed: no recognized severity or CVSS score column.")
+                if not self._resolve_indices(norm_to_idx, _TITLE_ALIASES):
+                    raise ValueError("Nessus CSV parsing failed: no recognized vulnerability title column.")
+                if not self._resolve_indices(norm_to_idx, (*_SEVERITY_ALIASES, *_CVSS_SCORE_ALIASES)):
+                    raise ValueError("Nessus CSV parsing failed: no recognized severity or CVSS score column.")
 
-            ip_idx = self._resolve_indices(norm_to_idx, _IP_ALIASES)
-            host_idx = self._resolve_indices(norm_to_idx, _HOST_ALIASES)
-            title_idx = self._resolve_indices(norm_to_idx, _TITLE_ALIASES)
-            sev_idx = self._resolve_indices(norm_to_idx, _SEVERITY_ALIASES)
-            cvss_idx = self._resolve_indices(norm_to_idx, _CVSS_SCORE_ALIASES)
-            vec_idx = self._resolve_indices(norm_to_idx, _CVSS_VECTOR_ALIASES)
-            cve_idx = self._resolve_indices(norm_to_idx, _CVE_ALIASES)
-            cwe_idx = self._resolve_indices(norm_to_idx, _CWE_ALIASES)
-            pid_idx = self._resolve_indices(norm_to_idx, _PLUGIN_ID_ALIASES)
-            desc_idx = self._resolve_indices(norm_to_idx, _DESC_ALIASES)
-            sol_idx = self._resolve_indices(norm_to_idx, _SOL_ALIASES)
-            out_idx = self._resolve_indices(norm_to_idx, _OUT_ALIASES)
-            proto_idx = self._resolve_indices(norm_to_idx, _PROTO_ALIASES)
-            port_idx = self._resolve_indices(norm_to_idx, _PORT_ALIASES)
-            ref_idx = self._resolve_indices(norm_to_idx, _REF_ALIASES)
-            cred_idx = self._resolve_indices(norm_to_idx, _CRED_ALIASES)
+                ip_idx = self._resolve_indices(norm_to_idx, _IP_ALIASES)
+                host_idx = self._resolve_indices(norm_to_idx, _HOST_ALIASES)
+                title_idx = self._resolve_indices(norm_to_idx, _TITLE_ALIASES)
+                sev_idx = self._resolve_indices(norm_to_idx, _SEVERITY_ALIASES)
+                cvss_idx = self._resolve_indices(norm_to_idx, _CVSS_SCORE_ALIASES)
+                vec_idx = self._resolve_indices(norm_to_idx, _CVSS_VECTOR_ALIASES)
+                cve_idx = self._resolve_indices(norm_to_idx, _CVE_ALIASES)
+                cwe_idx = self._resolve_indices(norm_to_idx, _CWE_ALIASES)
+                pid_idx = self._resolve_indices(norm_to_idx, _PLUGIN_ID_ALIASES)
+                desc_idx = self._resolve_indices(norm_to_idx, _DESC_ALIASES)
+                sol_idx = self._resolve_indices(norm_to_idx, _SOL_ALIASES)
+                out_idx = self._resolve_indices(norm_to_idx, _OUT_ALIASES)
+                proto_idx = self._resolve_indices(norm_to_idx, _PROTO_ALIASES)
+                port_idx = self._resolve_indices(norm_to_idx, _PORT_ALIASES)
+                ref_idx = self._resolve_indices(norm_to_idx, _REF_ALIASES)
+                cred_idx = self._resolve_indices(norm_to_idx, _CRED_ALIASES)
 
-            try:
-                for idx, row in enumerate(reader, start=1):
-                    if not row or (len(row) == 1 and not row[0].strip()):
-                        continue
-                    if len(row) > header_len:
-                        malformed_rows += 1
-                        dropped_rows += 1
-                        continue
+                try:
+                    for idx, row in enumerate(reader, start=1):
+                        if not row or (len(row) == 1 and not row[0].strip()):
+                            continue
+                        if len(row) > header_len:
+                            malformed_rows += 1
+                            dropped_rows += 1
+                            continue
 
-                    raw_ip = self._pick_indexed(row, ip_idx)
-                    raw_host = self._pick_indexed(row, host_idx)
-                    if not raw_ip and raw_host and _is_ip(raw_host):
-                        raw_ip = raw_host
-                    asset_identifier = raw_ip or raw_host
+                        raw_ip = self._pick_indexed(row, ip_idx)
+                        raw_host = self._pick_indexed(row, host_idx)
+                        if not raw_ip and raw_host and _is_ip(raw_host):
+                            raw_ip = raw_host
+                        asset_identifier = raw_ip or raw_host
 
-                    title = self._pick_indexed(row, title_idx)
-                    severity_raw = self._pick_indexed(row, sev_idx)
-                    cvss_score, has_out_of_range_cvss = self._pick_cvss_score(row, cvss_idx)
+                        title = self._pick_indexed(row, title_idx)
+                        severity_raw = self._pick_indexed(row, sev_idx)
+                        cvss_score, has_out_of_range_cvss = self._pick_cvss_score(row, cvss_idx)
 
-                    if has_out_of_range_cvss and cvss_score is None:
-                        dropped_rows += 1
-                        continue
+                        if has_out_of_range_cvss and cvss_score is None:
+                            dropped_rows += 1
+                            continue
 
-                    if not severity_raw and cvss_score is not None:
-                        severity = self._severity_from_cvss(cvss_score)
-                    elif severity_raw:
-                        severity = normalize_severity(severity_raw, cvss_score)
-                    else:
-                        severity = ""
+                        if not severity_raw and cvss_score is not None:
+                            severity = self._severity_from_cvss(cvss_score)
+                        elif severity_raw:
+                            severity = normalize_severity(severity_raw, cvss_score)
+                        else:
+                            severity = ""
 
-                    if not asset_identifier or not title or (not severity and cvss_score is None):
-                        dropped_rows += 1
-                        continue
+                        if not asset_identifier or not title or (not severity and cvss_score is None):
+                            dropped_rows += 1
+                            continue
 
-                    cve_text = self._pick_indexed(row, cve_idx) or ""
-                    cves = extract_cves_from_text(cve_text)
+                        cve_text = self._pick_indexed(row, cve_idx) or ""
+                        cves = extract_cves_from_text(cve_text)
 
-                    plugin_id = self._pick_indexed(row, pid_idx) or f"csv_row_{idx}"
-                    description = self._pick_indexed(row, desc_idx) or ""
-                    solution = self._pick_indexed(row, sol_idx) or ""
-                    plugin_output = self._pick_indexed(row, out_idx) or ""
-                    cvss_vector = self._pick_cvss_vector(row, vec_idx)
-                    affected_port, parsed_proto = self._parse_port_and_proto(self._pick_indexed(row, port_idx))
-                    protocol = (self._pick_indexed(row, proto_idx) or parsed_proto or "tcp").strip().lower()
+                        plugin_id = self._pick_indexed(row, pid_idx) or f"csv_row_{idx}"
+                        description = self._pick_indexed(row, desc_idx) or ""
+                        solution = self._pick_indexed(row, sol_idx) or ""
+                        plugin_output = self._pick_indexed(row, out_idx) or ""
+                        cvss_vector = self._pick_cvss_vector(row, vec_idx)
+                        affected_port, parsed_proto = self._parse_port_and_proto(self._pick_indexed(row, port_idx))
+                        protocol = (self._pick_indexed(row, proto_idx) or parsed_proto or "tcp").strip().lower()
 
-                    cwe_text = self._pick_indexed(row, cwe_idx) or ""
-                    cwes = extract_cwes_from_text(cwe_text, description, plugin_output)
+                        cwe_text = self._pick_indexed(row, cwe_idx) or ""
+                        cwes = extract_cwes_from_text(cwe_text, description, plugin_output)
 
-                    ref_text = self._pick_indexed(row, ref_idx) or ""
-                    references = [r.strip() for r in re.split(r"[\n,;]+", ref_text) if r.strip()]
-                    ghsa_ids = extract_ghsas_from_text(description, ref_text)
+                        ref_text = self._pick_indexed(row, ref_idx) or ""
+                        references = [r.strip() for r in re.split(r"[\n,;]+", ref_text) if r.strip()]
+                        ghsa_ids = extract_ghsas_from_text(description, ref_text)
 
-                    cred_val = (self._pick_indexed(row, cred_idx) or "").strip().lower()
-                    credentialed = cred_val in {"yes", "true", "1"} or bool(
-                        _CREDENTIALED_RE.search(plugin_output)
-                    )
-                    detection_mode = "credentialed_host" if credentialed else "uncredentialed_banner"
+                        cred_val = (self._pick_indexed(row, cred_idx) or "").strip().lower()
+                        credentialed = cred_val in {"yes", "true", "1"} or bool(
+                            _CREDENTIALED_RE.search(plugin_output)
+                        )
+                        detection_mode = "credentialed_host" if credentialed else "uncredentialed_banner"
 
-                    missing_fields = self._missing_fields(
-                        cves=cves,
-                        cvss_vector=cvss_vector,
-                        plugin_output=plugin_output,
-                        affected_port=affected_port,
-                        protocol=protocol,
-                    )
-                    fidelity_tier = self._fidelity_tier(
-                        cves=cves,
-                        cvss_vector=cvss_vector,
-                        plugin_output=plugin_output,
-                        affected_port=affected_port,
-                    )
-                    degraded_input = fidelity_tier != "high"
-                    ingestion_confidence, _ = self._ingestion_confidence(
-                        fidelity_tier=fidelity_tier,
-                        cves=cves,
-                        cvss_vector=cvss_vector,
-                        plugin_output=plugin_output,
-                    )
+                        missing_fields = self._missing_fields(
+                            cves=cves,
+                            cvss_vector=cvss_vector,
+                            plugin_output=plugin_output,
+                            affected_port=affected_port,
+                            protocol=protocol,
+                        )
+                        fidelity_tier = self._fidelity_tier(
+                            cves=cves,
+                            cvss_vector=cvss_vector,
+                            plugin_output=plugin_output,
+                            affected_port=affected_port,
+                        )
+                        degraded_input = fidelity_tier != "high"
+                        ingestion_confidence, _ = self._ingestion_confidence(
+                            fidelity_tier=fidelity_tier,
+                            cves=cves,
+                            cvss_vector=cvss_vector,
+                            plugin_output=plugin_output,
+                        )
 
-                    rec: NormalizedFindingRecord = {
-                        "ip_address": raw_ip,
-                        "hostname": raw_host or raw_ip,
-                        "target_uri": None,
-                        "image_or_repo": None,
-                        "os": None,
-                        "asset_metadata": {
-                            "credentialed": credentialed,
-                            "open_ports": [affected_port] if affected_port is not None else [],
-                        },
-                        "source_format": "nessus-csv",
-                        "scanner_sig": f"nessus-csv:{plugin_id}",
-                        "title": title,
-                        "description": description,
-                        "solution": solution,
-                        "plugin_output": plugin_output,
-                        "severity": severity,
-                        "cves": cves,
-                        "cwes": cwes,
-                        "ghsa_ids": ghsa_ids,
-                        "affected_port": affected_port,
-                        "protocol": protocol,
-                        "service_name": None,
-                        "location_uri": None,
-                        "line_number": None,
-                        "package_purl": None,
-                        "scanner_cvss_score": cvss_score,
-                        "scanner_cvss_vector": cvss_vector,
-                        "detection_mode": detection_mode,
-                        "fidelity_tier": fidelity_tier,
-                        "ingestion_confidence": ingestion_confidence,
-                        "missing_fields": missing_fields,
-                        "degraded_input": degraded_input,
-                        "references": references,
-                        "tags": [],
-                        "exploit_evidence": None,
-                        "raw_evidence_excerpt": safe_excerpt(plugin_output or description),
-                    }
-                    batch.append(rec)
-                    if len(batch) >= batch_size:
-                        yield batch
-                        batch = []
-            except csv.Error as exc:
-                raise ValueError(f"Nessus CSV parsing failed: {exc}") from exc
+                        rec: NormalizedFindingRecord = {
+                            "ip_address": raw_ip,
+                            "hostname": raw_host or raw_ip,
+                            "target_uri": None,
+                            "image_or_repo": None,
+                            "os": None,
+                            "asset_metadata": {
+                                "credentialed": credentialed,
+                                "open_ports": [affected_port] if affected_port is not None else [],
+                            },
+                            "source_format": "nessus-csv",
+                            "scanner_sig": f"nessus-csv:{plugin_id}",
+                            "title": title,
+                            "description": description,
+                            "solution": solution,
+                            "plugin_output": plugin_output,
+                            "severity": severity,
+                            "cves": cves,
+                            "cwes": cwes,
+                            "ghsa_ids": ghsa_ids,
+                            "affected_port": affected_port,
+                            "protocol": protocol,
+                            "service_name": None,
+                            "location_uri": None,
+                            "line_number": None,
+                            "package_purl": None,
+                            "scanner_cvss_score": cvss_score,
+                            "scanner_cvss_vector": cvss_vector,
+                            "detection_mode": detection_mode,
+                            "fidelity_tier": fidelity_tier,
+                            "ingestion_confidence": ingestion_confidence,
+                            "missing_fields": missing_fields,
+                            "degraded_input": degraded_input,
+                            "references": references,
+                            "tags": [],
+                            "exploit_evidence": None,
+                            "raw_evidence_excerpt": safe_excerpt(plugin_output or description),
+                        }
+                        batch.append(rec)
+                        if len(batch) >= batch_size:
+                            yield batch
+                            batch = []
+                except csv.Error as exc:
+                    raise ValueError(f"Nessus CSV parsing failed: {exc}") from exc
 
-        self._emit_row_warnings_and_ledger(dropped_rows, malformed_rows)
+            self._emit_row_warnings_and_ledger(dropped_rows, malformed_rows)
 
-        if batch:
-            yield batch
+            if batch:
+                yield batch
+        finally:
+            csv.field_size_limit(prev_field_limit)
 
     def parse(self) -> ScanResult:
         res = self._build_scan_result_from_batches(source_label="Nessus CSV")

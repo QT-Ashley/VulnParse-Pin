@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, Sequence
 
@@ -18,6 +19,55 @@ from vulnparse_pin.utils.validations import FileInputValidator
 class NormalizationState:
     input_file: Path
     scan_result: ScanResult
+
+
+def _coerce_ingestion_confidence(val: Any, *, is_degraded: bool = False) -> float:
+    """Coerce ingestion_confidence to a finite float in [0.0, 1.0], failing closed to 0.0."""
+    if val is None:
+        return 0.0 if is_degraded else 1.0
+    if isinstance(val, bool):
+        return 0.0
+    try:
+        conf = float(val)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(conf) or conf < 0.0 or conf > 1.0:
+        return 0.0
+    return conf
+
+
+def _validate_min_ingestion_confidence(min_ingestion_confidence: Any, *, ctx: Any = None) -> float:
+    """Validate min_ingestion_confidence threshold against bool, non-finite, or out-of-range values."""
+    if isinstance(min_ingestion_confidence, bool):
+        msg = (
+            "Invalid min_ingestion_confidence threshold: expected finite number in [0.0, 1.0], "
+            f"got bool ({min_ingestion_confidence!r})."
+        )
+        logger = getattr(ctx, "logger", None)
+        if logger is not None and hasattr(logger, "print_error"):
+            logger.print_error(msg, label="Ingestion")
+        raise VppError(msg, exit_code=1)
+    try:
+        threshold = float(min_ingestion_confidence)
+    except (TypeError, ValueError) as exc:
+        msg = (
+            "Invalid min_ingestion_confidence threshold: expected finite number in [0.0, 1.0], "
+            f"got {min_ingestion_confidence!r}."
+        )
+        logger = getattr(ctx, "logger", None)
+        if logger is not None and hasattr(logger, "print_error"):
+            logger.print_error(msg, label="Ingestion")
+        raise VppError(msg, exit_code=1) from exc
+    if not math.isfinite(threshold) or threshold < 0.0 or threshold > 1.0:
+        msg = (
+            "Invalid min_ingestion_confidence threshold: expected finite number in [0.0, 1.0], "
+            f"got {min_ingestion_confidence!r}."
+        )
+        logger = getattr(ctx, "logger", None)
+        if logger is not None and hasattr(logger, "print_error"):
+            logger.print_error(msg, label="Ingestion")
+        raise VppError(msg, exit_code=1)
+    return threshold
 
 
 def _collect_ingestion_stats(scan_result: ScanResult) -> dict[str, Any]:
@@ -38,10 +88,7 @@ def _collect_ingestion_stats(scan_result: ScanResult) -> dict[str, Any]:
                 degraded += 1
 
             raw_conf = getattr(finding, "ingestion_confidence", None)
-            try:
-                conf = float(raw_conf)
-            except (TypeError, ValueError):
-                conf = 0.0 if is_degraded else 1.0
+            conf = _coerce_ingestion_confidence(raw_conf, is_degraded=is_degraded)
             conf_sum += conf
 
     avg_conf = (conf_sum / total) if total > 0 else 0.0
@@ -100,80 +147,79 @@ def enforce_batch_ingestion_gates(
     show_ingestion_summary: bool = False,
 ) -> Iterator[Sequence[Dict[str, Any]]]:
     """Stream normalized batches while enforcing strict-ingestion and min-confidence gates."""
-    total = 0
-    degraded = 0
-    below_conf = 0
-    conf_sum = 0.0
-    fidelity_counts: dict[str, int] = {}
-    effective_allow_degraded = bool(allow_degraded_input) and (not strict_ingestion)
+    threshold = _validate_min_ingestion_confidence(min_ingestion_confidence, ctx=ctx)
 
-    for batch in batches:
-        for rec in batch:
-            total += 1
-            tier = str(rec.get("fidelity_tier") or "unknown").lower()
-            fidelity_counts[tier] = fidelity_counts.get(tier, 0) + 1
+    def _iter_gated() -> Iterator[Sequence[Dict[str, Any]]]:
+        total = 0
+        degraded = 0
+        below_conf = 0
+        conf_sum = 0.0
+        fidelity_counts: dict[str, int] = {}
+        effective_allow_degraded = bool(allow_degraded_input) and (not strict_ingestion)
 
-            is_degraded = bool(rec.get("degraded_input", False))
-            if is_degraded:
-                degraded += 1
+        for batch in batches:
+            for rec in batch:
+                total += 1
+                tier = str(rec.get("fidelity_tier") or "unknown").lower()
+                fidelity_counts[tier] = fidelity_counts.get(tier, 0) + 1
 
-            raw_conf = rec.get("ingestion_confidence")
-            if raw_conf is None:
-                conf_val = 0.0 if is_degraded else 1.0
-            else:
-                try:
-                    conf_val = float(raw_conf)
-                except (TypeError, ValueError):
-                    conf_val = 0.0
-            conf_sum += conf_val
-            if min_ingestion_confidence > 0.0 and conf_val < min_ingestion_confidence:
-                below_conf += 1
+                is_degraded = bool(rec.get("degraded_input", False))
+                if is_degraded:
+                    degraded += 1
 
-        if not effective_allow_degraded and degraded > 0:
-            _record_ledger_rejection(
-                ctx,
-                subject_ref="ingestion:strict",
-                reason_code=DecisionReasonCodes.INGESTION_STRICT_REJECTED,
-                reason_text="Strict ingestion mode rejected degraded findings.",
-                factor_refs=["strict_ingestion", "degraded_findings"],
-                evidence={
-                    "strict_ingestion": True,
-                    "degraded_findings": int(degraded),
-                    "total_findings": int(total),
-                },
+                raw_conf = rec.get("ingestion_confidence")
+                conf_val = _coerce_ingestion_confidence(raw_conf, is_degraded=is_degraded)
+                conf_sum += conf_val
+                if threshold > 0.0 and conf_val < threshold:
+                    below_conf += 1
+
+            if not effective_allow_degraded and degraded > 0:
+                _record_ledger_rejection(
+                    ctx,
+                    subject_ref="ingestion:strict",
+                    reason_code=DecisionReasonCodes.INGESTION_STRICT_REJECTED,
+                    reason_text="Strict ingestion mode rejected degraded findings.",
+                    factor_refs=["strict_ingestion", "degraded_findings"],
+                    evidence={
+                        "strict_ingestion": True,
+                        "degraded_findings": int(degraded),
+                        "total_findings": int(total),
+                    },
+                )
+                msg = f"Strict ingestion rejected degraded findings: {degraded} of {total}."
+                ctx.logger.print_error(msg, label="Ingestion")
+                raise VppError(msg, exit_code=1)
+
+            if threshold > 0.0 and below_conf > 0:
+                _record_ledger_rejection(
+                    ctx,
+                    subject_ref="ingestion:min_confidence",
+                    reason_code=DecisionReasonCodes.INGESTION_CONFIDENCE_THRESHOLD_FAILED,
+                    reason_text="Ingestion confidence threshold check failed.",
+                    factor_refs=["min_ingestion_confidence", "findings_below_threshold"],
+                    evidence={
+                        "min_ingestion_confidence": float(threshold),
+                        "below_threshold": int(below_conf),
+                        "total_findings": int(total),
+                    },
+                )
+                msg = (
+                    f"Ingestion confidence threshold failed: {below_conf} findings below "
+                    f"{threshold:.2f}."
+                )
+                ctx.logger.print_error(msg, label="Ingestion")
+                raise VppError(msg, exit_code=1)
+
+            yield batch
+
+        if total > 0 and show_ingestion_summary:
+            avg_conf = round(conf_sum / total, 4)
+            ctx.logger.print_info(
+                f"Ingestion quality: avg_conf={avg_conf:.2f} | degraded={degraded}/{total} | fidelity={fidelity_counts}",
+                label="Ingestion",
             )
-            msg = f"Strict ingestion rejected degraded findings: {degraded} of {total}."
-            ctx.logger.print_error(msg, label="Ingestion")
-            raise VppError(msg, exit_code=1)
 
-        if min_ingestion_confidence > 0.0 and below_conf > 0:
-            _record_ledger_rejection(
-                ctx,
-                subject_ref="ingestion:min_confidence",
-                reason_code=DecisionReasonCodes.INGESTION_CONFIDENCE_THRESHOLD_FAILED,
-                reason_text="Ingestion confidence threshold check failed.",
-                factor_refs=["min_ingestion_confidence", "findings_below_threshold"],
-                evidence={
-                    "min_ingestion_confidence": float(min_ingestion_confidence),
-                    "below_threshold": int(below_conf),
-                    "total_findings": int(total),
-                },
-            )
-            msg = (
-                f"Ingestion confidence threshold failed: {below_conf} findings below "
-                f"{min_ingestion_confidence:.2f}."
-            )
-            ctx.logger.print_error(msg, label="Ingestion")
-            raise VppError(msg, exit_code=1)
-
-        yield batch
-
-    if total > 0 and show_ingestion_summary:
-        avg_conf = round(conf_sum / total, 4)
-        ctx.logger.print_info(
-            f"Ingestion quality: avg_conf={avg_conf:.2f} | degraded={degraded}/{total} | fidelity={fidelity_counts}",
-            label="Ingestion",
-        )
+    return _iter_gated()
 
 
 def normalize_input(
@@ -188,6 +234,7 @@ def normalize_input(
     show_ingestion_summary: bool = False,
 ) -> NormalizationState:
     logger = ctx.logger
+    threshold = _validate_min_ingestion_confidence(min_ingestion_confidence, ctx=ctx)
 
     logger.print_info(f"Loading file: {scanner_input.name}", label="Target File")
 
@@ -239,19 +286,14 @@ def normalize_input(
             logger.print_error(msg, label="Ingestion")
             raise VppError(msg, exit_code=1)
 
-        if min_ingestion_confidence > 0.0:
+        if threshold > 0.0:
             below = 0
             for asset in scan_result.assets:
                 for finding in asset.findings:
                     conf = getattr(finding, "ingestion_confidence", None)
-                    if conf is None:
-                        conf_val = 0.0 if bool(getattr(finding, "degraded_input", False)) else 1.0
-                    else:
-                        try:
-                            conf_val = float(conf)
-                        except (TypeError, ValueError):
-                            conf_val = 0.0
-                    if conf_val < min_ingestion_confidence:
+                    is_degraded = bool(getattr(finding, "degraded_input", False))
+                    conf_val = _coerce_ingestion_confidence(conf, is_degraded=is_degraded)
+                    if conf_val < threshold:
                         below += 1
             if below > 0:
                 _record_ledger_rejection(
@@ -261,14 +303,14 @@ def normalize_input(
                     reason_text="Ingestion confidence threshold check failed.",
                     factor_refs=["min_ingestion_confidence", "findings_below_threshold"],
                     evidence={
-                        "min_ingestion_confidence": float(min_ingestion_confidence),
+                        "min_ingestion_confidence": float(threshold),
                         "below_threshold": int(below),
                         "total_findings": int(stats["total"]),
                     },
                 )
                 msg = (
                     f"Ingestion confidence threshold failed: {below} findings below "
-                    f"{min_ingestion_confidence:.2f}."
+                    f"{threshold:.2f}."
                 )
                 logger.print_error(msg, label="Ingestion")
                 raise VppError(msg, exit_code=1)

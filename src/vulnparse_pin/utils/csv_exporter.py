@@ -3,6 +3,7 @@
 
 from collections.abc import Sequence
 import csv
+from dataclasses import asdict, is_dataclass
 import json
 import os
 import re
@@ -269,23 +270,18 @@ def _sanitize_csv_row(row: Dict[str, Any]) -> Dict:
         safe[key] = _sanitize_csv_cell(value) if isinstance(value, str) else value
     return safe
 
-def _resolve_pass(scan: ScanResult, prefix: str) -> Optional[Dict[str, DerivedPassResult]]:
+def _resolve_pass(scan: ScanResult, prefix: str) -> Optional[Any]:
     """
-    Resolve a derived pass by key prefix.
-    Returns the pass dictionary obj.
+    Resolve a derived pass by key prefix, preferring newer schema versions (3.0 -> 2.0 -> 1.0).
+    Returns the pass object.
     """
-    passes = scan.derived.passes
-    if not isinstance(passes, dict):
-        return None
+    from vulnparse_pin.utils.markdown_report import _resolve_derived_pass
 
-    preferred = f"{prefix}2.0"
-    if preferred in passes:
-        return passes[preferred]
-
-    # Fallback lookup
-    for k, v in passes.items():
-        if isinstance(k, str) and k.startswith(prefix):
-            return v
+    return _resolve_derived_pass(
+        getattr(scan, "derived", None),
+        prefix,
+        preferred_order=("3.0", "2.0", "1.0"),
+    )
 
 def export_to_csv(
     ctx: "RunContext",
@@ -300,10 +296,13 @@ def export_to_csv(
 
     Args:
         scan_result (ScanResult): Parsed & enriched results
-        csv_path (str): Destination CSV file path
+        csv_path (str | Path): Destination CSV file path
         csv_sanitization (bool): Whether to sanitize CSV cells for Excel compatibility
         csv_profile (str): CSV view profile. One of: full, analyst, audit
     """
+    if csv_path is None or (isinstance(csv_path, str) and not csv_path.strip()):
+        raise ValueError("csv_path must be a non-empty file path.")
+    csv_path = Path(csv_path)
 
     profile = str(csv_profile or "full").strip().lower()
     if profile not in CSV_PROFILES:
@@ -398,7 +397,13 @@ def export_to_csv(
                 if rows_written % 1000 == 0:
                     ctx.logger.debug(f"CSV export progress: {rows_written}/{total_findings} rows", extra={"vp_label": "CSV Exporter"})
 
-    ctx.logger.print_success(f"Results exported to CSV: {csv_path.name} ({rows_written} rows)")
+    pfh = getattr(ctx, "pfh", None)
+    display_path = (
+        pfh.format_for_log(csv_path)
+        if (pfh is not None and hasattr(pfh, "format_for_log"))
+        else csv_path.name
+    )
+    ctx.logger.print_success(f"Results exported to CSV: {display_path} ({rows_written} rows)")
 
 
 def _build_csv_row(
@@ -422,8 +427,14 @@ def _build_csv_row(
     aid = getattr(asset, "asset_id", "") or getattr(finding, "asset_id", "") or ""
 
     srec = scored_findings.get(fid) if fid else None
+    if is_dataclass(srec):
+        srec = asdict(srec)
     topn_frec = topn_finding_rank.get(fid) if fid else None
+    if is_dataclass(topn_frec):
+        topn_frec = asdict(topn_frec)
     topn_arec = topn_asset_rank.get(aid) if aid else None
+    if is_dataclass(topn_arec):
+        topn_arec = asdict(topn_arec)
     inf = topn_arec.get("inference") if isinstance(topn_arec, dict) else None
     if not isinstance(inf, dict):
         inf = {}
@@ -726,6 +737,8 @@ def export_duckdb_csv(
         if has_findings is None and has_assets is None:
             raise ValueError(f"Run '{rid}' does not exist in database.")
 
+    if out_path is None or (isinstance(out_path, str) and not out_path.strip()):
+        raise ValueError("out_path must be a non-empty file path.")
     target = Path(out_path)
     if pfh is None:
         _check_no_symlinks_or_loops(target, label="CSV output path")

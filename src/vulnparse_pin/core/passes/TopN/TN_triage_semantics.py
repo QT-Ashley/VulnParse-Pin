@@ -4,7 +4,24 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+
+
+def _is_strict_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def _coerce_finite_float(val: Any) -> Optional[float]:
+    if isinstance(val, bool) or val is None:
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(f):
+        return None
+    return f
 
 # -----------------------------------------------
 # Issue Collection
@@ -229,12 +246,12 @@ def _parse_triage_policy(raw: Dict[str, Any], issues: List[SemanticIssue]) -> Op
     oal1_require_public_exposure = bool(_pick("oal1_require_public_exposure", "p1_require_public_exposure", True))
     oal1_require_exploit_or_kev = bool(_pick("oal1_require_exploit_or_kev", "p1_require_exploit_or_kev", True))
 
-    try:
-        oal2_min_aci_confidence = float(_pick("oal2_min_aci_confidence", "p1b_min_aci_confidence", 0.8))
-    except (TypeError, ValueError):
-        issues.append(SemanticIssue("/triage_policy/oal2_min_aci_confidence", "oal2_min_aci_confidence must be a number", "TRIAGE_OAL2_CONF_TYPE"))
+    raw_oal2_conf = _pick("oal2_min_aci_confidence", "p1b_min_aci_confidence", 0.8)
+    oal2_min_aci_confidence = _coerce_finite_float(raw_oal2_conf)
+    if oal2_min_aci_confidence is None:
+        issues.append(SemanticIssue("/triage_policy/oal2_min_aci_confidence", "oal2_min_aci_confidence must be a finite number", "TRIAGE_OAL2_CONF_TYPE"))
         oal2_min_aci_confidence = 0.8
-    if oal2_min_aci_confidence < 0.0 or oal2_min_aci_confidence > 1.0:
+    elif oal2_min_aci_confidence < 0.0 or oal2_min_aci_confidence > 1.0:
         issues.append(SemanticIssue("/triage_policy/oal2_min_aci_confidence", "oal2_min_aci_confidence must be between 0.0 and 1.0", "TRIAGE_OAL2_CONF_RANGE"))
         oal2_min_aci_confidence = min(1.0, max(0.0, oal2_min_aci_confidence))
 
@@ -266,20 +283,17 @@ def _parse_aci(aci_raw: Dict[str, Any], issues: List[SemanticIssue]) -> Optional
     max_uplift_raw = aci_raw.get("max_uplift", 2.0)
     asset_uplift_weight_raw = aci_raw.get("asset_uplift_weight", 0.5)
 
-    try:
-        min_confidence = float(min_confidence_raw)
-    except (TypeError, ValueError):
-        issues.append(SemanticIssue("/aci/min_confidence", "min_confidence must be a number", "ACI_MIN_CONF_TYPE"))
+    min_confidence = _coerce_finite_float(min_confidence_raw)
+    if min_confidence is None:
+        issues.append(SemanticIssue("/aci/min_confidence", "min_confidence must be a finite number", "ACI_MIN_CONF_TYPE"))
         min_confidence = 0.6
-    try:
-        max_uplift = float(max_uplift_raw)
-    except (TypeError, ValueError):
-        issues.append(SemanticIssue("/aci/max_uplift", "max_uplift must be a number", "ACI_MAX_UPLIFT_TYPE"))
+    max_uplift = _coerce_finite_float(max_uplift_raw)
+    if max_uplift is None:
+        issues.append(SemanticIssue("/aci/max_uplift", "max_uplift must be a finite number", "ACI_MAX_UPLIFT_TYPE"))
         max_uplift = 2.0
-    try:
-        asset_uplift_weight = float(asset_uplift_weight_raw)
-    except (TypeError, ValueError):
-        issues.append(SemanticIssue("/aci/asset_uplift_weight", "asset_uplift_weight must be a number", "ACI_ASSET_UPLIFT_WEIGHT_TYPE"))
+    asset_uplift_weight = _coerce_finite_float(asset_uplift_weight_raw)
+    if asset_uplift_weight is None:
+        issues.append(SemanticIssue("/aci/asset_uplift_weight", "asset_uplift_weight must be a finite number", "ACI_ASSET_UPLIFT_WEIGHT_TYPE"))
         asset_uplift_weight = 0.5
 
     if min_confidence < 0.0 or min_confidence > 1.0:
@@ -353,15 +367,13 @@ def _parse_aci(aci_raw: Dict[str, Any], issues: List[SemanticIssue]) -> Optional
         exploit_boost_raw = {}
 
     exploit_enabled = bool(exploit_boost_raw.get("enabled", True))
-    try:
-        exploit_weight = float(exploit_boost_raw.get("weight", 0.25))
-    except (TypeError, ValueError):
-        issues.append(SemanticIssue("/aci/exploit_boost/weight", "exploit_boost.weight must be a number", "ACI_EXPLOIT_WEIGHT_TYPE"))
+    exploit_weight = _coerce_finite_float(exploit_boost_raw.get("weight", 0.25))
+    if exploit_weight is None:
+        issues.append(SemanticIssue("/aci/exploit_boost/weight", "exploit_boost.weight must be a finite number", "ACI_EXPLOIT_WEIGHT_TYPE"))
         exploit_weight = 0.25
-    try:
-        exploit_max_bonus = float(exploit_boost_raw.get("max_bonus", 0.2))
-    except (TypeError, ValueError):
-        issues.append(SemanticIssue("/aci/exploit_boost/max_bonus", "exploit_boost.max_bonus must be a number", "ACI_EXPLOIT_MAX_BONUS_TYPE"))
+    exploit_max_bonus = _coerce_finite_float(exploit_boost_raw.get("max_bonus", 0.2))
+    if exploit_max_bonus is None:
+        issues.append(SemanticIssue("/aci/exploit_boost/max_bonus", "exploit_boost.max_bonus must be a finite number", "ACI_EXPLOIT_MAX_BONUS_TYPE"))
         exploit_max_bonus = 0.2
 
     if exploit_weight < 0.0 or exploit_weight > 1.0:
@@ -405,10 +417,9 @@ def _parse_aci(aci_raw: Dict[str, Any], issues: List[SemanticIssue]) -> Optional
             issues.append(SemanticIssue(f"/aci/capability_rules/{idx}/signals", "signals cannot be empty after normalization", "ACI_CAP_RULE_SIGNALS_EMPTY"))
             continue
 
-        try:
-            weight = float(rule.get("weight", 0.0))
-        except (TypeError, ValueError):
-            issues.append(SemanticIssue(f"/aci/capability_rules/{idx}/weight", "weight must be a number", "ACI_CAP_RULE_WEIGHT_TYPE"))
+        weight = _coerce_finite_float(rule.get("weight", 0.0))
+        if weight is None:
+            issues.append(SemanticIssue(f"/aci/capability_rules/{idx}/weight", "weight must be a finite number", "ACI_CAP_RULE_WEIGHT_TYPE"))
             continue
         if weight < 0.0 or weight > 1.0:
             issues.append(SemanticIssue(f"/aci/capability_rules/{idx}/weight", "weight must be between 0.0 and 1.0", "ACI_CAP_RULE_WEIGHT_RANGE"))
@@ -502,27 +513,53 @@ def _parse_topn(topn_raw: Dict[str, Any], issues: List[SemanticIssue]) -> Option
 
     # decay semantics - monotonic non-increasing
     prev = None
+    valid_decay: List[float] = []
     for i, v in enumerate(decay):
-        if not isinstance(v, (int, float)):
-            issues.append(SemanticIssue(f"/topn/decay/{i}", f"decay[{i}] must be a number", "DECAY_TYPE_INVALID"))
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)):
+            issues.append(SemanticIssue(f"/topn/decay/{i}", f"decay[{i}] must be a finite number", "DECAY_TYPE_INVALID"))
             continue
-        if v < 0.0 or v > 1.0:
+        fv = float(v)
+        if fv < 0.0 or fv > 1.0:
             issues.append(SemanticIssue(f"/topn/decay/{i}", f"decay[{i}] must be between 0 and 1.0", "DECAY_RANGE_INVALID"))
-        if prev is not None and v > prev:
-            issues.append(SemanticIssue("/topn/decay", "decay must be non-increasing", "DECAY_NOT_MONOTONIC", detail=f"decay[{i-1}]={prev}, decay[{i}]={v}"))
+        if prev is not None and fv > prev:
+            issues.append(SemanticIssue("/topn/decay", "decay must be non-increasing", "DECAY_NOT_MONOTONIC", detail=f"decay[{i-1}]={prev}, decay[{i}]={fv}"))
 
-        prev = float(v)
+        prev = fv
+        valid_decay.append(fv)
 
     # Enforces hard rule: decay[0] == 1.0
-    if isinstance(decay[0], (int, float)) and float(decay[0]) != 1.0:
+    if (
+        not isinstance(decay[0], bool)
+        and isinstance(decay[0], (int, float))
+        and math.isfinite(float(decay[0]))
+        and float(decay[0]) != 1.0
+    ):
         issues.append(SemanticIssue("/topn/decay/0", "decay[0] should be 1.0 (top finding weight baseline)", "DECAY_FIRST_NOT_ONE", detail=f"decay[0]={decay[0]}"))
 
     k = len(decay)
 
-    max_assets = int(topn_raw.get("max_assets", 25))
-    max_findings_per_asset = int(topn_raw.get("max_findings_per_asset", 10))
+    max_assets_raw = topn_raw.get("max_assets", 25)
+    if not _is_strict_int(max_assets_raw):
+        issues.append(SemanticIssue("/topn/max_assets", "max_assets must be an integer", "MAX_ASSETS_TYPE"))
+        max_assets = 25
+    else:
+        max_assets = max_assets_raw
+
+    max_findings_raw = topn_raw.get("max_findings_per_asset", 10)
+    if not _is_strict_int(max_findings_raw):
+        issues.append(SemanticIssue("/topn/max_findings_per_asset", "max_findings_per_asset must be an integer", "MAX_FINDINGS_TYPE"))
+        max_findings_per_asset = 10
+    else:
+        max_findings_per_asset = max_findings_raw
+
     include_global = bool(topn_raw.get("include_global_top_findings", True))
-    global_max = int(topn_raw.get("global_top_findings_max", 50))
+
+    global_max_raw = topn_raw.get("global_top_findings_max", 50)
+    if not _is_strict_int(global_max_raw):
+        issues.append(SemanticIssue("/topn/global_top_findings_max", "global_top_findings_max must be an integer", "GLOBAL_MAX_TYPE"))
+        global_max = 50
+    else:
+        global_max = global_max_raw
 
     # More guards
     if max_assets < 1:
@@ -537,7 +574,7 @@ def _parse_topn(topn_raw: Dict[str, Any], issues: List[SemanticIssue]) -> Option
 
     return TopNConfig(
         rank_basis=rank_basis,
-        decay=tuple(float(x) for x in decay),
+        decay=tuple(valid_decay),
         k=k,
         max_assets= max_assets,
         max_findings_per_asset=max_findings_per_asset,
@@ -556,13 +593,13 @@ def _parse_inference(inf_raw: Dict[str, Any], issues: List[SemanticIssue]) -> Op
     med = ct_raw.get("medium")
     high = ct_raw.get("high")
 
-    if not all(isinstance(x, int) for x in (low, med, high)):
+    if not all(_is_strict_int(x) for x in (low, med, high)):
         issues.append(SemanticIssue("/inference/confidence_thresholds", "thresholds must be contain integers", "CONF_THRES_TYPE_VALUE"))
-
-    if not (low < med < high):
-        issues.append(SemanticIssue("/inference/confidence_thresholds", "thresholds must be strictly increasing: low < medium < high", "CONF_THRES_ORDER", detail=f"low={low}, medium={med}, high={high}"))
-
-    conf = ConfidenceThreshold(low=low, medium=med, high=high)
+        conf = ConfidenceThreshold(low=0, medium=1, high=2)
+    else:
+        if not (low < med < high):
+            issues.append(SemanticIssue("/inference/confidence_thresholds", "thresholds must be strictly increasing: low < medium < high", "CONF_THRES_ORDER", detail=f"low={low}, medium={med}, high={high}"))
+        conf = ConfidenceThreshold(low=low, medium=med, high=high)
 
     # Public Service Ports
     psp = inf_raw.get("public_service_ports", [])
@@ -572,8 +609,9 @@ def _parse_inference(inf_raw: Dict[str, Any], issues: List[SemanticIssue]) -> Op
         psp = []
 
     for i, p in enumerate(psp):
-        if not isinstance(p, int):
+        if not _is_strict_int(p):
             issues.append(SemanticIssue(f"/inference/public_service_ports/{i}", "port must be an integer.", "PORT_TYPE"))
+            continue
 
         if p < 1 or p > 65535:
             issues.append(SemanticIssue(f"/inference/public_service_ports/{i}", "port must be in range of 1-65535.", "PORT_RANGE_ERROR", detail=str(p)))
@@ -598,7 +636,7 @@ def _parse_inference(inf_raw: Dict[str, Any], issues: List[SemanticIssue]) -> Op
     allow_pred_frozen = frozenset(allow_predicates)
 
     finding_text_min_token_matches_raw = inf_raw.get("finding_text_min_token_matches", 2)
-    if not isinstance(finding_text_min_token_matches_raw, int):
+    if not _is_strict_int(finding_text_min_token_matches_raw):
         issues.append(
             SemanticIssue(
                 "/inference/finding_text_min_token_matches",
@@ -621,7 +659,7 @@ def _parse_inference(inf_raw: Dict[str, Any], issues: List[SemanticIssue]) -> Op
         finding_text_min_token_matches = min(10, max(1, finding_text_min_token_matches))
 
     def _parse_int_with_range(path: str, raw_value: Any, default: int, min_value: int, max_value: int, code_prefix: str) -> int:
-        if not isinstance(raw_value, int):
+        if not _is_strict_int(raw_value):
             issues.append(SemanticIssue(path, f"{path.split('/')[-1]} must be an integer", f"{code_prefix}_TYPE"))
             value = default
         else:
@@ -720,11 +758,11 @@ def _parse_inference(inf_raw: Dict[str, Any], issues: List[SemanticIssue]) -> Op
         diminishing_raw = [1.0, 0.6, 0.4]
     diminishing_factors: List[float] = []
     for idx, value in enumerate(diminishing_raw):
-        if not isinstance(value, (int, float)):
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
             issues.append(
                 SemanticIssue(
                     f"/inference/finding_text_diminishing_factors/{idx}",
-                    "diminishing factor must be a number",
+                    "diminishing factor must be a finite number",
                     "FINDING_TEXT_DIMINISHING_FACTOR_TYPE",
                 )
             )
@@ -774,7 +812,7 @@ def _parse_inference(inf_raw: Dict[str, Any], issues: List[SemanticIssue]) -> Op
             continue
 
         weight = rule.get("weight")
-        if not isinstance(weight, int):
+        if not _is_strict_int(weight):
             issues.append(SemanticIssue(f"/inference/rules/{idx}/weight", "rule weight must be an integer", "RULE_WEIGHT_TYPE"))
             continue
 

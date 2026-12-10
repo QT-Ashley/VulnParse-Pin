@@ -533,6 +533,9 @@ _WORKBENCH_JS = """
     hasDecisionsPath: false,
     overview: null,
     actions: [],
+    actionsRunId: null,
+    preKevRunId: null,
+    loadSeq: 0,
     actionTypeFilter: "all",
     selectedActionIds: Object.create(null),
     simResult: null,
@@ -540,6 +543,8 @@ _WORKBENCH_JS = """
     preKevFindings: [],
     findings: [],
     findingsTotal: 0,
+    findingsOffset: 0,
+    findingsPageSize: 100,
     findingsFilter: "all",
     findingsSearch: "",
     selectedFindingId: null,
@@ -812,24 +817,30 @@ _WORKBENCH_JS = """
     });
   }
 
-  function callServerTool(name, args) {
+  function callServerTool(name, args, expectedLoadSeq) {
     if (state.mode === "static-simulator") {
       if (name === "vpp_simulate_remediation") {
         state.simResult = computeStaticSimulation(args && args.action_ids ? args.action_ids : []);
         state.statusText = "Offline simulation updated";
         renderAll();
+      } else {
+        state.statusText = "Offline static snapshot: live server actions are unavailable.";
+        renderStatus();
       }
       return Promise.resolve(null);
     }
     state.statusText = "Running " + name + "...";
     renderStatus();
     if (state.mode === "loopback") {
+      var reqSeq = expectedLoadSeq !== undefined ? expectedLoadSeq : state.loadSeq;
       return callLoopbackRpc(name, args).then(function (result) {
+        if (reqSeq !== state.loadSeq) { return null; }
         applyToolStructuredData(result, name);
         state.statusText = "Ready";
         renderAll();
         return result;
       }).catch(function (err) {
+        if (reqSeq !== state.loadSeq) { return null; }
         state.statusText = "Error (" + name + "): " + (err && err.message ? err.message : String(err));
         renderStatus();
         return null;
@@ -906,27 +917,50 @@ _WORKBENCH_JS = """
       state.manifestVerify = data;
       return;
     }
-    if (data.run_id && hintName !== "vpp_diff_and_drift") {
-      state.runId = data.run_id;
+    var incomingRunId = data.run_id ? String(data.run_id) : null;
+    if (incomingRunId && hintName !== "vpp_diff_and_drift") {
+      if (state.runId && state.runId !== incomingRunId) {
+        state.selectedActionIds = Object.create(null);
+        state.simResult = null;
+        state.findingDetail = null;
+        state.selectedFindingId = null;
+        state.lastPrefilledFindingId = null;
+        state.manifestVerify = null;
+        state.assetsOverview = null;
+        state.deferralsOverview = null;
+        state.preKevFindings = [];
+        state.preKevRunId = null;
+      }
+      state.runId = incomingRunId;
     }
+    var effectiveRunId = incomingRunId || state.runId || null;
     if (data.summary && typeof data.summary === "object" && !data.base_run_id) {
       state.overview = data;
       if (Array.isArray(data.available_runs) && state.runs.length === 0) {
         state.runs = data.available_runs;
       }
-      if (Array.isArray(data.top_remediation_actions) && state.actions.length === 0) {
+      if (Array.isArray(data.top_remediation_actions) && (state.actions.length === 0 || state.actionsRunId !== effectiveRunId)) {
         state.actions = data.top_remediation_actions;
+        state.actionsRunId = effectiveRunId;
       }
-      if (Array.isArray(data.pre_kev_findings)) {
-        state.preKevFindings = data.pre_kev_findings;
+      var ovPreKev = Array.isArray(data.pre_kev_findings)
+        ? data.pre_kev_findings
+        : (Array.isArray(data.pre_kev_watch) ? data.pre_kev_watch : null);
+      if (ovPreKev !== null && (state.preKevRunId !== effectiveRunId || state.preKevFindings.length === 0 || Array.isArray(data.pre_kev_findings))) {
+        state.preKevFindings = ovPreKev;
+        state.preKevRunId = effectiveRunId;
       }
     }
     if (Array.isArray(data.actions)) {
       state.actions = data.actions;
+      state.actionsRunId = effectiveRunId;
     }
     if (Array.isArray(data.findings)) {
       state.findings = data.findings;
       state.findingsTotal = safeNum(data.total, data.findings.length);
+      if (hasOwn(data, "offset")) {
+        state.findingsOffset = Math.max(0, safeNum(data.offset, 0));
+      }
       if (hintName === "vpp_query_findings") {
         var pre = [];
         for (var i = 0; i < data.findings.length; i += 1) {
@@ -934,8 +968,9 @@ _WORKBENCH_JS = """
             pre.push(data.findings[i]);
           }
         }
-        if (pre.length > 0 && state.preKevFindings.length === 0) {
+        if (state.preKevRunId !== effectiveRunId || (pre.length > 0 && state.preKevFindings.length === 0)) {
           state.preKevFindings = pre;
+          state.preKevRunId = effectiveRunId;
         }
       }
     }
@@ -1006,6 +1041,13 @@ _WORKBENCH_JS = """
       state.statusText = "Tool execution cancelled";
       renderStatus();
     }
+  }
+
+  function isShadowAsset(a) {
+    if (!a || typeof a !== "object") { return false; }
+    if (a.inventory_status === "unmatched_shadow") { return true; }
+    if (a.inventory_status === "matched") { return false; }
+    return !a.matched_rule_id;
   }
 
   /* ---- Offline Static-Simulator Set-Cover Engine ---- */
@@ -1083,9 +1125,10 @@ _WORKBENCH_JS = """
       normActions.push(na);
     }
     var rawAssets = Array.isArray(raw.assets) ? raw.assets : [];
-    var rawShadows = Array.isArray(raw.shadow_assets)
+    var derivedShadows = rawAssets.filter(isShadowAsset);
+    var rawShadows = (Array.isArray(raw.shadow_assets) && raw.shadow_assets.length > 0)
       ? raw.shadow_assets
-      : rawAssets.filter(function (a) { return a && a.inventory_status === "unmatched_shadow"; });
+      : derivedShadows;
     return {
       run_id: raw.run_id || INITIAL_RUN_ID || "offline-snapshot",
       profile: raw.profile || (raw.run_meta && raw.run_meta.profile) || "default",
@@ -1209,9 +1252,12 @@ _WORKBENCH_JS = """
       state.snapshot = snap;
       state.runId = snap.run_id;
       state.actions = snap.actions;
+      state.actionsRunId = snap.run_id || null;
       state.findings = snap.findings;
       state.findingsTotal = snap.findings.length;
+      state.findingsOffset = 0;
       state.preKevFindings = snap.pre_kev_findings;
+      state.preKevRunId = snap.run_id || null;
       state.diffReport = snap.diff;
       var snapDefList = Array.isArray(snap.deferred_findings) ? snap.deferred_findings : [];
       var sdDef = 0, sdAcc = 0, sdMit = 0, sdInv = 0;
@@ -1238,13 +1284,23 @@ _WORKBENCH_JS = """
         rules: []
       };
       if (snap.assets && snap.assets.length > 0) {
-        var matchedCnt = snap.assets.length - snap.shadow_assets.length;
+        var totalAssetsCnt = Math.max(
+          snap.assets.length,
+          snap.summary ? safeNum(snap.summary.total_assets, 0) : 0
+        );
+        var assetShadowCnt = snap.assets.filter(isShadowAsset).length;
+        var summaryShadowCnt = snap.summary ? safeNum(snap.summary.shadow_assets, 0) : 0;
+        var shadowCnt = snap.shadow_assets.length > 0
+          ? Math.max(snap.shadow_assets.length, assetShadowCnt, summaryShadowCnt)
+          : Math.max(assetShadowCnt, summaryShadowCnt);
+        shadowCnt = Math.min(totalAssetsCnt, Math.max(0, shadowCnt));
+        var matchedCnt = Math.max(0, totalAssetsCnt - shadowCnt);
         state.assetsOverview = {
           run_id: snap.run_id,
-          total_assets: snap.assets.length,
+          total_assets: totalAssetsCnt,
           matched_assets: matchedCnt,
-          shadow_assets_count: snap.shadow_assets.length,
-          coverage_pct: Math.round((matchedCnt / snap.assets.length) * 1000) / 10,
+          shadow_assets_count: shadowCnt,
+          coverage_pct: totalAssetsCnt > 0 ? Math.round((matchedCnt / totalAssetsCnt) * 1000) / 10 : 100,
           assets: snap.assets,
           shadow_assets: snap.shadow_assets,
           stale_rules: []
@@ -1414,13 +1470,17 @@ _WORKBENCH_JS = """
     triggerRemediationSimulation();
   }
 
-  function loadFindings() {
+  function loadFindings(expectedLoadSeq) {
     if (state.mode === "static-simulator") {
       renderFindings();
-      return;
+      return Promise.resolve(null);
     }
-    var params = { run_id: state.runId || undefined, limit: 100, offset: 0 };
-    if (state.findingsFilter === "p1") { params.priority = "P1"; }
+    var params = {
+      run_id: state.runId || undefined,
+      limit: state.findingsPageSize,
+      offset: state.findingsOffset
+    };
+    if (state.findingsFilter === "p1") { params.priority = "P1,P1B"; }
     else if (state.findingsFilter === "active") { params.decision_status = "active"; }
     else if (state.findingsFilter === "deferred") { params.decision_status = "waived"; }
     else if (state.findingsFilter === "invalidated") { params.decision_status = "invalidated"; }
@@ -1432,11 +1492,20 @@ _WORKBENCH_JS = """
     if (state.findingsSearch && state.findingsSearch.trim()) {
       params.search = state.findingsSearch.trim();
     }
-    callServerTool("vpp_query_findings", params);
+    return callServerTool("vpp_query_findings", params, expectedLoadSeq);
   }
 
   function loadLoopbackRunData(runId) {
+    state.loadSeq += 1;
+    var seq = state.loadSeq;
     state.runId = runId || state.runId;
+    state.actions = [];
+    state.actionsRunId = null;
+    state.findings = [];
+    state.findingsTotal = 0;
+    state.findingsOffset = 0;
+    state.preKevFindings = [];
+    state.preKevRunId = null;
     state.selectedActionIds = Object.create(null);
     state.simResult = null;
     state.findingDetail = null;
@@ -1445,15 +1514,24 @@ _WORKBENCH_JS = """
     state.assetsOverview = null;
     state.deferralsOverview = null;
     state.diffReport = null;
-    var rArg = state.runId ? { run_id: state.runId } : {};
-    return callServerTool("vpp_run_overview", rArg).then(function () {
-      return callServerTool("vpp_remediation_plan", { run_id: state.runId || undefined, limit: 100 });
+    state.manifestVerify = null;
+    var targetRunId = state.runId;
+    var rArg = targetRunId ? { run_id: targetRunId } : {};
+    return callServerTool("vpp_run_overview", rArg, seq).then(function () {
+      if (seq !== state.loadSeq) { return null; }
+      var rid = state.runId || targetRunId || undefined;
+      return callServerTool("vpp_remediation_plan", { run_id: rid, limit: 100 }, seq);
     }).then(function () {
-      return loadFindings();
+      if (seq !== state.loadSeq) { return null; }
+      return loadFindings(seq);
     }).then(function () {
-      return callServerTool("gui_assets_overview", { run_id: state.runId || undefined });
+      if (seq !== state.loadSeq) { return null; }
+      var rid = state.runId || targetRunId || undefined;
+      return callServerTool("gui_assets_overview", { run_id: rid }, seq);
     }).then(function () {
-      return callServerTool("gui_deferrals_overview", { run_id: state.runId || undefined });
+      if (seq !== state.loadSeq) { return null; }
+      var rid = state.runId || targetRunId || undefined;
+      return callServerTool("gui_deferrals_overview", { run_id: rid }, seq);
     });
   }
 
@@ -1472,30 +1550,43 @@ _WORKBENCH_JS = """
       sel.classList.add("vpp-hidden");
       return;
     }
+    var prevBase = baseSel ? String(baseSel.value || "") : "";
+    var prevTarget = tgtSel ? String(tgtSel.value || "") : "";
+    var runIdSet = Object.create(null);
+    for (var rIdx = 0; rIdx < state.runs.length; rIdx += 1) {
+      runIdSet[String(state.runs[rIdx].run_id)] = true;
+    }
+    var keepBase = Boolean(prevBase && hasOwn(runIdSet, prevBase));
+    var keepTarget = Boolean(prevTarget && hasOwn(runIdSet, prevTarget));
     sel.classList.remove("vpp-hidden");
     clearNode(sel);
     if (baseSel) { clearNode(baseSel); }
     if (tgtSel) { clearNode(tgtSel); }
     for (var i = 0; i < state.runs.length; i += 1) {
       var r = state.runs[i];
-      var lbl = String(r.run_id) + " (" + String(r.profile || "default") + ", " + String(r.finding_count || 0) + " findings)";
+      var ridStr = String(r.run_id);
+      var lbl = ridStr + " (" + String(r.profile || "default") + ", " + String(r.finding_count || 0) + " findings)";
       var opt = el("option", null, lbl);
-      opt.value = r.run_id;
-      if (r.run_id === state.runId) { opt.selected = true; }
+      opt.value = ridStr;
+      if (ridStr === state.runId) { opt.selected = true; }
       sel.appendChild(opt);
       if (baseSel) {
-        var bOpt = el("option", null, r.run_id);
-        bOpt.value = r.run_id;
-        if (i === 1) { bOpt.selected = true; }
+        var bOpt = el("option", null, ridStr);
+        bOpt.value = ridStr;
+        if (keepBase ? (ridStr === prevBase) : (i === 1)) { bOpt.selected = true; }
         baseSel.appendChild(bOpt);
       }
       if (tgtSel) {
-        var tOpt = el("option", null, r.run_id);
-        tOpt.value = r.run_id;
-        if (r.run_id === state.runId || (i === 0 && !state.runId)) { tOpt.selected = true; }
+        var tOpt = el("option", null, ridStr);
+        tOpt.value = ridStr;
+        if (keepTarget ? (ridStr === prevTarget) : (ridStr === state.runId || (i === 0 && !state.runId))) {
+          tOpt.selected = true;
+        }
         tgtSel.appendChild(tOpt);
       }
     }
+    if (baseSel && keepBase) { baseSel.value = prevBase; }
+    if (tgtSel && keepTarget) { tgtSel.value = prevTarget; }
   }
 
   function renderOverview() {
@@ -1791,8 +1882,12 @@ _WORKBENCH_JS = """
   function renderFindings() {
     var listNode = document.getElementById("vpp-findings-list");
     var countNode = document.getElementById("vpp-findings-count");
+    var prevBtn = document.getElementById("vpp-findings-prev");
+    var nextBtn = document.getElementById("vpp-findings-next");
     clearNode(listNode);
     var items = state.findings || [];
+    var pageSize = Math.max(1, safeNum(state.findingsPageSize, 100));
+    var totalCount = safeNum(state.findingsTotal, items.length);
     if (state.mode === "static-simulator") {
       if (state.findingsFilter === "deferred" && state.snapshot && Array.isArray(state.snapshot.deferred_findings)) {
         items = state.snapshot.deferred_findings.filter(function (f) { return isWaivedStatus(f.decision_status); });
@@ -1816,10 +1911,25 @@ _WORKBENCH_JS = """
         }
         return true;
       });
+      totalCount = items.length;
+      state.findingsTotal = totalCount;
+      if (state.findingsOffset >= totalCount) {
+        state.findingsOffset = totalCount > 0 ? (Math.floor((totalCount - 1) / pageSize) * pageSize) : 0;
+      }
+      items = items.slice(state.findingsOffset, state.findingsOffset + pageSize);
     }
+    var offsetVal = Math.max(0, safeNum(state.findingsOffset, 0));
     if (countNode) {
-      countNode.textContent = "Showing " + String(items.length) + " of " + String(state.findingsTotal || items.length);
+      if (totalCount === 0 || items.length === 0) {
+        countNode.textContent = "Showing 0 of " + String(totalCount);
+      } else {
+        var startIdx = offsetVal + 1;
+        var endIdx = Math.min(totalCount, offsetVal + items.length);
+        countNode.textContent = "Showing " + String(startIdx) + "-" + String(endIdx) + " of " + String(totalCount);
+      }
     }
+    if (prevBtn) { prevBtn.disabled = offsetVal <= 0; }
+    if (nextBtn) { nextBtn.disabled = (offsetVal + items.length) >= totalCount; }
     if (items.length === 0) {
       listNode.appendChild(el("div", "vpp-empty", "No findings match the current filter."));
       return;
@@ -2109,8 +2219,8 @@ _WORKBENCH_JS = """
     }
 
     var filtered = assets.filter(function (a) {
-      if (state.assetsFilter === "shadow") { return a.inventory_status === "unmatched_shadow"; }
-      if (state.assetsFilter === "matched") { return a.inventory_status === "matched"; }
+      if (state.assetsFilter === "shadow") { return isShadowAsset(a); }
+      if (state.assetsFilter === "matched") { return !isShadowAsset(a); }
       return true;
     });
     if (filtered.length === 0) {
@@ -2132,7 +2242,7 @@ _WORKBENCH_JS = """
           var sub = a.ip_address && a.hostname ? (" (" + a.ip_address + ")") : "";
           tr.appendChild(el("td", "vpp-mono", label + sub));
           var stTd = el("td");
-          var isShadow = a.inventory_status === "unmatched_shadow";
+          var isShadow = isShadowAsset(a);
           stTd.appendChild(el("span", "vpp-badge " + (isShadow ? "vpp-badge-warn" : "vpp-badge-ok"), isShadow ? "unmatched_shadow" : "matched"));
           tr.appendChild(stTd);
           tr.appendChild(el("td", "vpp-mono", String(a.matched_rule_id || "—")));
@@ -2384,6 +2494,39 @@ _WORKBENCH_JS = """
     parent.appendChild(wrap);
   }
 
+  function applyStaticModeControls() {
+    var isStatic = state.mode === "static-simulator";
+    var refreshBtn = document.getElementById("vpp-refresh-btn");
+    if (refreshBtn) {
+      refreshBtn.disabled = isStatic;
+      refreshBtn.classList.toggle("vpp-hidden", isStatic);
+    }
+    var diffCtrl = document.getElementById("vpp-diff-controls");
+    if (diffCtrl) {
+      diffCtrl.classList.toggle("vpp-hidden", isStatic);
+    }
+    var diffIds = ["vpp-diff-base", "vpp-diff-target", "vpp-run-diff-btn"];
+    for (var di = 0; di < diffIds.length; di += 1) {
+      var dEl = document.getElementById(diffIds[di]);
+      if (dEl) {
+        dEl.disabled = isStatic;
+        dEl.classList.toggle("vpp-hidden", isStatic);
+      }
+    }
+    var verifyCtrl = document.getElementById("vpp-manifest-verify-controls");
+    if (verifyCtrl) {
+      verifyCtrl.classList.toggle("vpp-hidden", isStatic);
+    }
+    var verifyIds = ["vpp-manifest-path-in", "vpp-verify-manifest-btn"];
+    for (var vi = 0; vi < verifyIds.length; vi += 1) {
+      var vEl = document.getElementById(verifyIds[vi]);
+      if (vEl) {
+        vEl.disabled = isStatic;
+        vEl.classList.toggle("vpp-hidden", isStatic);
+      }
+    }
+  }
+
   function renderDiff() {
     var kpiNode = document.getElementById("vpp-diff-kpis");
     var bodyNode = document.getElementById("vpp-diff-tables");
@@ -2391,7 +2534,10 @@ _WORKBENCH_JS = """
     clearNode(bodyNode);
     var dr = state.diffReport;
     if (!dr || !dr.summary) {
-      bodyNode.appendChild(el("div", "vpp-empty", "Select base and target runs and click 'Run Diff' (or call vpp_diff_and_drift) to view scan drift and waiver invalidations."));
+      var emptyMsg = state.mode === "static-simulator"
+        ? "Offline static snapshot: live scan-over-scan diff requires a local vpp gui or MCP server."
+        : "Select base and target runs and click 'Run Diff' (or call vpp_diff_and_drift) to view scan drift and waiver invalidations.";
+      bodyNode.appendChild(el("div", "vpp-empty", emptyMsg));
       return;
     }
     var sm = dr.summary;
@@ -2470,9 +2616,15 @@ _WORKBENCH_JS = """
         " | digest=" + String(mv.manifest_digest || "n/a")
       ));
     }
+    if (state.mode === "static-simulator") {
+      proofNode.appendChild(el("div", "vpp-empty",
+        "Offline static snapshot: live exports and manifest verification are unavailable in standalone HTML. Launch vpp gui or MCP mode for live verification."
+      ));
+    }
   }
 
   function renderAll() {
+    applyStaticModeControls();
     renderStatus();
     renderRunSwitcher();
     renderOverview();
@@ -2520,6 +2672,7 @@ _WORKBENCH_JS = """
     var refreshBtn = document.getElementById("vpp-refresh-btn");
     if (refreshBtn) {
       refreshBtn.addEventListener("click", function () {
+        if (state.mode === "static-simulator") { return; }
         if (state.mode === "loopback") { loadLoopbackRunData(state.runId); }
         else if (state.mode === "mcp") { callServerTool("vpp_run_overview", state.runId ? { run_id: state.runId } : {}); }
       });
@@ -2554,6 +2707,7 @@ _WORKBENCH_JS = """
       (function (btn) {
         btn.addEventListener("click", function () {
           state.findingsFilter = btn.getAttribute("data-ffilter");
+          state.findingsOffset = 0;
           for (var z = 0; z < fFilterBtns.length; z += 1) {
             fFilterBtns[z].classList.toggle("vpp-btn-active", fFilterBtns[z] === btn);
           }
@@ -2566,11 +2720,30 @@ _WORKBENCH_JS = """
     if (fSearchBtn && fSearchIn) {
       var runSearch = function () {
         state.findingsSearch = fSearchIn.value || "";
+        state.findingsOffset = 0;
         loadFindings();
       };
       fSearchBtn.addEventListener("click", runSearch);
       fSearchIn.addEventListener("keydown", function (ev) {
         if (ev.key === "Enter") { ev.preventDefault(); runSearch(); }
+      });
+    }
+    var fPrevBtn = document.getElementById("vpp-findings-prev");
+    if (fPrevBtn) {
+      fPrevBtn.addEventListener("click", function () {
+        if (state.findingsOffset > 0) {
+          state.findingsOffset = Math.max(0, state.findingsOffset - state.findingsPageSize);
+          loadFindings();
+        }
+      });
+    }
+    var fNextBtn = document.getElementById("vpp-findings-next");
+    if (fNextBtn) {
+      fNextBtn.addEventListener("click", function () {
+        if (state.findingsOffset + state.findingsPageSize < safeNum(state.findingsTotal, 0)) {
+          state.findingsOffset += state.findingsPageSize;
+          loadFindings();
+        }
       });
     }
     var aFilterBtns = document.querySelectorAll("[data-afilter]");
@@ -2604,6 +2777,7 @@ _WORKBENCH_JS = """
     var diffBtn = document.getElementById("vpp-run-diff-btn");
     if (diffBtn) {
       diffBtn.addEventListener("click", function () {
+        if (state.mode === "static-simulator") { return; }
         var bSel = document.getElementById("vpp-diff-base");
         var tSel = document.getElementById("vpp-diff-target");
         callServerTool("vpp_diff_and_drift", {
@@ -2633,6 +2807,7 @@ _WORKBENCH_JS = """
     var verifyBtn = document.getElementById("vpp-verify-manifest-btn");
     if (verifyBtn) {
       verifyBtn.addEventListener("click", function () {
+        if (state.mode === "static-simulator") { return; }
         var inp = document.getElementById("vpp-manifest-path-in");
         if (inp && inp.value.trim()) {
           callServerTool("vpp_verify_manifest", { manifest_path: inp.value.trim(), verify_outputs: false });
@@ -2721,6 +2896,7 @@ _WORKBENCH_JS = """
 
   document.addEventListener("DOMContentLoaded", function () {
     wireEvents();
+    applyStaticModeControls();
     switchTab(state.activeTab);
     if (state.mode === "static-simulator") {
       loadStaticSnapshot();
@@ -2812,6 +2988,9 @@ def render_workbench_html(
 
     script_body = _WORKBENCH_JS.replace("__VPP_VERSION__", safe_ver)
     meta_html = "\n".join(meta_lines)
+    is_static_mode = norm_mode == "static-simulator"
+    static_hidden_cls = " vpp-hidden" if is_static_mode else ""
+    static_disabled_attr = " disabled" if is_static_mode else ""
 
     return (
         "<!DOCTYPE html>\n"
@@ -2835,7 +3014,7 @@ def render_workbench_html(
         '      <select id="vpp-run-select" class="vpp-select vpp-hidden" aria-label="Select run"></select>\n'
         '      <span id="vpp-status" class="vpp-sub">Booting...</span>\n'
         '      <button id="vpp-theme-btn" class="vpp-btn" type="button">Theme</button>\n'
-        '      <button id="vpp-refresh-btn" class="vpp-btn" type="button">Refresh</button>\n'
+        f'      <button id="vpp-refresh-btn" class="vpp-btn{static_hidden_cls}" type="button"{static_disabled_attr}>Refresh</button>\n'
         "    </div>\n"
         "  </header>\n"
         '  <nav class="vpp-tabs" role="tablist" aria-label="Workbench sections">\n'
@@ -2905,6 +3084,8 @@ def render_workbench_html(
         '        <button class="vpp-btn" type="button" data-ffilter="track_a">Track A</button>\n'
         '        <button class="vpp-btn" type="button" data-ffilter="track_b">Track B</button>\n'
         '        <span id="vpp-findings-count" class="vpp-sub"></span>\n'
+        '        <button id="vpp-findings-prev" class="vpp-btn" type="button" disabled>Prev</button>\n'
+        '        <button id="vpp-findings-next" class="vpp-btn" type="button" disabled>Next</button>\n'
         "      </div>\n"
         "    </div>\n"
         '    <div class="vpp-split">\n'
@@ -2998,10 +3179,10 @@ def render_workbench_html(
         '    <div class="vpp-card">\n'
         '      <div class="vpp-card-head">\n'
         "        <span>Scan-over-Scan Diff &amp; Waiver Drift</span>\n"
-        '        <div class="vpp-toolbar">\n'
-        '          <select id="vpp-diff-base" class="vpp-select" aria-label="Base run"></select>\n'
-        '          <select id="vpp-diff-target" class="vpp-select" aria-label="Target run"></select>\n'
-        '          <button id="vpp-run-diff-btn" class="vpp-btn vpp-btn-primary" type="button">Run Diff</button>\n'
+        f'        <div id="vpp-diff-controls" class="vpp-toolbar{static_hidden_cls}">\n'
+        f'          <select id="vpp-diff-base" class="vpp-select{static_hidden_cls}" aria-label="Base run"{static_disabled_attr}></select>\n'
+        f'          <select id="vpp-diff-target" class="vpp-select{static_hidden_cls}" aria-label="Target run"{static_disabled_attr}></select>\n'
+        f'          <button id="vpp-run-diff-btn" class="vpp-btn vpp-btn-primary{static_hidden_cls}" type="button"{static_disabled_attr}>Run Diff</button>\n'
         "        </div>\n"
         "      </div>\n"
         '      <div id="vpp-diff-kpis" class="vpp-kpis"></div>\n'
@@ -3023,9 +3204,9 @@ def render_workbench_html(
         '    <div class="vpp-card">\n'
         '      <div class="vpp-card-head"><span>RunManifest &amp; Cryptographic Provenance</span></div>\n'
         '      <div id="vpp-manifest-proof" class="vpp-list"></div>\n'
-        '      <div class="vpp-toolbar">\n'
-        '        <input id="vpp-manifest-path-in" class="vpp-input" type="text" placeholder="Path to runmanifest.json">\n'
-        '        <button id="vpp-verify-manifest-btn" class="vpp-btn" type="button">Verify Manifest</button>\n'
+        f'      <div id="vpp-manifest-verify-controls" class="vpp-toolbar{static_hidden_cls}">\n'
+        f'        <input id="vpp-manifest-path-in" class="vpp-input{static_hidden_cls}" type="text" placeholder="Path to runmanifest.json"{static_disabled_attr}>\n'
+        f'        <button id="vpp-verify-manifest-btn" class="vpp-btn{static_hidden_cls}" type="button"{static_disabled_attr}>Verify Manifest</button>\n'
         "      </div>\n"
         "    </div>\n"
         "  </section>\n"

@@ -6,8 +6,10 @@ Markdown report generator for executive and technical audiences.
 
 """
 
+from dataclasses import asdict, is_dataclass
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Optional, Union, TYPE_CHECKING
 
 from vulnparse_pin.reporting.renderer import md_escape
@@ -16,6 +18,77 @@ from vulnparse_pin.storage.db import open_for_write_non_pfh
 if TYPE_CHECKING:
     from vulnparse_pin.core.classes.dataclass import RunContext, ScanResult
     from vulnparse_pin.io.pfhandler import PathLike
+
+
+def _parse_pass_version_key(pass_key: str, prefix: str) -> tuple[int, tuple[int, ...], str]:
+    suffix = pass_key[len(prefix):] if pass_key.startswith(prefix) else pass_key
+    parts: list[int] = []
+    for tok in suffix.split("."):
+        if tok.isdigit():
+            parts.append(int(tok))
+        else:
+            return (0, tuple(parts), suffix)
+    return (1, tuple(parts), suffix)
+
+
+def _resolve_derived_pass(
+    derived: Any,
+    prefix: str,
+    preferred_order: tuple[str, ...] = ("3.0", "2.0", "1.0"),
+) -> Any:
+    """Resolve a derived pass result tolerantly across pass schema versions."""
+    if derived is None or not prefix:
+        return None
+
+    base_prefix = prefix if prefix.endswith("@") else f"{prefix}@"
+    candidates: list[str] = []
+    for item in preferred_order:
+        if not item:
+            continue
+        cand = item if item.startswith(base_prefix) else f"{base_prefix}{item}"
+        if cand not in candidates:
+            candidates.append(cand)
+
+    getter = getattr(derived, "get", None)
+    if callable(getter):
+        for cand in candidates:
+            found = getter(cand)
+            if found is not None:
+                return found
+
+    passes = derived if isinstance(derived, dict) else getattr(derived, "passes", None)
+    if not isinstance(passes, dict):
+        raw_passes = getattr(derived, "_passes", None)
+        passes = raw_passes if isinstance(raw_passes, dict) else None
+
+    if isinstance(passes, dict):
+        for cand in candidates:
+            if cand in passes and passes[cand] is not None:
+                return passes[cand]
+        matching = [
+            (k, v)
+            for k, v in passes.items()
+            if isinstance(k, str) and k.startswith(base_prefix) and v is not None
+        ]
+        if matching:
+            matching.sort(
+                key=lambda kv: _parse_pass_version_key(kv[0], base_prefix),
+                reverse=True,
+            )
+            return matching[0][1]
+
+    return None
+
+
+def _coerce_mapping_value(value: Any) -> dict[str, Any]:
+    if isinstance(value, dict):
+        return value
+    if is_dataclass(value):
+        coerced = asdict(value)
+        return coerced if isinstance(coerced, dict) else {}
+    if hasattr(value, "__dict__"):
+        return dict(getattr(value, "__dict__", {}))
+    return {}
 
 
 def _ghsa_reference_metrics(scan: Any) -> tuple[int, int]:
@@ -141,19 +214,12 @@ def _aci_metrics_snapshot(scan: Any) -> dict[str, Any]:
     if derived is None:
         return snapshot
 
-    aci_pass = None
-    getter = getattr(derived, "get", None)
-    if callable(getter):
-        aci_pass = getter("ACI@1.0")
-    if aci_pass is None:
-        passes = getattr(derived, "passes", None)
-        if isinstance(passes, dict):
-            aci_pass = passes.get("ACI@1.0")
+    aci_pass = _resolve_derived_pass(derived, "ACI@", preferred_order=("3.0", "2.0", "1.0"))
     if aci_pass is None:
         return snapshot
 
-    data = getattr(aci_pass, "data", None)
-    if not isinstance(data, dict):
+    data = _coerce_mapping_value(getattr(aci_pass, "data", None))
+    if not data:
         return snapshot
 
     metrics = data.get("metrics", {})
@@ -415,30 +481,27 @@ def _aci_asset_finding_map(
     if derived is None:
         return []
 
-    getter = getattr(derived, "get", None)
-    topn_pass = getter("TopN@1.0") if callable(getter) else None
-    aci_pass = getter("ACI@1.0") if callable(getter) else None
+    topn_pass = _resolve_derived_pass(derived, "TopN@", preferred_order=("3.0", "2.0", "1.0"))
+    aci_pass = _resolve_derived_pass(derived, "ACI@", preferred_order=("3.0", "2.0", "1.0"))
+    scoring_pass = _resolve_derived_pass(derived, "Scoring@", preferred_order=("3.0", "2.0", "1.0"))
 
-    if topn_pass is None:
-        passes = getattr(derived, "passes", None)
-        if isinstance(passes, dict):
-            topn_pass = passes.get("TopN@1.0")
-            if aci_pass is None:
-                aci_pass = passes.get("ACI@1.0")
-
-    topn_data = getattr(topn_pass, "data", None)
-    aci_data = getattr(aci_pass, "data", None)
-    if not isinstance(topn_data, dict) or not isinstance(aci_data, dict):
+    topn_data = _coerce_mapping_value(getattr(topn_pass, "data", None))
+    aci_data = _coerce_mapping_value(getattr(aci_pass, "data", None))
+    scoring_data = _coerce_mapping_value(getattr(scoring_pass, "data", None))
+    if not topn_data:
         return []
 
     ranked_assets = topn_data.get("assets", [])
     findings_by_asset = topn_data.get("findings_by_asset", {})
     aci_findings = aci_data.get("finding_semantics", {})
+    scored_findings = scoring_data.get("scored_findings", {})
 
     if not isinstance(ranked_assets, (list, tuple)) or not isinstance(findings_by_asset, dict):
         return []
     if not isinstance(aci_findings, dict):
         aci_findings = {}
+    if not isinstance(scored_findings, dict):
+        scored_findings = {}
 
     asset_lookup = _asset_lookup_by_id(scan)
     finding_lookup = _finding_lookup_by_id(scan)
@@ -447,30 +510,31 @@ def _aci_asset_finding_map(
 
     asset_exposure_map: dict[str, bool] = {}
     asset_exposure_signals_by_id: dict[str, dict[str, Any]] = {}
-    for ranked in ranked_assets:
-        if not isinstance(ranked, dict):
+    coerced_ranked_assets: list[dict[str, Any]] = []
+    for raw_ranked in ranked_assets:
+        ranked = _coerce_mapping_value(raw_ranked)
+        if not ranked:
             continue
+        coerced_ranked_assets.append(ranked)
         asset_id = str(ranked.get("asset_id", "")).strip()
         if not asset_id:
             continue
-        inference = ranked.get("inference", {}) if isinstance(ranked, dict) else {}
+        inference = ranked.get("inference", {}) if isinstance(ranked.get("inference"), dict) else {}
         signals = {
-            "externally_facing": bool(inference.get("externally_facing_inferred", False)) if isinstance(inference, dict) else False,
-            "public_service_ports": bool(inference.get("public_service_ports_inferred", False)) if isinstance(inference, dict) else False,
-            "confidence": str(inference.get("confidence", "")).strip().lower() if isinstance(inference, dict) else "",
+            "externally_facing": bool(inference.get("externally_facing_inferred", False)),
+            "public_service_ports": bool(inference.get("public_service_ports_inferred", False)),
+            "confidence": str(inference.get("confidence", "")).strip().lower(),
         }
         asset_exposure_signals_by_id[asset_id] = signals
         asset_exposure_map[asset_id] = bool(signals.get("externally_facing", False))
 
     top_concentration_ids = {
         str(ranked.get("asset_id", "")).strip()
-        for ranked in ranked_assets[:3]
-        if isinstance(ranked, dict) and str(ranked.get("asset_id", "")).strip()
+        for ranked in coerced_ranked_assets[:3]
+        if str(ranked.get("asset_id", "")).strip()
     }
 
-    for ranked in ranked_assets[:max_assets]:
-        if not isinstance(ranked, dict):
-            continue
+    for ranked in coerced_ranked_assets[:max_assets]:
         asset_id = str(ranked.get("asset_id", "")).strip()
         if not asset_id:
             continue
@@ -480,13 +544,14 @@ def _aci_asset_finding_map(
         ip_address = getattr(asset_obj, "ip_address", None) if asset_obj is not None else None
 
         finding_rows: list[dict[str, Any]] = []
-        for finding_ref in (findings_by_asset.get(asset_id) or [])[:max_findings_per_asset]:
-            if not isinstance(finding_ref, dict):
+        for raw_finding_ref in (findings_by_asset.get(asset_id) or [])[:max_findings_per_asset]:
+            finding_ref = _coerce_mapping_value(raw_finding_ref)
+            if not finding_ref:
                 continue
             fid = str(finding_ref.get("finding_id", "")).strip()
             if not fid:
                 continue
-            aci_rec = aci_findings.get(fid, {}) if isinstance(aci_findings.get(fid, {}), dict) else {}
+            aci_rec = _coerce_mapping_value(aci_findings.get(fid))
             capabilities = aci_rec.get("capabilities", [])
             if not isinstance(capabilities, (list, tuple)):
                 capabilities = []
@@ -499,12 +564,24 @@ def _aci_asset_finding_map(
             except (TypeError, ValueError):
                 confidence_value = 0.0
 
+            srec = _coerce_mapping_value(scored_findings.get(fid))
+            raw_score_val = finding_ref.get("score")
+            if raw_score_val is None:
+                raw_score_val = srec.get("operational_score")
+            if raw_score_val is None:
+                raw_score_val = srec.get("raw_score")
+            try:
+                score_val = float(raw_score_val or 0.0)
+            except (TypeError, ValueError):
+                score_val = 0.0
+            risk_band_val = str(finding_ref.get("risk_band") or srec.get("risk_band") or "N/A")
+
             finding_obj = finding_lookup.get(fid)
             exploit_available = bool(getattr(finding_obj, "exploit_available", False)) if finding_obj is not None else False
             cisa_kev = bool(getattr(finding_obj, "cisa_kev", False)) if finding_obj is not None else False
             finding_title = str(getattr(finding_obj, "title", "") or "").strip() if finding_obj is not None else ""
             policy_lane = _operational_action_lane_for_finding(
-                risk_band=str(finding_ref.get("risk_band", "")),
+                risk_band=risk_band_val,
                 exploit_available=exploit_available,
                 cisa_kev=cisa_kev,
                 chain_candidates=[str(x) for x in chain_candidates],
@@ -517,8 +594,8 @@ def _aci_asset_finding_map(
                 {
                     "finding_id": fid,
                     "finding_title": finding_title or "N/A",
-                    "risk_band": str(finding_ref.get("risk_band", "N/A")),
-                    "score": float(finding_ref.get("score", 0.0) or 0.0),
+                    "risk_band": risk_band_val,
+                    "score": score_val,
                     "capabilities": [str(x) for x in capabilities],
                     "chain_candidates": [str(x) for x in chain_candidates],
                     "confidence": confidence_value,
@@ -561,6 +638,214 @@ def _aci_asset_map_all_none_inferred(aci_asset_map: list[dict[str, Any]]) -> boo
     return has_rows
 
 
+def _normalize_summary_view(raw_summary: Any, scan: Any) -> Any:
+    """Adapt dict-shaped Summary@2.0+ payloads to the SummaryPassOutput attribute view."""
+    if not isinstance(raw_summary, dict):
+        return raw_summary
+
+    derived = getattr(scan, "derived", None) if scan is not None else None
+    scoring_pass = _resolve_derived_pass(derived, "Scoring@", preferred_order=("3.0", "2.0", "1.0"))
+    scoring_data = _coerce_mapping_value(getattr(scoring_pass, "data", None))
+    scored_findings = scoring_data.get("scored_findings", {})
+    if not isinstance(scored_findings, dict):
+        scored_findings = {}
+
+    finding_lookup = _finding_lookup_by_id(scan)
+    assets_list = list(getattr(scan, "assets", []) or []) if scan is not None else []
+    total_findings_scan = sum(len(getattr(a, "findings", []) or []) for a in assets_list)
+    exploitable_scan = sum(
+        1
+        for a in assets_list
+        for f in (getattr(a, "findings", []) or [])
+        if bool(getattr(f, "exploit_available", False))
+    )
+    kev_scan = sum(
+        1
+        for a in assets_list
+        for f in (getattr(a, "findings", []) or [])
+        if bool(getattr(f, "cisa_kev", False))
+    )
+
+    raw_overview = raw_summary.get("overview", {}) if isinstance(raw_summary.get("overview"), dict) else {}
+    overview = {
+        "total_assets": int(raw_overview.get("total_assets", len(assets_list)) or 0),
+        "total_findings": int(raw_overview.get("total_findings", total_findings_scan) or 0),
+        "average_asset_risk": float(
+            raw_overview.get("average_asset_risk", raw_overview.get("avg_operational_score", 0.0)) or 0.0
+        ),
+        "exploitable_findings": int(raw_overview.get("exploitable_findings", exploitable_scan) or 0),
+        "kev_listed_findings": int(raw_overview.get("kev_listed_findings", kev_scan) or 0),
+        "scan_timestamp": raw_overview.get("scan_timestamp", "N/A"),
+    }
+
+    raw_rd = raw_summary.get("risk_distribution", {}) if isinstance(raw_summary.get("risk_distribution"), dict) else {}
+    raw_bands = raw_rd.get("by_risk_band", {}) if isinstance(raw_rd.get("by_risk_band"), dict) else {}
+    by_risk_band = {
+        band: int(raw_bands.get(band, 0) or 0)
+        for band in ("Critical", "High", "Medium", "Low", "Informational")
+    }
+    total_scored = int(
+        raw_rd.get("total_scored", raw_overview.get("scored_findings", sum(by_risk_band.values()) or len(scored_findings)))
+        or 0
+    )
+    risk_distribution = {"by_risk_band": by_risk_band, "total_scored": total_scored}
+
+    raw_top_risks = raw_summary.get("top_risks", []) or []
+    top_risks: list[dict[str, Any]] = []
+    for raw_item in raw_top_risks:
+        item = _coerce_mapping_value(raw_item)
+        if not item:
+            continue
+        fid = str(item.get("finding_id") or "")
+        f_obj = finding_lookup.get(fid)
+        srec = _coerce_mapping_value(scored_findings.get(fid))
+        cves = list(getattr(f_obj, "cves", []) or []) if f_obj is not None else []
+        cve_label = str(item.get("cve") or (cves[0] if cves else fid or "N/A"))
+        score_val = item.get("finding_risk_score")
+        if score_val is None:
+            score_val = item.get("raw_risk_score")
+        if score_val is None:
+            score_val = item.get("operational_score")
+        if score_val is None:
+            score_val = srec.get("raw_score", srec.get("operational_score", 0.0))
+        top_risks.append(
+            {
+                "cve": cve_label,
+                "finding_risk_score": float(score_val or 0.0),
+                "risk_band": str(item.get("risk_band") or srec.get("risk_band") or "Informational"),
+                "exploit_available": bool(
+                    item.get("exploit_available", getattr(f_obj, "exploit_available", False) if f_obj is not None else False)
+                ),
+                "kev_listed": bool(
+                    item.get("kev_listed", getattr(f_obj, "cisa_kev", False) if f_obj is not None else False)
+                ),
+                "epss_score": item.get("epss_score", getattr(f_obj, "epss_score", None) if f_obj is not None else None),
+                "cvss_base_score": item.get(
+                    "cvss_base_score", getattr(f_obj, "cvss_score", "N/A") if f_obj is not None else "N/A"
+                ),
+                "occurrence_count": int(item.get("occurrence_count", 1) or 1),
+                "aggregated_cve_count": int(item.get("aggregated_cve_count", 1) or 1),
+                "aggregated_exploitable_cve_count": int(item.get("aggregated_exploitable_cve_count", 0) or 0),
+                "aggregated_kev_cve_count": int(item.get("aggregated_kev_cve_count", 0) or 0),
+            }
+        )
+
+    raw_rem = (
+        raw_summary.get("remediation_priorities", {})
+        if isinstance(raw_summary.get("remediation_priorities"), dict)
+        else {}
+    )
+    remediation_priorities = {
+        "immediate_action": int(raw_rem.get("immediate_action", 0) or 0),
+        "high_priority": int(raw_rem.get("high_priority", 0) or 0),
+        "medium_priority": int(raw_rem.get("medium_priority", 0) or 0),
+        "immediate_cves": list(raw_rem.get("immediate_cves", []) or []),
+    }
+
+    raw_as = raw_summary.get("asset_summary", {}) if isinstance(raw_summary.get("asset_summary"), dict) else {}
+    raw_as_assets = list(raw_as.get("assets", []) or [])
+    if not raw_as_assets and assets_list:
+        for asset_obj in assets_list:
+            aid = str(getattr(asset_obj, "asset_id", "") or "N/A")
+            a_findings = list(getattr(asset_obj, "findings", []) or [])
+            crit_n = 0
+            high_n = 0
+            max_s = 0.0
+            top_cve = "N/A"
+            top_s = -1.0
+            for f_obj in a_findings:
+                fid = str(getattr(f_obj, "finding_id", "") or "")
+                srec = _coerce_mapping_value(scored_findings.get(fid))
+                band = str(srec.get("risk_band") or getattr(f_obj, "risk_band", "") or "")
+                if band == "Critical":
+                    crit_n += 1
+                elif band == "High":
+                    high_n += 1
+                f_score = float(
+                    srec.get("operational_score", srec.get("raw_score", getattr(f_obj, "risk_score", 0.0) or 0.0)) or 0.0
+                )
+                if f_score > max_s:
+                    max_s = f_score
+                if f_score > top_s:
+                    top_s = f_score
+                    f_cves = list(getattr(f_obj, "cves", []) or [])
+                    top_cve = str(f_cves[0]) if f_cves else (fid or "N/A")
+            raw_as_assets.append(
+                {
+                    "asset_id": aid,
+                    "ip": getattr(asset_obj, "ip_address", None) or "N/A",
+                    "hostname": getattr(asset_obj, "hostname", None) or "N/A",
+                    "criticality": getattr(asset_obj, "criticality", None) or "N/A",
+                    "total_findings": len(a_findings),
+                    "risk_score": max_s,
+                    "critical_findings": crit_n,
+                    "high_findings": high_n,
+                    "top_cve": top_cve,
+                }
+            )
+    asset_summary = {
+        "total_assets": int(raw_as.get("total_assets", overview["total_assets"]) or 0),
+        "assets": raw_as_assets,
+    }
+
+    raw_fs = raw_summary.get("finding_summary", {}) if isinstance(raw_summary.get("finding_summary"), dict) else {}
+    raw_sev = raw_fs.get("by_severity", {}) if isinstance(raw_fs.get("by_severity"), dict) else {}
+    if not raw_sev and assets_list:
+        computed_sev = {"Critical": 0, "High": 0, "Medium": 0, "Low": 0, "Informational": 0}
+        for asset_obj in assets_list:
+            for f_obj in getattr(asset_obj, "findings", []) or []:
+                sev_lbl = str(getattr(f_obj, "severity", "") or "").strip().title()
+                if sev_lbl == "Info":
+                    sev_lbl = "Informational"
+                if sev_lbl in computed_sev:
+                    computed_sev[sev_lbl] += 1
+        raw_sev = computed_sev
+    finding_summary = {
+        "by_severity": {
+            sev: int(raw_sev.get(sev, 0) or 0)
+            for sev in ("Critical", "High", "Medium", "Low", "Informational")
+        },
+        "total": int(raw_fs.get("total", raw_fs.get("total_findings", overview["total_findings"])) or 0),
+    }
+
+    raw_enr = raw_summary.get("enrichment_metrics", {}) if isinstance(raw_summary.get("enrichment_metrics"), dict) else {}
+    if not raw_enr and assets_list:
+        all_cves: set[str] = set()
+        enriched_n = 0
+        for asset_obj in assets_list:
+            for f_obj in getattr(asset_obj, "findings", []) or []:
+                f_cves = [str(c) for c in (getattr(f_obj, "cves", []) or []) if c]
+                all_cves.update(f_cves)
+                if bool(getattr(f_obj, "enriched", False)) or bool(getattr(f_obj, "cisa_kev", False)) or (
+                    getattr(f_obj, "epss_score", None) is not None
+                ):
+                    enriched_n += 1
+        enr_total = overview["total_findings"]
+        raw_enr = {
+            "total_findings": enr_total,
+            "total_cves": len(all_cves),
+            "enriched_findings": enriched_n,
+            "enrichment_coverage": (enriched_n / enr_total) if enr_total else 0.0,
+        }
+    enrichment_metrics = {
+        "total_findings": int(raw_enr.get("total_findings", overview["total_findings"]) or 0),
+        "total_cves": int(raw_enr.get("total_cves", 0) or 0),
+        "enriched_findings": int(raw_enr.get("enriched_findings", 0) or 0),
+        "enrichment_coverage": float(raw_enr.get("enrichment_coverage", 0.0) or 0.0),
+    }
+
+    return SimpleNamespace(
+        overview=overview,
+        risk_distribution=risk_distribution,
+        top_risks=top_risks,
+        remediation_priorities=remediation_priorities,
+        asset_summary=asset_summary,
+        finding_summary=finding_summary,
+        enrichment_metrics=enrichment_metrics,
+        decision_trace_summary=raw_summary.get("decision_trace_summary", {}) or {},
+    )
+
+
 def generate_markdown_report(
     ctx: "RunContext",
     scan: "ScanResult",
@@ -580,11 +865,15 @@ def generate_markdown_report(
     Raises:
         ValueError: If Summary@1.0 pass has not run or invalid report_type
     """
-    summary_data = scan.derived.get("Summary@1.0")
+    summary_data = _resolve_derived_pass(
+        getattr(scan, "derived", None),
+        "Summary@",
+        preferred_order=("1.0", "2.0"),
+    )
     if not summary_data:
         raise ValueError("Summary@1.0 pass must run before generating Markdown report")
     
-    summary = summary_data.data
+    summary = _normalize_summary_view(summary_data.data, scan)
     triage_policy = _resolve_triage_policy_from_ctx(ctx)
     
     if report_type == "executive":

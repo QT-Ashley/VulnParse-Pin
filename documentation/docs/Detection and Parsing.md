@@ -1,6 +1,6 @@
 # Detection and Parsing
 
-This document explains how VulnParse-Pin v2.1.1 (`Apache-2.0`) validates input files, selects parsers safely in O(1) bounded memory, and streams normalized records into the DuckDB workspace (`.vpp.db`).
+This document explains how VulnParse-Pin v2.1.2 (`Apache-2.0`) validates input files, selects parsers safely in O(1) bounded memory, and streams normalized records into the DuckDB workspace (`.vpp.db`).
 
 > [!NOTE]
 > Looking for a quick operator reference of accepted scanner exports, exact CSV column aliases, XML tag variants, or unsupported format gaps? See [Input Scan Schemas](Input_Scan_Schemas.md).
@@ -50,7 +50,7 @@ Schema detection lives in `src/vulnparse_pin/core/schema_detector.py`, with regi
 
 ## Hardened streaming XML parsing (`_xml_security.py`)
 
-VulnParse-Pin v2.1.1 does **not** use `defusedxml`. All XML parsers (`nessus-xml`, `openvas-xml`, `qualys-xml`, `nmap-xml`, and `NmapAdapterPass`) use hardened streaming `lxml.etree.iterparse` and `lxml.etree.XMLPullParser` helpers in `src/vulnparse_pin/parsers/_xml_security.py`:
+VulnParse-Pin v2.1.2 does **not** use `defusedxml`. All XML parsers (`nessus-xml`, `openvas-xml`, `qualys-xml`, `nmap-xml`, and `NmapAdapterPass`) use hardened streaming `lxml.etree.iterparse` and `lxml.etree.XMLPullParser` helpers in `src/vulnparse_pin/parsers/_xml_security.py`:
 
 - **XML prolog inspection (`inspect_xml_prolog`, `_PrologGuardedStream`):**
   - Bounds prolog bytes before the root element to `MAX_XML_PROLOG_BYTES = 1 MiB`.

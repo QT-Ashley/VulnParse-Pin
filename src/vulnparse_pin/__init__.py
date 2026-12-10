@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2025-2026 Quashawn Ashley
 
-__version__ = "2.1.1"
+__version__ = "2.1.2"
 UA = "VulnParse-Pin v" + __version__

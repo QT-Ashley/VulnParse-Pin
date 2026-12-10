@@ -66,10 +66,33 @@ def _materialize_default_json(scan_result: Any) -> Any:
 
 def _json_payload_for_output(args: Any, scan_result: Any) -> Any:
     if args.presentation:
-        if not scan_result.derived.get("Scoring@2.0"):
+        scoring_key = None
+        for cand in ("Scoring@3.0", "Scoring@2.0", "Scoring@1.0"):
+            if scan_result.derived.get(cand):
+                scoring_key = cand
+                break
+        if not scoring_key:
             raise RuntimeError("Presentation overlay requested, but Scoring@2.0 pass result not found.")
-        return materialize_presentation(scan_result, overlay_mode=args.overlay_mode, scoring_pass_key="Scoring@2.0")
+        return materialize_presentation(scan_result, overlay_mode=args.overlay_mode, scoring_pass_key=scoring_key)
     return _materialize_default_json(scan_result)
+
+
+def _authorize_runmanifest_output(pfh: Any, raw_rm: Any) -> Path:
+    """Validate and authorize a RunManifest output path fail-closed before side effects."""
+    from vulnparse_pin.io.pfhandler import FilePathError
+
+    if pfh is not None:
+        rm_path = authorize_output_path(pfh, raw_rm, label="RunManifest Output File")
+    else:
+        from vulnparse_pin.storage.db import _check_no_symlinks_or_loops
+
+        if raw_rm is None or (isinstance(raw_rm, str) and not raw_rm.strip()):
+            raise FilePathError("RunManifest Output File path must not be empty.")
+        rm_path = Path(raw_rm)
+        _check_no_symlinks_or_loops(rm_path, label="RunManifest Output File")
+    if rm_path.exists() and rm_path.is_dir():
+        raise FilePathError(f"RunManifest Output File is a directory, not a file: {rm_path}")
+    return rm_path
 
 
 def write_text_via_pfh(pfh: Any, out_path: Path, text: str, *, label: str) -> Path:
@@ -619,6 +642,8 @@ def export_v2_outputs(
         )
     pretty_print = bool(getattr(args, "pretty_print", False))
 
+    rm_path: Optional[Path] = _authorize_runmanifest_output(pfh, rm_req) if rm_req else None
+
     if json_req:
         json_path = authorize_output_path(pfh, json_req, label="JSON Output File")
         pres_mode = (
@@ -726,7 +751,7 @@ def export_v2_outputs(
             "csv": written["csv"],
             "md": written["executive_markdown"] or written["dossier_markdown"],
             "md_technical": written["technical_markdown"] or written["dossier_markdown"],
-            "runmanifest": Path(rm_req) if rm_req else None,
+            "runmanifest": rm_path,
         }
         webhook_summary = emit_configured_webhooks(
             ctx=ctx,
@@ -764,8 +789,7 @@ def export_v2_outputs(
         if not bool(getattr(webhook_cfg, "allow_spool", True)) and int(webhook_summary.get("failed", 0) or 0) > 0:
             raise VppError("Webhook delivery failed and spooling is disabled.", exit_code=1)
 
-    if rm_req:
-        rm_path = authorize_output_path(pfh, rm_req, label="RunManifest Output File")
+    if rm_path is not None:
         outputs_meta = {
             "json": str(written["json"]) if written["json"] else None,
             "csv": str(written["csv"]) if written["csv"] else None,
@@ -828,6 +852,10 @@ def run_output_and_summary(
 ) -> int:
     logger = ctx.logger
 
+    authorized_rm_output: Optional[Path] = None
+    if runmanifest_output:
+        authorized_rm_output = _authorize_runmanifest_output(getattr(ctx, "pfh", None), runmanifest_output)
+
     if args.output or args.output_csv:
         logger.phase("Output")
 
@@ -872,11 +900,11 @@ def run_output_and_summary(
             "csv": csv_output,
             "md": md_output,
             "md_technical": md_tech_output,
-            "runmanifest": runmanifest_output,
+            "runmanifest": authorized_rm_output,
         },
     )
 
-    if runmanifest_output:
+    if authorized_rm_output:
         v1_rm_kwargs: Dict[str, Any] = {
             "ctx": ctx,
             "_args": args,
@@ -895,12 +923,12 @@ def run_output_and_summary(
             if "manifest_dir" in v1_rm_params or any(
                 p.kind == inspect.Parameter.VAR_KEYWORD for p in v1_rm_params.values()
             ):
-                v1_rm_kwargs["manifest_dir"] = Path(runmanifest_output).parent
+                v1_rm_kwargs["manifest_dir"] = authorized_rm_output.parent
         except (TypeError, ValueError):
             pass
         runmanifest = build_runmanifest(**v1_rm_kwargs)
-        write_runmanifest(ctx, runmanifest, runmanifest_output)
-        logger.print_success(f"Run manifest generated: {runmanifest_output}", label="RunManifest")
+        write_runmanifest(ctx, runmanifest, authorized_rm_output)
+        logger.print_success(f"Run manifest generated: {authorized_rm_output}", label="RunManifest")
 
     if args.pretty_print and not args.output:
         logger.print_info("Displaying results to console...")

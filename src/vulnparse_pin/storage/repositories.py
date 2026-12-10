@@ -627,6 +627,8 @@ def ingest_normalized_batches(
     conn = _get_conn(db)
 
     existing_count = conn.execute("SELECT COUNT(*) FROM findings WHERE run_id = ?", [run_id]).fetchone()[0]
+    existing_assets_count = conn.execute("SELECT COUNT(*) FROM assets WHERE run_id = ?", [run_id]).fetchone()[0]
+    existing_aliases_count = conn.execute("SELECT COUNT(*) FROM asset_aliases WHERE run_id = ?", [run_id]).fetchone()[0]
     incremental = existing_count > 0
 
     cve_cache: Dict[str, Optional[str]] = {}
@@ -665,7 +667,7 @@ def ingest_normalized_batches(
     existing_finding_cves: Set[Tuple[str, str]] = set()
     ev_next_idx: Dict[str, int] = {}
 
-    if incremental:
+    if existing_assets_count > 0:
         for row in conn.execute(
             "SELECT asset_id, open_ports_json, inventory_status, ip_address, hostname, image_or_repo "
             "FROM assets WHERE run_id = ? ORDER BY asset_id ASC",
@@ -690,11 +692,14 @@ def ingest_normalized_batches(
             existing_asset_ports[aid_ex] = {
                 int(p) for p in _json_loads_safe(row[1], []) if _safe_int(p) is not None
             }
+    if existing_aliases_count > 0:
         for row in conn.execute(
             "SELECT asset_id, alias_type, alias_value FROM asset_aliases WHERE run_id = ?",
             [run_id],
         ).fetchall():
             existing_alias_set.add((row[0], row[1], row[2]))
+
+    if incremental:
         for row in conn.execute(
             "SELECT finding_id, COALESCE(MAX(evidence_idx), -1) + 1 FROM finding_evidence WHERE run_id = ? GROUP BY finding_id",
             [run_id],
@@ -1302,8 +1307,9 @@ def ingest_normalized_batches(
             )
             conn.execute("DROP TABLE _stg_assets")
 
-        if alias_set:
-            alias_rows = [(run_id, aid, atype, aval) for (aid, atype, aval) in sorted(alias_set)]
+        new_aliases = alias_set - existing_alias_set
+        if new_aliases:
+            alias_rows = [(run_id, aid, atype, aval) for (aid, atype, aval) in sorted(new_aliases)]
             with conn.appender("asset_aliases") as alias_app:
                 alias_app.append_rows(alias_rows)
 
@@ -1498,45 +1504,45 @@ def upsert_enrichment_snapshots(db: Any, run_id: str, snapshots: Sequence[Dict[s
     conn = _get_conn(db)
     ensure_v21_schema(conn)
     ensure_run(conn, run_id)
-    rows: List[Tuple[Any, ...]] = []
+    dedup_rows: Dict[Tuple[str, str], Tuple[Any, ...]] = {}
     for s in snapshots:
+        cve_key = str(s["cve_id"]).upper()
         raw_reasons = s.get("pre_kev_reasons")
         if raw_reasons is None and isinstance(s.get("pre_kev_reasons_json"), str):
             reasons_json = str(s["pre_kev_reasons_json"])
         else:
             reasons_json = json.dumps(raw_reasons or [], ensure_ascii=True)
-        rows.append(
-            (
-                run_id,
-                str(s["cve_id"]).upper(),
-                _safe_float(s.get("cvss_score")),
-                s.get("cvss_vector"),
-                s.get("cvss_version"),
-                s.get("cvss_provenance"),
-                _safe_float(s.get("epss_score")),
-                _safe_float(s.get("epss_percentile")),
-                s.get("epss_model_version"),
-                s.get("epss_date"),
-                _safe_bool(s.get("in_kev")),
-                s.get("kev_date_added"),
-                s.get("kev_due_date"),
-                s.get("kev_ransomware"),
-                s.get("kev_required_action"),
-                _safe_bool(s.get("verified_exploit")),
-                _safe_bool(s.get("heuristic_exploit_mention")),
-                json.dumps(s.get("exploit_refs") or [], ensure_ascii=True),
-                json.dumps(s.get("ghsa_ids") or [], ensure_ascii=True),
-                json.dumps(s.get("osv_ids") or [], ensure_ascii=True),
-                _safe_float(s.get("enrichment_confidence")),
-                json.dumps(s.get("sources") or [], ensure_ascii=True),
-                _safe_float(s.get("epss_delta_7d")),
-                _safe_float(s.get("epss_delta_30d")),
-                _safe_float(s.get("epss_slope")),
-                _safe_float(s.get("pre_kev_score")),
-                _safe_bool(s.get("pre_kev_flag")),
-                reasons_json,
-            )
+        dedup_rows[(run_id, cve_key)] = (
+            run_id,
+            cve_key,
+            _safe_float(s.get("cvss_score")),
+            s.get("cvss_vector"),
+            s.get("cvss_version"),
+            s.get("cvss_provenance"),
+            _safe_float(s.get("epss_score")),
+            _safe_float(s.get("epss_percentile")),
+            s.get("epss_model_version"),
+            s.get("epss_date"),
+            _safe_bool(s.get("in_kev")),
+            s.get("kev_date_added"),
+            s.get("kev_due_date"),
+            s.get("kev_ransomware"),
+            s.get("kev_required_action"),
+            _safe_bool(s.get("verified_exploit")),
+            _safe_bool(s.get("heuristic_exploit_mention")),
+            json.dumps(s.get("exploit_refs") or [], ensure_ascii=True),
+            json.dumps(s.get("ghsa_ids") or [], ensure_ascii=True),
+            json.dumps(s.get("osv_ids") or [], ensure_ascii=True),
+            _safe_float(s.get("enrichment_confidence")),
+            json.dumps(s.get("sources") or [], ensure_ascii=True),
+            _safe_float(s.get("epss_delta_7d")),
+            _safe_float(s.get("epss_delta_30d")),
+            _safe_float(s.get("epss_slope")),
+            _safe_float(s.get("pre_kev_score")),
+            _safe_bool(s.get("pre_kev_flag")),
+            reasons_json,
         )
+    rows = list(dedup_rows.values())
     conn.execute("BEGIN TRANSACTION")
     try:
         conn.execute(
@@ -1622,7 +1628,7 @@ def upsert_aci_signals(db: Any, run_id: str, signals: Sequence[Dict[str, Any]]) 
         return 0
     conn = _get_conn(db)
     ensure_v21_schema(conn)
-    rows: List[Tuple[Any, ...]] = []
+    dedup_rows: Dict[Tuple[str, Any], Tuple[Any, ...]] = {}
     for s in signals:
         ml_caps_raw = s.get("ml_capabilities")
         ml_caps_json = (
@@ -1636,22 +1642,22 @@ def upsert_aci_signals(db: Any, run_id: str, signals: Sequence[Dict[str, Any]]) 
             if ml_attr_raw is None and isinstance(s.get("ml_attributions_json"), str)
             else json.dumps(ml_attr_raw or [], ensure_ascii=True)
         )
-        rows.append(
-            (
-                run_id,
-                s["finding_id"],
-                s["asset_id"],
-                json.dumps(s.get("capabilities") or [], ensure_ascii=True),
-                json.dumps(s.get("chains") or [], ensure_ascii=True),
-                json.dumps(s.get("matched_tokens") or [], ensure_ascii=True),
-                _safe_float(s.get("confidence")),
-                _safe_float(s.get("uplift_score")),
-                ml_caps_json,
-                ml_attr_json,
-                _safe_float(s.get("ml_confidence")),
-                s.get("ml_model_id"),
-            )
+        fid = s["finding_id"]
+        dedup_rows[(run_id, fid)] = (
+            run_id,
+            fid,
+            s["asset_id"],
+            json.dumps(s.get("capabilities") or [], ensure_ascii=True),
+            json.dumps(s.get("chains") or [], ensure_ascii=True),
+            json.dumps(s.get("matched_tokens") or [], ensure_ascii=True),
+            _safe_float(s.get("confidence")),
+            _safe_float(s.get("uplift_score")),
+            ml_caps_json,
+            ml_attr_json,
+            _safe_float(s.get("ml_confidence")),
+            s.get("ml_model_id"),
         )
+    rows = list(dedup_rows.values())
     conn.execute("BEGIN TRANSACTION")
     try:
         conn.execute(
@@ -1708,10 +1714,12 @@ def upsert_scores(db: Any, run_id: str, scores: Sequence[Dict[str, Any]]) -> int
     if not scores:
         return 0
     conn = _get_conn(db)
-    rows = [
-        (
+    dedup_rows: Dict[Tuple[str, Any], Tuple[Any, ...]] = {}
+    for s in scores:
+        fid = s["finding_id"]
+        dedup_rows[(run_id, fid)] = (
             run_id,
-            s["finding_id"],
+            fid,
             s["asset_id"],
             s.get("scoring_track") or "cve_threat",
             _safe_float(s.get("raw_risk_score")),
@@ -1719,8 +1727,7 @@ def upsert_scores(db: Any, run_id: str, scores: Sequence[Dict[str, Any]]) -> int
             s.get("risk_band"),
             json.dumps(s.get("score_trace") or {}, sort_keys=True, ensure_ascii=True),
         )
-        for s in scores
-    ]
+    rows = list(dedup_rows.values())
     conn.execute("BEGIN TRANSACTION")
     try:
         conn.execute(
@@ -1763,10 +1770,12 @@ def upsert_triage_decisions(db: Any, run_id: str, decisions: Sequence[Dict[str, 
     if not decisions:
         return 0
     conn = _get_conn(db)
-    rows = [
-        (
+    dedup_rows: Dict[Tuple[str, Any], Tuple[Any, ...]] = {}
+    for d in decisions:
+        fid = d["finding_id"]
+        dedup_rows[(run_id, fid)] = (
             run_id,
-            d["finding_id"],
+            fid,
             d["asset_id"],
             d.get("profile"),
             d.get("priority_tier"),
@@ -1779,8 +1788,7 @@ def upsert_triage_decisions(db: Any, run_id: str, decisions: Sequence[Dict[str, 
             json.dumps(d.get("assumed_state") or {}, sort_keys=True, ensure_ascii=True),
             d.get("rationale_summary"),
         )
-        for d in decisions
-    ]
+    rows = list(dedup_rows.values())
     conn.execute("BEGIN TRANSACTION")
     try:
         conn.execute(
@@ -1945,8 +1953,18 @@ def query_findings_page(
     params: List[Any] = [str(run_id)]
 
     if priority_tier is not None:
-        clauses.append("UPPER(COALESCE(td.priority_tier, '')) = UPPER(?)")
-        params.append(str(priority_tier))
+        raw_pt = str(priority_tier)
+        if "," in raw_pt:
+            tiers = list(dict.fromkeys(t.strip().upper() for t in raw_pt.split(",") if t.strip()))
+            if tiers:
+                placeholders = ", ".join("?" for _ in tiers)
+                clauses.append(f"UPPER(COALESCE(td.priority_tier, '')) IN ({placeholders})")
+                params.extend(tiers)
+            else:
+                clauses.append("1 = 0")
+        else:
+            clauses.append("UPPER(COALESCE(td.priority_tier, '')) = UPPER(?)")
+            params.append(raw_pt)
     if sla_bucket is not None:
         clauses.append("LOWER(COALESCE(td.sla_bucket, '')) = LOWER(?)")
         params.append(str(sla_bucket))

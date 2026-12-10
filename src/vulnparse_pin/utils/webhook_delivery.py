@@ -9,10 +9,12 @@ from hashlib import sha256
 import hmac
 import ipaddress
 import json
+import math
 import os
 from pathlib import Path
 import secrets
 import socket
+import stat
 from typing import Any, Dict, Optional
 from urllib.parse import urlsplit, urlunsplit
 
@@ -27,7 +29,11 @@ from vulnparse_pin.core.config_validator import (
     validate_webhook_https_url,
     validate_webhook_resolved_dns,
 )
-from vulnparse_pin.utils.markdown_report import _operational_action_lane_for_finding, _resolve_triage_policy_from_ctx
+from vulnparse_pin.utils.markdown_report import (
+    _operational_action_lane_for_finding,
+    _resolve_derived_pass,
+    _resolve_triage_policy_from_ctx,
+)
 from vulnparse_pin.utils.runmanifest import _canonical_json
 
 
@@ -214,6 +220,60 @@ def _post_pinned_https(
 
 def _utc_now_z() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _coerce_finite_float(value: Any) -> Optional[float]:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        val = float(value)
+    except (TypeError, ValueError):
+        return None
+    return val if math.isfinite(val) else None
+
+
+def _safe_finite_float(value: Any, default: float = 0.0) -> float:
+    coerced = _coerce_finite_float(value)
+    return coerced if coerced is not None else default
+
+
+def _coerce_optional_int(value: Any) -> Optional[int]:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _safe_int(value: Any, default: int = 0) -> int:
+    coerced = _coerce_optional_int(value)
+    return coerced if coerced is not None else default
+
+
+def _coerce_config_int(raw: Any, *, field_name: str, minimum: int = 1) -> int:
+    if isinstance(raw, bool):
+        raise ValueError(f"Invalid webhook {field_name}: boolean values are not permitted.")
+    if isinstance(raw, float) and not math.isfinite(raw):
+        raise ValueError(f"Invalid webhook {field_name}: non-finite float.")
+    val = int(raw)
+    if val < minimum:
+        raise ValueError(f"Invalid webhook {field_name}: must be >= {minimum}.")
+    return val
+
+
+def _sanitize_json_value(value: Any) -> Any:
+    if isinstance(value, bool) or value is None or isinstance(value, (str, int)):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {str(k): _sanitize_json_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_json_value(v) for v in value]
+    return value
 
 
 def _coerce_mapping(value: Any) -> Dict[str, Any]:
@@ -407,17 +467,62 @@ def _build_compact_payload(
     endpoint: Any,
 ) -> dict[str, Any]:
     derived = getattr(scan_result, "derived", None)
-    getter = getattr(derived, "get", None)
-    topn_result = getter("TopN@1.0") if callable(getter) else None
-    summary_result = getter("Summary@1.0") if callable(getter) else None
-    aci_result = getter("ACI@1.0") if callable(getter) else None
+    scoring_result = _resolve_derived_pass(derived, "Scoring@", preferred_order=("3.0", "2.0", "1.0"))
+    topn_result = _resolve_derived_pass(derived, "TopN@", preferred_order=("3.0", "2.0", "1.0"))
+    summary_result = _resolve_derived_pass(derived, "Summary@", preferred_order=("2.0", "1.0"))
+    aci_result = _resolve_derived_pass(derived, "ACI@", preferred_order=("3.0", "2.0", "1.0"))
 
+    scoring_data = _coerce_mapping(getattr(scoring_result, "data", None))
     topn_data = _coerce_mapping(getattr(topn_result, "data", None))
     summary_data = _coerce_mapping(getattr(summary_result, "data", None))
     aci_data = _coerce_mapping(getattr(aci_result, "data", None))
 
-    ranked_assets = topn_data.get("assets", []) or []
-    global_top_findings = topn_data.get("global_top_findings", []) or []
+    scored_findings_map = (
+        scoring_data.get("scored_findings", {})
+        if isinstance(scoring_data.get("scored_findings"), dict)
+        else {}
+    )
+    raw_ranked_assets = topn_data.get("assets", []) or []
+    ranked_assets = [
+        coerced for item in raw_ranked_assets if (coerced := _coerce_mapping(item))
+    ]
+    raw_global_top = topn_data.get("global_top_findings", []) or []
+    global_top_findings = [
+        coerced for item in raw_global_top if (coerced := _coerce_mapping(item))
+    ]
+    if not global_top_findings and topn_data:
+        fba = topn_data.get("findings_by_asset", {})
+        if isinstance(fba, dict):
+            for aid_key, flist in fba.items():
+                if not isinstance(flist, (list, tuple)):
+                    continue
+                for raw_ref in flist:
+                    coerced_ref = _coerce_mapping(raw_ref)
+                    if coerced_ref:
+                        if not coerced_ref.get("asset_id") and aid_key:
+                            coerced_ref = dict(coerced_ref)
+                            coerced_ref["asset_id"] = str(aid_key)
+                        global_top_findings.append(coerced_ref)
+    if not global_top_findings and topn_result is None and scored_findings_map:
+        for fid_key, raw_sf in scored_findings_map.items():
+            sf_map = _coerce_mapping(raw_sf)
+            if not sf_map:
+                continue
+            op_score = _coerce_finite_float(sf_map.get("operational_score"))
+            if op_score is None:
+                op_score = _safe_finite_float(sf_map.get("raw_score"), 0.0)
+            global_top_findings.append(
+                {
+                    "finding_id": str(sf_map.get("finding_id") or fid_key),
+                    "asset_id": str(sf_map.get("asset_id") or ""),
+                    "score": op_score,
+                    "risk_band": str(sf_map.get("risk_band") or ""),
+                }
+            )
+        global_top_findings.sort(
+            key=lambda item: (-_safe_finite_float(item.get("score"), 0.0), str(item.get("finding_id") or ""))
+        )
+
     aci_findings = aci_data.get("finding_semantics", {}) if isinstance(aci_data.get("finding_semantics"), dict) else {}
     triage_policy = _resolve_triage_policy_from_ctx(ctx)
 
@@ -425,26 +530,35 @@ def _build_compact_payload(
     finding_lookup = _finding_lookup(scan_result)
     asset_exposure_map: dict[str, bool] = {}
     for ranked in ranked_assets:
-        if not isinstance(ranked, dict):
-            continue
         asset_id = str(ranked.get("asset_id", "") or "").strip()
         inference = ranked.get("inference", {}) if isinstance(ranked.get("inference"), dict) else {}
         if asset_id:
             asset_exposure_map[asset_id] = bool(inference.get("externally_facing_inferred", False))
+    for aid_key, asset_obj in asset_lookup.items():
+        if aid_key not in asset_exposure_map and bool(getattr(asset_obj, "internet_facing", False)):
+            asset_exposure_map[aid_key] = True
 
     filtered_top_findings: list[dict[str, Any]] = []
     for finding_ref in global_top_findings:
-        if not isinstance(finding_ref, dict):
-            continue
         finding_id = str(finding_ref.get("finding_id", "") or "").strip()
         asset_id = str(finding_ref.get("asset_id", "") or "").strip()
         if not finding_id:
             continue
         finding_obj = finding_lookup.get(finding_id)
-        aci_rec = aci_findings.get(finding_id, {}) if isinstance(aci_findings.get(finding_id), dict) else {}
+        if not asset_id and finding_obj is not None:
+            asset_id = str(getattr(finding_obj, "asset_id", "") or "").strip()
+        srec = _coerce_mapping(scored_findings_map.get(finding_id))
+        aci_rec = _coerce_mapping(aci_findings.get(finding_id))
         chain_candidates = [str(value) for value in (aci_rec.get("chain_candidates", []) or [])]
-        confidence = float(aci_rec.get("confidence", 0.0) or 0.0)
-        risk_band = str(finding_ref.get("risk_band", ""))
+        confidence = _safe_finite_float(aci_rec.get("confidence"), 0.0)
+        risk_band = str(finding_ref.get("risk_band") or srec.get("risk_band") or "")
+        score_val = _coerce_finite_float(finding_ref.get("score"))
+        if score_val is None:
+            score_val = _coerce_finite_float(srec.get("operational_score"))
+        if score_val is None:
+            score_val = _coerce_finite_float(srec.get("raw_score"))
+        if score_val is None:
+            score_val = 0.0
         exploit_available = bool(getattr(finding_obj, "exploit_available", False)) if finding_obj is not None else False
         cisa_kev = bool(getattr(finding_obj, "cisa_kev", False)) if finding_obj is not None else False
         externally_facing = bool(asset_exposure_map.get(asset_id, False))
@@ -497,17 +611,20 @@ def _build_compact_payload(
             externally_facing=externally_facing,
             explicit_sla=explicit_sla,
         )
+        raw_port = finding_ref.get("port")
+        if raw_port is None and finding_obj is not None:
+            raw_port = getattr(finding_obj, "affected_port", None)
         item: dict[str, Any] = {
             "finding_id": finding_id,
             "asset_id": asset_id,
             "title": str(getattr(finding_obj, "title", "") or ""),
-            "score": float(finding_ref.get("score", 0.0) or 0.0),
-            "risk_band": str(finding_ref.get("risk_band", "") or ""),
+            "score": score_val,
+            "risk_band": risk_band,
             "lane": lane_name,
             "priority_tier": priority_tier,
             "sla_bucket": sla_bucket,
-            "port": finding_ref.get("port"),
-            "protocol": finding_ref.get("proto"),
+            "port": _coerce_optional_int(raw_port),
+            "protocol": finding_ref.get("proto") or (getattr(finding_obj, "protocol", None) if finding_obj is not None else None),
             "exploit_available": exploit_available,
             "cisa_kev": cisa_kev,
         }
@@ -523,11 +640,24 @@ def _build_compact_payload(
             "invalidated_reasons",
         ):
             if field_name in finding_ref:
-                item[field_name] = finding_ref[field_name]
+                raw_field = finding_ref[field_name]
+                if field_name in ("operational_score", "epss_score"):
+                    item[field_name] = _coerce_finite_float(raw_field)
+                elif field_name == "in_kev":
+                    item[field_name] = bool(raw_field)
+                else:
+                    item[field_name] = _sanitize_json_value(raw_field)
             elif finding_obj is not None:
                 obj_val = getattr(finding_obj, field_name, _sentinel)
-                if obj_val is not _sentinel and (field_name != "epss_score" or obj_val is not None):
-                    item[field_name] = obj_val
+                if obj_val is not _sentinel:
+                    if field_name in ("operational_score", "epss_score"):
+                        coerced_num = _coerce_finite_float(obj_val)
+                        if field_name != "epss_score" or coerced_num is not None:
+                            item[field_name] = coerced_num
+                    elif field_name == "in_kev":
+                        item[field_name] = bool(obj_val)
+                    else:
+                        item[field_name] = _sanitize_json_value(obj_val)
         filtered_top_findings.append(item)
 
     top_assets: list[dict[str, Any]] = []
@@ -541,8 +671,8 @@ def _build_compact_payload(
                 "asset_id": asset_id,
                 "hostname": str(getattr(asset_obj, "hostname", "") or ""),
                 "ip_address": str(getattr(asset_obj, "ip_address", "") or ""),
-                "rank": int(ranked.get("rank", 0) or 0),
-                "score": float(ranked.get("score", 0.0) or 0.0),
+                "rank": _safe_int(ranked.get("rank"), 0),
+                "score": _safe_finite_float(ranked.get("score"), 0.0),
                 "score_basis": str(ranked.get("score_basis", "") or ""),
                 "externally_facing": bool((ranked.get("inference", {}) or {}).get("externally_facing_inferred", False)) if isinstance(ranked.get("inference"), dict) else False,
             }
@@ -562,14 +692,14 @@ def _build_compact_payload(
         "scanner_input_name": scanner_input.name,
         "decision_chain_root_pre_emit": chain_root,
         "oal_filter_applied": str(getattr(endpoint, "oal_filter", "all")),
-        "asset_count": int(getattr(getattr(scan_result, "scan_metadata", None), "asset_count", len(getattr(scan_result, "assets", []) or [])) or 0),
-        "finding_count": int(getattr(getattr(scan_result, "scan_metadata", None), "vulnerability_count", 0) or 0),
-        "scored_count": int(overview.get("scored_findings", 0) or 0),
+        "asset_count": _safe_int(getattr(getattr(scan_result, "scan_metadata", None), "asset_count", len(getattr(scan_result, "assets", []) or [])), 0),
+        "finding_count": _safe_int(getattr(getattr(scan_result, "scan_metadata", None), "vulnerability_count", 0), 0),
+        "scored_count": _safe_int(overview.get("scored_findings"), 0) or len(scored_findings_map),
         "top_findings": filtered_top_findings,
         "top_assets": top_assets,
         "aci_summary": {
-            "inferred_findings": int(aci_metrics.get("inferred_findings", 0) or 0),
-            "coverage_ratio": float(aci_metrics.get("coverage_ratio", 0.0) or 0.0),
+            "inferred_findings": _safe_int(aci_metrics.get("inferred_findings"), 0),
+            "coverage_ratio": _safe_finite_float(aci_metrics.get("coverage_ratio"), 0.0),
         },
         "artifact_refs": {
             key: path.name if isinstance(path, Path) else None
@@ -615,33 +745,63 @@ def _spool_delivery(ctx: Any, *, payload: dict[str, Any], endpoint: Any, error_t
     spool_subdir = getattr(webhook_cfg, "spool_subdir", "webhook_spool") if webhook_cfg is not None else "webhook_spool"
     nonce = secrets.token_hex(8)
     ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    spool_path = ctx.pfh.ensure_writable_file(
-        output_dir / spool_subdir / f"webhook_{ts}_{nonce}.json",
-        label="Webhook Spool File",
-        create_parents=True,
-        overwrite=True,
+    spool_path = Path(
+        ctx.pfh.ensure_writable_file(
+            output_dir / spool_subdir / f"webhook_{ts}_{nonce}.json",
+            label="Webhook Spool File",
+            create_parents=True,
+            overwrite=True,
+        )
     )
     if os.name == "posix":
         try:
-            os.chmod(Path(spool_path).parent, 0o700)
+            os.chmod(spool_path.parent, 0o700)
         except OSError:
             pass
+    if os.path.lexists(str(spool_path)):
+        st_existing = os.lstat(str(spool_path))
+        if stat.S_ISLNK(st_existing.st_mode) or not stat.S_ISREG(st_existing.st_mode):
+            raise PermissionError(f"Refusing non-regular or symlink Webhook Spool File: {spool_path}")
     spool_payload = {
         "spooled_at": _utc_now_z(),
         "endpoint": _redact_url_for_log(str(getattr(endpoint, "url", "") or "")),
         "oal_filter": str(getattr(endpoint, "oal_filter", "all") or "all"),
         "error": error_text,
-        "payload": payload,
+        "payload": _sanitize_json_value(payload),
     }
-    with ctx.pfh.open_for_write(spool_path, mode="w", encoding="utf-8", label="Webhook Spool File") as handle:
-        json.dump(spool_payload, handle, indent=2)
-        handle.write("\n")
+    serialized = json.dumps(spool_payload, indent=2, allow_nan=False) + "\n"
     if os.name == "posix":
+        tmp_path = spool_path.with_name(f".{spool_path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+        open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        if hasattr(os, "O_NOFOLLOW"):
+            open_flags |= os.O_NOFOLLOW
+        fd = os.open(str(tmp_path), open_flags, 0o600)
         try:
-            os.chmod(spool_path, 0o600)
-        except OSError:
-            pass
-    return Path(spool_path)
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise PermissionError(f"Refusing non-regular Webhook Spool temp file: {tmp_path}")
+            if hasattr(os, "fchmod"):
+                os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                fd = -1
+                handle.write(serialized)
+                handle.flush()
+            os.replace(str(tmp_path), str(spool_path))
+        except Exception:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            try:
+                os.unlink(str(tmp_path))
+            except OSError:
+                pass
+            raise
+    else:
+        with ctx.pfh.open_for_write(spool_path, mode="w", encoding="utf-8", label="Webhook Spool File") as handle:
+            handle.write(serialized)
+    return spool_path
 
 
 def emit_configured_webhooks(
@@ -673,47 +833,76 @@ def emit_configured_webhooks(
         if not getattr(endpoint, "enabled", False):
             continue
 
-        payload = _build_compact_payload(
-            ctx=ctx,
-            scan_result=scan_result,
-            scanner_input=scanner_input,
-            output_paths=output_paths,
-            endpoint=endpoint,
-        )
         raw_url = str(getattr(endpoint, "url", "") or "")
         safe_url = _redact_url_for_log(raw_url)
-        if not payload.get("top_findings"):
-            summary["skipped"] += 1
+        payload: Optional[dict[str, Any]] = None
+        try:
+            payload = _build_compact_payload(
+                ctx=ctx,
+                scan_result=scan_result,
+                scanner_input=scanner_input,
+                output_paths=output_paths,
+                endpoint=endpoint,
+            )
+            if not payload.get("top_findings"):
+                summary["skipped"] += 1
+                if ledger is not None:
+                    ledger.append_event(
+                        component="Webhook",
+                        event_type="emit_skip",
+                        subject_ref=f"webhook:{safe_url}",
+                        reason_code=DecisionReasonCodes.WEBHOOK_EMIT_SKIPPED_POLICY,
+                        reason_text="Webhook payload was empty after applying the lane filter.",
+                        evidence={"endpoint": safe_url, "oal_filter": str(getattr(endpoint, "oal_filter", "all") or "all")},
+                    )
+                continue
+
+            body = _canonical_json(payload)
+            body_bytes = body.encode("utf-8")
+            body_size = len(body_bytes)
+            timestamp = _utc_now_z()
+            nonce = secrets.token_hex(16)
             if ledger is not None:
                 ledger.append_event(
                     component="Webhook",
-                    event_type="emit_skip",
+                    event_type="emit_start",
                     subject_ref=f"webhook:{safe_url}",
-                    reason_code=DecisionReasonCodes.WEBHOOK_EMIT_SKIPPED_POLICY,
-                    reason_text="Webhook payload was empty after applying the lane filter.",
-                    evidence={"endpoint": safe_url, "oal_filter": endpoint.oal_filter},
+                    reason_code=DecisionReasonCodes.WEBHOOK_EMIT_STARTED,
+                    reason_text="Attempting secure webhook delivery.",
+                    evidence={"endpoint": safe_url, "oal_filter": str(getattr(endpoint, "oal_filter", "all") or "all"), "payload_bytes": body_size},
                 )
-            continue
 
-        body = _canonical_json(payload)
-        body_bytes = body.encode("utf-8")
-        body_size = len(body_bytes)
-        timestamp = _utc_now_z()
-        nonce = secrets.token_hex(16)
-        if ledger is not None:
-            ledger.append_event(
-                component="Webhook",
-                event_type="emit_start",
-                subject_ref=f"webhook:{safe_url}",
-                reason_code=DecisionReasonCodes.WEBHOOK_EMIT_STARTED,
-                reason_text="Attempting secure webhook delivery.",
-                evidence={"endpoint": safe_url, "oal_filter": endpoint.oal_filter, "payload_bytes": body_size},
+            host, port = _validate_webhook_url_strict(raw_url)
+            _missing = object()
+            raw_max_payload = getattr(endpoint, "max_payload_bytes", _missing)
+            if raw_max_payload is _missing:
+                raw_max_payload = getattr(webhook_cfg, "max_payload_bytes", 262144)
+            max_payload_bytes = _coerce_config_int(raw_max_payload, field_name="max_payload_bytes", minimum=1)
+            if body_size > max_payload_bytes:
+                raise RuntimeError("Webhook payload exceeds configured max_payload_bytes.")
+
+            raw_ep_timeout = getattr(endpoint, "timeout_seconds", _missing)
+            if raw_ep_timeout is not _missing:
+                _coerce_config_int(raw_ep_timeout, field_name="timeout_seconds", minimum=1)
+            raw_connect_timeout = getattr(endpoint, "connect_timeout_seconds", _missing)
+            if raw_connect_timeout is _missing:
+                raw_connect_timeout = (
+                    raw_ep_timeout
+                    if raw_ep_timeout is not _missing
+                    else getattr(webhook_cfg, "connect_timeout_seconds", 3)
+                )
+            raw_read_timeout = getattr(endpoint, "read_timeout_seconds", _missing)
+            if raw_read_timeout is _missing:
+                raw_read_timeout = (
+                    raw_ep_timeout
+                    if raw_ep_timeout is not _missing
+                    else getattr(webhook_cfg, "read_timeout_seconds", 5)
+                )
+            timeout_tuple = (
+                _coerce_config_int(raw_connect_timeout, field_name="connect_timeout_seconds", minimum=1),
+                _coerce_config_int(raw_read_timeout, field_name="read_timeout_seconds", minimum=1),
             )
 
-        try:
-            host, port = _validate_webhook_url_strict(raw_url)
-            if body_size > int(getattr(webhook_cfg, "max_payload_bytes", 262144)):
-                raise RuntimeError("Webhook payload exceeds configured max_payload_bytes.")
             secret = _resolve_signing_secret(
                 str(getattr(webhook_cfg, "signing_key_env", "VP_WEBHOOK_HMAC_KEY"))
             )
@@ -727,7 +916,10 @@ def emit_configured_webhooks(
                 "X-VPP-Key-Id": str(getattr(webhook_cfg, "key_id", "primary")),
                 "X-VPP-Signature": signature,
             }
-            max_retries = max(int(getattr(webhook_cfg, "max_retries", 2)), 0)
+            raw_max_retries = getattr(endpoint, "max_retries", _missing)
+            if raw_max_retries is _missing:
+                raw_max_retries = getattr(webhook_cfg, "max_retries", 2)
+            max_retries = _coerce_config_int(raw_max_retries, field_name="max_retries", minimum=0)
             last_exc: Exception | None = None
             response = None
             is_mocked_post = requests.post is not _ORIGINAL_REQUESTS_POST
@@ -746,10 +938,6 @@ def emit_configured_webhooks(
                             port,
                             fail_on_dns_error=not is_mocked_post,
                         )
-                    timeout_tuple = (
-                        int(getattr(webhook_cfg, "connect_timeout_seconds", 3)),
-                        int(getattr(webhook_cfg, "read_timeout_seconds", 5)),
-                    )
                     if is_mocked_post:
                         response = requests.post(
                             raw_url,
@@ -795,12 +983,17 @@ def emit_configured_webhooks(
                         "attempts": attempt + 1,
                     },
                 )
-        except (requests.RequestException, RuntimeError, ValueError, OSError) as exc:
+        except (requests.RequestException, RuntimeError, ValueError, TypeError, OSError) as exc:
             summary["failed"] += 1
             logger.print_warning(f"Webhook delivery failed: {safe_url} ({exc})", label="Webhook")
             spool_path = None
             if bool(getattr(webhook_cfg, "allow_spool", True)):
-                spool_path = _spool_delivery(ctx, payload=payload, endpoint=endpoint, error_text=str(exc))
+                spool_path = _spool_delivery(
+                    ctx,
+                    payload=payload if payload is not None else {},
+                    endpoint=endpoint,
+                    error_text=str(exc),
+                )
                 summary["spooled"] += 1
                 if ledger is not None:
                     ledger.append_event(

@@ -5,29 +5,77 @@
 
 from __future__ import annotations
 
+import argparse
 from datetime import date, datetime, timedelta, timezone
+import hashlib
+import hmac
+import importlib.util
 import json
+import math
 import os
 from pathlib import Path
 import random
+import stat
+import sys
 import tempfile
-from typing import Any, Dict, List, Mapping, Sequence, Tuple
+import types
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_SRC_DIR = _REPO_ROOT / "src"
+if str(_SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(_SRC_DIR))
+
+
+def _install_deferred_duckdb_guard_if_missing() -> None:
+    """
+    Allow pure-Python stdlib retraining when `duckdb` is not installed on the build host;
+    any actual DuckDB attribute access still fails closed with ImportError.
+    """
+    if "duckdb" in sys.modules or importlib.util.find_spec("duckdb") is not None:
+        return
+
+    class _MissingDuckDBModule(types.ModuleType):
+        def __getattr__(self, name: str) -> Any:
+            raise ImportError(f"Optional dependency 'duckdb' is not installed (accessed 'duckdb.{name}').")
+
+    sys.modules["duckdb"] = _MissingDuckDBModule("duckdb")
+
+
+_install_deferred_duckdb_guard_if_missing()
 
 from vulnparse_pin.ml import (
     ACI_ML_LABELS,
+    MAX_SHIPPED_CORPUS_BYTES,
     PRE_KEV_LABELS,
     evaluate_ml_corpus,
+    get_shipped_corpus_manifest,
+    load_shipped_corpus,
     train_ml_model,
 )
 from vulnparse_pin.ml.aci_model import build_aci_text_and_features
+from vulnparse_pin.ml.calibration import _require_finite_float
+from vulnparse_pin.ml.corpus import _check_no_symlinks_or_loops
 from vulnparse_pin.ml.pre_kev import build_pre_kev_features, compute_epss_velocity
 from vulnparse_pin.storage.db import open_for_write_non_pfh
 
-_REPO_ROOT = Path(__file__).resolve().parents[2]
 _MODELS_DIR = _REPO_ROOT / "src" / "vulnparse_pin" / "resources" / "models"
+_DEFAULT_CORPUS_DIR = Path(__file__).resolve().parent / "corpus"
+_DEFAULT_SHIPPED_CORPUS_DIR = _MODELS_DIR / "corpus"
 _SCORECARD_PATH = _REPO_ROOT / "benchmarks" / "ml" / "scorecard.json"
 
 _MAX_CORE_MODEL_BYTES = 200 * 1024  # < 200 KB budget (strictly under 2 MB cap)
+_REQUIRED_CORPUS_SPLITS: Tuple[str, ...] = (
+    "aci_train.jsonl",
+    "aci_eval.jsonl",
+    "pre_kev_train.jsonl",
+    "pre_kev_eval.jsonl",
+)
+_ALLOWED_FEATURE_PREFIXES: Tuple[str, ...] = ("num:", "tag:", "neg:", "bg:", "neg_bg:")
+
+
+def _reject_nan_constant(val: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant '{val}' rejected in training corpus.")
 
 
 def _make_aci_corpus(seed: int, count: int) -> List[Dict[str, Any]]:
@@ -441,11 +489,23 @@ def _make_pre_kev_corpus(seed: int, count: int) -> List[Dict[str, Any]]:
     return records
 
 
-def _mkdir_with_mode(path: Path, mode: int = 0o755) -> None:
-    """Create missing directory components and set explicit POSIX mode on every newly created parent."""
+_generate_aci_corpus = _make_aci_corpus
+_generate_pre_kev_corpus = _make_pre_kev_corpus
+
+
+def _mkdir_with_mode(path: Path, mode: int = 0o755, *, label: str = "output directory") -> None:
+    """Reject symlinked target/ancestors, create missing components, and chmod newly created parents."""
+    _check_no_symlinks_or_loops(path, label=label)
+    if os.path.lexists(str(path)):
+        lst = os.lstat(str(path))
+        if stat.S_ISLNK(lst.st_mode):
+            raise ValueError(f"Refusing symlink {label}: {path}")
+        if not stat.S_ISDIR(lst.st_mode):
+            raise ValueError(f"Expected directory for {label}, found non-directory: {path}")
+
     missing: List[Path] = []
     cur = path
-    while not cur.exists():
+    while not os.path.lexists(str(cur)):
         missing.append(cur)
         parent = cur.parent
         if parent == cur:
@@ -455,32 +515,369 @@ def _mkdir_with_mode(path: Path, mode: int = 0o755) -> None:
         seg.mkdir(exist_ok=True)
         if os.name != "nt" and not seg.is_symlink():
             os.chmod(seg, mode)
+    _check_no_symlinks_or_loops(path, label=label)
     if os.name != "nt" and path.exists() and not path.is_symlink():
         os.chmod(path, mode)
 
 
+def _snapshot_and_promote_pairs(
+    staged_pairs: Sequence[Tuple[Path, Path]],
+    *,
+    stage_dir: Path,
+    file_mode: int = 0o644,
+    label_prefix: str = "ML Model Artifact",
+) -> Tuple[List[Tuple[Path, Optional[Path], Optional[int]]], List[int]]:
+    """
+    Validate all destination paths against symlinks/non-regular files, snapshot existing files
+    into `stage_dir/.rollback-backup`, and promote staged pairs. On mid-loop failure, rolls back
+    all previously promoted paths and re-raises.
+    """
+    backup_dir = stage_dir / ".rollback-backup"
+    backup_dir.mkdir(exist_ok=True)
+    if os.name != "nt" and not backup_dir.is_symlink():
+        os.chmod(backup_dir, 0o700)
+
+    snapshots: List[Tuple[Path, Optional[Path], Optional[int]]] = []
+    for idx, (src_p, dst_p) in enumerate(staged_pairs):
+        _check_no_symlinks_or_loops(dst_p, label=f"{label_prefix} ({dst_p.name})")
+        if os.path.lexists(str(dst_p)):
+            lst = os.lstat(str(dst_p))
+            if stat.S_ISLNK(lst.st_mode):
+                raise ValueError(f"Refusing symlink {label_prefix}: {dst_p}")
+            if not stat.S_ISREG(lst.st_mode):
+                raise ValueError(f"Refusing non-regular {label_prefix}: {dst_p}")
+            orig_mode = stat.S_IMODE(lst.st_mode)
+            bak_p = backup_dir / f"{idx:02d}_{dst_p.name}"
+            bak_p.write_bytes(dst_p.read_bytes())
+            if os.name != "nt" and not bak_p.is_symlink():
+                os.chmod(bak_p, orig_mode)
+            snapshots.append((dst_p, bak_p, orig_mode))
+        else:
+            snapshots.append((dst_p, None, None))
+
+        if os.name != "nt" and not src_p.is_symlink():
+            os.chmod(src_p, file_mode)
+
+    promoted_indices: List[int] = []
+    try:
+        for idx, (src_p, dst_p) in enumerate(staged_pairs):
+            os.replace(src_p, dst_p)
+            promoted_indices.append(idx)
+            if os.name != "nt" and not dst_p.is_symlink():
+                os.chmod(dst_p, file_mode)
+    except BaseException:
+        _rollback_promoted_pairs(snapshots, promoted_indices, fallback_mode=file_mode)
+        raise
+
+    return snapshots, promoted_indices
+
+
+def _rollback_promoted_pairs(
+    snapshots: Sequence[Tuple[Path, Optional[Path], Optional[int]]],
+    promoted_indices: Sequence[int],
+    *,
+    fallback_mode: int = 0o644,
+) -> None:
+    """Restore overwritten targets from snapshot backups and unlink newly created targets."""
+    for idx in reversed(promoted_indices):
+        dst_p, bak_p, orig_mode = snapshots[idx]
+        try:
+            if bak_p is not None and bak_p.exists():
+                restore_mode = orig_mode if orig_mode is not None else fallback_mode
+                if os.name != "nt" and not bak_p.is_symlink():
+                    os.chmod(bak_p, restore_mode)
+                try:
+                    os.replace(bak_p, dst_p)
+                except OSError:
+                    if not dst_p.is_symlink():
+                        dst_p.write_bytes(bak_p.read_bytes())
+                if os.name != "nt" and os.path.lexists(str(dst_p)) and not dst_p.is_symlink():
+                    os.chmod(dst_p, restore_mode)
+            elif os.path.lexists(str(dst_p)) and not dst_p.is_symlink():
+                dst_p.unlink()
+        except OSError:
+            pass
+
+
+def _corpus_dir_has_complete_splits(corpus_dir: Path) -> bool:
+    if not corpus_dir.is_dir():
+        return False
+    manifest_p = corpus_dir / "dataset_manifest.json"
+    if not manifest_p.is_file() or manifest_p.is_symlink():
+        return False
+    for fname in _REQUIRED_CORPUS_SPLITS:
+        fp = corpus_dir / fname
+        if not fp.is_file() or fp.is_symlink():
+            return False
+    return True
+
+
+def _load_verified_corpus_splits(
+    corpus_dir: Path,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]], str, str]:
+    """Load and SHA-256 verify train/eval JSONL splits against `dataset_manifest.json`."""
+    _check_no_symlinks_or_loops(corpus_dir, label="ML Corpus Directory")
+    manifest_path = corpus_dir / "dataset_manifest.json"
+    _check_no_symlinks_or_loops(manifest_path, label="Dataset Manifest")
+    manifest_bytes = manifest_path.read_bytes()
+    manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
+    manifest = json.loads(manifest_bytes.decode("utf-8"), parse_constant=_reject_nan_constant)
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("files"), dict):
+        raise ValueError(f"Invalid dataset_manifest.json in '{corpus_dir}'.")
+
+    files_meta = manifest["files"]
+    loaded: Dict[str, List[Dict[str, Any]]] = {}
+    for fname in _REQUIRED_CORPUS_SPLITS:
+        entry = files_meta.get(fname)
+        if not isinstance(entry, Mapping):
+            raise ValueError(f"dataset_manifest.json is missing required split '{fname}'.")
+        expected_sha = str(entry.get("sha256") or "").strip().lower()
+        if len(expected_sha) != 64:
+            raise ValueError(f"dataset_manifest.json has malformed sha256 for '{fname}'.")
+        split_path = corpus_dir / fname
+        _check_no_symlinks_or_loops(split_path, label=f"ML Split ({fname})")
+        raw = split_path.read_bytes()
+        actual_sha = hashlib.sha256(raw).hexdigest()
+        if not hmac.compare_digest(expected_sha, actual_sha):
+            raise ValueError(
+                f"Corpus split SHA-256 mismatch for '{fname}': expected={expected_sha}, actual={actual_sha}."
+            )
+        recs: List[Dict[str, Any]] = []
+        for line_no, raw_ln in enumerate(raw.decode("utf-8").splitlines(), start=1):
+            s = raw_ln.strip()
+            if not s:
+                continue
+            obj = json.loads(s, parse_constant=_reject_nan_constant)
+            if not isinstance(obj, dict):
+                raise ValueError(f"Line {line_no} of '{fname}' must be a JSON object.")
+            recs.append(obj)
+        if not recs:
+            raise ValueError(f"Corpus split '{fname}' is empty.")
+        loaded[fname] = recs
+
+    corpus_mode = str(manifest.get("mode") or "offline").strip() or "offline"
+    return (
+        loaded["aci_train.jsonl"],
+        loaded["aci_eval.jsonl"],
+        loaded["pre_kev_train.jsonl"],
+        loaded["pre_kev_eval.jsonl"],
+        manifest_sha,
+        corpus_mode,
+    )
+
+
+def _verify_model_weight_namespaces(payload: Mapping[str, Any], *, model_label: str) -> None:
+    """Enforce R2B-002 invariant: zero colons in raw prose feature weights."""
+    models_map = payload.get("models")
+    if not isinstance(models_map, Mapping):
+        raise ValueError(f"Model '{model_label}' missing 'models' map.")
+    for lbl, spec in models_map.items():
+        if not isinstance(spec, Mapping):
+            continue
+        weights = spec.get("weights") or {}
+        if not isinstance(weights, Mapping):
+            continue
+        for fname in weights:
+            key = str(fname)
+            if ":" in key:
+                if not key.startswith(_ALLOWED_FEATURE_PREFIXES) or key.count(":") != 1:
+                    raise ValueError(
+                        f"Model '{model_label}' label '{lbl}' contains forbidden colon token in weights: {key!r}."
+                    )
+
+
+def enforce_scorecard_quality_gates(
+    scorecard: Mapping[str, Any],
+    *,
+    min_aci_roc_auc: float = 0.90,
+    min_aci_pr_auc: float = 0.80,
+    max_aci_ece: float = 0.12,
+    max_aci_brier: float = 0.15,
+    min_pre_kev_roc_auc: float = 0.90,
+    min_pre_kev_pr_auc: float = 0.80,
+    max_pre_kev_ece: float = 0.12,
+    max_pre_kev_brier: float = 0.15,
+    max_model_bytes: int = _MAX_CORE_MODEL_BYTES,
+    shipped_corpus_dir: Optional[Union[Path, str]] = None,
+    max_shipped_corpus_bytes: int = MAX_SHIPPED_CORPUS_BYTES,
+) -> None:
+    """
+    Fail-closed regression & integrity quality gates (PHASE2-04) enforced BEFORE promoting
+    retrained model artifacts or scorecards.
+    """
+    failures: List[str] = []
+    models = scorecard.get("models")
+    if not isinstance(models, Mapping):
+        raise ValueError("Scorecard missing 'models' mapping.")
+
+    # --- ACI@3.0 Core Quality Gates ---
+    aci = models.get("aci_v3_core")
+    if not isinstance(aci, Mapping):
+        failures.append("Scorecard missing 'models.aci_v3_core'.")
+    else:
+        aci_size = aci.get("size_bytes")
+        if isinstance(aci_size, bool) or not isinstance(aci_size, int) or aci_size <= 0 or aci_size >= max_model_bytes:
+            failures.append(f"aci_v3_core size_bytes={aci_size!r} violates 0 < size < {max_model_bytes}.")
+
+        try:
+            aci_roc = _require_finite_float(aci.get("macro_roc_auc"), name="aci.macro_roc_auc")
+            aci_pr = _require_finite_float(aci.get("macro_pr_auc"), name="aci.macro_pr_auc")
+            aci_ece = _require_finite_float(aci.get("macro_ece"), name="aci.macro_ece")
+            aci_brier = _require_finite_float(aci.get("macro_brier_score"), name="aci.macro_brier_score")
+        except ValueError as exc:
+            failures.append(str(exc))
+        else:
+            if aci_roc < min_aci_roc_auc:
+                failures.append(f"aci_v3_core macro_roc_auc={aci_roc:.6f} < {min_aci_roc_auc:.2f}.")
+            if aci_pr < min_aci_pr_auc:
+                failures.append(f"aci_v3_core macro_pr_auc={aci_pr:.6f} < {min_aci_pr_auc:.2f}.")
+            if aci_ece > max_aci_ece:
+                failures.append(f"aci_v3_core macro_ece={aci_ece:.6f} > {max_aci_ece:.2f}.")
+            if aci_brier > max_aci_brier:
+                failures.append(f"aci_v3_core macro_brier_score={aci_brier:.6f} > {max_aci_brier:.2f}.")
+
+        per_label = aci.get("per_label")
+        if not isinstance(per_label, Mapping) or not per_label:
+            failures.append("aci_v3_core missing 'per_label' metrics.")
+        else:
+            for lbl in ACI_ML_LABELS:
+                lmetrics = per_label.get(lbl)
+                if not isinstance(lmetrics, Mapping):
+                    failures.append(f"aci_v3_core per_label missing '{lbl}'.")
+                    continue
+                pos_c = lmetrics.get("positive_count")
+                neg_c = lmetrics.get("negative_count")
+                if isinstance(pos_c, bool) or not isinstance(pos_c, int) or pos_c < 1:
+                    failures.append(f"aci_v3_core label '{lbl}' degenerate positive_count={pos_c!r} (must be >= 1).")
+                if isinstance(neg_c, bool) or not isinstance(neg_c, int) or neg_c < 1:
+                    failures.append(f"aci_v3_core label '{lbl}' degenerate negative_count={neg_c!r} (must be >= 1).")
+                try:
+                    l_roc = _require_finite_float(lmetrics.get("roc_auc"), name=f"aci.per_label[{lbl!r}].roc_auc")
+                except ValueError as exc:
+                    failures.append(str(exc))
+                else:
+                    if l_roc <= 0.5:
+                        failures.append(
+                            f"aci_v3_core label '{lbl}' degenerate roc_auc={l_roc:.6f} (must be > 0.5)."
+                        )
+
+    # --- Pre-KEV v1 Core Quality Gates ---
+    pk = models.get("pre_kev_v1_core")
+    if not isinstance(pk, Mapping):
+        failures.append("Scorecard missing 'models.pre_kev_v1_core'.")
+    else:
+        pk_size = pk.get("size_bytes")
+        if isinstance(pk_size, bool) or not isinstance(pk_size, int) or pk_size <= 0 or pk_size >= max_model_bytes:
+            failures.append(f"pre_kev_v1_core size_bytes={pk_size!r} violates 0 < size < {max_model_bytes}.")
+
+        pos_c = pk.get("positive_count")
+        neg_c = pk.get("negative_count")
+        if isinstance(pos_c, bool) or not isinstance(pos_c, int) or pos_c < 1:
+            failures.append(f"pre_kev_v1_core degenerate positive_count={pos_c!r} (must be >= 1).")
+        if isinstance(neg_c, bool) or not isinstance(neg_c, int) or neg_c < 1:
+            failures.append(f"pre_kev_v1_core degenerate negative_count={neg_c!r} (must be >= 1).")
+
+        try:
+            pk_roc = _require_finite_float(pk.get("roc_auc"), name="pre_kev.roc_auc")
+            pk_pr = _require_finite_float(pk.get("pr_auc"), name="pre_kev.pr_auc")
+            pk_ece = _require_finite_float(pk.get("ece"), name="pre_kev.ece")
+            pk_brier = _require_finite_float(pk.get("brier_score"), name="pre_kev.brier_score")
+        except ValueError as exc:
+            failures.append(str(exc))
+        else:
+            if pk_roc <= 0.5:
+                failures.append(f"pre_kev_v1_core degenerate roc_auc={pk_roc:.6f} (must be > 0.5).")
+            if pk_roc < min_pre_kev_roc_auc:
+                failures.append(f"pre_kev_v1_core roc_auc={pk_roc:.6f} < {min_pre_kev_roc_auc:.2f}.")
+            if pk_pr < min_pre_kev_pr_auc:
+                failures.append(f"pre_kev_v1_core pr_auc={pk_pr:.6f} < {min_pre_kev_pr_auc:.2f}.")
+            if pk_ece > max_pre_kev_ece:
+                failures.append(f"pre_kev_v1_core ece={pk_ece:.6f} > {max_pre_kev_ece:.2f}.")
+            if pk_brier > max_pre_kev_brier:
+                failures.append(f"pre_kev_v1_core brier_score={pk_brier:.6f} > {max_pre_kev_brier:.2f}.")
+
+    # --- Shipped Reference Corpus Integrity, Budget & Mode Gates ---
+    if shipped_corpus_dir is not None:
+        sc_dir = Path(shipped_corpus_dir)
+        if sc_dir.exists():
+            try:
+                manifest = get_shipped_corpus_manifest(corpus_dir=sc_dir)
+                tot_bytes = int(manifest["total_bytes"])
+                if tot_bytes > max_shipped_corpus_bytes:
+                    failures.append(
+                        f"Shipped corpus total_bytes={tot_bytes} > {max_shipped_corpus_bytes}."
+                    )
+                load_shipped_corpus("aci", corpus_dir=sc_dir)
+                load_shipped_corpus("pre_kev", corpus_dir=sc_dir)
+                if os.name != "nt":
+                    check_names = ["corpus_manifest.json", *sorted(manifest["files"].keys())]
+                    for fname in check_names:
+                        fp = sc_dir / fname
+                        st = os.lstat(fp)
+                        if stat.S_ISLNK(st.st_mode):
+                            failures.append(f"Shipped corpus file '{fname}' is a symlink.")
+                        else:
+                            mode = stat.S_IMODE(st.st_mode)
+                            if mode != 0o644:
+                                failures.append(
+                                    f"Shipped corpus file '{fname}' has mode {oct(mode)}, expected 0o644."
+                                )
+            except Exception as exc:
+                failures.append(f"Shipped corpus verification failed: {exc}")
+
+    if failures:
+        raise ValueError("ML quality gates failed:\n  - " + "\n  - ".join(failures))
+
+
 def train_and_export_all(
     *,
-    models_dir: Path = _MODELS_DIR,
-    scorecard_path: Path = _SCORECARD_PATH,
-    backend: str = "auto",
+    models_dir: Union[Path, str] = _MODELS_DIR,
+    scorecard_path: Union[Path, str] = _SCORECARD_PATH,
+    backend: str = "pure_python",
+    corpus_dir: Optional[Union[Path, str]] = _DEFAULT_CORPUS_DIR,
+    shipped_corpus_dir: Optional[Union[Path, str]] = _DEFAULT_SHIPPED_CORPUS_DIR,
 ) -> Dict[str, Any]:
-    """Train, calibrate, sign, and evaluate bundled ACI@3.0 and Pre-KEV v1 models."""
-    _mkdir_with_mode(models_dir, 0o755)
-    _mkdir_with_mode(scorecard_path.parent, 0o755)
+    """Train, calibrate, sign, quality-gate, and atomically export bundled ACI@3.0 and Pre-KEV v1 models."""
+    models_dir_p = Path(models_dir)
+    scorecard_path_p = Path(scorecard_path)
+    _check_no_symlinks_or_loops(models_dir_p, label="ML Models Directory")
+    _check_no_symlinks_or_loops(scorecard_path_p.parent, label="ML Scorecard Directory")
+    _check_no_symlinks_or_loops(scorecard_path_p, label="ML Scorecard JSON")
+    _mkdir_with_mode(models_dir_p, 0o755, label="ML Models Directory")
+    _mkdir_with_mode(scorecard_path_p.parent, 0o755, label="ML Scorecard Directory")
 
-    aci_train = _make_aci_corpus(seed=20261, count=680)
-    aci_eval = _make_aci_corpus(seed=20262, count=255)
+    corpus_manifest_sha256: Optional[str] = None
+    corpus_mode = "synthetic_fallback"
+    resolved_corpus_dir = Path(corpus_dir) if corpus_dir is not None else None
+    if resolved_corpus_dir is not None and _corpus_dir_has_complete_splits(resolved_corpus_dir):
+        (
+            aci_train,
+            aci_eval,
+            pre_kev_train,
+            pre_kev_eval,
+            corpus_manifest_sha256,
+            corpus_mode,
+        ) = _load_verified_corpus_splits(resolved_corpus_dir)
+    else:
+        aci_train = _make_aci_corpus(seed=20261, count=680)
+        aci_eval = _make_aci_corpus(seed=20262, count=255)
+        pre_kev_train = _make_pre_kev_corpus(seed=20263, count=600)
+        pre_kev_eval = _make_pre_kev_corpus(seed=20264, count=250)
 
-    pre_kev_train = _make_pre_kev_corpus(seed=20263, count=600)
-    pre_kev_eval = _make_pre_kev_corpus(seed=20264, count=250)
+    resolved_ship_dir = Path(shipped_corpus_dir) if shipped_corpus_dir is not None else None
+    shipped_corpus_bytes: Optional[int] = None
+    shipped_corpus_manifest_sha256: Optional[str] = None
+    if resolved_ship_dir is not None and resolved_ship_dir.exists():
+        ship_manifest = get_shipped_corpus_manifest(corpus_dir=resolved_ship_dir)
+        shipped_corpus_bytes = int(ship_manifest["total_bytes"])
+        shipped_corpus_manifest_sha256 = str(ship_manifest["manifest_sha256"])
 
-    aci_path = models_dir / "aci_v3_core.json"
-    pre_kev_path = models_dir / "pre_kev_v1_core.json"
+    aci_path = models_dir_p / "aci_v3_core.json"
+    pre_kev_path = models_dir_p / "pre_kev_v1_core.json"
 
     # Stage both model artifacts & signatures inside an ephemeral directory so mid-way
-    # training/size-cap/eval failures never leave partial or 0o600 files in models_dir.
-    with tempfile.TemporaryDirectory(prefix=".vpp-train-stage-", dir=models_dir) as stage_raw:
+    # training/size-cap/eval/quality-gate failures never leave partial or 0o600 files in models_dir.
+    with tempfile.TemporaryDirectory(prefix=".vpp-train-stage-", dir=models_dir_p) as stage_raw:
         stage_dir = Path(stage_raw)
         staged_aci = stage_dir / "aci_v3_core.json"
         staged_pre_kev = stage_dir / "pre_kev_v1_core.json"
@@ -510,6 +907,9 @@ def train_and_export_all(
             output_path=staged_pre_kev,
         )
 
+        _verify_model_weight_namespaces(aci_res["payload"], model_label="aci_v3_core")
+        _verify_model_weight_namespaces(pre_kev_res["payload"], model_label="pre_kev_v1_core")
+
         aci_size = staged_aci.stat().st_size
         pk_size = staged_pre_kev.stat().st_size
         if aci_size >= _MAX_CORE_MODEL_BYTES:
@@ -520,76 +920,121 @@ def train_and_export_all(
         aci_eval_metrics = evaluate_ml_corpus(aci_eval, model="aci", model_path=staged_aci, provider="core")
         pk_eval_metrics = evaluate_ml_corpus(pre_kev_eval, model="pre_kev", model_path=staged_pre_kev, provider="core")
 
+        scorecard: Dict[str, Any] = {
+            "schema_version": 1,
+            "generated_at_utc": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+            "training_backend": aci_res["backend"],
+            "corpus_mode": corpus_mode,
+            "corpus_manifest_sha256": corpus_manifest_sha256,
+            "shipped_corpus_bytes": shipped_corpus_bytes,
+            "shipped_corpus_manifest_sha256": shipped_corpus_manifest_sha256,
+            "models": {
+                "aci_v3_core": {
+                    "model_id": "aci_v3_core",
+                    "version": "3.0.0",
+                    "artifact_path": "src/vulnparse_pin/resources/models/aci_v3_core.json",
+                    "size_bytes": aci_size,
+                    "sha256": aci_eval_metrics["model_sha256"],
+                    "train_samples": aci_res["train_samples"],
+                    "calibration_samples": aci_res["calibration_samples"],
+                    "eval_samples": aci_eval_metrics["sample_count"],
+                    "macro_roc_auc": aci_eval_metrics["macro_roc_auc"],
+                    "macro_pr_auc": aci_eval_metrics["macro_pr_auc"],
+                    "macro_brier_score": aci_eval_metrics["macro_brier_score"],
+                    "macro_ece": aci_eval_metrics["macro_ece"],
+                    "per_label": aci_eval_metrics["per_label"],
+                },
+                "pre_kev_v1_core": {
+                    "model_id": "pre_kev_v1_core",
+                    "version": "1.0.0",
+                    "artifact_path": "src/vulnparse_pin/resources/models/pre_kev_v1_core.json",
+                    "size_bytes": pk_size,
+                    "sha256": pk_eval_metrics["model_sha256"],
+                    "train_samples": pre_kev_res["train_samples"],
+                    "calibration_samples": pre_kev_res["calibration_samples"],
+                    "eval_samples": pk_eval_metrics["sample_count"],
+                    "roc_auc": pk_eval_metrics["roc_auc"],
+                    "pr_auc": pk_eval_metrics["pr_auc"],
+                    "brier_score": pk_eval_metrics["brier_score"],
+                    "ece": pk_eval_metrics["ece"],
+                    "positive_count": pk_eval_metrics["positive_count"],
+                    "negative_count": pk_eval_metrics["negative_count"],
+                },
+            },
+        }
+
+        # Enforce hard regression & shipped-corpus gates BEFORE promoting staged artifacts!
+        enforce_scorecard_quality_gates(
+            scorecard,
+            shipped_corpus_dir=resolved_ship_dir,
+        )
+
         # Bundled repository model assets must be world-readable (0o644, never world-writable)
         # so non-root container builds (e.g. USER 10001:10001) can read packaged model files,
         # while runtime write_signed_model_artifact() keeps 0o600 for user-trained custom models.
+        # Promote all 4 model files + scorecard transactionally: any mid-loop os.replace() or
+        # scorecard write failure rolls back overwritten artifacts and removes newly created ones.
         staged_pairs = (
             (staged_aci, aci_path),
             (Path(f"{staged_aci}.sig.json"), Path(f"{aci_path}.sig.json")),
             (staged_pre_kev, pre_kev_path),
             (Path(f"{staged_pre_kev}.sig.json"), Path(f"{pre_kev_path}.sig.json")),
         )
-        for src_p, dst_p in staged_pairs:
-            if os.name != "nt" and not src_p.is_symlink():
-                os.chmod(src_p, 0o644)
-            os.replace(src_p, dst_p)
+        snapshots, promoted_indices = _snapshot_and_promote_pairs(
+            staged_pairs,
+            stage_dir=stage_dir,
+            file_mode=0o644,
+            label_prefix="ML Model Artifact",
+        )
+        try:
+            if os.name != "nt":
+                if not scorecard_path_p.parent.is_symlink():
+                    os.chmod(scorecard_path_p.parent, 0o755)
 
-    scorecard: Dict[str, Any] = {
-        "schema_version": 1,
-        "generated_at_utc": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
-        "training_backend": aci_res["backend"],
-        "models": {
-            "aci_v3_core": {
-                "model_id": "aci_v3_core",
-                "version": "3.0.0",
-                "artifact_path": "src/vulnparse_pin/resources/models/aci_v3_core.json",
-                "size_bytes": aci_size,
-                "sha256": aci_eval_metrics["model_sha256"],
-                "train_samples": aci_res["train_samples"],
-                "calibration_samples": aci_res["calibration_samples"],
-                "eval_samples": aci_eval_metrics["sample_count"],
-                "macro_roc_auc": aci_eval_metrics["macro_roc_auc"],
-                "macro_pr_auc": aci_eval_metrics["macro_pr_auc"],
-                "macro_brier_score": aci_eval_metrics["macro_brier_score"],
-                "macro_ece": aci_eval_metrics["macro_ece"],
-                "per_label": aci_eval_metrics["per_label"],
-            },
-            "pre_kev_v1_core": {
-                "model_id": "pre_kev_v1_core",
-                "version": "1.0.0",
-                "artifact_path": "src/vulnparse_pin/resources/models/pre_kev_v1_core.json",
-                "size_bytes": pk_size,
-                "sha256": pk_eval_metrics["model_sha256"],
-                "train_samples": pre_kev_res["train_samples"],
-                "calibration_samples": pre_kev_res["calibration_samples"],
-                "eval_samples": pk_eval_metrics["sample_count"],
-                "roc_auc": pk_eval_metrics["roc_auc"],
-                "pr_auc": pk_eval_metrics["pr_auc"],
-                "brier_score": pk_eval_metrics["brier_score"],
-                "ece": pk_eval_metrics["ece"],
-                "positive_count": pk_eval_metrics["positive_count"],
-                "negative_count": pk_eval_metrics["negative_count"],
-            },
-        },
-    }
-
-    if os.name != "nt":
-        if not scorecard_path.parent.is_symlink():
-            os.chmod(scorecard_path.parent, 0o755)
-
-    with open_for_write_non_pfh(
-        scorecard_path,
-        label="ML Scorecard JSON",
-        encoding="utf-8",
-        file_mode=0o644,
-        dir_mode=0o755,
-    ) as fh:
-        json.dump(scorecard, fh, indent=2, sort_keys=True)
-        fh.write("\n")
+            with open_for_write_non_pfh(
+                scorecard_path_p,
+                label="ML Scorecard JSON",
+                encoding="utf-8",
+                file_mode=0o644,
+                dir_mode=0o755,
+            ) as fh:
+                json.dump(scorecard, fh, indent=2, sort_keys=True, allow_nan=False, ensure_ascii=True)
+                fh.write("\n")
+        except BaseException:
+            _rollback_promoted_pairs(snapshots, promoted_indices, fallback_mode=0o644)
+            raise
 
     return scorecard
 
 
+def _parse_cli_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Deterministic pure-Python trainer, calibrator, signer, and quality gate for VulnParse-Pin ML models."
+    )
+    parser.add_argument("--models-dir", default=str(_MODELS_DIR), help="Output directory for signed model artifacts.")
+    parser.add_argument("--scorecard-path", default=str(_SCORECARD_PATH), help="Output path for scorecard.json.")
+    parser.add_argument("--corpus-dir", default=str(_DEFAULT_CORPUS_DIR), help="Directory containing harvested splits.")
+    parser.add_argument(
+        "--shipped-corpus-dir",
+        default=str(_DEFAULT_SHIPPED_CORPUS_DIR),
+        help="Directory containing packaged shipped reference corpus.",
+    )
+    parser.add_argument(
+        "--backend",
+        default="pure_python",
+        choices=("pure_python", "auto", "sklearn"),
+        help="Training backend (default: pure_python for deterministic builds).",
+    )
+    return parser.parse_args(argv)
+
+
 if __name__ == "__main__":
-    result = train_and_export_all()
-    print(json.dumps(result, indent=2))
+    cli_args = _parse_cli_args()
+    result = train_and_export_all(
+        models_dir=Path(cli_args.models_dir),
+        scorecard_path=Path(cli_args.scorecard_path),
+        backend=cli_args.backend,
+        corpus_dir=Path(cli_args.corpus_dir) if cli_args.corpus_dir else None,
+        shipped_corpus_dir=Path(cli_args.shipped_corpus_dir) if cli_args.shipped_corpus_dir else None,
+    )
+    print(json.dumps(result, indent=2, sort_keys=True))

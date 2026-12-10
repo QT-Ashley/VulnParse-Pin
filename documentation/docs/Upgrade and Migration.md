@@ -1,6 +1,34 @@
 # Upgrade and Migration
 
-This guide explains how to upgrade to **v2.1.1** from **`v2.1.0`** or **`v2.0.x`** (and covers migrating older **`v1.2.x`** or `v1.0.x` setups).
+This guide explains how to upgrade to **v2.1.2** from **`v2.1.1`**, **`v2.1.0`**, or **`v2.0.x`** (and covers migrating older **`v1.2.x`** or `v1.0.x` setups).
+
+---
+
+## Upgrading from v2.1.1 to v2.1.2
+
+`v2.1.2` is a fully backward-compatible security, reliability, and contributor standards release. Existing `.vpp.db` workspaces, `config.yaml`, `assets.yaml`, and `decisions.yaml` files require **no schema changes or configuration updates**.
+
+### Operational Changes to Note in v2.1.2
+
+- **Shared Transactional Deferral Engine:** Unifies atomic YAML and DuckDB state rollback across `vpp defer`, the local browser workbench (`vpp gui`), the Textual terminal workbench (`vpp ui`), and agentic MCP (`vpp mcp`). If any file write or database update fails, all changes roll back safely.
+- **Shipped Offline ML Corpus & Quarterly Retraining:** Bundles a compact reference threat-intelligence corpus (`< 250 KiB`) inside the package for offline evaluation and calibration via `vpp ml eval --corpus shipped` or `vpp ml calibrate --corpus shipped`, backed by automated quarterly retraining pipelines on GitHub Actions and GitLab CI.
+- **Glama MCP Quality Scoring & Unified HTTP Hardening:** Added Glama MCP quality badges and centralized local HTTP enforcement (`BoundedThreadingHTTPServer`, `HttpSecurityPolicy`) across loopback services.
+- **CLI Ergonomics & Validation:** Clearer validation for `--overlay-mode` and `--allow-symlinks-read`, added `--assets PATH` support to `vpp ui`, and improved CSV export path flexibility.
+- **Deprecated JSON Parser Stubs Fail-Closed:** Legacy `openvas-json` and `nessus-json` v1 stubs now raise an explicit `RuntimeError` directing operators to standard streaming XML/SARIF/JSONL/CSV formats.
+
+### Quick `v2.1.1 -> v2.1.2` Upgrade Steps
+
+```bash
+# PyPI / pipx / uv
+pip install --upgrade vulnparse-pin
+# or: pipx upgrade vulnparse-pin
+
+# Verify version and run the offline smoke test
+vpp --version
+vpp demo --no-ui
+```
+
+*(Native APT, DNF, and Homebrew users can run `sudo apt-get update && sudo apt-get install --only-upgrade vulnparse-pin`, `sudo dnf upgrade vulnparse-pin`, or `brew upgrade qt-ashley/tap-vpp/vulnparse-pin`.)*
 
 ---
 
@@ -31,11 +59,11 @@ vpp demo --no-ui
 
 ---
 
-## Upgrading from v2.0.x to v2.1.1
+## Upgrading from v2.0.x to v2.1.2
 
-`v2.1.1` (building on `v2.1.0`) is an additive, backward-compatible release. Existing configurations, scan pipelines, and `.vpp.db` workspaces continue working without manual conversion.
+`v2.1.2` (building on `v2.1.0`) is an additive, backward-compatible release. Existing configurations, scan pipelines, and `.vpp.db` workspaces continue working without manual conversion.
 
-### What Is New in v2.1.x (v2.1.0 / v2.1.1)
+### What Is New in v2.1.x (v2.1.0 – v2.1.2)
 
 1. **Five New CLI Subcommands (13 Total):** Alongside the original `v2.0.0` subcommands (`scan`, `demo`, `diff`, `ui`, `export`, `verify`, `defer`, `intel`), `v2.1.0` adds:
    - `vpp gui` — Launches the built-in browser workbench over `.vpp.db` (read-only by default).
@@ -49,7 +77,7 @@ vpp demo --no-ui
 5. **`Remediation@1.0` Minimum Patch Sets & New Exports:** `vpp scan` and `vpp demo` automatically group active findings into ranked remediation actions. `vpp export --format` adds `remediation-json`, `remediation-md`, and `simulator-html`, and `vpp simulate` supports `--output-html`, `--output-md`, and `--output-json`.
 6. **Pre-KEV CI Gate:** `vpp diff` now accepts `--fail-on pre-kev` to fail CI builds (exit code `2`) when newly detected or re-enriched CVEs trigger Pre-KEV breakout warnings.
 
-### Quick `v2.0.x -> v2.1.1` Upgrade Steps
+### Quick `v2.0.x -> v2.1.2` Upgrade Steps
 
 1. Upgrade your installation (`pip install --upgrade vulnparse-pin` or `pipx upgrade vulnparse-pin`; add optional extras like `[ui,ml]` if needed).
 2. Run a quick offline smoke test:

@@ -20,7 +20,12 @@ logs/
 .history/
 .*
 !.dockerignore
+!.gitlab-ci.yml
+!.gitlab/
+!.gitlab/merge_request_templates/
+!.gitlab/merge_request_templates/*.md
 !.github/
+!.github/PULL_REQUEST_TEMPLATE.md
 !.github/workflows/
 !.github/workflows/*.yml
 !.github/workflows/*.yaml
@@ -55,6 +60,8 @@ FINDINGS_BOARD.md
 !plugins/vpp-mcp/mcp_config.json
 !plugins/vpp-mcp/.mcp.json
 !benchmarks/ml/scorecard.json
+!benchmarks/ml/corpus/
+!benchmarks/ml/corpus/**
 
 # Sensitive keys, signatures, env files, runtime DBs & built package artifacts (ordered after all ! negations)
 .env
@@ -72,3 +79,5 @@ FINDINGS_BOARD.md
 *.whl
 packaging/**/__pycache__/
 packaging/**/*.py[cod]
+benchmarks/ml/corpus/**/__pycache__/
+benchmarks/ml/corpus/**/*.py[cod]

@@ -38,6 +38,39 @@ _PATH_METAVARS = frozenset({
 })
 _DIR_METAVARS = frozenset({"DIR"})
 
+_EXACT_DIR_OPTIONS = frozenset({
+    "--output-dir",
+    "--template-dir",
+    "--workspace-root",
+    "--model-dir",
+})
+_EXACT_FILE_OPTIONS = frozenset({
+    "--file",
+    "-f",
+    "--db",
+    "--assets",
+    "--decisions",
+    "--output",
+    "-o",
+    "--output-all",
+    "--output_all",
+    "--log-file",
+    "--corpus",
+    "--exploit-db",
+    "--kev-feed",
+    "--kev",
+    "--epss-feed",
+    "--epss",
+    "--nvd",
+    "--nvd-source",
+    "--osv",
+    "--ghsa",
+    "--nmap",
+    "--nmap-ctx",
+    "--merge",
+    "--verify-runmanifest",
+})
+
 _NO_VALUE_ACTION_TYPES = (
     argparse._StoreTrueAction,
     argparse._StoreFalseAction,
@@ -173,27 +206,12 @@ def _is_path_option(action: argparse.Action, metavar: str) -> tuple[bool, bool]:
     if type_name in {"valid_input_file", "valid_existing_path", "valid_nmap_adapter_file"}:
         return True, False
     for opt in action.option_strings:
-        if any(
-            opt.startswith(prefix)
-            for prefix in (
-                "--file",
-                "--db",
-                "--assets",
-                "--decisions",
-                "--output",
-                "--log-file",
-                "--template-dir",
-                "--workspace-root",
-                "--model-dir",
-                "--corpus",
-                "--exploit-db",
-                "--nvd",
-                "--osv",
-                "--nmap",
-                "--merge",
-            )
-        ):
-            is_dir = opt.endswith("-dir") or opt == "--workspace-root"
+        if opt in _EXACT_DIR_OPTIONS:
+            return True, True
+        if opt in _EXACT_FILE_OPTIONS:
+            return True, False
+        if opt.startswith("--output-"):
+            is_dir = opt.endswith("-dir")
             return True, is_dir
     return False, False
 

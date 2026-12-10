@@ -1071,7 +1071,9 @@ def resolve_run_ids(
             return str(explicit_baseline), str(target_run_id)
         if target_idx + 1 < len(rows):
             return str(rows[target_idx + 1][0]), str(target_run_id)
-        return str(rows[0][0]), str(target_run_id)
+        raise ValueError(
+            f"Target run_id '{target_run_id}' is the oldest recorded run and has no preceding baseline run."
+        )
 
     assert base_run_id is not None
     for r in rows:
@@ -1421,7 +1423,19 @@ def evaluate_fail_gate(report: DiffReport, fail_on: Optional[str]) -> int:
             return 2
         if any(item.is_active and _escalated_to_p1(item) for item in report.threat_intel_escalated):
             return 2
-        if any(_escalated_to_p1(item) for item in report.invalidated_assumptions):
+        if any(
+            _escalated_to_p1(item)
+            or (
+                item.invalidation_kind != "implicit"
+                and _is_p1(
+                    item.target_priority_tier,
+                    item.target_sla_bucket,
+                    oal_compat=item.target_oal_compat,
+                    ssvc_action=item.target_ssvc_action,
+                )
+            )
+            for item in report.invalidated_assumptions
+        ):
             return 2
         return 0
 
@@ -1439,7 +1453,19 @@ def evaluate_fail_gate(report: DiffReport, fail_on: Optional[str]) -> int:
             return 2
         if any(item.is_active and _escalated_into_p2(item) for item in report.threat_intel_escalated):
             return 2
-        if any(_escalated_into_p2(item) for item in report.invalidated_assumptions):
+        if any(
+            _escalated_into_p2(item)
+            or (
+                item.invalidation_kind != "implicit"
+                and _is_p1_or_p2(
+                    item.target_priority_tier,
+                    item.target_sla_bucket,
+                    oal_compat=item.target_oal_compat,
+                    ssvc_action=item.target_ssvc_action,
+                )
+            )
+            for item in report.invalidated_assumptions
+        ):
             return 2
         return 0
 

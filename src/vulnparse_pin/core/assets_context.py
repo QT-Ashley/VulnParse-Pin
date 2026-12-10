@@ -976,6 +976,8 @@ def locked_yaml_file(
     config file, creating non-symlink parent directories first and never leaking
     file descriptors or falling through unlocked on error.
     """
+    if path is None:
+        raise ValueError(f"{label} path must not be None.")
     raw_str = str(path)
     if "\x00" in raw_str or not raw_str.strip():
         raise ValueError(f"{label} path must be a non-empty string without NUL bytes.")
@@ -1056,6 +1058,8 @@ def atomic_write_yaml_bytes(
     Atomically write `data` to `path` via a unique sibling temp file (`O_EXCL | O_NOFOLLOW`),
     `os.fsync`, `fchmod`, and `os.replace`, honoring `PermFileHandler` policies when supplied.
     """
+    if path is None:
+        raise ValueError(f"{label} path must not be None.")
     raw_str = str(path)
     if "\x00" in raw_str or not raw_str.strip():
         raise ValueError(f"{label} path must be a non-empty string without NUL bytes.")
@@ -1064,7 +1068,13 @@ def atomic_write_yaml_bytes(
 
     if pfh is not None:
         p = Path(pfh.ensure_writable_file(p, label=label, create_parents=True, overwrite=True))
-        file_mode = int(getattr(pfh, "file_mode", 0o600) or 0o600)
+        raw_fm = getattr(pfh, "file_mode", None)
+        if raw_fm is None:
+            file_mode = 0o600
+        else:
+            if isinstance(raw_fm, bool) or not isinstance(raw_fm, int) or raw_fm < 0 or raw_fm > 0o777:
+                raise ValueError(f"Invalid POSIX file_mode {raw_fm!r}; expected 0o000..0o777.")
+            file_mode = int(raw_fm)
     else:
         _check_no_symlinks_or_loops(p.parent, label=label)
         if not p.parent.exists():

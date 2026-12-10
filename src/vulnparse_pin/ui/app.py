@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 import re
 from datetime import date, datetime, timezone
@@ -39,17 +40,16 @@ from vulnparse_pin.core.apppaths import AppPaths
 from vulnparse_pin.core.assets_context import (
     AssetContextMatcher,
     DecisionsRegistry,
-    atomic_write_yaml_bytes,
     locked_yaml_file,
     make_deterministic_decision_id,
     merge_decisions_registries,
     upsert_decision,
 )
-from vulnparse_pin.core.classes.dataclass import RunContext, Services
-from vulnparse_pin.core.classes.execution_manifest import LedgerService
+from vulnparse_pin.core.classes.dataclass import RunContext
 from vulnparse_pin.core.config_projector import ConfigProjector, RuntimeConfigBundle
 from vulnparse_pin.core.config_source import ConfigFileSet, ConfigSource
 from vulnparse_pin.core.config_validator import ConfigValidator
+from vulnparse_pin.core.deferral_tx import DeferralTxRequest, execute_transactional_deferral
 from vulnparse_pin.core.diff_engine import DiffEngine
 from vulnparse_pin.core.passes.Remediation.remediation_pass import RemediationPass
 from vulnparse_pin.core.passes.Triage.triage_pass import TriageDecisionPass
@@ -58,7 +58,6 @@ from vulnparse_pin.utils.cvss_utils import resolve_effective_cvss_fields
 from vulnparse_pin.io.pfhandler import PermFileHandler
 from vulnparse_pin.storage.db import VppDatabase
 from vulnparse_pin.storage.repositories import (
-    _table_exists,
     get_finding_detail,
     get_run_summary_counts,
     get_shadow_assets,
@@ -523,6 +522,22 @@ def _format_finding_inspector(
     return "\n".join(lines)
 
 
+def _parse_optional_tri_bool(raw: Any) -> Tuple[bool, Optional[bool]]:
+    """Parse an optional tri-state boolean assumption (`auto`/blank -> None, true/false -> bool)."""
+    if raw is None or raw == Select.BLANK:
+        return True, None
+    if isinstance(raw, bool):
+        return True, raw
+    text = _sanitize_tui_text(raw, single_line=True).strip().lower()
+    if text in ("", "auto", "unset"):
+        return True, None
+    if text in ("true", "yes", "1"):
+        return True, True
+    if text in ("false", "no", "0"):
+        return True, False
+    return False, None
+
+
 class DeferralModal(ModalScreen[Optional[Dict[str, Any]]]):
     """Modal form to record or update a finding deferral/acceptance/mitigation."""
 
@@ -576,10 +591,41 @@ class DeferralModal(ModalScreen[Optional[Dict[str, Any]]]):
                 with Vertical(classes="defer-col-last"):
                     yield Label("Expires (YYYY-MM-DD):")
                     yield Input(placeholder="YYYY-MM-DD", id="defer-expires")
-            yield Label("Rationale:")
-            yield Input(placeholder="Justification for deferral/acceptance/mitigation", id="defer-rationale")
-            yield Label("Owner:")
-            yield Input(placeholder="Owner (e.g., secops@acme.test)", id="defer-owner")
+            with Horizontal(classes="defer-row"):
+                with Vertical(classes="defer-col"):
+                    yield Label("Rationale:")
+                    yield Input(placeholder="Justification for decision", id="defer-rationale")
+                with Vertical(classes="defer-col-last"):
+                    yield Label("Owner:")
+                    yield Input(placeholder="secops@acme.test", id="defer-owner")
+            with Horizontal(classes="defer-row"):
+                with Vertical(classes="defer-col"):
+                    yield Label("Max EPSS (0..1):")
+                    yield Input(placeholder="auto", id="defer-max-epss")
+                with Vertical(classes="defer-col"):
+                    yield Label("Assume in_kev:")
+                    yield Select(
+                        options=[
+                            ("auto", ""),
+                            ("false", "false"),
+                            ("true", "true"),
+                        ],
+                        value="",
+                        allow_blank=False,
+                        id="defer-in-kev",
+                    )
+                with Vertical(classes="defer-col-last"):
+                    yield Label("Internet Facing:")
+                    yield Select(
+                        options=[
+                            ("auto", ""),
+                            ("false", "false"),
+                            ("true", "true"),
+                        ],
+                        value="",
+                        allow_blank=False,
+                        id="defer-internet-exposed",
+                    )
             yield Static("", id="defer-error", markup=False)
             with Horizontal(id="defer-buttons"):
                 yield Button("Save", variant="primary", id="defer-save")
@@ -590,6 +636,53 @@ class DeferralModal(ModalScreen[Optional[Dict[str, Any]]]):
 
     def action_cancel(self) -> None:
         self.dismiss(None)
+
+    def _read_optional_widget_value(self, selector: str) -> Any:
+        try:
+            widget = self.query_one(selector)
+        except Exception:
+            return None
+        val = getattr(widget, "value", None)
+        if val is None or val == Select.BLANK:
+            return None
+        return val
+
+    def _smart_default_assumptions(self) -> Dict[str, Any]:
+        finding = getattr(self, "_finding", None)
+        if not isinstance(finding, dict):
+            finding = {}
+        trace = finding.get("score_trace")
+        if not isinstance(trace, dict):
+            trace = {}
+
+        finding_in_kev = bool(finding.get("in_kev") or trace.get("in_kev"))
+        raw_facing = trace.get("internet_facing")
+        if raw_facing is None:
+            raw_facing = finding.get("internet_facing")
+        finding_facing: Optional[bool] = bool(raw_facing) if raw_facing is not None else None
+
+        raw_epss = finding.get("epss_score")
+        if raw_epss is None:
+            raw_epss = trace.get("epss_score")
+        finding_epss: Optional[float] = None
+        if raw_epss is not None and not isinstance(raw_epss, bool):
+            try:
+                ev = float(raw_epss)
+                if math.isfinite(ev) and 0.0 <= ev <= 1.0:
+                    finding_epss = ev
+            except (TypeError, ValueError):
+                pass
+
+        defaults: Dict[str, Any] = {}
+        if not finding_in_kev:
+            defaults["in_kev"] = False
+        if finding_facing is not None:
+            defaults["internet_facing"] = finding_facing
+        if finding_epss is not None:
+            defaults["max_epss"] = round(min(1.0, finding_epss + 0.05), 4)
+        if not defaults:
+            defaults["max_epss"] = 1.0
+        return defaults
 
     def _submit(self) -> None:
         asset_pattern = _sanitize_tui_text(self.query_one("#defer-asset", Input).value, single_line=True).strip()
@@ -609,10 +702,47 @@ class DeferralModal(ModalScreen[Optional[Dict[str, Any]]]):
                 err_widget.update("Expiry date must use YYYY-MM-DD format.")
                 return
             try:
-                date.fromisoformat(expires)
+                exp_date = date.fromisoformat(expires)
             except ValueError:
                 err_widget.update(f"Invalid calendar expiry date: {expires}")
                 return
+            today_utc = datetime.now(timezone.utc).date()
+            if exp_date <= today_utc:
+                err_widget.update(
+                    f"Expiry date must be strictly in the future (after {today_utc.isoformat()} UTC)."
+                )
+                return
+
+        assumptions: Dict[str, Any] = {}
+        raw_max_epss = self._read_optional_widget_value("#defer-max-epss")
+        max_epss_text = _sanitize_tui_text(raw_max_epss, single_line=True).strip() if raw_max_epss is not None else ""
+        if max_epss_text:
+            try:
+                epss_val = float(max_epss_text)
+            except ValueError:
+                err_widget.update("Max EPSS must be a number between 0.0 and 1.0.")
+                return
+            if not math.isfinite(epss_val) or epss_val < 0.0 or epss_val > 1.0:
+                err_widget.update("Max EPSS must be a finite number between 0.0 and 1.0.")
+                return
+            assumptions["max_epss"] = round(epss_val, 6)
+
+        ok_kev, parsed_kev = _parse_optional_tri_bool(self._read_optional_widget_value("#defer-in-kev"))
+        if not ok_kev:
+            err_widget.update("Assume in_kev must be auto, true, or false.")
+            return
+        if parsed_kev is not None:
+            assumptions["in_kev"] = parsed_kev
+
+        ok_exp, parsed_exp = _parse_optional_tri_bool(self._read_optional_widget_value("#defer-internet-exposed"))
+        if not ok_exp:
+            err_widget.update("Internet Facing assumption must be auto, true, or false.")
+            return
+        if parsed_exp is not None:
+            assumptions["internet_facing"] = parsed_exp
+
+        if not assumptions:
+            assumptions = self._smart_default_assumptions()
 
         payload: Dict[str, Any] = {
             "asset_pattern": asset_pattern,
@@ -620,6 +750,7 @@ class DeferralModal(ModalScreen[Optional[Dict[str, Any]]]):
             "status": status,
             "rationale": rationale,
             "owner": owner,
+            "assumptions": assumptions,
         }
         if expires:
             payload["expires_at"] = expires
@@ -863,6 +994,9 @@ class VppApp(App[None]):
         self.active_run_meta = None
         self.summary_counts = {}
         self.shadow_assets = []
+        self.remediation_actions = []
+        self.selected_remediation_ids = set()
+        self.remediation_sim_result = None
         self.diff_report = None
         self.current_rows = []
         self.total_filtered = 0
@@ -874,6 +1008,14 @@ class VppApp(App[None]):
         self.query_one("#finding-inspector", Static).update(_sanitize_tui_text(inspector, single_line=False))
         self.query_one("#diff-panel", Static).update(_sanitize_tui_text(diff_msg, single_line=False))
         self.query_one("#deferrals-panel", Static).update("No workspace loaded.")
+        try:
+            self.query_one("#remediation-table", DataTable).clear()
+        except Exception:
+            pass
+        try:
+            self.query_one("#remediation-sim-banner", Static).update("No workspace loaded.")
+        except Exception:
+            pass
 
     def _load_decisions_registry(self) -> Optional[DecisionsRegistry]:
         pfh = self._ensure_pfh()
@@ -1015,10 +1157,11 @@ class VppApp(App[None]):
     def _reload_findings_with_db(self, db: VppDatabase) -> None:
         if not self.run_id:
             return
+        priority_query = "P1,P1B" if self.filter_priority == "P1" else self.filter_priority
         rows, total = query_findings_page(
             db,
             self.run_id,
-            priority_tier=self.filter_priority,
+            priority_tier=priority_query,
             scoring_track=self.filter_track,
             in_kev=self.filter_kev,
             pre_kev=self.filter_pre_kev,
@@ -1032,7 +1175,7 @@ class VppApp(App[None]):
             rows, total = query_findings_page(
                 db,
                 self.run_id,
-                priority_tier=self.filter_priority,
+                priority_tier=priority_query,
                 scoring_track=self.filter_track,
                 in_kev=self.filter_kev,
                 pre_kev=self.filter_pre_kev,
@@ -1253,6 +1396,8 @@ class VppApp(App[None]):
             self._set_status(f"[ERR] Failed to simulate remediation: {exc}")
 
     def on_data_table_row_highlighted(self, event: DataTable.RowHighlighted) -> None:
+        if getattr(event.data_table, "id", None) != "findings-table":
+            return
         if event.row_key is None or event.row_key.value is None or not self.run_id:
             return
         fid = str(event.row_key.value)
@@ -1429,7 +1574,8 @@ class VppApp(App[None]):
 
         lines.append("")
         if reg is not None and reg.entries:
-            lines.append(f"Decisions Registry ({len(reg.entries)} rule(s) from {_sanitize_tui_text(str(self.decisions_path))}):")
+            source_label = str(self.decisions_path) if self.decisions_path is not None else "inline assets.yaml"
+            lines.append(f"Decisions Registry ({len(reg.entries)} rule(s) from {_sanitize_tui_text(source_label)}):")
             for ent in reg.entries[:100]:
                 pat = _sanitize_tui_text(ent.asset_pattern or ent.asset_id or "(all assets)")
                 owner = _sanitize_tui_text(ent.owner or "-")
@@ -1633,119 +1779,39 @@ class VppApp(App[None]):
                     or "default"
                 )
 
-            with locked_yaml_file(decisions_target, label="TUI Decisions Config", pfh=pfh) as locked_dec:
-                existed_before = os.path.lexists(str(locked_dec))
-                orig_bytes: Optional[bytes] = None
-                if existed_before:
-                    with pfh.open_for_read(locked_dec, mode="rb", label="TUI Decisions Config", log=False) as fh:
-                        orig_bytes = fh.read()
-
-                inline_decisions: Optional[DecisionsRegistry] = None
+            def _load_inline_decisions() -> Optional[DecisionsRegistry]:
                 raw_assets = getattr(self, "assets_path", None)
                 if raw_assets is not None and os.path.lexists(str(raw_assets)):
                     checked_assets = pfh.ensure_readable_file(raw_assets, label="TUI Assets Config")
                     matcher = AssetContextMatcher.from_file(checked_assets, pfh=pfh)
                     if matcher.inline_decisions:
-                        inline_decisions = matcher.inline_decisions_registry()
+                        return matcher.inline_decisions_registry()
+                return None
 
-                if has_db:
-                    assert cfg_bundle is not None and paths is not None and self.run_id is not None
-                    with VppDatabase(self.db_path, read_only=False) as db:
-                        snap_run_row = db.execute(
-                            "SELECT decisions_sha256, manifest_digest FROM runs WHERE run_id = ?",
-                            [self.run_id],
-                        ).fetchone()
-                        snapshots: List[Tuple[str, List[str], List[Any]]] = []
-                        for tbl in (
-                            "triage_decisions",
-                            "remediation_actions",
-                            "remediation_action_findings",
-                            "ledger_events",
-                        ):
-                            if _table_exists(db.conn, tbl):
-                                cur = db.execute(f"SELECT * FROM {tbl} WHERE run_id = ?", [self.run_id])
-                                snapshots.append((tbl, [d[0] for d in cur.description], cur.fetchall()))
-
-                        try:
-                            saved = upsert_decision(locked_dec, entry, pfh=pfh, hold_lock=False)
-                            reg = DecisionsRegistry.from_file(locked_dec, pfh=pfh)
-                            eff_reg = merge_decisions_registries(reg, inline_decisions) or reg
-                            ui_logger = pfh.logger
-                            services = Services(
-                                db=db,
-                                run_id=self.run_id,
-                                decisions_registry=eff_reg,
-                                ledger=LedgerService(),
-                            )
-                            ctx = RunContext(
-                                paths=paths,
-                                pfh=pfh,
-                                logger=ui_logger,
-                                services=services,
-                                db=db,
-                                run_id=self.run_id,
-                                decisions_registry=eff_reg,
-                            )
-                            TriageDecisionPass(
-                                cfg_bundle.triage_policy,
-                                profile=profile,
-                                decisions_registry=eff_reg,
-                            ).run(ctx)
-                            RemediationPass().run(ctx)
-                            record_deferral_db_update(db, self.run_id, locked_dec, ctx, saved)
-                        except Exception as orig_exc:
-                            rb_errors: List[str] = []
-                            try:
-                                with db.transaction():
-                                    if snap_run_row is not None:
-                                        db.execute(
-                                            "UPDATE runs SET decisions_sha256 = ?, manifest_digest = ? WHERE run_id = ?",
-                                            [snap_run_row[0], snap_run_row[1], self.run_id],
-                                        )
-                                    for tbl, cols_in, rows_in in snapshots:
-                                        if cols_in and _table_exists(db.conn, tbl):
-                                            db.execute(f"DELETE FROM {tbl} WHERE run_id = ?", [self.run_id])
-                                            if rows_in:
-                                                qmarks = ", ".join(["?"] * len(cols_in))
-                                                col_list = ", ".join(cols_in)
-                                                db.conn.executemany(
-                                                    f"INSERT INTO {tbl} ({col_list}) VALUES ({qmarks})",
-                                                    rows_in,
-                                                )
-                            except Exception as db_rb_exc:
-                                rb_errors.append(f"DuckDB rollback failed: {db_rb_exc}")
-                            try:
-                                if existed_before and orig_bytes is not None:
-                                    atomic_write_yaml_bytes(
-                                        locked_dec,
-                                        orig_bytes,
-                                        label="TUI Decisions Config",
-                                        pfh=pfh,
-                                    )
-                                elif not existed_before and os.path.lexists(str(locked_dec)):
-                                    locked_dec.unlink()
-                            except Exception as yaml_rb_exc:
-                                rb_errors.append(f"decisions.yaml rollback failed: {yaml_rb_exc}")
-                            if rb_errors:
-                                raise RuntimeError(
-                                    f"Deferral failed ({orig_exc}) and rollback encountered error(s): {'; '.join(rb_errors)}"
-                                ) from orig_exc
-                            raise
-                else:
-                    try:
-                        saved = upsert_decision(locked_dec, entry, pfh=pfh, hold_lock=False)
-                        DecisionsRegistry.from_file(locked_dec, pfh=pfh)
-                    except Exception:
-                        if existed_before and orig_bytes is not None:
-                            atomic_write_yaml_bytes(
-                                locked_dec,
-                                orig_bytes,
-                                label="TUI Decisions Config",
-                                pfh=pfh,
-                            )
-                        elif not existed_before and os.path.lexists(str(locked_dec)):
-                            locked_dec.unlink()
-                        raise
+            tx_result = execute_transactional_deferral(
+                DeferralTxRequest(
+                    decisions_path=decisions_target,
+                    entry=entry,
+                    decisions_pfh=pfh,
+                    ctx_pfh=pfh,
+                    db_opener=(lambda: VppDatabase(self.db_path, read_only=False)) if has_db else None,
+                    requested_run_id=self.run_id if has_db else None,
+                    bundle=cfg_bundle,
+                    paths=paths,
+                    profile_override=profile if has_db else None,
+                    inline_decisions_loader=_load_inline_decisions,
+                    logger=pfh.logger,
+                    label="TUI Decisions Config",
+                    ledger_component="Triage",
+                    ledger_event_type="DECISION_UPSERT",
+                    lock_fn=locked_yaml_file,
+                    upsert_fn=upsert_decision,
+                    db_record_fn=record_deferral_db_update,
+                    triage_pass_cls=TriageDecisionPass,
+                    remediation_pass_cls=RemediationPass,
+                )
+            )
+            saved = tx_result.decision
 
             self.decisions_path = decisions_target
             self._reload_all()

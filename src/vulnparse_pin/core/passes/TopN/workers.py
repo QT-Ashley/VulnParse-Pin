@@ -69,6 +69,14 @@ def _is_public_ip(ip: str) -> bool:
         return False
 
 
+def _is_private_ip_no_public_ports(
+    ip: str,
+    ports_set: set[int],
+    public_service_ports_set: Any,
+) -> bool:
+    return _is_private_ip(ip) and not any(p in public_service_ports_set for p in ports_set)
+
+
 def _rank_findings_chunk_worker(
     chunk: List[Tuple[str, str, List[str]]],
     scoring_data: Dict[str, Dict[str, Any]],
@@ -201,7 +209,7 @@ def _predicate_matches_worker(
     if pred_name == "ip_is_private":
         return _is_private_ip(ip)
     if pred_name == "ip_is_private_no_public_ports":
-        return _is_private_ip(ip) and not any(p in public_service_ports_set for p in ports_set)
+        return _is_private_ip_no_public_ports(ip, ports_set, public_service_ports_set)
     if pred_name == "any_port_in_public_list":
         return any(p in public_service_ports_set for p in ports_set)
     if pred_name == "port_in":

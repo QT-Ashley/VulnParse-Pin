@@ -8,7 +8,7 @@
   </picture>
 </p>
 
-<h1 align="center">VulnParse‑Pin v2.1.1</h1>
+<h1 align="center">VulnParse‑Pin v2.1.2</h1>
 
 <p align="center"><strong>Turn 100,000 noisy Trivy, OpenVAS, Nuclei, and Nessus alerts into a defensible 20-item patch list—offline, in seconds.</strong></p>
 
@@ -27,12 +27,12 @@
 <a href="https://github.com/sponsors/QT-Ashley">Sponsor</a>
 </p>
 
-![Static Badge](https://img.shields.io/badge/VulnParsePin-vpp-D91E2A?style=plastic&logo=github) ![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg) ![Python Version](https://img.shields.io/badge/python-3.11%2B-blue.svg) ![Security](https://img.shields.io/badge/security-audited-green.svg) ![Release Version](https://img.shields.io/github/v/tag/QT-Ashley/VulnParse-Pin) ![Last Commit](https://img.shields.io/github/last-commit/QT-Ashley/VulnParse-Pin) ![Stars](https://img.shields.io/github/stars/QT-Ashley/VulnParse-Pin) ![Issues](https://img.shields.io/github/issues/QT-Ashley/VulnParse-Pin) [![PyPI Downloads](https://static.pepy.tech/personalized-badge/vulnparse-pin?period=total&units=INTERNATIONAL_SYSTEM&left_color=BRIGHTGREEN&right_color=BRIGHTGREEN&left_text=PyPi+downloads)](https://pepy.tech/projects/vulnparse-pin) [![CodeQL](https://github.com/QT-Ashley/VulnParse-Pin/actions/workflows/codeql.yml/badge.svg)](https://github.com/QT-Ashley/VulnParse-Pin/actions/workflows/codeql.yml) [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/QT-Ashley/VulnParse-Pin/badge)](https://scorecard.dev/viewer/?uri=github.com/QT-Ashley/VulnParse-Pin) [![OpenSSF Best Practices](https://www.bestpractices.dev/projects/17524/badge)](https://www.bestpractices.dev/projects/17524)
+![Static Badge](https://img.shields.io/badge/VulnParsePin-vpp-D91E2A?style=plastic&logo=github) ![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg) ![Python Version](https://img.shields.io/badge/python-3.11%2B-blue.svg) ![Security](https://img.shields.io/badge/security-audited-green.svg) ![Release Version](https://img.shields.io/github/v/tag/QT-Ashley/VulnParse-Pin) ![Last Commit](https://img.shields.io/github/last-commit/QT-Ashley/VulnParse-Pin) ![Stars](https://img.shields.io/github/stars/QT-Ashley/VulnParse-Pin) ![Issues](https://img.shields.io/github/issues/QT-Ashley/VulnParse-Pin) [![PyPI Downloads](https://static.pepy.tech/personalized-badge/vulnparse-pin?period=total&units=INTERNATIONAL_SYSTEM&left_color=BRIGHTGREEN&right_color=BRIGHTGREEN&left_text=PyPi+downloads)](https://pepy.tech/projects/vulnparse-pin) [![CodeQL](https://github.com/QT-Ashley/VulnParse-Pin/actions/workflows/codeql.yml/badge.svg)](https://github.com/QT-Ashley/VulnParse-Pin/actions/workflows/codeql.yml) [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/QT-Ashley/VulnParse-Pin/badge)](https://scorecard.dev/viewer/?uri=github.com/QT-Ashley/VulnParse-Pin) [![OpenSSF Best Practices](https://www.bestpractices.dev/projects/17524/badge)](https://www.bestpractices.dev/projects/17524) [![vpp-mcp MCP server – quality and maintenance score on Glama](https://glama.ai/mcp/servers/QT-Ashley/VulnParse-Pin/badges/score.svg)](https://glama.ai/mcp/servers/QT-Ashley/VulnParse-Pin)
 
 > ⭐ **If you find VulnParse-Pin (`vpp`) useful, consider starring it on [GitHub](https://github.com/QT-Ashley/VulnParse-Pin) or [sponsoring development on GitHub Sponsors](https://github.com/sponsors/QT-Ashley).** Starting with `v2.0.0`, VulnParse-Pin is licensed under **Apache-2.0** with zero copyleft Python runtime dependencies (`v1.0.0–v1.2.2` remain `AGPL-3.0-or-later`).
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/QT-Ashley/VulnParse-Pin/main/documentation/img/vpp-decision-dossier.png" alt="VulnParse-Pin v2.1.1 Decision Defense Dossier (dossier.html)" width="920">
+  <img src="https://raw.githubusercontent.com/QT-Ashley/VulnParse-Pin/main/documentation/img/vpp-decision-dossier.png" alt="VulnParse-Pin v2.1.2 Decision Defense Dossier (dossier.html)" width="920">
 </p>
 
 ## What is VulnParse-Pin?
@@ -59,7 +59,7 @@ pipx install "vulnparse-pin[ui]" && vpp demo
 *(Headless / CI mode without launching a UI: `pipx install vulnparse-pin && vpp demo --no-ui`.)*
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/QT-Ashley/VulnParse-Pin/main/documentation/img/vpp-demo.gif" alt="VulnParse-Pin v2.1.1 interactive offline demo" width="900">
+  <img src="https://raw.githubusercontent.com/QT-Ashley/VulnParse-Pin/main/documentation/img/vpp-demo.gif" alt="VulnParse-Pin v2.1.2 interactive offline demo" width="900">
 </p>
 
 `vpp demo` runs **100% offline in under 2 seconds** against a bundled multi-scanner sample pack (Nessus, Trivy, Nuclei, Semgrep, Nmap, asset rules, deferral waivers, and miniature threat-intel snapshots):
@@ -72,7 +72,7 @@ pipx install "vulnparse-pin[ui]" && vpp demo
 
 ## Why Teams Use VulnParse-Pin
 
-| Traditional Scanners & Spreadsheets | VulnParse-Pin v2.1.1 (`vpp`) |
+| Traditional Scanners & Spreadsheets | VulnParse-Pin v2.1.2 (`vpp`) |
 | --- | --- |
 | Flat CVSS sorting and alert overload | Real-world risk scoring combining CISA KEV, EPSS v5 + velocity, verified exploits, exposure, and scanner reliability |
 | Hundreds of per-CVE tickets | Compresses findings into a minimal ranked patch set with verifiable counterfactual risk reduction (`vpp simulate`) |
@@ -81,7 +81,7 @@ pipx install "vulnparse-pin[ui]" && vpp demo
 | Stale risk-acceptance spreadsheets | Falsifiable waivers (`decisions.yaml`) caught by `vpp diff --fail-on stale-assumption\|pre-kev` plus automated `vpp assets` drift audits |
 | Hours building client or audit decks | One-command offline HTML/Markdown Dossiers, Executive Roadmaps, interactive Simulators, and built-in `vpp gui` |
 
-> **Proven Offline Across 6 Real Scanners (`v2.1.0` Validation Showcase):** Combining live outputs from **Trivy, Grype, OpenGrep SAST, Nuclei, Nmap, and Greenbone/OpenVAS** across 5 targets (3 managed + 2 Shadow IT), `vpp` collapsed **259 raw rows** into **243 deduplicated findings** and **14 ranked patch actions** — where **2 container rebuilds cleared 100% of CISA KEVs** (`4 -> 0`, `54.9%` risk cut), the **Top 3 rebuilds eliminated 95.8% of total operational risk** (`232` findings), and `vpp diff --fail-on stale-assumption` caught **2 invalidated deferrals** (`exit 2`). See the [**Operational Validation Case Study**](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Operational_Validation_Case_Study.md), [**Executive Validation Report**](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/examples/validation-reports/executive_validation_report.md), and all 10 sanitized deliverables in [**`examples/validation-reports/`**](https://github.com/QT-Ashley/VulnParse-Pin/tree/main/examples/validation-reports).
+> **Proven Offline Across 6 Real Scanners (`v2.1.0` Validation Showcase):** Combining live outputs from **Trivy, Grype, OpenGrep SAST, Nuclei, Nmap, and Greenbone/OpenVAS** across 5 targets (3 managed + 2 Shadow IT), `vpp` collapsed **259 raw rows** into **243 deduplicated findings** and **14 ranked patch actions** — where **2 container rebuilds cleared 100% of CISA KEVs** (`4 -> 0`, `55.2%` risk cut), the **Top 3 rebuilds eliminated 95.8% of total operational risk** (`232` findings), and `vpp diff --fail-on stale-assumption` caught **2 invalidated deferrals** (`exit 2`). See the [**Operational Validation Case Study**](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Operational_Validation_Case_Study.md), [**Executive Validation Report**](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/examples/validation-reports/executive_validation_report.md), and all 10 sanitized deliverables in [**`examples/validation-reports/`**](https://github.com/QT-Ashley/VulnParse-Pin/tree/main/examples/validation-reports).
 
 ## Core Capabilities
 
@@ -178,7 +178,7 @@ python -m venv .venv && source .venv/bin/activate && pip install "vulnparse-pin[
 # Non-root multi-arch OCI container (Linux amd64/arm64, --read-only compatible)
 docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges:true \
   --tmpfs /tmp:rw,noexec,nosuid -v "$PWD:/work" -v "vpp-cache:/cache" \
-  ghcr.io/qt-ashley/vulnparse-pin:2.1.1 demo --no-ui --output-dir /work/vpp_demo_output
+  ghcr.io/qt-ashley/vulnparse-pin:2.1.2 demo --no-ui --output-dir /work/vpp_demo_output
 
 # From source (development, test suite & benchmarks)
 git clone https://github.com/QT-Ashley/VulnParse-Pin.git && cd VulnParse-Pin && pip install -e ".[dev,ui,mcp,ml]" && pytest -q

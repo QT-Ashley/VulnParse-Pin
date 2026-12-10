@@ -1,6 +1,6 @@
 # Configs
 
-This page is the technical reference for VulnParse-Pin v2.1.0 configuration files, workspace context YAML (`assets.yaml` and `decisions.yaml`), environment variables, and CLI policy overrides.
+This page is the technical reference for VulnParse-Pin v2.1.2 configuration files, workspace context YAML (`assets.yaml` and `decisions.yaml`), environment variables, and CLI policy overrides.
 
 ## Configuration Surfaces
 

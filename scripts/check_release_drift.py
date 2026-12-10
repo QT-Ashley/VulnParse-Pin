@@ -31,6 +31,16 @@ _DOCKER_FROM_SHA_RE = re.compile(r"^FROM\s+\S+@sha256:[0-9a-f]{64}(?:\s+AS\s+\w+
 _HASH_RE = re.compile(r"--hash=sha256:([0-9a-f]{64})\b")
 _PIP_INSTALL_RE = re.compile(r"\bpip(?:3)?\s+install\b")
 _PY_BUILD_RE = re.compile(r"\bpython(?:3(?:\.\d+)?)?[\"']?\s+-m\s+build\b")
+_GITLAB_PY_BUILD_RE = re.compile(
+    r"""(?:python(?:3(?:\.\d+)?)?|\$\{?[A-Za-z0-9_]*PY[A-Za-z0-9_]*\}?)["']?\s+-m\s+build\b"""
+)
+_RUBY_PIP_INSTALL_RE = re.compile(
+    r"""(?:["']pip(?:3)?["']\s*,\s*["']install["']|\bpip(?:3)?\s+install\b)"""
+)
+_RUBY_PY_BUILD_RE = re.compile(
+    r"""(?:["']-m["']\s*,\s*["']build["']|\bpython(?:3(?:\.\d+)?)?["']?\s+-m\s+build\b)"""
+)
+_RUBY_UPGRADE_PIP_RE = re.compile(r"""(?:--upgrade\s+pip|["']--upgrade["']\s*,\s*["']pip["'])""")
 _TEST_HARDCODED_CLI_VER_RE = re.compile(
     r"\bassert\b[^\n]*(?:['\"]vpp\s+[0-9]+\.[0-9]+\.[0-9]+['\"]"
     r"|['\"][0-9]+\.[0-9]+\.[0-9]+['\"]\s+in\s+[A-Za-z_][A-Za-z0-9_]*\.stdout)"
@@ -59,7 +69,11 @@ REQUIRED_TRACKED_FILES = (
     ".github/workflows/docs-pages.yml",
     ".github/workflows/codeql.yml",
     ".github/workflows/scorecard.yml",
+    ".github/workflows/ml-quarterly-retrain.yml",
+    ".github/PULL_REQUEST_TEMPLATE.md",
     ".github/dependabot.yml",
+    ".gitlab-ci.yml",
+    ".gitlab/merge_request_templates/Default.md",
     "examples/deploy/requirements-runtime.txt",
     "fuzz/__init__.py",
     "fuzz/fuzz_parsers.py",
@@ -73,15 +87,27 @@ REQUIRED_TRACKED_FILES = (
     "plugins/vpp-mcp/plugin.json",
     "plugins/vpp-mcp/mcp_config.json",
     "plugins/vpp-mcp/.mcp.json",
+    "benchmarks/ml/harvest_corpus.py",
     "benchmarks/ml/scorecard.json",
+    "benchmarks/ml/corpus/dataset_manifest.json",
+    "benchmarks/ml/corpus/aci_train.jsonl",
+    "benchmarks/ml/corpus/aci_eval.jsonl",
+    "benchmarks/ml/corpus/pre_kev_train.jsonl",
+    "benchmarks/ml/corpus/pre_kev_eval.jsonl",
     "src/vulnparse_pin/resources/models/aci_v3_core.json",
     "src/vulnparse_pin/resources/models/aci_v3_core.json.sig.json",
     "src/vulnparse_pin/resources/models/pre_kev_v1_core.json",
     "src/vulnparse_pin/resources/models/pre_kev_v1_core.json.sig.json",
+    "src/vulnparse_pin/resources/models/corpus/corpus_manifest.json",
+    "src/vulnparse_pin/resources/models/corpus/aci_reference.jsonl",
+    "src/vulnparse_pin/resources/models/corpus/pre_kev_reference.jsonl",
 )
 
 STATIC_0644_ASSETS = (
     "scripts/check_release_drift.py",
+    "CONTRIBUTING.md",
+    ".github/PULL_REQUEST_TEMPLATE.md",
+    ".gitlab/merge_request_templates/Default.md",
     "examples/deploy/requirements-runtime.txt",
     "packaging/requirements-build.txt",
     "packaging/requirements-core.txt",
@@ -94,10 +120,18 @@ STATIC_0644_ASSETS = (
     "plugins/vpp-mcp/mcp_config.json",
     "plugins/vpp-mcp/.mcp.json",
     "benchmarks/ml/scorecard.json",
+    "benchmarks/ml/corpus/dataset_manifest.json",
+    "benchmarks/ml/corpus/aci_train.jsonl",
+    "benchmarks/ml/corpus/aci_eval.jsonl",
+    "benchmarks/ml/corpus/pre_kev_train.jsonl",
+    "benchmarks/ml/corpus/pre_kev_eval.jsonl",
     "src/vulnparse_pin/resources/models/aci_v3_core.json",
     "src/vulnparse_pin/resources/models/aci_v3_core.json.sig.json",
     "src/vulnparse_pin/resources/models/pre_kev_v1_core.json",
     "src/vulnparse_pin/resources/models/pre_kev_v1_core.json.sig.json",
+    "src/vulnparse_pin/resources/models/corpus/corpus_manifest.json",
+    "src/vulnparse_pin/resources/models/corpus/aci_reference.jsonl",
+    "src/vulnparse_pin/resources/models/corpus/pre_kev_reference.jsonl",
 )
 
 
@@ -252,33 +286,59 @@ def scan_test_source_for_hardcoded_cli_version(source: str, label: str) -> list[
 def check_changelog_parity(changelog_text: str, version: str) -> list[str]:
     """Validate [Unreleased] ordering, current release heading, and bottom compare links."""
     issues: list[str] = []
-    base_ver = version.split("-", 1)[0]
+    target_ver = version.strip()
+    is_prerelease = "-" in target_ver
+    base_ver = target_ver.split("-", 1)[0]
     lines = changelog_text.splitlines()
     unreleased_idx: int | None = None
     release_idx: int | None = None
     for idx, line in enumerate(lines, start=1):
         if unreleased_idx is None and line.startswith("## [Unreleased]"):
             unreleased_idx = idx
-        if release_idx is None and (
-            line.startswith(f"## [{version}]") or line.startswith(f"## [{base_ver}]")
-        ):
+        if release_idx is None and line.startswith(f"## [{target_ver}]"):
             release_idx = idx
     if unreleased_idx is None:
         issues.append("Gate 1: CHANGELOG.md missing '## [Unreleased]' section")
     if release_idx is None:
-        issues.append(f"Gate 1: CHANGELOG.md missing release heading for {version}")
+        issues.append(f"Gate 1: CHANGELOG.md missing release heading for {target_ver}")
     if unreleased_idx is not None and release_idx is not None and unreleased_idx >= release_idx:
         issues.append("Gate 1: CHANGELOG.md '## [Unreleased]' must appear above current release heading")
 
-    unreleased_link = f"[Unreleased]: https://github.com/QT-Ashley/VulnParse-Pin/compare/v{base_ver}...HEAD"
-    if unreleased_link not in changelog_text:
+    if is_prerelease:
+        if any(line.startswith(f"## [{base_ver}]") for line in lines):
+            issues.append(
+                f"Gate 1: CHANGELOG.md contains stable heading '## [{base_ver}]' for pre-release version {target_ver!r}"
+            )
+        stable_unrel_re = re.compile(
+            rf"^\[Unreleased\]:\s+https://github\.com/QT-Ashley/VulnParse-Pin/compare/v{re.escape(base_ver)}\.\.\.HEAD\s*$",
+            re.MULTILINE,
+        )
+        if stable_unrel_re.search(changelog_text):
+            issues.append(
+                f"Gate 1: CHANGELOG.md uses stable compare link v{base_ver}...HEAD for pre-release version {target_ver!r}"
+            )
+        stable_rel_re = re.compile(
+            rf"^\[{re.escape(base_ver)}\]:\s+https://github\.com/QT-Ashley/VulnParse-Pin/compare/\S+\.\.\.v{re.escape(base_ver)}\s*$",
+            re.MULTILINE,
+        )
+        if stable_rel_re.search(changelog_text):
+            issues.append(
+                f"Gate 1: CHANGELOG.md contains stable bottom compare link [{base_ver}] for pre-release version {target_ver!r}"
+            )
+
+    unreleased_link = f"[Unreleased]: https://github.com/QT-Ashley/VulnParse-Pin/compare/v{target_ver}...HEAD"
+    unreleased_link_re = re.compile(
+        rf"^\[Unreleased\]:\s+https://github\.com/QT-Ashley/VulnParse-Pin/compare/v{re.escape(target_ver)}\.\.\.HEAD\s*$",
+        re.MULTILINE,
+    )
+    if not unreleased_link_re.search(changelog_text):
         issues.append(f"Gate 1: CHANGELOG.md missing compare link {unreleased_link!r}")
     rel_link_re = re.compile(
-        rf"^\[{re.escape(base_ver)}\]:\s+https://github\.com/QT-Ashley/VulnParse-Pin/compare/\S+\.\.\.v{re.escape(base_ver)}\s*$",
+        rf"^\[{re.escape(target_ver)}\]:\s+https://github\.com/QT-Ashley/VulnParse-Pin/compare/\S+\.\.\.v{re.escape(target_ver)}\s*$",
         re.MULTILINE,
     )
     if not rel_link_re.search(changelog_text):
-        issues.append(f"Gate 1: CHANGELOG.md missing bottom compare link for [{base_ver}]")
+        issues.append(f"Gate 1: CHANGELOG.md missing bottom compare link for [{target_ver}]")
     return issues
 
 
@@ -485,6 +545,9 @@ def _check_gate3_and_4_ignores_and_modes(repo_root: Path, version: str) -> list[
             "wheelhouse/signing.key",
             "fuzz/fuzz_parsers.py",
             "scripts/check_release_drift.py",
+            ".gitlab-ci.yml",
+            ".gitlab/merge_request_templates/Default.md",
+            "benchmarks/ml/corpus/dataset_manifest.json",
             ".env",
         )
         for rel in must_exclude:
@@ -495,6 +558,8 @@ def _check_gate3_and_4_ignores_and_modes(repo_root: Path, version: str) -> list[
             f"wheelhouse/vulnparse_pin-{version}-py3-none-any.whl",
             "packaging/requirements-runtime.txt",
             "src/vulnparse_pin/__init__.py",
+            "src/vulnparse_pin/resources/models/corpus/corpus_manifest.json",
+            "src/vulnparse_pin/resources/models/corpus/aci_reference.jsonl",
             "pyproject.toml",
             "LICENSE",
             "NOTICE",
@@ -535,6 +600,175 @@ def _iter_repo_python_files(repo_root: Path) -> list[Path]:
     ]
 
 
+def _check_pip_install_segment(seg: str, rel: str) -> list[str]:
+    """Enforce --require-hashes plus either --only-binary=:all: or local-wheel (--no-index --no-deps)."""
+    if "--require-hashes" not in seg:
+        return [f"Gate 5: unhashed pip install in {rel}: {seg!r}"]
+    has_only_binary = "--only-binary=:all:" in seg
+    has_local_wheel = "--no-index" in seg and "--no-deps" in seg
+    if not (has_only_binary or has_local_wheel):
+        return [
+            f"Gate 5: pip install missing --only-binary=:all: or local-wheel (--no-index --no-deps) in {rel}: {seg!r}"
+        ]
+    return []
+
+
+def _iter_ruby_statements(raw_ruby: str) -> list[str]:
+    stmts: list[str] = []
+    buf: list[str] = []
+    for raw_line in raw_ruby.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            if buf:
+                stmts.append(" ".join(buf))
+                buf = []
+            continue
+        buf.append(stripped)
+        if not stripped.endswith((",", "\\")):
+            stmts.append(" ".join(buf))
+            buf = []
+    if buf:
+        stmts.append(" ".join(buf))
+    return stmts
+
+
+def check_formula_supply_chain(
+    formula_text: str, rel: str = "packaging/Formula/vulnparse-pin.rb.tmpl"
+) -> list[str]:
+    """Audit Homebrew Formula template for hash-locked pip installs and --no-isolation builds."""
+    issues: list[str] = []
+    if _RUBY_UPGRADE_PIP_RE.search(formula_text):
+        issues.append(f"Gate 5: unpinned '--upgrade pip' in {rel}")
+    for stmt in _iter_ruby_statements(formula_text):
+        if _RUBY_PIP_INSTALL_RE.search(stmt):
+            issues.extend(_check_pip_install_segment(stmt, rel))
+        if _RUBY_PY_BUILD_RE.search(stmt) and "--no-isolation" not in stmt:
+            issues.append(f"Gate 5: isolated python -m build in {rel}: {stmt!r}")
+    return issues
+
+
+def check_packaging_python_supply_chain(py_text: str, rel: str) -> list[str]:
+    """Audit packaging/*.py command lists and string literals for unhashed pip installs or isolated builds."""
+    issues: list[str] = []
+    try:
+        tree = ast.parse(py_text, filename=rel)
+    except SyntaxError:
+        return issues
+
+    docstring_nodes: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if (
+                node.body
+                and isinstance(node.body[0], ast.Expr)
+                and isinstance(node.body[0].value, ast.Constant)
+                and isinstance(node.body[0].value.value, str)
+            ):
+                docstring_nodes.add(id(node.body[0].value))
+
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.List, ast.Tuple)):
+            str_elts = [
+                elt.value
+                for elt in node.elts
+                if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+            ]
+            if not str_elts:
+                continue
+            has_pip_install = any(
+                (
+                    str_elts[idx] in ("pip", "pip3")
+                    or str_elts[idx].endswith("/pip")
+                    or str_elts[idx].endswith("/pip3")
+                )
+                and str_elts[idx + 1] == "install"
+                for idx in range(len(str_elts) - 1)
+            )
+            if has_pip_install:
+                seg = " ".join(str_elts)
+                if "--upgrade" in str_elts and "pip" in str_elts[str_elts.index("install") + 1 :]:
+                    issues.append(f"Gate 5: unpinned '--upgrade pip' in {rel}: {seg!r}")
+                issues.extend(_check_pip_install_segment(seg, rel))
+            has_py_build = any(
+                str_elts[idx] == "-m" and str_elts[idx + 1] == "build"
+                for idx in range(len(str_elts) - 1)
+            )
+            if has_py_build and "--no-isolation" not in str_elts:
+                issues.append(f"Gate 5: isolated python -m build in {rel}: {' '.join(str_elts)!r}")
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            if id(node) in docstring_nodes:
+                continue
+            val = node.value
+            if "--upgrade pip" in val:
+                issues.append(f"Gate 5: unpinned '--upgrade pip' in {rel}")
+            for seg in _iter_shell_segments(val):
+                if _PIP_INSTALL_RE.search(seg):
+                    issues.extend(_check_pip_install_segment(seg, rel))
+                if _PY_BUILD_RE.search(seg) and "--no-isolation" not in seg:
+                    issues.append(f"Gate 5: isolated python -m build in {rel}: {seg!r}")
+        elif isinstance(node, ast.JoinedStr):
+            joined = "".join(
+                part.value if isinstance(part, ast.Constant) and isinstance(part.value, str) else " <expr> "
+                for part in node.values
+            )
+            if "--upgrade pip" in joined:
+                issues.append(f"Gate 5: unpinned '--upgrade pip' in {rel}")
+            for seg in _iter_shell_segments(joined):
+                if _PIP_INSTALL_RE.search(seg):
+                    issues.extend(_check_pip_install_segment(seg, rel))
+                if _PY_BUILD_RE.search(seg) and "--no-isolation" not in seg:
+                    issues.append(f"Gate 5: isolated python -m build in {rel}: {seg!r}")
+    return issues
+
+
+def check_workflow_permissions(wf_text: str, rel: str) -> list[str]:
+    """Verify workflow declares top-level permissions: and never grants write-all."""
+    issues: list[str] = []
+    lines = wf_text.splitlines()
+    found_top_level = False
+    for idx, line in enumerate(lines):
+        m = re.match(r"^permissions\s*:(.*)$", line)
+        if not m:
+            continue
+        inline_val = m.group(1).split("#", 1)[0].strip()
+        if inline_val:
+            found_top_level = True
+            break
+        # Block mapping: verify the next non-blank, non-comment line is indented
+        for nxt in lines[idx + 1 :]:
+            stripped = nxt.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            if nxt.startswith((" ", "\t")):
+                found_top_level = True
+            break
+        break
+    if not found_top_level:
+        issues.append(f"Gate 5: missing top-level 'permissions:' declaration in {rel}")
+
+    non_comment = "\n".join(ln.split("#", 1)[0] for ln in lines)
+    if re.search(r"\bwrite-all\b", non_comment, re.IGNORECASE):
+        issues.append(f"Gate 5: forbidden 'write-all' permission in {rel}")
+    return issues
+
+
+def check_gitlab_ci_supply_chain(gitlab_text: str, rel: str = ".gitlab-ci.yml") -> list[str]:
+    """Audit .gitlab-ci.yml for hash-locked pip installs, --no-isolation builds, and trailing newline."""
+    issues: list[str] = []
+    if "--upgrade pip" in gitlab_text:
+        issues.append(f"Gate 5: unpinned '--upgrade pip' in {rel}")
+    if not gitlab_text.endswith("\n"):
+        issues.append(f"Gate 5: missing trailing newline in {rel}")
+    for seg in _iter_shell_segments(gitlab_text):
+        if _PIP_INSTALL_RE.search(seg):
+            if "--upgrade pip" not in seg and re.search(r"(?:--upgrade|-U)\b.*\bpip\b", seg):
+                issues.append(f"Gate 5: unpinned '--upgrade pip' in {rel}: {seg!r}")
+            issues.extend(_check_pip_install_segment(seg, rel))
+        if (_PY_BUILD_RE.search(seg) or _GITLAB_PY_BUILD_RE.search(seg)) and "--no-isolation" not in seg:
+            issues.append(f"Gate 5: isolated python -m build in {rel}: {seg!r}")
+    return issues
+
+
 def _check_gate5_ast_and_supply_chain(repo_root: Path) -> list[str]:
     issues: list[str] = []
     for py_path in _iter_repo_python_files(repo_root):
@@ -556,8 +790,8 @@ def _check_gate5_ast_and_supply_chain(repo_root: Path) -> list[str]:
             if not _DOCKER_FROM_SHA_RE.match(fl):
                 issues.append(f"Gate 5: unpinned FROM in {df_rel}: {fl!r}")
         for seg in _iter_shell_segments(text):
-            if _PIP_INSTALL_RE.search(seg) and "--require-hashes" not in seg:
-                issues.append(f"Gate 5: unhashed pip install in {df_rel}: {seg!r}")
+            if _PIP_INSTALL_RE.search(seg):
+                issues.extend(_check_pip_install_segment(seg, df_rel))
             if _PY_BUILD_RE.search(seg) and "--no-isolation" not in seg:
                 issues.append(f"Gate 5: isolated python -m build in {df_rel}: {seg!r}")
         if df_rel == "examples/deploy/Dockerfile" and re.search(
@@ -568,15 +802,29 @@ def _check_gate5_ast_and_supply_chain(repo_root: Path) -> list[str]:
                 "(breaks BuildKit standalone context lstat; wildcard first segment e.g. example[s]/deplo[y]/)"
             )
 
+    formula_rel = "packaging/Formula/vulnparse-pin.rb.tmpl"
+    formula_path = repo_root / formula_rel
+    if not formula_path.is_file():
+        issues.append(f"Gate 5: missing {formula_rel}")
+    else:
+        issues.extend(check_formula_supply_chain(formula_path.read_text(encoding="utf-8"), formula_rel))
+
+    packaging_dir = repo_root / "packaging"
+    if packaging_dir.is_dir():
+        for pkg_py in sorted(packaging_dir.glob("*.py")):
+            pkg_rel = pkg_py.relative_to(repo_root).as_posix()
+            issues.extend(check_packaging_python_supply_chain(pkg_py.read_text(encoding="utf-8"), pkg_rel))
+
     wf_dir = repo_root / ".github" / "workflows"
     wf_files = sorted(wf_dir.glob("*.yml")) + sorted(wf_dir.glob("*.yaml"))
-    if len(wf_files) < 6:
-        issues.append(f"Gate 5: expected >= 6 workflow files under .github/workflows/, found {len(wf_files)}")
+    if len(wf_files) < 7:
+        issues.append(f"Gate 5: expected >= 7 workflow files under .github/workflows/, found {len(wf_files)}")
 
     uses_re = re.compile(r"^\s*(?:-\s*)?uses:\s*([^\s#]+)")
     for wf_path in wf_files:
         text = wf_path.read_text(encoding="utf-8")
         rel = wf_path.relative_to(repo_root).as_posix()
+        issues.extend(check_workflow_permissions(text, rel))
         if "codeql[" in text.lower():
             issues.append(f"Gate 5: forbidden CodeQL suppression in {rel}")
         if "--upgrade pip" in text:
@@ -598,10 +846,15 @@ def _check_gate5_ast_and_supply_chain(repo_root: Path) -> list[str]:
                             f"Gate 5: actions/checkout missing persist-credentials: false in {rel}:{idx + 1}"
                         )
         for seg in _iter_shell_segments(text):
-            if _PIP_INSTALL_RE.search(seg) and "--require-hashes" not in seg:
-                issues.append(f"Gate 5: unhashed pip install in {rel}: {seg!r}")
+            if _PIP_INSTALL_RE.search(seg):
+                issues.extend(_check_pip_install_segment(seg, rel))
             if _PY_BUILD_RE.search(seg) and "--no-isolation" not in seg:
                 issues.append(f"Gate 5: isolated python -m build in {rel}: {seg!r}")
+
+    gitlab_rel = ".gitlab-ci.yml"
+    gitlab_path = repo_root / gitlab_rel
+    if gitlab_path.is_file():
+        issues.extend(check_gitlab_ci_supply_chain(gitlab_path.read_text(encoding="utf-8"), gitlab_rel))
     return issues
 
 
@@ -673,6 +926,9 @@ def _check_gate6_docs_and_mkdocs(repo_root: Path, version: str) -> list[str]:
     public_md_files: list[Path] = [
         repo_root / "README.md",
         repo_root / "CHANGELOG.md",
+        repo_root / "CONTRIBUTING.md",
+        repo_root / ".github" / "PULL_REQUEST_TEMPLATE.md",
+        repo_root / ".gitlab" / "merge_request_templates" / "Default.md",
         repo_root / "examples" / "README.md",
         repo_root / "plugins" / "vpp-mcp" / "README.md",
     ]

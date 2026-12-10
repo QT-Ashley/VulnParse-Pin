@@ -2,6 +2,7 @@
 # Copyright 2025-2026 Quashawn Ashley
 
 from dataclasses import dataclass, field
+import math
 from typing import Any, Dict, List, Optional, Tuple, TYPE_CHECKING
 from datetime import datetime
 
@@ -251,10 +252,20 @@ class FeedSpec:
         :return: Hours value
         :rtype: float
         """
-        if hasattr(self, "ttl_hours_value") and self.ttl_hours_value is not None:
-            return float(self.ttl_hours_value)
-        if hasattr(self, "ttl_hours") and self.ttl_seconds is not None:
-            return float(self.ttl_seconds) / 3600
+        if self.ttl_hours_value is not None:
+            if isinstance(self.ttl_hours_value, bool):
+                raise ValueError("FeedSpec.ttl_hours_value must be a finite number, not bool.")
+            val = float(self.ttl_hours_value)
+            if not math.isfinite(val):
+                raise ValueError(f"FeedSpec.ttl_hours_value must be finite, got {self.ttl_hours_value!r}.")
+            return val
+        if self.ttl_seconds is not None:
+            if isinstance(self.ttl_seconds, bool):
+                raise ValueError("FeedSpec.ttl_seconds must be a finite number, not bool.")
+            sec = float(self.ttl_seconds)
+            if not math.isfinite(sec):
+                raise ValueError(f"FeedSpec.ttl_seconds must be finite, got {self.ttl_seconds!r}.")
+            return sec / 3600.0
         # Default TTL if not configured
         return 24.0
 

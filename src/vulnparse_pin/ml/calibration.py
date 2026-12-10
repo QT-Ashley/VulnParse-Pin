@@ -9,22 +9,51 @@ import math
 from typing import Any, Dict, Sequence, Tuple
 
 
+def _require_finite_float(val: Any, *, name: str) -> float:
+    if isinstance(val, bool) or val is None:
+        raise ValueError(f"{name} must be a finite real number, got {val!r}.")
+    try:
+        f = float(val)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a finite real number, got {val!r}.") from exc
+    if not math.isfinite(f):
+        raise ValueError(f"Non-finite {name}: must be finite, got {val!r}.")
+    return f
+
+
+def _require_finite_label(val: Any, *, name: str = "y_true") -> float:
+    if val is None:
+        raise ValueError(f"{name} must be a finite numeric label, got None.")
+    try:
+        f = float(val)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a finite numeric label, got {val!r}.") from exc
+    if not math.isfinite(f):
+        raise ValueError(f"Non-finite {name}: must be finite, got {val!r}.")
+    return f
+
+
 def sigmoid(z: float) -> float:
     """Numerically stable logistic sigmoid."""
-    if z >= 35.0:
+    zf = _require_finite_float(z, name="z")
+    if zf >= 35.0:
         return 1.0 - 1e-15
-    if z <= -35.0:
+    if zf <= -35.0:
         return 1e-15
-    if z >= 0.0:
-        ez = math.exp(-z)
+    if zf >= 0.0:
+        ez = math.exp(-zf)
         return 1.0 / (1.0 + ez)
-    ez = math.exp(z)
+    ez = math.exp(zf)
     return ez / (1.0 + ez)
 
 
 def logit(p: float, eps: float = 1e-7) -> float:
     """Numerically bounded log-odds transform."""
-    clipped = min(max(float(p), eps), 1.0 - eps)
+    pf = _require_finite_float(p, name="p")
+    epsf = _require_finite_float(eps, name="eps")
+    if epsf <= 0.0 or epsf >= 0.5:
+        raise ValueError(f"eps must be in (0, 0.5), got {eps!r}.")
+    clipped = min(max(pf, epsf), 1.0 - epsf)
     return math.log(clipped / (1.0 - clipped))
 
 
@@ -35,7 +64,9 @@ def compute_brier_score(y_true: Sequence[int], y_prob: Sequence[float]) -> float
         raise ValueError("y_true and y_prob must be non-empty sequences of equal length.")
     total = 0.0
     for yt, yp in zip(y_true, y_prob):
-        diff = float(yp) - float(yt)
+        yf = _require_finite_label(yt, name="y_true")
+        pf = _require_finite_float(yp, name="y_prob")
+        diff = pf - yf
         total += diff * diff
     return round(total / float(n), 6)
 
@@ -51,11 +82,13 @@ def compute_ece(y_true: Sequence[int], y_prob: Sequence[float], *, n_bins: int =
     bin_true_sums = [0.0] * bins
 
     for yt, yp in zip(y_true, y_prob):
-        p = min(max(float(yp), 0.0), 1.0)
+        yf = _require_finite_label(yt, name="y_true")
+        pf = _require_finite_float(yp, name="y_prob")
+        p = min(max(pf, 0.0), 1.0)
         idx = min(bins - 1, int(p * bins))
         bin_counts[idx] += 1
         bin_prob_sums[idx] += p
-        bin_true_sums[idx] += float(yt)
+        bin_true_sums[idx] += yf
 
     ece = 0.0
     for idx in range(bins):
@@ -73,12 +106,16 @@ def compute_roc_auc(y_true: Sequence[int], y_score: Sequence[float]) -> float:
     n = len(y_true)
     if n == 0 or n != len(y_score):
         raise ValueError("y_true and y_score must be non-empty sequences of equal length.")
-    pos_total = sum(1 for y in y_true if int(y) > 0)
+    validated = [
+        (_require_finite_float(s, name="y_score"), 1 if _require_finite_label(y, name="y_true") > 0.0 else 0)
+        for y, s in zip(y_true, y_score)
+    ]
+    pos_total = sum(lbl for _, lbl in validated)
     neg_total = n - pos_total
     if pos_total == 0 or neg_total == 0:
-        return 1.0 if pos_total == n else 0.5
+        return 0.5
 
-    paired = sorted(((float(s), 1 if int(y) > 0 else 0) for y, s in zip(y_true, y_score)), key=lambda item: item[0])
+    paired = sorted(validated, key=lambda item: item[0])
     rank_sum_pos = 0.0
     i = 0
     while i < n:
@@ -99,14 +136,15 @@ def compute_pr_auc(y_true: Sequence[int], y_score: Sequence[float]) -> float:
     n = len(y_true)
     if n == 0 or n != len(y_score):
         raise ValueError("y_true and y_score must be non-empty sequences of equal length.")
-    pos_total = sum(1 for y in y_true if int(y) > 0)
+    validated = [
+        (_require_finite_float(s, name="y_score"), 1 if _require_finite_label(y, name="y_true") > 0.0 else 0)
+        for y, s in zip(y_true, y_score)
+    ]
+    pos_total = sum(lbl for _, lbl in validated)
     if pos_total == 0:
         return 0.0
 
-    paired = sorted(
-        ((float(s), 1 if int(y) > 0 else 0) for y, s in zip(y_true, y_score)),
-        key=lambda item: -item[0],
-    )
+    paired = sorted(validated, key=lambda item: -item[0])
     tp = 0
     fp = 0
     prev_recall = 0.0
@@ -144,9 +182,12 @@ def fit_platt_scaler(
     n = len(scores)
     if n == 0 or n != len(y_true):
         raise ValueError("scores and y_true must be non-empty sequences of equal length.")
+    l2_reg_f = _require_finite_float(l2_reg, name="l2_reg")
+    if l2_reg_f < 0.0:
+        raise ValueError(f"l2_reg must be >= 0.0, got {l2_reg!r}.")
 
-    zs = [logit(s) if from_probs else float(s) for s in scores]
-    ys = [1 if int(y) > 0 else 0 for y in y_true]
+    zs = [logit(s) if from_probs else _require_finite_float(s, name="scores") for s in scores]
+    ys = [1 if _require_finite_label(y, name="y_true") > 0.0 else 0 for y in y_true]
     n_pos = sum(ys)
     n_neg = n - n_pos
     if n_pos == 0 or n_neg == 0:
@@ -164,14 +205,14 @@ def fit_platt_scaler(
         for z_i, t_i in zip(zs, targets):
             pred = min(max(sigmoid(ca * z_i + cb), 1e-12), 1.0 - 1e-12)
             loss -= t_i * math.log(pred) + (1.0 - t_i) * math.log(1.0 - pred)
-        return (loss / float(n)) + 0.5 * l2_reg * ((ca - 1.0) ** 2 + cb * cb)
+        return (loss / float(n)) + 0.5 * l2_reg_f * ((ca - 1.0) ** 2 + cb * cb)
 
     cur_loss = _obj(a, b)
     for _ in range(max_iter):
-        g_a = l2_reg * (a - 1.0)
-        g_b = l2_reg * b
-        h_aa = l2_reg + 1e-6
-        h_bb = l2_reg + 1e-6
+        g_a = l2_reg_f * (a - 1.0)
+        g_b = l2_reg_f * b
+        h_aa = l2_reg_f + 1e-6
+        h_bb = l2_reg_f + 1e-6
         h_ab = 0.0
 
         for z_i, t_i in zip(zs, targets):
@@ -220,7 +261,9 @@ def evaluate_calibration(
     n = len(y_true)
     if n == 0 or n != len(y_prob):
         raise ValueError("y_true and y_prob must be non-empty sequences of equal length.")
-    pos_count = sum(1 for y in y_true if int(y) > 0)
+    ys = [_require_finite_label(y, name="y_true") for y in y_true]
+    _ = [_require_finite_float(p, name="y_prob") for p in y_prob]
+    pos_count = sum(1 for y in ys if y > 0.0)
     neg_count = n - pos_count
     return {
         "roc_auc": compute_roc_auc(y_true, y_prob),

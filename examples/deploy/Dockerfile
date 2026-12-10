@@ -1,21 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
-# PyPI / Wheelhouse Self-Build Dockerfile for VulnParse-Pin v2.1.1 (Apache-2.0)
+# PyPI / Wheelhouse Self-Build Dockerfile for VulnParse-Pin v2.1.2 (Apache-2.0)
 #
-# Use the repository-root `Dockerfile` (`docker build -t vulnparse-pin:2.1.1 .`) to
+# Use the repository-root `Dockerfile` (`docker build -t vulnparse-pin:2.1.2 .`) to
 # build directly from a git checkout, or pull the official attested multi-arch image:
-#   docker pull ghcr.io/qt-ashley/vulnparse-pin:2.1.1
+#   docker pull ghcr.io/qt-ashley/vulnparse-pin:2.1.2
 #
 # Use this standalone Dockerfile when building from PyPI or an offline wheelhouse archive
 # without cloning the full repository source tree. Every dependency and the VulnParse-Pin
 # binary wheel itself are verified with SHA-256 hashes (fail-closed).
 #
 # Build examples (replace <wheel-sha256> with the 64-hex SHA-256 from release SHA256SUMS):
-#   docker build -t vulnparse-pin:2.1.1 \
+#   docker build -t vulnparse-pin:2.1.2 \
 #     --build-arg VPP_PYPI_SHA256=<wheel-sha256> \
 #     -f examples/deploy/Dockerfile examples/deploy
 #
 #   # Offline build from a local wheelhouse copied into ./wheelhouse:
-#   docker build -t vulnparse-pin:2.1.1 \
+#   docker build -t vulnparse-pin:2.1.2 \
 #     --build-arg VPP_PYPI_SHA256=<wheel-sha256> \
 #     --build-arg PIP_NO_INDEX=1 \
 #     --build-arg PIP_FIND_LINKS=/wheels \
@@ -25,12 +25,12 @@
 #   docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges:true \
 #     --tmpfs /tmp:rw,noexec,nosuid \
 #     -v "$PWD:/work" -v "vpp-cache:/cache" \
-#     vulnparse-pin:2.1.1 demo --no-ui --output-dir /work/vpp_demo_output --db /work/.vpp-demo.db
+#     vulnparse-pin:2.1.2 demo --no-ui --output-dir /work/vpp_demo_output --db /work/.vpp-demo.db
 
 # --- Stage 1: Build virtual environment and install hash-verified binary wheels ---
 FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS builder
 
-ARG VPP_PYPI_VERSION="2.1.1"
+ARG VPP_PYPI_VERSION="2.1.2"
 ARG VPP_PYPI_SHA256=""
 ARG PIP_NO_INDEX="0"
 ARG PIP_FIND_LINKS=""
@@ -57,7 +57,7 @@ version = os.environ.get("VPP_PYPI_VERSION", "")
 sha256 = os.environ.get("VPP_PYPI_SHA256", "")
 if not re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+([a-zA-Z0-9.-]+)?\Z").match(version):
     raise SystemExit(
-        f"ERROR: Invalid VPP_PYPI_VERSION={version!r}; expected semantic version like '2.1.1' (fail-closed)."
+        f"ERROR: Invalid VPP_PYPI_VERSION={version!r}; expected semantic version like '2.1.2' (fail-closed)."
     )
 if not re.compile(r"^[0-9a-f]{64}\Z").match(sha256):
     raise SystemExit(

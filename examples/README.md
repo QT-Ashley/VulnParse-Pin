@@ -1,4 +1,4 @@
-# VulnParse-Pin v2.1.1 Runnable Examples
+# VulnParse-Pin v2.1.2 Runnable Examples
 
 Ready-to-use configuration files, CI pipelines, workflow scripts, and deployment manifests for **VulnParse-Pin (`vpp`)**. See [`../plugins/vpp-mcp/README.md`](../plugins/vpp-mcp/README.md) for the MCP server plugin configuration (`vpp mcp`).
 
@@ -21,9 +21,9 @@ Ready-to-use configuration files, CI pipelines, workflow scripts, and deployment
 | [`deploy/systemd/vpp-drift.service`](deploy/systemd/vpp-drift.service) | Hardened `systemd` oneshot service (`NoNewPrivileges=yes`, `ProtectSystem=strict`, `UMask=0077`) |
 | [`deploy/systemd/vpp-drift.timer`](deploy/systemd/vpp-drift.timer) | Daily `systemd` timer for `vpp-drift.service` |
 
-## v2.1.1 Interactive & Automation Quick Recipes
+## v2.1.2 Interactive & Automation Quick Recipes
 
-In addition to the CI pipelines and workflow scripts above, v2.1.1 includes offline asset compilation, counterfactual remediation simulation, and a zero-dependency browser workbench:
+In addition to the CI pipelines and workflow scripts above, v2.1.2 includes offline asset compilation, counterfactual remediation simulation, and a zero-dependency browser workbench:
 
 - **Compile & audit asset inventory (`vpp assets`):** Turn cloud or CMDB exports into a validated `assets.yaml`, spot unmanaged Shadow IT hosts in `.vpp.db`, and bootstrap stubs for missing assets.
 

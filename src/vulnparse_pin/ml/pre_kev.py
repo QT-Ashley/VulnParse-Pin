@@ -11,7 +11,7 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
-from vulnparse_pin.ml.calibration import logit
+from vulnparse_pin.ml.calibration import _require_finite_float, logit
 from vulnparse_pin.ml.distilled import DistilledLinearModel
 from vulnparse_pin.ml.registry import LoadedModelArtifact, load_signed_model
 
@@ -62,13 +62,13 @@ def _parse_obs_date(raw: Optional[str]) -> Optional[date]:
 
 
 def _clamp_prob(val: Optional[float]) -> Optional[float]:
-    if val is None:
+    if val is None or isinstance(val, bool):
         return None
     try:
         f = float(val)
     except (TypeError, ValueError):
         return None
-    if f != f:  # NaN
+    if not math.isfinite(f):
         return None
     if f > 1.0:
         f = f / 100.0
@@ -222,13 +222,13 @@ def _safe_finite_float(
     lo: Optional[float] = None,
     hi: Optional[float] = None,
 ) -> float:
-    if val is None:
+    if val is None or isinstance(val, bool):
         return default
     try:
         f = float(val)
     except (TypeError, ValueError):
         return default
-    if math.isnan(f) or math.isinf(f):
+    if not math.isfinite(f):
         return default
     if lo is not None and f < lo:
         f = lo
@@ -255,8 +255,10 @@ def build_pre_kev_features(
     slope = _safe_finite_float(velocity.epss_slope, default=0.0, lo=-3.0, hi=3.0)
 
     # Map clipped logit [-11.5129, 11.5129] -> [0.0, 1.0]
-    has_epss = velocity.epss_score is not None and not (
-        isinstance(velocity.epss_score, float) and (math.isnan(velocity.epss_score) or math.isinf(velocity.epss_score))
+    has_epss = (
+        velocity.epss_score is not None
+        and not isinstance(velocity.epss_score, bool)
+        and math.isfinite(float(velocity.epss_score))
     )
     log_odds_norm = (logit(epss_s, eps=1e-5) + 11.512925) / 23.025851 if has_epss else 0.0
     cvss_val = _safe_finite_float(cvss_score, default=0.0, lo=0.0, hi=10.0)
@@ -300,26 +302,26 @@ def _format_pre_kev_reason(
 ) -> str:
     sign_c = f"{contribution:+.3f}"
     if feature == "num:epss_delta_7d":
-        val = velocity.epss_delta_7d if velocity.epss_delta_7d is not None else 0.0
+        val = _safe_finite_float(velocity.epss_delta_7d, default=0.0, lo=-1.0, hi=1.0)
         return f"epss_delta_7d={val:+.4f} ({direction}, contrib={sign_c})"
     if feature == "num:epss_delta_30d":
-        val = velocity.epss_delta_30d if velocity.epss_delta_30d is not None else 0.0
+        val = _safe_finite_float(velocity.epss_delta_30d, default=0.0, lo=-1.0, hi=1.0)
         return f"epss_delta_30d={val:+.4f} ({direction}, contrib={sign_c})"
     if feature == "num:epss_slope":
-        val = velocity.epss_slope if velocity.epss_slope is not None else 0.0
+        val = _safe_finite_float(velocity.epss_slope, default=0.0, lo=-3.0, hi=3.0)
         return f"epss_slope={val:+.4f}/day ({direction}, contrib={sign_c})"
     if feature == "num:epss_score":
-        val = velocity.epss_score if velocity.epss_score is not None else 0.0
+        val = _safe_finite_float(velocity.epss_score, default=0.0, lo=0.0, hi=1.0)
         return f"epss_score={val:.4f} ({direction}, contrib={sign_c})"
     if feature == "num:epss_percentile":
-        val = velocity.epss_percentile if velocity.epss_percentile is not None else 0.0
+        val = _safe_finite_float(velocity.epss_percentile, default=0.0, lo=0.0, hi=1.0)
         return f"epss_percentile={val:.4f} ({direction}, contrib={sign_c})"
     if feature == "num:verified_exploit":
         return f"verified_exploit={verified_exploit} ({direction}, contrib={sign_c})"
     if feature == "num:heuristic_exploit":
         return f"heuristic_exploit={heuristic_exploit} ({direction}, contrib={sign_c})"
     if feature == "num:cvss_norm":
-        val = cvss_score if cvss_score is not None else 0.0
+        val = _safe_finite_float(cvss_score, default=0.0, lo=0.0, hi=10.0)
         return f"cvss_score={val:.1f} ({direction}, contrib={sign_c})"
     clean_name = feature.removeprefix("num:").removeprefix("tag:")
     return f"{clean_name} ({direction}, contrib={sign_c})"
@@ -364,6 +366,11 @@ class PreKEVModel:
         top_k: int = 5,
     ) -> PreKEVPrediction:
         """Evaluate Pre-KEV breakout score, threshold flag (when not in KEV), and top-K reasons."""
+        threshold_f = _require_finite_float(threshold, name="threshold")
+        if threshold_f < 0.0 or threshold_f > 1.0:
+            raise ValueError(f"threshold must be within [0.0, 1.0], got {threshold!r}.")
+        if isinstance(top_k, bool):
+            raise ValueError(f"top_k must be an integer, got {top_k!r}.")
         clean_text, numeric, structured = build_pre_kev_features(
             velocity=velocity,
             cvss_score=cvss_score,
@@ -387,8 +394,8 @@ class PreKEVModel:
             top_k=top_k,
             include_attributions=True,
         )
-        score = round(float(probs.get("pre_kev", 0.0)), 4)
-        flagged = (not bool(in_kev)) and (score >= float(threshold))
+        score = round(_require_finite_float(probs.get("pre_kev", 0.0), name="pre_kev_score"), 4)
+        flagged = (not bool(in_kev)) and (score >= threshold_f)
         attrs = attr_map.get("pre_kev", [])
         reasons = [
             _format_pre_kev_reason(

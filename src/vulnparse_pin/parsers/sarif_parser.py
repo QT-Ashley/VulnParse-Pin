@@ -23,6 +23,8 @@ from vulnparse_pin.parsers.base_parser import (
     extract_cves_from_text,
     extract_cwes_from_text,
     extract_ghsas_from_text,
+    is_ip_address,
+    normalize_cvss_vector,
     normalize_severity,
     safe_excerpt,
 )
@@ -51,6 +53,10 @@ _SKIP_STRING_RE = re.compile(r'["\\]')
 _INCOMPLETE_NUM_TAILS = (".", "e", "E", "e+", "e-", "E+", "E-")
 _MAX_PENDING_RESULTS = 4096
 _MAX_JSON_NESTING_DEPTH = 512
+
+
+def _reject_nan_constant(constant: str) -> Any:
+    raise ValueError(f"Failed to parse SARIF JSON: invalid non-standard JSON constant {constant!r}")
 
 
 def _assert_max_json_depth(val: Any, max_depth: int = _MAX_JSON_NESTING_DEPTH) -> None:
@@ -205,7 +211,7 @@ class _FastSarifStreamReader:
         self._pos = 0
         self._eof = False
         self._started = False
-        self._decoder = json.JSONDecoder()
+        self._decoder = json.JSONDecoder(parse_constant=_reject_nan_constant)
 
     def _fill(self) -> bool:
         if self._eof:
@@ -412,21 +418,8 @@ def _slugify(name: str) -> str:
     return slug or "sarif"
 
 
-def _normalize_cvss_vector(raw: Optional[str]) -> Optional[str]:
-    if raw is None:
-        return None
-    s = str(raw).strip()
-    if not s or s.startswith("SENTINEL:"):
-        return None
-    if len(s) >= 2 and s[0] == "(" and s[-1] == ")":
-        s = s[1:-1].strip()
-    if "#" in s:
-        prefix, rest = s.split("#", 1)
-        if prefix.upper().startswith("CVSS"):
-            s = rest.strip()
-    if len(s) >= 2 and s[0] == "(" and s[-1] == ")":
-        s = s[1:-1].strip()
-    return s or None
+_normalize_cvss_vector = normalize_cvss_vector
+_is_ip = is_ip_address
 
 
 def _looks_like_container_ref(uri: Optional[str]) -> bool:

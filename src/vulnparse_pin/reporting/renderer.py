@@ -122,13 +122,13 @@ def _json_loads_safe(raw: Optional[str], default: Any) -> Any:
 
 
 def _safe_float(val: Any) -> Optional[float]:
-    if val is None or val == "":
+    if val is None or isinstance(val, bool) or val == "":
         return None
     try:
         f = float(val)
     except (TypeError, ValueError):
         return None
-    if math.isnan(f) or math.isinf(f):
+    if not math.isfinite(f):
         return None
     return f
 
@@ -253,11 +253,19 @@ def _fmt_epss(value: Any, percentile: Any = None) -> str:
 
 
 def _fmt_pct(value: Any) -> str:
+    """Format an already-scaled percentage (e.g. 0.5 -> '0.5%', 54.9 -> '54.9%')."""
     num = _safe_float(value)
     if num is None:
         return "N/A"
-    pct_val = num * 100.0 if num <= 1.0 else num
-    return f"{pct_val:.1f}%"
+    return f"{num:.1f}%"
+
+
+def _fmt_ratio_pct(value: Any) -> str:
+    """Format a unitless ratio (e.g. 0.005 -> '0.5%', 1.5 -> '150.0%') as a percentage."""
+    num = _safe_float(value)
+    if num is None:
+        return "N/A"
+    return f"{num * 100.0:.1f}%"
 
 
 def _json_pretty(value: Any) -> str:
@@ -312,6 +320,7 @@ def _build_jinja_env(template_dir: Optional[Union[str, Path]] = None) -> Environ
     env.filters["fmt_score"] = _fmt_score
     env.filters["fmt_epss"] = _fmt_epss
     env.filters["fmt_pct"] = _fmt_pct
+    env.filters["fmt_ratio_pct"] = _fmt_ratio_pct
     env.filters["json_pretty"] = _json_pretty
     return env
 
@@ -1798,7 +1807,7 @@ def render_remediation_markdown(db: Any, run_id: str, *, limit: int = 1000) -> s
         f"| Active Findings Covered | {total_findings} |",
         f"| CISA KEV / P1 / Pre-KEV / P2 Covered | {total_kev} / {total_p1} / {total_pre_kev} / {total_p2} |",
         f"| Total Operational Risk Reduced | {_fmt_score(total_risk)} |",
-        f"| Cumulative Risk Share Covered | {_fmt_pct(max_share)} |",
+        f"| Cumulative Risk Share Covered | {_fmt_ratio_pct(max_share)} |",
         "",
         "## Top Remediation Actions (Minimum Patch Sets)",
         "",
@@ -1828,7 +1837,7 @@ def render_remediation_markdown(db: Any, run_id: str, *, limit: int = 1000) -> s
             f"| {int(a.get('pre_kev_count') or 0)} "
             f"| {int(a.get('p2_count') or 0)} "
             f"| {_fmt_score(a.get('operational_risk_reduced'))} "
-            f"| {_fmt_pct(a.get('cumulative_risk_share'))} |"
+            f"| {_fmt_ratio_pct(a.get('cumulative_risk_share'))} |"
         )
 
     lines.extend(["", "## Action Details", ""])
@@ -1954,7 +1963,7 @@ def render_simulation_markdown(sim_payload: Dict[str, Any]) -> str:
     raw_pct = _safe_float(sim_payload.get("risk_reduction_pct"))
     if raw_pct is None:
         raw_pct = (d_risk / b_risk * 100.0) if b_risk > 0.0 else 0.0
-    pct_display = _fmt_pct(max(0.0, raw_pct) / 100.0)
+    pct_display = _fmt_pct(max(0.0, raw_pct))
 
     lines: List[str] = [
         "# VulnParse-Pin Counterfactual Remediation Simulation Memo",
@@ -1968,7 +1977,7 @@ def render_simulation_markdown(sim_payload: Dict[str, Any]) -> str:
         goal_status = "Met" if bool(goal_summary.get("goal_met")) else "Not Met"
         target_pct = _safe_float(goal_summary.get("target_risk_pct"))
         if target_pct is not None:
-            target_str = f" (target {_fmt_pct(max(0.0, target_pct) / 100.0)})"
+            target_str = f" (target {_fmt_pct(max(0.0, target_pct))})"
         else:
             target_str = ""
         goal_sel_cnt = _safe_nonneg_int(goal_summary.get("selected_count"), len(selected_actions))
@@ -2024,7 +2033,7 @@ def render_simulation_markdown(sim_payload: Dict[str, Any]) -> str:
                 f"| {_safe_nonneg_int(act.get('p1_count'))} "
                 f"| {_safe_nonneg_int(act.get('pre_kev_count'))} "
                 f"| {_fmt_score(act.get('operational_risk_reduced'))} "
-                f"| {_fmt_pct(act.get('cumulative_risk_share'))} |"
+                f"| {_fmt_ratio_pct(act.get('cumulative_risk_share'))} |"
             )
 
     lines.extend(["", "## SLA Bucket Shift", ""])
@@ -2126,6 +2135,53 @@ def render_simulation_markdown(sim_payload: Dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _parse_sanitized_open_ports(raw_ports: Any) -> List[Any]:
+    """Parse `open_ports_json` into a sanitized list of integer or control-stripped ports."""
+    parsed = _json_loads_safe(raw_ports, []) if not isinstance(raw_ports, list) else raw_ports
+    if not isinstance(parsed, list):
+        return []
+    out: List[Any] = []
+    for item in parsed:
+        if isinstance(item, int) and not isinstance(item, bool):
+            out.append(item)
+        elif item is not None:
+            clean = _strip_ansi_and_control(item, preserve_newlines=False).strip()
+            if clean:
+                out.append(clean)
+    return out
+
+
+def _extract_sanitized_environment(raw_env: Any) -> Optional[str]:
+    """Extract a concise ANSI/control-stripped environment label from `env_tags_json`."""
+    parsed = _json_loads_safe(raw_env, None) if isinstance(raw_env, str) else raw_env
+    items: List[str] = []
+    if isinstance(parsed, list):
+        for elem in parsed:
+            c = _strip_ansi_and_control(elem, preserve_newlines=False).strip()
+            if c and c not in items:
+                items.append(c)
+    elif isinstance(parsed, dict):
+        val = parsed.get("environment") or parsed.get("env") or parsed.get("env_tags")
+        if val is None and isinstance(parsed.get("tags"), dict):
+            val = parsed["tags"].get("environment") or parsed["tags"].get("env")
+        if isinstance(val, list):
+            for elem in val:
+                c = _strip_ansi_and_control(elem, preserve_newlines=False).strip()
+                if c and c not in items:
+                    items.append(c)
+        elif isinstance(val, str):
+            c = _strip_ansi_and_control(val, preserve_newlines=False).strip()
+            if c:
+                items.append(c)
+    elif isinstance(raw_env, str):
+        raw_s = raw_env.strip()
+        if raw_s and raw_s not in ("{}", "[]", "null"):
+            c = _strip_ansi_and_control(raw_s, preserve_newlines=False).strip()
+            if c:
+                items.append(c)
+    return ", ".join(items) if items else None
+
+
 def build_simulator_snapshot(db: Any, run_id: str) -> Dict[str, Any]:
     """
     Build a compact, ANSI/control-stripped JSON-serializable snapshot (`vpp.simulator.v1`)
@@ -2183,6 +2239,84 @@ def build_simulator_snapshot(db: Any, run_id: str) -> Dict[str, Any]:
     snapshot_findings: List[Dict[str, Any]] = []
     asset_agg: Dict[str, Dict[str, Any]] = {}
 
+    if _table_exists(conn, "assets"):
+        a_cols = _table_columns(conn, "assets")
+        sel_host = "hostname" if "hostname" in a_cols else "NULL"
+        sel_ip = "ip_address" if "ip_address" in a_cols else "NULL"
+        sel_uri = "target_uri" if "target_uri" in a_cols else "NULL"
+        sel_img = "image_or_repo" if "image_or_repo" in a_cols else "NULL"
+        sel_inv = "inventory_status" if "inventory_status" in a_cols else "'unknown'"
+        sel_decl = "declared_criticality" if "declared_criticality" in a_cols else "NULL"
+        sel_der = "derived_criticality" if "derived_criticality" in a_cols else "NULL"
+        sel_rule = "matched_rule_id" if "matched_rule_id" in a_cols else "NULL"
+        sel_facing = "internet_facing" if "internet_facing" in a_cols else "NULL"
+        sel_ports = "open_ports_json" if "open_ports_json" in a_cols else "NULL"
+        sel_owner = "owner" if "owner" in a_cols else "NULL"
+        sel_env = "env_tags_json" if "env_tags_json" in a_cols else "NULL"
+        asset_rows = conn.execute(
+            f"""
+            SELECT
+                asset_id,
+                {sel_host},
+                {sel_ip},
+                {sel_uri},
+                {sel_img},
+                {sel_inv},
+                {sel_decl},
+                {sel_der},
+                {sel_rule},
+                {sel_facing},
+                {sel_ports},
+                {sel_owner},
+                {sel_env}
+            FROM assets
+            WHERE run_id = ?
+            ORDER BY asset_id ASC
+            """,
+            [rid],
+        ).fetchall()
+        for (
+            raw_aid,
+            raw_host,
+            raw_ip,
+            raw_uri,
+            raw_img,
+            raw_inv,
+            raw_decl,
+            raw_der,
+            raw_rule,
+            raw_facing,
+            raw_ports,
+            raw_owner,
+            raw_env,
+        ) in asset_rows:
+            clean_aid = _strip_ansi_and_control(str(raw_aid or ""), preserve_newlines=False)
+            clean_host = _strip_ansi_and_control(str(raw_host), preserve_newlines=False) if raw_host else None
+            clean_ip = _strip_ansi_and_control(str(raw_ip), preserve_newlines=False) if raw_ip else None
+            clean_uri = _strip_ansi_and_control(str(raw_uri), preserve_newlines=False) if raw_uri else None
+            clean_img = _strip_ansi_and_control(str(raw_img), preserve_newlines=False) if raw_img else None
+            clean_label = clean_host or clean_ip or clean_uri or clean_img or clean_aid
+            clean_inv = _strip_ansi_and_control(str(raw_inv or ""), preserve_newlines=False) or "unknown"
+            asset_agg[clean_aid] = {
+                "asset_id": clean_aid,
+                "label": clean_label,
+                "hostname": clean_host,
+                "ip_address": clean_ip,
+                "inventory_status": clean_inv,
+                "declared_criticality": _strip_ansi_and_control(str(raw_decl), preserve_newlines=False) if raw_decl else None,
+                "derived_criticality": _strip_ansi_and_control(str(raw_der), preserve_newlines=False) if raw_der else None,
+                "matched_rule_id": _strip_ansi_and_control(str(raw_rule), preserve_newlines=False) if raw_rule else None,
+                "internet_facing": bool(raw_facing) if raw_facing is not None else None,
+                "open_ports": _parse_sanitized_open_ports(raw_ports),
+                "owner": _strip_ansi_and_control(str(raw_owner), preserve_newlines=False) if raw_owner else None,
+                "environment": _extract_sanitized_environment(raw_env),
+                "finding_count": 0,
+                "kev_count": 0,
+                "p1_count": 0,
+                "pre_kev_count": 0,
+                "total_risk_raw": 0.0,
+            }
+
     for idx, f in enumerate(active_findings):
         fid_to_idx[f.finding_id] = idx
         clean_fid = _strip_ansi_and_control(f.finding_id, preserve_newlines=False)
@@ -2229,7 +2363,16 @@ def build_simulator_snapshot(db: Any, run_id: str) -> Dict[str, Any]:
             a_entry = {
                 "asset_id": clean_aid,
                 "label": clean_label,
+                "hostname": clean_label or None,
+                "ip_address": None,
                 "inventory_status": clean_inv,
+                "declared_criticality": None,
+                "derived_criticality": None,
+                "matched_rule_id": None,
+                "internet_facing": None,
+                "open_ports": [],
+                "owner": None,
+                "environment": None,
                 "finding_count": 0,
                 "kev_count": 0,
                 "p1_count": 0,
@@ -2252,7 +2395,16 @@ def build_simulator_snapshot(db: Any, run_id: str) -> Dict[str, Any]:
             {
                 "asset_id": entry["asset_id"],
                 "label": entry["label"],
+                "hostname": entry["hostname"],
+                "ip_address": entry["ip_address"],
                 "inventory_status": entry["inventory_status"],
+                "declared_criticality": entry["declared_criticality"],
+                "derived_criticality": entry["derived_criticality"],
+                "matched_rule_id": entry["matched_rule_id"],
+                "internet_facing": entry["internet_facing"],
+                "open_ports": entry["open_ports"],
+                "owner": entry["owner"],
+                "environment": entry["environment"],
                 "finding_count": int(entry["finding_count"]),
                 "kev_count": int(entry["kev_count"]),
                 "p1_count": int(entry["p1_count"]),
@@ -2260,7 +2412,7 @@ def build_simulator_snapshot(db: Any, run_id: str) -> Dict[str, Any]:
                 "total_risk": round(float(entry["total_risk_raw"]), 4),
             }
         )
-    assets_list.sort(key=lambda item: (-item["total_risk"], item["asset_id"]))
+    assets_list.sort(key=lambda item: (-item["total_risk"], -item["finding_count"], item["asset_id"]))
 
     raw_actions = query_remediation_actions(conn, rid, limit=10_000)
     total_remediation_actions = len(raw_actions)

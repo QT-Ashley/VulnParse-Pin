@@ -1,0 +1,75 @@
+{
+  "budget_bytes": 256000,
+  "data_bytes": 169109,
+  "files": {
+    "aci_reference.jsonl": {
+      "class_counts": {
+        "auth_bypass": {
+          "negative": 97,
+          "positive": 13
+        },
+        "command_execution": {
+          "negative": 89,
+          "positive": 21
+        },
+        "deserialization": {
+          "negative": 97,
+          "positive": 13
+        },
+        "initial_access": {
+          "negative": 55,
+          "positive": 55
+        },
+        "negated_false_positive": {
+          "negative": 100,
+          "positive": 10
+        },
+        "privilege_escalation": {
+          "negative": 100,
+          "positive": 10
+        },
+        "remote_execution": {
+          "negative": 66,
+          "positive": 44
+        },
+        "sql_injection": {
+          "negative": 98,
+          "positive": 12
+        },
+        "ssrf": {
+          "negative": 100,
+          "positive": 10
+        }
+      },
+      "record_count": 110,
+      "sha256": "ed0449bee937952fd2376dcd376a87094b40cb275663cd9ee93287d2be89461c",
+      "size_bytes": 103711,
+      "task": "aci"
+    },
+    "pre_kev_reference.jsonl": {
+      "class_counts": {
+        "pre_kev": {
+          "negative": 48,
+          "positive": 48
+        }
+      },
+      "record_count": 96,
+      "sha256": "7a97750fd53148f7960faacebccdd11bfbce1a10f7d7553ffa8e88dddaf59723",
+      "size_bytes": 65398,
+      "task": "pre_kev"
+    }
+  },
+  "generated_at": "2026-11-30T00:00:00Z",
+  "mode": "offline",
+  "schema_version": 1,
+  "sources": [
+    "empirical_real_cve_bank",
+    "local_epss:epss.csv",
+    "local_epss:epss_mid.csv",
+    "local_exploitdb:exploitdb.csv",
+    "local_kev:kev.json",
+    "local_nvd:nvd.json",
+    "negation_and_boundary_guardrails"
+  ],
+  "total_bytes": 170889
+}

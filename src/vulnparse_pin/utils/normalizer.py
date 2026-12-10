@@ -174,12 +174,13 @@ def coerce_protocol(value: str, default: Optional[str] = "Unavailable") -> Optio
         return default
 
 
-def coerce_list(value, default=[]):
+def coerce_list(value, default: Optional[Any] = None) -> list:
+    fallback = [] if default is None else list(default)
     if isinstance(value, list):
         return value
-    elif value is None:
-        return []
-    return default if default is not None else []
+    if value is None:
+        return fallback
+    return fallback
 
 def coerce_float(value, default: Optional[float] = 0.0) -> Optional[float]:
     try:

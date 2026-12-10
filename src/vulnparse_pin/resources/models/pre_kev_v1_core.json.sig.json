@@ -1,9 +1,9 @@
 {
-  "digest": "ed6befe9bb65155728b6933c46776fadf219bd76fc61da9e0068c6ee2e1cc40c",
+  "digest": "e93becc88432de8c3c2dbba22870bad5a2fb30b909d73407f9aaf23700fff785",
   "mode": "sha256",
   "model_id": "pre_kev_v1_core",
   "schema": 1,
-  "signature": "ed6befe9bb65155728b6933c46776fadf219bd76fc61da9e0068c6ee2e1cc40c",
-  "updated_at": "2026-11-30T22:54:55.995989Z",
+  "signature": "e93becc88432de8c3c2dbba22870bad5a2fb30b909d73407f9aaf23700fff785",
+  "updated_at": "2026-12-08T05:59:34.574385Z",
   "version": "1.0.0"
 }

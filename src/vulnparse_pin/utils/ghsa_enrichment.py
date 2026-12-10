@@ -14,6 +14,7 @@ from datetime import datetime, timezone, timedelta
 from urllib.parse import unquote
 import concurrent.futures
 import contextlib
+import inspect
 import math
 import os
 import re
@@ -97,6 +98,11 @@ def parse_purl(purl: Optional[str]) -> Tuple[Optional[str], Optional[str]]:
     return eco, decoded.lower()
 
 _GHSA_ID_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnopqrstuvwxyz-")
+_GHSA_ID_STRICT_RE = re.compile(
+    r"^GHSA-[23456789cfghjmpqrvwx]{4}-[23456789cfghjmpqrvwx]{4}-[23456789cfghjmpqrvwx]{4}\Z"
+)
+_MAX_GHSA_RESPONSE_BYTES = 5 * 1024 * 1024
+_ORIG_REQUESTS_GET = requests.get
 _CVE_PREFIX = "CVE-"
 _PKG_TOKEN_RE = re.compile(r"[a-zA-Z0-9_.+-]{3,}")
 _ENV_VAR_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
@@ -976,38 +982,172 @@ class GHSAEnrichmentSource:
             self.ctx.logger.debug(f"GHSA PFH validation failed for {path}: {e}")
             return None
     
+    @staticmethod
+    def _normalize_ghsa_id(ghsa_id: Any) -> Optional[str]:
+        """Validate and normalize a GHSA advisory identifier strictly before URL construction."""
+        if not isinstance(ghsa_id, str) or not ghsa_id:
+            return None
+        if any(ch.isspace() for ch in ghsa_id):
+            return None
+        if len(ghsa_id) != 19 or ghsa_id[:5].upper() != "GHSA-":
+            return None
+        normalized = "GHSA-" + ghsa_id[5:].lower()
+        if _GHSA_ID_STRICT_RE.match(normalized) is None:
+            return None
+        return normalized
+
+    @staticmethod
+    def _http_get_json_bounded(
+        url: str,
+        *,
+        headers: Dict[str, str],
+        timeout: int,
+        label: str,
+        params: Optional[Dict[str, Any]] = None,
+        max_bytes: int = _MAX_GHSA_RESPONSE_BYTES,
+    ) -> Any:
+        """Execute a bounded, non-redirecting HTTPS GET and parse JSON payload."""
+        getter = requests.get
+        req_kwargs: Dict[str, Any] = {
+            "headers": headers,
+            "timeout": timeout,
+            "allow_redirects": False,
+            "stream": True,
+        }
+        if params is not None:
+            req_kwargs["params"] = params
+
+        if getter is not _ORIG_REQUESTS_GET:
+            try:
+                sig = inspect.signature(getter)
+            except (TypeError, ValueError):
+                sig = None
+            if sig is not None:
+                has_var_kw = any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD
+                    for p in sig.parameters.values()
+                )
+                if not has_var_kw:
+                    for opt_key in ("allow_redirects", "stream"):
+                        if opt_key not in sig.parameters:
+                            req_kwargs.pop(opt_key, None)
+
+        resp_obj = getter(url, **req_kwargs)
+        if hasattr(resp_obj, "__enter__"):
+            cm = resp_obj
+        elif hasattr(resp_obj, "close"):
+            cm = contextlib.closing(resp_obj)
+        else:
+            cm = contextlib.nullcontext(resp_obj)
+
+        with cm as resp:
+            status_code = getattr(resp, "status_code", None)
+            if (
+                (isinstance(status_code, int) and 300 <= status_code < 400)
+                or bool(getattr(resp, "is_redirect", False))
+                or bool(getattr(resp, "is_permanent_redirect", False))
+            ):
+                raise ValueError(f"{label} redirect rejected (status={status_code}).")
+
+            resp.raise_for_status()
+
+            resp_headers = getattr(resp, "headers", None) or {}
+            if hasattr(resp_headers, "get"):
+                raw_len = resp_headers.get("Content-Length") or resp_headers.get("content-length")
+                if raw_len is not None:
+                    try:
+                        content_len = int(raw_len)
+                    except (TypeError, ValueError):
+                        content_len = None
+                    if content_len is not None and content_len > max_bytes:
+                        raise ValueError(
+                            f"{label} response exceeds size limit "
+                            f"(Content-Length={content_len}, limit={max_bytes})."
+                        )
+
+            iter_content = getattr(resp, "iter_content", None)
+            if callable(iter_content):
+                chunks: List[bytes] = []
+                total_read = 0
+                for chunk in iter_content(chunk_size=65536):
+                    if not chunk:
+                        continue
+                    if isinstance(chunk, str):
+                        chunk = chunk.encode("utf-8")
+                    total_read += len(chunk)
+                    if total_read > max_bytes:
+                        raise ValueError(
+                            f"{label} response body exceeds size limit "
+                            f"(read={total_read}, limit={max_bytes})."
+                        )
+                    chunks.append(chunk)
+                raw_body = b"".join(chunks)
+                return json.loads(raw_body.decode("utf-8"))
+
+            raw_content = getattr(resp, "content", None)
+            if isinstance(raw_content, (bytes, bytearray)):
+                if len(raw_content) > max_bytes:
+                    raise ValueError(
+                        f"{label} response body exceeds size limit "
+                        f"(read={len(raw_content)}, limit={max_bytes})."
+                    )
+                return json.loads(bytes(raw_content).decode("utf-8"))
+
+            raw_text = getattr(resp, "text", None)
+            if isinstance(raw_text, str):
+                encoded_len = len(raw_text.encode("utf-8"))
+                if encoded_len > max_bytes:
+                    raise ValueError(
+                        f"{label} response body exceeds size limit "
+                        f"(read={encoded_len}, limit={max_bytes})."
+                    )
+                return json.loads(raw_text)
+
+            return resp.json()
+
     def _fetch_advisory(self, ghsa_id: str, *, timeout: int = 7) -> Optional[Dict[str, Any]]:
         """
         Fetch a single GHSA advisory from GitHub REST API.
         
         Args:
-            ghsa_id: GHSA identifier (e.g., "GHSA-1234-abcd-efgh")
+            ghsa_id: GHSA identifier (e.g., "GHSA-2345-cfgh-jmpq")
             timeout: Request timeout in seconds
             
         Returns:
             Dict with advisory data if successful, None otherwise
         """
+        normalized = self._normalize_ghsa_id(ghsa_id)
+        if normalized is None:
+            self.ctx.logger.debug(f"GHSA API fetch rejected invalid advisory ID: {ghsa_id!r}")
+            return None
+
         # Check cache first
-        if ghsa_id in self._advisory_cache:
-            return self._advisory_cache[ghsa_id]
+        if normalized in self._advisory_cache:
+            return self._advisory_cache[normalized]
         
         try:
-            url = f"{self.GHSA_API_BASE}/{ghsa_id}"
+            url = f"{self.GHSA_API_BASE}/{normalized}"
             headers = self._build_headers()
-            
-            resp = requests.get(url, headers=headers, timeout=timeout)
-            resp.raise_for_status()
-            
-            advisory_data = resp.json()
-            self._advisory_cache[ghsa_id] = advisory_data
+
+            advisory_data = self._http_get_json_bounded(
+                url,
+                headers=headers,
+                timeout=timeout,
+                label=f"GHSA advisory {normalized}",
+            )
+            if not isinstance(advisory_data, dict):
+                return None
+            self._advisory_cache[normalized] = advisory_data
             return advisory_data
         
-        except requests.RequestException as e:
-            self.ctx.logger.debug(f"GHSA API fetch failed for {ghsa_id}: {e}")
+        except (requests.RequestException, ValueError, TypeError, UnicodeDecodeError) as e:
+            self.ctx.logger.debug(f"GHSA API fetch failed for {normalized}: {e}")
             return None
 
     def _fetch_advisories_by_cve(self, cve_id: str, *, timeout: int = 7) -> List[Dict[str, Any]]:
         """Fetch GHSA advisories for a CVE via GitHub advisories endpoint."""
+        if not isinstance(cve_id, str):
+            return []
         normalized = cve_id.strip().upper()
         if not self._is_valid_cve_id(normalized):
             return []
@@ -1017,19 +1157,18 @@ class GHSAEnrichmentSource:
 
         try:
             headers = self._build_headers()
-            resp = requests.get(
+            payload = self._http_get_json_bounded(
                 self.GHSA_API_BASE,
                 params={"cve_id": normalized, "per_page": 20},
                 headers=headers,
                 timeout=timeout,
+                label=f"GHSA CVE lookup {normalized}",
             )
-            resp.raise_for_status()
-            payload = resp.json()
             advisories = payload if isinstance(payload, list) else []
             advisories = [a for a in advisories if isinstance(a, dict)]
             self._cve_search_cache[normalized] = advisories
             return advisories
-        except requests.RequestException as e:
+        except (requests.RequestException, ValueError, TypeError, UnicodeDecodeError) as e:
             self.ctx.logger.debug(f"GHSA API CVE lookup failed for {normalized}: {e}")
             self._cve_search_cache[normalized] = []
             return []
@@ -1271,28 +1410,54 @@ class GHSAEnrichmentSource:
                 candidate_files = list(reviewed_root.glob("*/*/GHSA-*/*.json"))
                 if not candidate_files:
                     candidate_files = list(reviewed_root.rglob("GHSA-*.json"))
+                if not candidate_files:
+                    candidate_files = [
+                        fp
+                        for fp in sorted(reviewed_root.rglob("*.json"))
+                        if not fp.name.endswith((".sig.json", ".meta.json", ".integrity.json"))
+                    ]
 
                 max_workers = min(os.cpu_count() or 4, 8)
                 sqlite_batch: List[Tuple[str, str, str, str]] = []
                 pkg_batch: List[Tuple[Any, ...]] = []
 
-                def _read_one(fp: Path) -> Optional[Dict[str, Any]]:
-                    adv = self._load_json_file(fp, label="ghsa advisory file")
-                    return adv if isinstance(adv, dict) else None
+                _advisory_marker_keys = (
+                    "ghsa_id",
+                    "id",
+                    "cve",
+                    "cve_id",
+                    "aliases",
+                    "affected",
+                    "package_name",
+                )
+
+                def _is_valid_advisory_dict(item: Any) -> bool:
+                    return isinstance(item, dict) and any(
+                        bool(item.get(k)) for k in _advisory_marker_keys
+                    )
+
+                def _read_one(fp: Path) -> List[Dict[str, Any]]:
+                    raw = self._load_json_file(fp, label="ghsa advisory file")
+                    if _is_valid_advisory_dict(raw):
+                        return [raw]
+                    if isinstance(raw, list):
+                        return [item for item in raw if _is_valid_advisory_dict(item)]
+                    if isinstance(raw, dict) and isinstance(raw.get("advisories"), list):
+                        return [item for item in raw["advisories"] if _is_valid_advisory_dict(item)]
+                    return []
 
                 with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
-                    for advisory in pool.map(_read_one, candidate_files):
-                        if advisory is None:
-                            continue
-                        self._index_advisory(advisory)
-                        if self._sqlite_enabled:
-                            sqlite_batch.extend(self._sqlite_rows_for_advisory(advisory))
-                            pkg_batch.extend(self._sqlite_package_rows_for_advisory(advisory))
-                            if len(sqlite_batch) >= 2000 or len(pkg_batch) >= 2000:
-                                self._sqlite_upsert_rows(sqlite_batch, package_rows=pkg_batch)
-                                sqlite_batch.clear()
-                                pkg_batch.clear()
-                        loaded_count += 1
+                    for advisories_in_file in pool.map(_read_one, candidate_files):
+                        for advisory in advisories_in_file:
+                            self._index_advisory(advisory)
+                            if self._sqlite_enabled:
+                                sqlite_batch.extend(self._sqlite_rows_for_advisory(advisory))
+                                pkg_batch.extend(self._sqlite_package_rows_for_advisory(advisory))
+                                if len(sqlite_batch) >= 2000 or len(pkg_batch) >= 2000:
+                                    self._sqlite_upsert_rows(sqlite_batch, package_rows=pkg_batch)
+                                    sqlite_batch.clear()
+                                    pkg_batch.clear()
+                            loaded_count += 1
 
                 if sqlite_batch or pkg_batch:
                     self._sqlite_upsert_rows(sqlite_batch, package_rows=pkg_batch)

@@ -8,23 +8,18 @@ from __future__ import annotations
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass, is_dataclass
 from datetime import datetime, timezone
-from hashlib import sha256
 import hmac
 from http import HTTPStatus
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import inspect
 import io
 import ipaddress
 import json
 import logging
-import math
 import os
 from pathlib import Path
 import re
 import secrets
-import socket
-import threading
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 import webbrowser
 
 from ruamel.yaml import YAML, YAMLError
@@ -41,28 +36,23 @@ from vulnparse_pin.core.assets_context import (
     locked_yaml_file,
     make_deterministic_decision_id,
     merge_decisions_registries,
-    upsert_decision,
 )
 from vulnparse_pin.core.classes.dataclass import RunContext, Services
 from vulnparse_pin.core.classes.decision_reasons import DecisionReasonCodes
 from vulnparse_pin.core.classes.execution_manifest import LedgerService
+from vulnparse_pin.core.deferral_tx import (
+    DeferralTxRequest,
+    compute_file_sha256_pfh,
+    execute_transactional_deferral,
+    restore_db_run_snapshot,
+    rollback_yaml_file_safely,
+    snapshot_db_run_state,
+)
 from vulnparse_pin.core.diff_engine import DiffEngine
 from vulnparse_pin.core.passes.Remediation.remediation_pass import RemediationPass
 from vulnparse_pin.core.passes.Scoring.scoringPass import ScoringV3Pass
 from vulnparse_pin.core.passes.Triage.triage_pass import TriageDecisionPass
 from vulnparse_pin.io.pfhandler import FilePathError, FilePermissionError, PermFileHandler
-from vulnparse_pin.mcp.server import (
-    HTTP_SOCKET_TIMEOUT,
-    LOOPBACK_HOSTS,
-    MAX_HTTP_CONCURRENCY,
-    MAX_MESSAGE_BYTES,
-    HttpSecurityPolicy,
-    VppMcpServer,
-    _normalize_host_literal,
-    _parse_ascii_uint,
-    is_loopback_host,
-    validate_http_security,
-)
 from vulnparse_pin.mcp.tools import (
     _ALLOWED_STATUSES,
     McpServerConfig,
@@ -83,6 +73,18 @@ from vulnparse_pin.storage.repositories import (
     list_runs,
     query_findings_page,
     query_remediation_actions,
+)
+from vulnparse_pin.utils.http_hardening import (
+    HTTP_SOCKET_TIMEOUT,
+    MAX_HTTP_CONCURRENCY,
+    MAX_MESSAGE_BYTES,
+    BoundedThreadingHTTPServer,
+    HardenedLocalHttpHandlerBase,
+    HttpSecurityPolicy,
+    build_http_security_policy,
+    exceeds_json_depth,
+    normalize_host_literal as _normalize_host_literal,
+    safe_finite_nonneg,
 )
 
 _GUI_LOGGER = logging.getLogger("vulnparse_pin.ui.gui_server")
@@ -139,7 +141,7 @@ class GuiServerConfig:
     portable: bool = False
     forbid_symlinks_read: bool = True
     forbid_symlinks_write: bool = True
-    enforce_root_read: bool = False
+    enforce_root_read: Optional[bool] = None
     enforce_root_write: bool = True
 
 
@@ -160,16 +162,7 @@ def _json_loads_safe(raw: Any, default: Any) -> Any:
         return default
 
 
-def _safe_finite_nonneg(val: Any) -> float:
-    if val is None or isinstance(val, bool):
-        return 0.0
-    try:
-        num = float(val)
-    except (TypeError, ValueError):
-        return 0.0
-    if not math.isfinite(num):
-        return 0.0
-    return max(0.0, num)
+_safe_finite_nonneg = safe_finite_nonneg
 
 
 def _coerce_result_dict(obj: Any) -> Dict[str, Any]:
@@ -208,12 +201,7 @@ def _invoke_with_matching_kwargs(fn: Any, candidate_pool: Dict[str, Any]) -> Tup
     return True, fn(*pos_args, **call_kwargs)
 
 
-def _compute_file_sha256(pfh: PermFileHandler, path: Path, *, label: str) -> str:
-    digest = sha256()
-    with pfh.open_for_read(path, mode="rb", label=label, log=False) as fh:
-        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return f"sha256:{digest.hexdigest()}"
+_compute_file_sha256 = compute_file_sha256_pfh
 
 
 def _normalize_str_list(raw: Any, *, field_name: str) -> List[str]:
@@ -310,34 +298,6 @@ def _upsert_asset_rule_fallback(
     return clean_rule
 
 
-def _restore_db_run_snapshot(
-    db: Any,
-    target_run_id: str,
-    run_col_updates: Optional[Tuple[Sequence[str], Sequence[Any]]],
-    snapshots: Sequence[Tuple[str, List[str], List[Any]]],
-) -> None:
-    """Atomically restore snapshotted DuckDB run metadata and per-run tables inside one transaction."""
-    with db.transaction():
-        if run_col_updates is not None:
-            upd_cols, upd_vals = run_col_updates
-            if upd_cols:
-                set_clause = ", ".join(f"{col} = ?" for col in upd_cols)
-                db.execute(
-                    f"UPDATE runs SET {set_clause} WHERE run_id = ?",
-                    [*upd_vals, target_run_id],
-                )
-        for tbl, cols_in, rows_in in snapshots:
-            if cols_in and _table_exists(db.conn, tbl):
-                db.execute(f"DELETE FROM {tbl} WHERE run_id = ?", [target_run_id])
-                if rows_in:
-                    qmarks = ", ".join(["?"] * len(cols_in))
-                    col_list = ", ".join(cols_in)
-                    db.conn.executemany(
-                        f"INSERT INTO {tbl} ({col_list}) VALUES ({qmarks})",
-                        rows_in,
-                    )
-
-
 def _query_all_run_assets(db: Any, run_id: str) -> List[Dict[str, Any]]:
     """Query all assets (matched + unmatched_shadow) for `run_id` with finding/KEV aggregates."""
     conn = getattr(db, "conn", db)
@@ -413,6 +373,58 @@ def _query_all_run_assets(db: Any, run_id: str) -> List[Dict[str, Any]]:
     return out
 
 
+def _strip_ansi_fallback(value: Any) -> str:
+    """Strip ANSI/OSC escape sequences and control characters via renderer helper."""
+    from vulnparse_pin.reporting.renderer import _strip_ansi_and_control
+
+    return _strip_ansi_and_control(value, preserve_newlines=False)
+
+
+def _parse_sanitized_ports_fallback(raw_ports: Any) -> List[Any]:
+    parsed = _json_loads_safe(raw_ports, [])
+    if not isinstance(parsed, list):
+        return []
+    out: List[Any] = []
+    for item in parsed:
+        if isinstance(item, int) and not isinstance(item, bool):
+            out.append(item)
+        elif item is not None:
+            clean = _strip_ansi_fallback(item).strip()
+            if clean:
+                out.append(clean)
+    return out
+
+
+def _extract_sanitized_env_fallback(raw_env: Any) -> Optional[str]:
+    parsed = _json_loads_safe(raw_env, None)
+    items: List[str] = []
+    if isinstance(parsed, list):
+        for elem in parsed:
+            c = _strip_ansi_fallback(elem).strip()
+            if c and c not in items:
+                items.append(c)
+    elif isinstance(parsed, dict):
+        val = parsed.get("environment") or parsed.get("env") or parsed.get("env_tags")
+        if val is None and isinstance(parsed.get("tags"), dict):
+            val = parsed["tags"].get("environment") or parsed["tags"].get("env")
+        if isinstance(val, list):
+            for elem in val:
+                c = _strip_ansi_fallback(elem).strip()
+                if c and c not in items:
+                    items.append(c)
+        elif isinstance(val, str):
+            c = _strip_ansi_fallback(val).strip()
+            if c:
+                items.append(c)
+    elif isinstance(raw_env, str):
+        raw_s = raw_env.strip()
+        if raw_s and raw_s not in ("{}", "[]", "null"):
+            c = _strip_ansi_fallback(raw_s).strip()
+            if c:
+                items.append(c)
+    return ", ".join(items) if items else None
+
+
 def _render_simulator_html_fallback(db: Any, run_id: str) -> str:
     """In-memory static-simulator HTML builder using compact finding-index set-cover snapshot."""
     conn = getattr(db, "conn", db)
@@ -429,6 +441,65 @@ def _render_simulator_html_fallback(db: Any, run_id: str) -> str:
         "profile": (run_row[3] if run_row and run_row[3] else "default"),
         "manifest_digest": run_row[4] if run_row else None,
     }
+
+    asset_agg: Dict[str, Dict[str, Any]] = {}
+    if _table_exists(conn, "assets"):
+        a_cols = _table_columns(conn, "assets")
+        sel_host = "hostname" if "hostname" in a_cols else "NULL"
+        sel_ip = "ip_address" if "ip_address" in a_cols else "NULL"
+        sel_uri = "target_uri" if "target_uri" in a_cols else "NULL"
+        sel_img = "image_or_repo" if "image_or_repo" in a_cols else "NULL"
+        sel_inv = "inventory_status" if "inventory_status" in a_cols else "'unknown'"
+        sel_decl = "declared_criticality" if "declared_criticality" in a_cols else "NULL"
+        sel_der = "derived_criticality" if "derived_criticality" in a_cols else "NULL"
+        sel_rule = "matched_rule_id" if "matched_rule_id" in a_cols else "NULL"
+        sel_facing = "internet_facing" if "internet_facing" in a_cols else "NULL"
+        sel_ports = "open_ports_json" if "open_ports_json" in a_cols else "NULL"
+        sel_owner = "owner" if "owner" in a_cols else "NULL"
+        sel_env = "env_tags_json" if "env_tags_json" in a_cols else "NULL"
+        a_rows = conn.execute(
+            f"""
+            SELECT
+                asset_id, {sel_host}, {sel_ip}, {sel_uri}, {sel_img}, {sel_inv},
+                {sel_decl}, {sel_der}, {sel_rule}, {sel_facing}, {sel_ports},
+                {sel_owner}, {sel_env}
+            FROM assets
+            WHERE run_id = ?
+            ORDER BY asset_id ASC
+            """,
+            [rid],
+        ).fetchall()
+        for (
+            raw_aid, raw_host, raw_ip, raw_uri, raw_img, raw_inv,
+            raw_decl, raw_der, raw_rule, raw_facing, raw_ports,
+            raw_owner, raw_env,
+        ) in a_rows:
+            clean_aid = _strip_ansi_fallback(raw_aid or "")
+            clean_host = _strip_ansi_fallback(raw_host) if raw_host else None
+            clean_ip = _strip_ansi_fallback(raw_ip) if raw_ip else None
+            clean_uri = _strip_ansi_fallback(raw_uri) if raw_uri else None
+            clean_img = _strip_ansi_fallback(raw_img) if raw_img else None
+            clean_label = clean_host or clean_ip or clean_uri or clean_img or clean_aid
+            clean_inv = _strip_ansi_fallback(raw_inv or "") or "unknown"
+            asset_agg[clean_aid] = {
+                "asset_id": clean_aid,
+                "label": clean_label,
+                "hostname": clean_host,
+                "ip_address": clean_ip,
+                "inventory_status": clean_inv,
+                "declared_criticality": _strip_ansi_fallback(raw_decl) if raw_decl else None,
+                "derived_criticality": _strip_ansi_fallback(raw_der) if raw_der else None,
+                "matched_rule_id": _strip_ansi_fallback(raw_rule) if raw_rule else None,
+                "internet_facing": bool(raw_facing) if raw_facing is not None else None,
+                "open_ports": _parse_sanitized_ports_fallback(raw_ports),
+                "owner": _strip_ansi_fallback(raw_owner) if raw_owner else None,
+                "environment": _extract_sanitized_env_fallback(raw_env),
+                "finding_count": 0,
+                "kev_count": 0,
+                "p1_count": 0,
+                "pre_kev_count": 0,
+                "total_risk_raw": 0.0,
+            }
 
     snap_cols = _table_columns(conn, "enrichment_snapshots")
     has_pre_kev = "pre_kev_flag" in snap_cols
@@ -465,7 +536,8 @@ def _render_simulator_html_fallback(db: Any, run_id: str) -> str:
             COALESCE(td.priority_tier, '') AS priority_tier,
             COALESCE(td.sla_bucket, 'Unclassified') AS sla_bucket,
             COALESCE(td.decision_status, 'active') AS decision_status,
-            td.decision_id
+            td.decision_id,
+            f.asset_id
         FROM findings f
         LEFT JOIN assets a ON a.run_id = f.run_id AND a.asset_id = f.asset_id
         LEFT JOIN scores s ON s.run_id = f.run_id AND s.finding_id = f.finding_id
@@ -489,33 +561,96 @@ def _render_simulator_html_fallback(db: Any, run_id: str) -> str:
     compact_findings: List[Dict[str, Any]] = []
     fid_to_idx: Dict[str, int] = {}
     for idx, row in enumerate(finding_rows):
-        fid = str(row[0])
-        fid_to_idx[fid] = idx
+        fid = _strip_ansi_fallback(row[0])
+        fid_to_idx[str(row[0])] = idx
+        clean_aid = _strip_ansi_fallback(row[13] or "")
+        clean_label = _strip_ansi_fallback(row[4] or "")
+        clean_inv = _strip_ansi_fallback(row[5] or "matched") or "matched"
+        op_score = round(_safe_finite_nonneg(row[6]), 4)
+        in_kev_flag = bool(row[7])
+        pre_kev_val = bool(row[8])
+        tier_str = _strip_ansi_fallback(row[9] or "")
         compact_findings.append(
             {
                 "finding_id": fid,
-                "primary_cve": row[1],
-                "title": str(row[2] or ""),
-                "scoring_track": str(row[3] or "cve_threat"),
-                "hostname": str(row[4] or ""),
-                "inventory_status": str(row[5] or "matched"),
-                "operational_score": round(_safe_finite_nonneg(row[6]), 4),
-                "in_kev": bool(row[7]),
-                "pre_kev_flag": bool(row[8]),
-                "priority_tier": str(row[9] or ""),
-                "sla_bucket": str(row[10] or "Unclassified"),
-                "decision_status": str(row[11] or "active"),
-                "decision_id": str(row[12]) if row[12] else None,
+                "primary_cve": _strip_ansi_fallback(row[1]).upper() if row[1] else None,
+                "title": _strip_ansi_fallback(row[2] or ""),
+                "scoring_track": _strip_ansi_fallback(row[3] or "cve_threat"),
+                "asset_id": clean_aid,
+                "hostname": clean_label,
+                "inventory_status": clean_inv,
+                "operational_score": op_score,
+                "in_kev": in_kev_flag,
+                "pre_kev_flag": pre_kev_val,
+                "priority_tier": tier_str,
+                "sla_bucket": _strip_ansi_fallback(row[10] or "Unclassified"),
+                "decision_status": _strip_ansi_fallback(row[11] or "active"),
+                "decision_id": _strip_ansi_fallback(row[12]) if row[12] else None,
             }
         )
+        a_entry = asset_agg.get(clean_aid)
+        if a_entry is None:
+            a_entry = {
+                "asset_id": clean_aid,
+                "label": clean_label or clean_aid,
+                "hostname": clean_label or None,
+                "ip_address": None,
+                "inventory_status": clean_inv,
+                "declared_criticality": None,
+                "derived_criticality": None,
+                "matched_rule_id": None,
+                "internet_facing": None,
+                "open_ports": [],
+                "owner": None,
+                "environment": None,
+                "finding_count": 0,
+                "kev_count": 0,
+                "p1_count": 0,
+                "pre_kev_count": 0,
+                "total_risk_raw": 0.0,
+            }
+            asset_agg[clean_aid] = a_entry
+        a_entry["finding_count"] += 1
+        if in_kev_flag:
+            a_entry["kev_count"] += 1
+        if tier_str.upper() in ("P1", "P1B"):
+            a_entry["p1_count"] += 1
+        if pre_kev_val:
+            a_entry["pre_kev_count"] += 1
+        a_entry["total_risk_raw"] += float(op_score)
+
+    assets_list: List[Dict[str, Any]] = []
+    for entry in asset_agg.values():
+        assets_list.append(
+            {
+                "asset_id": entry["asset_id"],
+                "label": entry["label"],
+                "hostname": entry["hostname"],
+                "ip_address": entry["ip_address"],
+                "inventory_status": entry["inventory_status"],
+                "declared_criticality": entry["declared_criticality"],
+                "derived_criticality": entry["derived_criticality"],
+                "matched_rule_id": entry["matched_rule_id"],
+                "internet_facing": entry["internet_facing"],
+                "open_ports": entry["open_ports"],
+                "owner": entry["owner"],
+                "environment": entry["environment"],
+                "finding_count": int(entry["finding_count"]),
+                "kev_count": int(entry["kev_count"]),
+                "p1_count": int(entry["p1_count"]),
+                "pre_kev_count": int(entry["pre_kev_count"]),
+                "total_risk": round(float(entry["total_risk_raw"]), 4),
+            }
+        )
+    assets_list.sort(key=lambda item: (-item["total_risk"], -item["finding_count"], item["asset_id"]))
 
     non_active_rows, _ = query_findings_page(db, rid, decision_status="non_active", limit=500, offset=0)
     deferred_findings = [
         {
-            "finding_id": str(item.get("finding_id") or ""),
-            "primary_cve": item.get("primary_cve"),
-            "title": str(item.get("title") or ""),
-            "hostname": str(
+            "finding_id": _strip_ansi_fallback(item.get("finding_id") or ""),
+            "primary_cve": _strip_ansi_fallback(item.get("primary_cve")).upper() if item.get("primary_cve") else None,
+            "title": _strip_ansi_fallback(item.get("title") or ""),
+            "hostname": _strip_ansi_fallback(
                 item.get("hostname")
                 or item.get("ip_address")
                 or item.get("target_uri")
@@ -523,13 +658,13 @@ def _render_simulator_html_fallback(db: Any, run_id: str) -> str:
                 or item.get("asset_id")
                 or ""
             ),
-            "priority_tier": str(item.get("priority_tier") or ""),
-            "sla_bucket": str(item.get("sla_bucket") or "Unclassified"),
+            "priority_tier": _strip_ansi_fallback(item.get("priority_tier") or ""),
+            "sla_bucket": _strip_ansi_fallback(item.get("sla_bucket") or "Unclassified"),
             "operational_score": round(_safe_finite_nonneg(item.get("operational_score")), 4),
             "in_kev": bool(item.get("in_kev")),
-            "decision_status": str(item.get("decision_status") or "active"),
-            "decision_id": item.get("decision_id"),
-            "rationale_summary": str(item.get("rationale_summary") or ""),
+            "decision_status": _strip_ansi_fallback(item.get("decision_status") or "active"),
+            "decision_id": _strip_ansi_fallback(item.get("decision_id")) if item.get("decision_id") else None,
+            "rationale_summary": _strip_ansi_fallback(item.get("rationale_summary") or ""),
         }
         for item in non_active_rows
     ]
@@ -557,17 +692,19 @@ def _render_simulator_html_fallback(db: Any, run_id: str) -> str:
         item["finding_indices"] = sorted(set(action_idx_map.get(str(act["action_id"]), [])))
         enriched_actions.append(item)
 
+    shadow_assets = [a for a in assets_list if a["inventory_status"] == "unmatched_shadow"][:50]
     snapshot = {
         "schema_version": "simulator.v1",
         "generated_at_utc": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
-        "run_id": rid,
-        "profile": run_meta["profile"],
+        "run_id": _strip_ansi_fallback(rid),
+        "profile": _strip_ansi_fallback(run_meta["profile"]),
         "run_meta": run_meta,
         "summary": summary,
         "findings": compact_findings,
         "deferred_findings": deferred_findings,
         "actions": enriched_actions,
-        "shadow_assets": get_shadow_assets(db, rid)[:50],
+        "assets": assets_list,
+        "shadow_assets": shadow_assets,
     }
     snap_json = json.dumps(snapshot, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
     return render_workbench_html(
@@ -595,7 +732,7 @@ class VppGuiApp:
             portable=bool(config.portable),
             forbid_symlinks_read=bool(config.forbid_symlinks_read),
             forbid_symlinks_write=bool(config.forbid_symlinks_write),
-            enforce_root_read=bool(config.enforce_root_read),
+            enforce_root_read=config.enforce_root_read,
             enforce_root_write=bool(config.enforce_root_write),
         )
         self.dispatcher = McpToolDispatcher(mcp_cfg)
@@ -645,25 +782,67 @@ class VppGuiApp:
     # GUI-specific read-only handlers
     # ------------------------------------------------------------------
 
+    def _is_within_pfh_roots(self, candidate: Path) -> bool:
+        if not self.pfh.enforce_roots_on_read or not self.pfh.allowed_roots:
+            return True
+        try:
+            resolved = candidate.expanduser().resolve()
+        except OSError:
+            return False
+        for root in self.pfh.allowed_roots:
+            try:
+                resolved.relative_to(root)
+                return True
+            except ValueError:
+                continue
+        return False
+
+    def _default_config_dir(self) -> Path:
+        if self.config.workspace_root is not None:
+            return Path(self.config.workspace_root).expanduser()
+        return Path(self.config.db_path).expanduser().parent
+
     def _resolve_existing_assets_path(self) -> Optional[Path]:
-        """Resolve configured assets.yaml or sibling `<db_dir>/assets.yaml` if present."""
+        """Resolve configured assets.yaml or default workspace_root / sibling assets.yaml if present."""
         if self.config.assets_path is not None:
             candidate = Path(self.config.assets_path).expanduser()
             return candidate if os.path.lexists(str(candidate)) else None
-        fallback = Path(self.config.db_path).expanduser().parent / "assets.yaml"
+        fallback = self._default_config_dir() / "assets.yaml"
         if os.path.lexists(str(fallback)):
-            return fallback
+            if self.config.workspace_root is not None or self._is_within_pfh_roots(fallback):
+                return fallback
         return None
 
     def _resolve_existing_decisions_path(self) -> Optional[Path]:
-        """Resolve configured decisions.yaml or sibling `<db_dir>/decisions.yaml` if present."""
+        """Resolve configured decisions.yaml or default workspace_root / sibling decisions.yaml if present."""
         if self.config.decisions_path is not None:
             candidate = Path(self.config.decisions_path).expanduser()
             return candidate if os.path.lexists(str(candidate)) else None
-        fallback = Path(self.config.db_path).expanduser().parent / "decisions.yaml"
+        fallback = self._default_config_dir() / "decisions.yaml"
         if os.path.lexists(str(fallback)):
-            return fallback
+            if self.config.workspace_root is not None or self._is_within_pfh_roots(fallback):
+                return fallback
         return None
+
+    def _load_effective_decisions_registry(self) -> Optional[DecisionsRegistry]:
+        """Load decisions.yaml merged with inline assets.yaml waivers via PFH."""
+        file_reg: Optional[DecisionsRegistry] = None
+        raw_dec = self._resolve_existing_decisions_path()
+        if raw_dec is not None:
+            dec_pfh = self.dispatcher._pfh_for_decisions(raw_dec)
+            checked_dec = dec_pfh.ensure_readable_file(raw_dec, label="Decisions Config")
+            file_reg = DecisionsRegistry.from_file(checked_dec, pfh=dec_pfh)
+
+        inline_reg: Optional[DecisionsRegistry] = None
+        raw_assets = self._resolve_existing_assets_path()
+        if raw_assets is not None:
+            assets_pfh = self.dispatcher._pfh_for_assets(raw_assets)
+            checked_assets = assets_pfh.ensure_readable_file(raw_assets, label="Assets Config")
+            matcher = AssetContextMatcher.from_file(checked_assets, pfh=assets_pfh)
+            if matcher.inline_decisions:
+                inline_reg = matcher.inline_decisions_registry()
+
+        return merge_decisions_registries(file_reg, inline_reg)
 
     def _handle_list_runs(self, args: Dict[str, Any]) -> Dict[str, Any]:
         if args:
@@ -702,8 +881,9 @@ class VppGuiApp:
                 matcher: Optional[AssetContextMatcher] = None
                 raw_assets_candidate = self._resolve_existing_assets_path()
                 if raw_assets_candidate is not None:
-                    checked_assets = self.pfh.ensure_readable_file(raw_assets_candidate, label="Assets Config")
-                    matcher = AssetContextMatcher.from_file(checked_assets, pfh=self.pfh)
+                    assets_pfh = self.dispatcher._pfh_for_assets(raw_assets_candidate)
+                    checked_assets = assets_pfh.ensure_readable_file(raw_assets_candidate, label="Assets Config")
+                    matcher = AssetContextMatcher.from_file(checked_assets, pfh=assets_pfh)
 
                 audit_fn = None
                 try:
@@ -775,15 +955,17 @@ class VppGuiApp:
             raw_decisions = self._resolve_existing_decisions_path()
             file_entries: List[Tuple[str, Any]] = []
             if raw_decisions is not None:
-                checked_decisions = self.pfh.ensure_readable_file(raw_decisions, label="Decisions Config")
-                dec_reg = DecisionsRegistry.from_file(checked_decisions, pfh=self.pfh)
+                dec_pfh = self.dispatcher._pfh_for_decisions(raw_decisions)
+                checked_decisions = dec_pfh.ensure_readable_file(raw_decisions, label="Decisions Config")
+                dec_reg = DecisionsRegistry.from_file(checked_decisions, pfh=dec_pfh)
                 for ent in dec_reg.entries:
                     file_entries.append(("decisions.yaml", ent))
 
             raw_assets = self._resolve_existing_assets_path()
             if raw_assets is not None:
-                checked_assets = self.pfh.ensure_readable_file(raw_assets, label="Assets Config")
-                inline_reg = AssetContextMatcher.from_file(checked_assets, pfh=self.pfh).inline_decisions_registry()
+                assets_pfh = self.dispatcher._pfh_for_assets(raw_assets)
+                checked_assets = assets_pfh.ensure_readable_file(raw_assets, label="Assets Config")
+                inline_reg = AssetContextMatcher.from_file(checked_assets, pfh=assets_pfh).inline_decisions_registry()
                 if inline_reg is not None:
                     for ent in inline_reg.entries:
                         file_entries.append(("assets.yaml (inline)", ent))
@@ -969,8 +1151,11 @@ class VppGuiApp:
                 run_id, _, runs = _resolve_run_id(db, req_run)
                 diff_report = None
                 if fmt in ("dossier-html", "dossier-md", "roadmap-html", "roadmap-md") and len(runs) >= 2:
+                    eff_reg = self._load_effective_decisions_registry()
                     try:
-                        diff_report = DiffEngine(db).compare(target_run_id=run_id, persist=False)
+                        diff_report = DiffEngine(db, decisions_registry=eff_reg).compare(
+                            target_run_id=run_id, persist=False
+                        )
                     except Exception:
                         diff_report = None
 
@@ -1070,8 +1255,13 @@ class VppGuiApp:
         assumptions = _normalize_assumptions(raw_assumptions)
 
         with self._exec_lock:
-            decisions_raw = self.config.decisions_path or (Path(self.config.db_path).expanduser().parent / "decisions.yaml")
-            decisions_target = self.pfh.ensure_writable_file(
+            decisions_raw = (
+                Path(self.config.decisions_path).expanduser()
+                if self.config.decisions_path is not None
+                else (self._default_config_dir() / "decisions.yaml")
+            )
+            dec_pfh = self.dispatcher._pfh_for_decisions(decisions_raw)
+            decisions_target = dec_pfh.ensure_writable_file(
                 decisions_raw,
                 label="Decisions Config",
                 create_parents=True,
@@ -1091,159 +1281,49 @@ class VppGuiApp:
                 "assumptions": assumptions,
             }
 
-            with locked_yaml_file(decisions_target, label="Decisions Config", pfh=self.pfh) as locked_dec:
-                existed_before = os.path.lexists(str(locked_dec))
-                orig_bytes: Optional[bytes] = None
-                if existed_before:
-                    with self.pfh.open_for_read(locked_dec, mode="rb", label="Decisions Config", log=False) as fh:
-                        orig_bytes = fh.read()
-
-                inline_decisions: Optional[DecisionsRegistry] = None
+            def _load_inline_decisions() -> Optional[DecisionsRegistry]:
                 raw_assets = self._resolve_existing_assets_path()
                 if raw_assets is not None:
-                    checked_assets = self.pfh.ensure_readable_file(raw_assets, label="Assets Config")
-                    inline_decisions = AssetContextMatcher.from_file(checked_assets, pfh=self.pfh).inline_decisions_registry()
+                    assets_pfh = self.dispatcher._pfh_for_assets(raw_assets)
+                    checked_assets = assets_pfh.ensure_readable_file(raw_assets, label="Assets Config")
+                    return AssetContextMatcher.from_file(checked_assets, pfh=assets_pfh).inline_decisions_registry()
+                return None
 
-                target_run_id: Optional[str] = None
-                ledger_appended = 0
-                matched_findings_count = 0
-                effective_statuses: Dict[str, int] = {}
-                with self.dispatcher._open_db_rw() as db:
-                    runs = list_runs(db)
-                    run_meta: Dict[str, Any] = {}
-                    if runs:
-                        target_run_id, run_meta, _ = _resolve_run_id(db, requested_run)
-                    elif requested_run is not None and str(requested_run).strip():
-                        raise ValueError(f"Run '{requested_run}' does not exist in workspace.")
-
-                    snap_run_row = None
-                    snapshots: List[Tuple[str, List[str], List[Any]]] = []
-                    if runs and target_run_id is not None:
-                        snap_run_row = db.execute(
-                            "SELECT decisions_sha256, manifest_digest FROM runs WHERE run_id = ?",
-                            [target_run_id],
-                        ).fetchone()
-                        for tbl in (
-                            "triage_decisions",
-                            "remediation_actions",
-                            "remediation_action_findings",
-                            "ledger_events",
-                        ):
-                            if _table_exists(db.conn, tbl):
-                                cur = db.execute(f"SELECT * FROM {tbl} WHERE run_id = ?", [target_run_id])
-                                snapshots.append((tbl, [d[0] for d in cur.description], cur.fetchall()))
-                    try:
-                        saved = upsert_decision(locked_dec, entry, pfh=self.pfh, hold_lock=False)
-                        reg = DecisionsRegistry.from_file(locked_dec, pfh=self.pfh)
-                        eff_reg = merge_decisions_registries(reg, inline_decisions) or reg
-                        decisions_sha256 = _compute_file_sha256(self.pfh, locked_dec, label="Decisions Config")
-
-                        if runs and target_run_id is not None:
-                            with db.transaction():
-                                db.execute(
-                                    "UPDATE runs SET decisions_sha256 = ?, manifest_digest = NULL WHERE run_id = ?",
-                                    [decisions_sha256, target_run_id],
-                                )
-                            ledger = LedgerService()
-                            services = Services(
-                                db=db,
-                                run_id=target_run_id,
-                                decisions_registry=eff_reg,
-                                ledger=ledger,
-                            )
-                            ctx = RunContext(
-                                paths=paths,
-                                pfh=self.pfh,
-                                logger=_build_silent_mcp_logger(),
-                                services=services,
-                                db=db,
-                                run_id=target_run_id,
-                                decisions_registry=eff_reg,
-                            )
-                            f_count = db.execute(
-                                "SELECT COUNT(*) FROM findings WHERE run_id = ?", [target_run_id]
-                            ).fetchone()[0]
-                            if int(f_count or 0) > 0:
-                                TriageDecisionPass(
-                                    bundle.triage_policy,
-                                    profile=run_meta.get("profile") or "default",
-                                    decisions_registry=eff_reg,
-                                ).run(ctx)
-                                RemediationPass().run(ctx)
-                            ledger.append_event(
-                                component="GUI",
-                                event_type="GUI_DEFERRAL_RECORDED",
-                                subject_ref=f"decision:{saved['id']}",
-                                reason_code=DecisionReasonCodes.PASS_EXECUTION_COMPLETED,
-                                reason_text=(
-                                    f"GUI recorded {saved['status']} decision '{saved['id']}' for "
-                                    f"{saved['cve_or_rule_id']} on '{saved['asset_pattern']}' (owner={saved['owner']})."
-                                ),
-                                evidence={
-                                    "decision_id": saved["id"],
-                                    "status": saved["status"],
-                                    "cve_or_rule_id": saved["cve_or_rule_id"],
-                                    "asset_pattern": saved["asset_pattern"],
-                                    "owner": saved["owner"],
-                                    "expires_at": saved.get("expires_at"),
-                                    "assumptions": saved.get("assumptions"),
-                                    "decisions_sha256": decisions_sha256,
-                                },
-                            )
-                            ledger_appended = _append_rechained_ledger_events_to_db(db, target_run_id, ctx)
-                            if _table_exists(db.conn, "triage_decisions"):
-                                stat_rows = db.execute(
-                                    """
-                                    SELECT LOWER(TRIM(COALESCE(decision_status, 'active'))), COUNT(*)
-                                    FROM triage_decisions
-                                    WHERE run_id = ? AND decision_id = ?
-                                    GROUP BY 1
-                                    """,
-                                    [target_run_id, saved["id"]],
-                                ).fetchall()
-                                for st_name, st_cnt in stat_rows:
-                                    c_val = int(st_cnt or 0)
-                                    effective_statuses[str(st_name)] = c_val
-                                    matched_findings_count += c_val
-                    except Exception as orig_exc:
-                        rb_errors: List[str] = []
-                        if runs and target_run_id is not None:
-                            try:
-                                run_upd = (
-                                    (("decisions_sha256", "manifest_digest"), (snap_run_row[0], snap_run_row[1]))
-                                    if snap_run_row is not None
-                                    else None
-                                )
-                                _restore_db_run_snapshot(db, target_run_id, run_upd, snapshots)
-                            except Exception as db_rb_exc:
-                                rb_errors.append(f"DuckDB rollback failed: {db_rb_exc}")
-                        try:
-                            if existed_before and orig_bytes is not None:
-                                atomic_write_yaml_bytes(
-                                    locked_dec,
-                                    orig_bytes,
-                                    label="Decisions Config",
-                                    pfh=self.pfh,
-                                )
-                            elif not existed_before and os.path.lexists(str(locked_dec)):
-                                locked_dec.unlink()
-                        except Exception as yaml_rb_exc:
-                            rb_errors.append(f"decisions.yaml rollback failed: {yaml_rb_exc}")
-                        if rb_errors:
-                            raise RuntimeError(
-                                f"Rollback error after {type(orig_exc).__name__} ({orig_exc}): {'; '.join(rb_errors)}"
-                            ) from orig_exc
-                        raise
+            tx_result = execute_transactional_deferral(
+                DeferralTxRequest(
+                    decisions_path=decisions_target,
+                    entry=entry,
+                    decisions_pfh=dec_pfh,
+                    ctx_pfh=self.pfh,
+                    db_opener=self.dispatcher._open_db_rw,
+                    requested_run_id=requested_run,
+                    bundle=bundle,
+                    paths=paths,
+                    inline_decisions_loader=_load_inline_decisions,
+                    logger=_build_silent_mcp_logger(),
+                    label="Decisions Config",
+                    ledger_component="GUI",
+                    ledger_event_type="GUI_DEFERRAL_RECORDED",
+                    ledger_reason_text=lambda saved_dec: (
+                        f"GUI recorded {saved_dec['status']} decision '{saved_dec['id']}' for "
+                        f"{saved_dec['cve_or_rule_id']} on '{saved_dec['asset_pattern']}' "
+                        f"(owner={saved_dec['owner']})."
+                    ),
+                    ledger_append_fn=_append_rechained_ledger_events_to_db,
+                    triage_pass_cls=TriageDecisionPass,
+                    remediation_pass_cls=RemediationPass,
+                )
+            )
 
         return {
-            "decision": saved,
+            "decision": tx_result.decision,
             "decisions_path": str(decisions_target),
-            "decisions_sha256": decisions_sha256,
-            "run_id": target_run_id,
-            "matched_findings_count": matched_findings_count,
-            "effective_statuses": effective_statuses,
+            "decisions_sha256": tx_result.decisions_sha256,
+            "run_id": tx_result.run_id,
+            "matched_findings_count": tx_result.matched_findings_count,
+            "effective_statuses": tx_result.effective_statuses,
             "ledger_event_type": "GUI_DEFERRAL_RECORDED",
-            "ledger_events_appended": ledger_appended,
+            "ledger_events_appended": tx_result.ledger_events_appended,
         }
 
     def _handle_promote_shadow_asset(self, args: Dict[str, Any]) -> Dict[str, Any]:
@@ -1351,8 +1431,13 @@ class VppGuiApp:
         aliases = list(dict.fromkeys(_normalize_str_list(args.get("aliases"), field_name="aliases")))
 
         with self._exec_lock:
-            assets_raw = self.config.assets_path or (Path(self.config.db_path).expanduser().parent / "assets.yaml")
-            assets_target = self.pfh.ensure_writable_file(
+            assets_raw = (
+                Path(self.config.assets_path).expanduser()
+                if self.config.assets_path is not None
+                else (self._default_config_dir() / "assets.yaml")
+            )
+            assets_pfh = self.dispatcher._pfh_for_assets(assets_raw)
+            assets_target = assets_pfh.ensure_writable_file(
                 assets_raw,
                 label="Assets Config",
                 create_parents=True,
@@ -1360,18 +1445,19 @@ class VppGuiApp:
             )
             bundle, paths = self.dispatcher._resolve_active_config_bundle_and_paths()
 
-            with locked_yaml_file(assets_target, label="Assets Config", pfh=self.pfh) as locked_assets:
+            with locked_yaml_file(assets_target, label="Assets Config", pfh=assets_pfh) as locked_assets:
                 existed_before = os.path.lexists(str(locked_assets))
                 orig_bytes: Optional[bytes] = None
                 if existed_before:
-                    with self.pfh.open_for_read(locked_assets, mode="rb", label="Assets Config", log=False) as fh:
+                    with assets_pfh.open_for_read(locked_assets, mode="rb", label="Assets Config", log=False) as fh:
                         orig_bytes = fh.read()
 
                 existing_decisions_reg: Optional[DecisionsRegistry] = None
                 raw_dec_path = self._resolve_existing_decisions_path()
                 if raw_dec_path is not None:
-                    checked_dec = self.pfh.ensure_readable_file(raw_dec_path, label="Decisions Config")
-                    existing_decisions_reg = DecisionsRegistry.from_file(checked_dec, pfh=self.pfh)
+                    dec_pfh = self.dispatcher._pfh_for_decisions(raw_dec_path)
+                    checked_dec = dec_pfh.ensure_readable_file(raw_dec_path, label="Decisions Config")
+                    existing_decisions_reg = DecisionsRegistry.from_file(checked_dec, pfh=dec_pfh)
 
                 target_run_id: Optional[str] = None
                 ledger_appended = 0
@@ -1441,24 +1527,23 @@ class VppGuiApp:
                     if tags:
                         rule_entry["tags"] = tags
 
-                    snap_run_row = None
-                    snapshots: List[Tuple[str, List[str], List[Any]]] = []
-                    if runs and target_run_id is not None:
-                        snap_run_row = db.execute(
-                            "SELECT assets_sha256, manifest_digest FROM runs WHERE run_id = ?",
-                            [target_run_id],
-                        ).fetchone()
-                        for tbl in (
-                            "assets",
-                            "scores",
-                            "triage_decisions",
-                            "remediation_actions",
-                            "remediation_action_findings",
-                            "ledger_events",
-                        ):
-                            if _table_exists(db.conn, tbl):
-                                cur_tbl = db.execute(f"SELECT * FROM {tbl} WHERE run_id = ?", [target_run_id])
-                                snapshots.append((tbl, [d[0] for d in cur_tbl.description], cur_tbl.fetchall()))
+                    db_snapshot = (
+                        snapshot_db_run_state(
+                            db,
+                            target_run_id,
+                            run_columns=("assets_sha256", "manifest_digest"),
+                            tables=(
+                                "assets",
+                                "scores",
+                                "triage_decisions",
+                                "remediation_actions",
+                                "remediation_action_findings",
+                                "ledger_events",
+                            ),
+                        )
+                        if runs and target_run_id is not None
+                        else None
+                    )
 
                     try:
                         promote_fn = None
@@ -1501,7 +1586,7 @@ class VppGuiApp:
                                     "owner": owner,
                                     "env": env_list or None,
                                     "tags": tags or None,
-                                    "pfh": self.pfh,
+                                    "pfh": assets_pfh,
                                     "hold_lock": False,
                                 },
                             )
@@ -1517,12 +1602,12 @@ class VppGuiApp:
 
                         if not promoted_ok:
                             saved_rule = _upsert_asset_rule_fallback(
-                                locked_assets, rule_entry, pfh=self.pfh, hold_lock=False
+                                locked_assets, rule_entry, pfh=assets_pfh, hold_lock=False
                             )
 
                         # Fail-closed validation that updated assets.yaml is schema-valid
-                        matcher = AssetContextMatcher.from_file(locked_assets, pfh=self.pfh)
-                        assets_sha256 = _compute_file_sha256(self.pfh, locked_assets, label="Assets Config")
+                        matcher = AssetContextMatcher.from_file(locked_assets, pfh=assets_pfh)
+                        assets_sha256 = _compute_file_sha256(assets_pfh, locked_assets, label="Assets Config")
 
                         if runs and target_run_id is not None:
                             aliases_by_asset: Dict[str, List[str]] = {}
@@ -1687,26 +1772,19 @@ class VppGuiApp:
                             ledger_appended = _append_rechained_ledger_events_to_db(db, target_run_id, ctx)
                     except Exception as orig_exc:
                         rb_errors: List[str] = []
-                        if runs and target_run_id is not None:
+                        if db_snapshot is not None:
                             try:
-                                run_upd = (
-                                    (("assets_sha256", "manifest_digest"), (snap_run_row[0], snap_run_row[1]))
-                                    if snap_run_row is not None
-                                    else None
-                                )
-                                _restore_db_run_snapshot(db, target_run_id, run_upd, snapshots)
+                                restore_db_run_snapshot(db, db_snapshot)
                             except Exception as db_rb_exc:
                                 rb_errors.append(f"DuckDB rollback failed: {db_rb_exc}")
                         try:
-                            if existed_before and orig_bytes is not None:
-                                atomic_write_yaml_bytes(
-                                    locked_assets,
-                                    orig_bytes,
-                                    label="Assets Config",
-                                    pfh=self.pfh,
-                                )
-                            elif not existed_before and os.path.lexists(str(locked_assets)):
-                                locked_assets.unlink()
+                            rollback_yaml_file_safely(
+                                locked_assets,
+                                existed_before=existed_before,
+                                orig_bytes=orig_bytes,
+                                pfh=assets_pfh,
+                                label="Assets Config",
+                            )
                         except Exception as yaml_rb_exc:
                             rb_errors.append(f"assets.yaml rollback failed: {yaml_rb_exc}")
                         if rb_errors:
@@ -1727,11 +1805,8 @@ class VppGuiApp:
         }
 
 
-class VppGuiHttpServer(ThreadingHTTPServer):
+class VppGuiHttpServer(BoundedThreadingHTTPServer):
     """Fail-closed ThreadingHTTPServer for the local VulnParse-Pin GUI workbench."""
-
-    allow_reuse_address = True
-    daemon_threads = True
 
     def __init__(
         self,
@@ -1743,183 +1818,39 @@ class VppGuiHttpServer(ThreadingHTTPServer):
         request_timeout: float = HTTP_SOCKET_TIMEOUT,
     ) -> None:
         self.gui_app = gui_app
-        self.security_policy = policy
         self.csrf_token = secrets.token_urlsafe(32)
-        self._conn_sem = threading.BoundedSemaphore(max(1, int(max_concurrency)))
-        self.request_timeout = float(request_timeout)
-        if ":" in str(server_address[0]):
-            self.address_family = socket.AF_INET6
-        super().__init__(server_address, _VppGuiHttpHandler)
-        # Update policy listen_port with resolved ephemeral port when port=0
-        self.security_policy = HttpSecurityPolicy(
-            bind_host=policy.bind_host,
-            listen_port=int(self.server_port),
-            allowed_hosts=policy.allowed_hosts,
-            expected_token=policy.expected_token,
-            max_body_bytes=policy.max_body_bytes,
+        super().__init__(
+            server_address,
+            _VppGuiHttpHandler,
+            policy,
+            max_concurrency=max_concurrency,
+            request_timeout=request_timeout,
         )
 
-    def process_request(self, request: Any, client_address: Any) -> None:
-        if not self._conn_sem.acquire(blocking=False):
-            try:
-                body = b'{"ok":false,"error":"Server busy: concurrency limit reached."}'
-                resp = (
-                    b"HTTP/1.1 503 Service Unavailable\r\n"
-                    b"Content-Type: application/json; charset=utf-8\r\n"
-                    b"Connection: close\r\n"
-                    + f"Content-Length: {len(body)}\r\n\r\n".encode("ascii")
-                    + body
-                )
-                request.sendall(resp)
-            except OSError:
-                pass
-            finally:
-                self.shutdown_request(request)
-            return
-        try:
-            super().process_request(request, client_address)
-        except Exception:
-            self._conn_sem.release()
-            raise
+    def _format_busy_payload(self) -> Dict[str, Any]:
+        return {"ok": False, "error": self.busy_error_message}
 
-    def process_request_thread(self, request: Any, client_address: Any) -> None:
-        try:
-            super().process_request_thread(request, client_address)
-        finally:
-            self._conn_sem.release()
+    def _busy_extra_headers(self) -> Tuple[Tuple[str, str], ...]:
+        return (("Referrer-Policy", "no-referrer"),)
 
 
-class _VppGuiHttpHandler(BaseHTTPRequestHandler):
-    protocol_version = "HTTP/1.1"
-    timeout = HTTP_SOCKET_TIMEOUT
+class _VppGuiHttpHandler(HardenedLocalHttpHandlerBase):
+    """Hardened HTTP/1.1 handler for the VulnParse-Pin local GUI workbench."""
 
-    def setup(self) -> None:
-        srv_timeout = getattr(self.server, "request_timeout", None)
-        if isinstance(srv_timeout, (int, float)) and srv_timeout > 0:
-            self.timeout = float(srv_timeout)
-        super().setup()
+    extra_security_headers = (("Referrer-Policy", "no-referrer"),)
+    extra_single_headers = ("X-VPP-CSRF",)
 
-    def log_message(self, format: str, *args: Any) -> None:
-        return
-
-    def version_string(self) -> str:
-        return "VulnParse-Pin"
-
-    def _send_bytes(
-        self,
-        status: int,
-        content_type: str,
-        body: bytes,
-        extra_headers: Optional[Dict[str, str]] = None,
-    ) -> None:
-        self.send_response(status)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("X-Frame-Options", "DENY")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header("Cache-Control", "no-store")
-        if extra_headers:
-            for k, v in extra_headers.items():
-                self.send_header(k, v)
-        self.end_headers()
-        if body:
-            self.wfile.write(body)
-
-    def _send_json_obj(
-        self,
-        status: int,
-        obj: Dict[str, Any],
-        extra_headers: Optional[Dict[str, str]] = None,
-    ) -> None:
-        try:
-            body = json.dumps(obj, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode("utf-8")
-        except (ValueError, TypeError) as exc:
-            _GUI_LOGGER.error("Failed to serialize GUI JSON response: %s", exc)
-            status = int(HTTPStatus.INTERNAL_SERVER_ERROR)
-            body = b'{"ok":false,"error":"Internal serialization error."}'
-        self._send_bytes(status, "application/json; charset=utf-8", body, extra_headers=extra_headers)
-
-    def _send_http_error(
-        self,
-        status: HTTPStatus,
-        message: str,
-        extra_headers: Optional[Dict[str, str]] = None,
-    ) -> None:
-        self.close_connection = True
-        headers = dict(extra_headers or {})
-        headers.setdefault("Connection", "close")
-        self._send_json_obj(int(status), {"ok": False, "error": str(message)}, extra_headers=headers)
-
-    def _check_single_header(self, name: str) -> Tuple[bool, Optional[str]]:
-        vals = self.headers.get_all(name) or []
-        if len(vals) > 1:
-            return False, None
-        return True, (vals[0] if vals else None)
-
-    def _enforce_security(self) -> bool:
-        srv = self.server
-        policy = srv.security_policy
-
-        if self.headers.get_all("Transfer-Encoding"):
-            self._send_http_error(HTTPStatus.NOT_IMPLEMENTED, "Transfer-Encoding is not supported.")
-            return False
-
-        ok_host, host_val = self._check_single_header("Host")
-        if not ok_host:
-            self._send_http_error(HTTPStatus.BAD_REQUEST, "Bad Request: duplicate Host header.")
-            return False
-        if not policy.check_host(host_val):
-            self._send_http_error(HTTPStatus.FORBIDDEN, "Forbidden: invalid or mismatched Host header.")
-            return False
-
-        ok_origin, origin_val = self._check_single_header("Origin")
-        if not ok_origin:
-            self._send_http_error(HTTPStatus.BAD_REQUEST, "Bad Request: duplicate Origin header.")
-            return False
-        if not policy.check_origin(origin_val):
-            self._send_http_error(HTTPStatus.FORBIDDEN, "Forbidden: untrusted Origin header.")
-            return False
-
-        ok_auth, auth_val = self._check_single_header("Authorization")
-        if not ok_auth:
-            self._send_http_error(HTTPStatus.BAD_REQUEST, "Bad Request: duplicate Authorization header.")
-            return False
-        if not policy.check_bearer(auth_val):
-            self._send_http_error(
-                HTTPStatus.UNAUTHORIZED,
-                "Unauthorized: missing or invalid Bearer token.",
-                extra_headers={"WWW-Authenticate": "Bearer"},
-            )
-            return False
-
-        ok_csrf_dup, _ = self._check_single_header("X-VPP-CSRF")
-        if not ok_csrf_dup:
-            self._send_http_error(HTTPStatus.BAD_REQUEST, "Bad Request: duplicate X-VPP-CSRF header.")
-            return False
-
-        return True
-
-    def _reject_body_headers_on_bodyless(self) -> bool:
-        cl_vals = self.headers.get_all("Content-Length") or []
-        if cl_vals:
-            if len(cl_vals) > 1:
-                self._send_http_error(HTTPStatus.BAD_REQUEST, "Duplicate Content-Length header.")
-                return False
-            parsed_cl = _parse_ascii_uint(cl_vals[0])
-            if parsed_cl is None or parsed_cl > 0:
-                self._send_http_error(HTTPStatus.BAD_REQUEST, "Request body not permitted on this method.")
-                return False
-        return True
+    def _format_error_payload(self, status: int, message: str) -> Dict[str, Any]:
+        return {"ok": False, "error": str(message)}
 
     def do_GET(self) -> None:
-        if not self._enforce_security():
+        if not getattr(self, "_security_checked", False) and not self._enforce_security():
             return
         if not self._reject_body_headers_on_bodyless():
             return
 
         req_path = self.path.split("?", 1)[0]
-        srv = self.server
+        srv: VppGuiHttpServer = self.server  # type: ignore[assignment]
         cfg = srv.gui_app.config
 
         if req_path in ("/", "/index.html"):
@@ -1952,7 +1883,7 @@ class _VppGuiHttpHandler(BaseHTTPRequestHandler):
         self._send_http_error(HTTPStatus.NOT_FOUND, f"Not Found: {req_path}")
 
     def do_POST(self) -> None:
-        if not self._enforce_security():
+        if not getattr(self, "_security_checked", False) and not self._enforce_security():
             return
 
         req_path = self.path.split("?", 1)[0]
@@ -1960,20 +1891,11 @@ class _VppGuiHttpHandler(BaseHTTPRequestHandler):
             self._send_http_error(HTTPStatus.NOT_FOUND, f"Unknown endpoint: {req_path}")
             return
 
-        ok_ct, raw_ct = self._check_single_header("Content-Type")
-        if not ok_ct:
-            self._send_http_error(HTTPStatus.BAD_REQUEST, "Duplicate Content-Type header.")
-            return
-        media_type = str(raw_ct or "").split(";", 1)[0].strip().lower()
-        if media_type != "application/json":
-            self._send_http_error(
-                HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
-                "Unsupported Media Type: Content-Type must be application/json.",
-            )
+        if not self._require_json_content_type():
             return
 
         _, csrf_val = self._check_single_header("X-VPP-CSRF")
-        srv = self.server
+        srv: VppGuiHttpServer = self.server  # type: ignore[assignment]
         if not csrf_val or not hmac.compare_digest(
             str(csrf_val).strip().encode("utf-8"),
             srv.csrf_token.encode("utf-8"),
@@ -1981,37 +1903,13 @@ class _VppGuiHttpHandler(BaseHTTPRequestHandler):
             self._send_http_error(HTTPStatus.FORBIDDEN, "Forbidden: missing or invalid X-VPP-CSRF token.")
             return
 
-        cl_vals = self.headers.get_all("Content-Length") or []
-        if not cl_vals:
-            self._send_http_error(HTTPStatus.LENGTH_REQUIRED, "Content-Length header is required.")
-            return
-        if len(cl_vals) > 1:
-            self._send_http_error(HTTPStatus.BAD_REQUEST, "Duplicate Content-Length header.")
-            return
-        content_length = _parse_ascii_uint(cl_vals[0])
-        if content_length is None:
-            self._send_http_error(HTTPStatus.BAD_REQUEST, "Invalid Content-Length header.")
-            return
-
-        if content_length > srv.security_policy.max_body_bytes:
-            self._send_http_error(
-                HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
-                f"Request body exceeds {srv.security_policy.max_body_bytes} byte limit.",
-            )
-            return
-
-        try:
-            body = self.rfile.read(content_length)
-        except (socket.timeout, TimeoutError, OSError):
-            self._send_http_error(HTTPStatus.REQUEST_TIMEOUT, "Timed out reading request body.")
-            return
-        if len(body) != content_length:
-            self._send_http_error(HTTPStatus.BAD_REQUEST, "Incomplete request body.")
+        body = self._read_bounded_body()
+        if body is None:
             return
 
         try:
             raw_text = body.decode("utf-8")
-            if VppMcpServer._exceeds_json_depth(raw_text):
+            if exceeds_json_depth(raw_text):
                 self._send_http_error(HTTPStatus.BAD_REQUEST, "Invalid JSON: nesting depth exceeded.")
                 return
             payload = json.loads(raw_text)
@@ -2056,57 +1954,6 @@ class _VppGuiHttpHandler(BaseHTTPRequestHandler):
 
         self._send_json_obj(int(HTTPStatus.OK), {"ok": True, "result": result})
 
-    def do_PUT(self) -> None:
-        if not self._enforce_security():
-            return
-        self._send_http_error(
-            HTTPStatus.METHOD_NOT_ALLOWED,
-            "Method Not Allowed.",
-            extra_headers={"Allow": "GET, POST"},
-        )
-
-    def do_DELETE(self) -> None:
-        if not self._enforce_security():
-            return
-        if not self._reject_body_headers_on_bodyless():
-            return
-        self._send_http_error(
-            HTTPStatus.METHOD_NOT_ALLOWED,
-            "Method Not Allowed.",
-            extra_headers={"Allow": "GET, POST"},
-        )
-
-    def do_PATCH(self) -> None:
-        if not self._enforce_security():
-            return
-        self._send_http_error(
-            HTTPStatus.METHOD_NOT_ALLOWED,
-            "Method Not Allowed.",
-            extra_headers={"Allow": "GET, POST"},
-        )
-
-    def do_HEAD(self) -> None:
-        if not self._enforce_security():
-            return
-        if not self._reject_body_headers_on_bodyless():
-            return
-        self._send_http_error(
-            HTTPStatus.METHOD_NOT_ALLOWED,
-            "Method Not Allowed.",
-            extra_headers={"Allow": "GET, POST"},
-        )
-
-    def do_OPTIONS(self) -> None:
-        if not self._enforce_security():
-            return
-        if not self._reject_body_headers_on_bodyless():
-            return
-        self._send_http_error(
-            HTTPStatus.METHOD_NOT_ALLOWED,
-            "Method Not Allowed.",
-            extra_headers={"Allow": "GET, POST"},
-        )
-
 
 def create_gui_http_server(
     config: GuiServerConfig,
@@ -2116,17 +1963,10 @@ def create_gui_http_server(
     auth_token_env: Optional[str] = None,
 ) -> VppGuiHttpServer:
     """Validate HTTP security invariants fail-closed and return a bound VppGuiHttpServer."""
-    expected_token = validate_http_security(host=host, port=port, auth_token_env=auth_token_env)
-    norm_host = _normalize_host_literal(host)
-    if is_loopback_host(norm_host):
-        allowed_hosts = set(LOOPBACK_HOSTS) | {norm_host}
-    else:
-        allowed_hosts = {norm_host}
-    policy = HttpSecurityPolicy(
-        bind_host=norm_host,
-        listen_port=int(port),
-        allowed_hosts=allowed_hosts,
-        expected_token=expected_token,
+    norm_host, policy = build_http_security_policy(
+        host=host,
+        port=port,
+        auth_token_env=auth_token_env,
         max_body_bytes=MAX_MESSAGE_BYTES,
     )
     gui_app = VppGuiApp(config)
