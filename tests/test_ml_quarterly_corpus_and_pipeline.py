@@ -17,6 +17,7 @@ from pathlib import Path
 import re
 import shutil
 import socket
+import ssl
 import stat
 import subprocess
 import sys
@@ -1723,6 +1724,9 @@ def test_phase4_pinned_ip_dialing_blocks_dns_rebinding_and_private_ips(
     class _RecordingSSLContext:
         def __init__(self) -> None:
             self.wrapped_sni: List[str] = []
+            # Python 3.11 http.client.HTTPSConnection.__init__ inspects verify_mode and check_hostname.
+            self.verify_mode = ssl.CERT_REQUIRED
+            self.check_hostname = True
 
         def wrap_socket(self, sock: Any, *, server_hostname: Optional[str] = None) -> Any:
             self.wrapped_sni.append(str(server_hostname or ""))
