@@ -281,19 +281,35 @@ def test_f04_webhook_ssrf_dns_and_ip_pinning(monkeypatch: pytest.MonkeyPatch) ->
     assert pool_legacy.ConnectionCls.__name__ == "_PinnedHTTPSConnection"
 
     conn = pool_legacy.ConnectionCls("hooks.example.org", 443)
-    assert conn._dns_host == "93.184.216.34"
+    # R3-23: TLS SNI hostname must stay intact at rest and switch to pinned IP strictly inside super()._new_conn().
+    assert conn._dns_host == "hooks.example.org"
 
+    dialed_dns_hosts: list[str] = []
     fake_bad_sock = MagicMock()
     fake_bad_sock.getpeername.return_value = ("127.0.0.1", 443)
-    monkeypatch.setattr(wh_mod.HTTPSConnection, "_new_conn", lambda self: fake_bad_sock)
+
+    def _bad_new_conn(self):
+        dialed_dns_hosts.append(self._dns_host)
+        return fake_bad_sock
+
+    monkeypatch.setattr(wh_mod.HTTPSConnection, "_new_conn", _bad_new_conn)
     with pytest.raises(ValueError, match="unexpected IP"):
         conn._new_conn()
     fake_bad_sock.close.assert_called_once()
+    assert dialed_dns_hosts == ["93.184.216.34"]
+    assert conn._dns_host == "hooks.example.org"
 
     fake_good_sock = MagicMock()
     fake_good_sock.getpeername.return_value = ("93.184.216.34", 443)
-    monkeypatch.setattr(wh_mod.HTTPSConnection, "_new_conn", lambda self: fake_good_sock)
+
+    def _good_new_conn(self):
+        dialed_dns_hosts.append(self._dns_host)
+        return fake_good_sock
+
+    monkeypatch.setattr(wh_mod.HTTPSConnection, "_new_conn", _good_new_conn)
     assert conn._new_conn() is fake_good_sock
+    assert dialed_dns_hosts == ["93.184.216.34", "93.184.216.34"]
+    assert conn._dns_host == "hooks.example.org"
 
 
 # ------------------------------------------------------------------

@@ -3,11 +3,13 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime, timezone
+import inspect
 import json
 import math
 import re
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple, Union
+from typing import Any, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 import duckdb
 
@@ -15,6 +17,7 @@ from vulnparse_pin.core.id import (
     canonicalize_target_key,
     make_asset_id_v2,
     make_finding_id_v2,
+    normalize_cloud_resource_id,
     normalize_hostname_value,
     normalize_image_or_repo,
     normalize_ip_value,
@@ -29,6 +32,7 @@ _DETECTION_MODE_RELIABILITY: Dict[str, float] = {
     "active_dast": 1.0,
     "sca_container": 0.90,
     "uncredentialed_banner": 0.85,
+    "cloud_cspm": 0.85,
     "static_sast": 0.55,
     "network_probe": 0.80,
 }
@@ -128,6 +132,8 @@ def _get_conn(db: Any) -> duckdb.DuckDBPyConnection:
     conn = getattr(db, "conn", None)
     if conn is not None:
         return conn
+    if callable(getattr(db, "execute", None)):
+        return db
     raise TypeError(f"Expected VppDatabase or DuckDBPyConnection, got {type(db).__name__}")
 
 
@@ -144,6 +150,75 @@ def _json_loads_safe(raw: Optional[str], default: Any) -> Any:
         return default
 
 
+def _reject_non_finite_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant is not allowed: {token!r}")
+
+
+def _strict_json_dumps(obj: Any, **kwargs: Any) -> str:
+    kwargs.setdefault("ensure_ascii", True)
+    kwargs["allow_nan"] = False
+    return json.dumps(obj, **kwargs)
+
+
+def _validate_json_passthrough(raw_str: str, label: str) -> str:
+    if not isinstance(raw_str, str):
+        raise ValueError(f"Expected JSON string for {label}, got {type(raw_str).__name__}.")
+    try:
+        json.loads(raw_str, parse_constant=_reject_non_finite_json_constant)
+    except (ValueError, TypeError) as exc:
+        raise ValueError(f"Invalid or non-finite JSON string for {label}: {exc}") from exc
+    return raw_str
+
+
+def _serialize_json_field(
+    record: Dict[str, Any],
+    obj_key: str,
+    json_key: str,
+    *,
+    default: Any,
+    sort_keys: bool = False,
+) -> str:
+    raw_obj = record.get(obj_key)
+    if raw_obj is None:
+        raw_json = record.get(json_key)
+        if isinstance(raw_json, str):
+            return _validate_json_passthrough(raw_json, json_key)
+        if raw_json is not None:
+            return _strict_json_dumps(raw_json, sort_keys=sort_keys)
+        return _strict_json_dumps(default, sort_keys=sort_keys)
+    if isinstance(raw_obj, str):
+        return _validate_json_passthrough(raw_obj, obj_key)
+    return _strict_json_dumps(raw_obj, sort_keys=sort_keys)
+
+
+@contextmanager
+def _db_transaction(db: Any) -> Iterator[duckdb.DuckDBPyConnection]:
+    tx_fn = getattr(db, "transaction", None)
+    if callable(tx_fn):
+        with tx_fn() as conn:
+            yield conn
+        return
+    conn = _get_conn(db)
+    conn.execute("BEGIN TRANSACTION")
+    try:
+        yield conn
+    except BaseException:
+        try:
+            conn.execute("ROLLBACK")
+        except Exception:
+            pass
+        raise
+    else:
+        try:
+            conn.execute("COMMIT")
+        except BaseException:
+            try:
+                conn.execute("ROLLBACK")
+            except Exception:
+                pass
+            raise
+
+
 def _json_dumps_list(items: Optional[Sequence[Any]], cache: Optional[Dict[Tuple[Any, ...], str]] = None) -> str:
     if not items:
         return "[]"
@@ -152,11 +227,11 @@ def _json_dumps_list(items: Optional[Sequence[Any]], cache: Optional[Dict[Tuple[
         cached = cache.get(key)
         if cached is not None:
             return cached
-        encoded = json.dumps(list(items), ensure_ascii=True)
+        encoded = _strict_json_dumps(list(items))
         if len(cache) < 50_000:
             cache[key] = encoded
         return encoded
-    return json.dumps(list(items), ensure_ascii=True)
+    return _strict_json_dumps(list(items))
 
 
 class _PendingFinding:
@@ -325,24 +400,47 @@ def _extract_clean_cves(raw_cves: Any, cve_cache: Dict[str, Optional[str]]) -> L
 
 
 def _safe_int(val: Any) -> Optional[int]:
-    if val is None or val == "":
+    if val is None or isinstance(val, bool) or val == "":
+        return None
+    if isinstance(val, float) and not math.isfinite(val):
         return None
     try:
         return int(val)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
 def _safe_float(val: Any) -> Optional[float]:
-    if val is None or val == "":
+    if val is None or isinstance(val, bool) or val == "":
         return None
     try:
         f = float(val)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if not math.isfinite(f):
         return None
     return f
+
+
+def _safe_euvd_score(val: Any) -> Optional[float]:
+    f = _safe_float(val)
+    if f is None or f < 0.0 or f > 10.0:
+        return None
+    return 0.0 if f == 0.0 else f
+
+
+def _safe_optional_str(val: Any) -> Optional[str]:
+    if not isinstance(val, str):
+        return None
+    cleaned = val.strip()
+    return cleaned if cleaned else None
+
+
+def _normalize_euvd_id(val: Any) -> Optional[str]:
+    cleaned = _safe_optional_str(val)
+    if cleaned is None:
+        return None
+    return cleaned.upper() if cleaned.lower().startswith("euvd-") else cleaned
 
 
 def _safe_bool(val: Any) -> Optional[bool]:
@@ -350,6 +448,8 @@ def _safe_bool(val: Any) -> Optional[bool]:
         return None
     if isinstance(val, bool):
         return val
+    if isinstance(val, float) and not math.isfinite(val):
+        return None
     if isinstance(val, str):
         low = val.strip().lower()
         if low in ("true", "1", "yes"):
@@ -379,8 +479,9 @@ def _default_signal_reliability(detection_mode: Optional[str], ingestion_confide
         val = _DETECTION_MODE_RELIABILITY.get(str(detection_mode).strip().lower())
         if val is not None:
             return val
-    if ingestion_confidence is not None:
-        return max(0.0, min(1.0, float(ingestion_confidence)))
+    safe_conf = _safe_float(ingestion_confidence)
+    if safe_conf is not None:
+        return max(0.0, min(1.0, safe_conf))
     return 0.7
 
 
@@ -404,12 +505,19 @@ def _table_columns(conn: duckdb.DuckDBPyConnection, table_name: str) -> Set[str]
 
 def ensure_v21_schema(db: Any) -> None:
     """
-    Idempotently add VulnParse-Pin v2.1 columns (`enrichment_snapshots`, `aci_signals`)
-    and remediation tables (`remediation_actions`, `remediation_action_findings`) so
-    existing v2.0.x `.vpp.db` files migrate cleanly on write.
+    Idempotently add VulnParse-Pin v2.1/v2.2 columns (`runs`, `enrichment_snapshots`,
+    `aci_signals`, `triage_decisions`) and tables (`remediation_actions`,
+    `remediation_action_findings`, `remediation_handoffs`, `vex_statements`) so
+    existing pre-v2.2 `.vpp.db` files migrate cleanly on write.
     """
     conn = _get_conn(db)
     migrations = (
+        (
+            "runs",
+            (
+                ("vex_sha256", "VARCHAR"),
+            ),
+        ),
         (
             "enrichment_snapshots",
             (
@@ -419,6 +527,11 @@ def ensure_v21_schema(db: Any) -> None:
                 ("pre_kev_score", "DOUBLE"),
                 ("pre_kev_flag", "BOOLEAN DEFAULT FALSE"),
                 ("pre_kev_reasons_json", "VARCHAR DEFAULT '[]'"),
+                ("in_vulncheck_kev", "BOOLEAN DEFAULT FALSE"),
+                ("vulncheck_ransomware", "BOOLEAN DEFAULT FALSE"),
+                ("euvd_id", "VARCHAR"),
+                ("euvd_exploited", "BOOLEAN DEFAULT FALSE"),
+                ("euvd_score", "DOUBLE"),
             ),
         ),
         (
@@ -430,6 +543,20 @@ def ensure_v21_schema(db: Any) -> None:
                 ("ml_model_id", "VARCHAR"),
             ),
         ),
+        (
+            "triage_decisions",
+            (
+                ("vex_status", "VARCHAR"),
+                ("vex_statement_id", "VARCHAR"),
+                ("vex_rationale", "VARCHAR"),
+            ),
+        ),
+        (
+            "vex_statements",
+            (
+                ("requires_subcomponent_purl", "BOOLEAN DEFAULT FALSE"),
+            ),
+        ),
     )
     for table_name, cols in migrations:
         if not _table_exists(conn, table_name):
@@ -438,6 +565,27 @@ def ensure_v21_schema(db: Any) -> None:
         for col_name, col_ddl in cols:
             if col_name.lower() not in existing:
                 conn.execute(f"ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS {col_name} {col_ddl}")
+                if table_name == "vex_statements" and col_name == "requires_subcomponent_purl":
+                    legacy_rows = conn.execute(
+                        """
+                        SELECT run_id, statement_id, product_purls_json, asset_selectors_json
+                        FROM vex_statements
+                        WHERE LOWER(COALESCE(source_format, '')) = 'openvex'
+                        """
+                    ).fetchall()
+                    for l_rid, l_sid, l_purls_j, l_assets_j in legacy_rows:
+                        purls = _json_loads_safe(l_purls_j, [])
+                        assets = _json_loads_safe(l_assets_j, [])
+                        if (
+                            isinstance(purls, list)
+                            and any(isinstance(x, str) and x.strip() for x in purls)
+                            and isinstance(assets, list)
+                            and any(isinstance(x, str) and x.strip() for x in assets)
+                        ):
+                            conn.execute(
+                                "UPDATE vex_statements SET requires_subcomponent_purl = TRUE WHERE run_id = ? AND statement_id = ?",
+                                [l_rid, l_sid],
+                            )
 
     conn.execute(
         """
@@ -473,9 +621,58 @@ def ensure_v21_schema(db: Any) -> None:
         )
         """
     )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS remediation_handoffs (
+            handoff_id VARCHAR NOT NULL,
+            run_id VARCHAR NOT NULL,
+            created_at_utc VARCHAR NOT NULL,
+            schema_version VARCHAR NOT NULL,
+            selector_json VARCHAR,
+            action_ids_json VARCHAR,
+            target_finding_ids_json VARCHAR,
+            target_asset_ids_json VARCHAR,
+            projected_findings_closed INTEGER NOT NULL DEFAULT 0,
+            projected_risk_reduced DOUBLE NOT NULL DEFAULT 0.0,
+            payload_sha256 VARCHAR NOT NULL,
+            handoff_json VARCHAR NOT NULL,
+            bundle_path VARCHAR,
+            metadata_json VARCHAR DEFAULT '{}',
+            PRIMARY KEY (run_id, handoff_id)
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS vex_statements (
+            run_id VARCHAR NOT NULL,
+            statement_id VARCHAR NOT NULL,
+            source_format VARCHAR NOT NULL,
+            document_id VARCHAR,
+            document_sha256 VARCHAR NOT NULL,
+            source_file VARCHAR,
+            vuln_id VARCHAR NOT NULL,
+            status VARCHAR NOT NULL,
+            justification VARCHAR,
+            impact_statement VARCHAR,
+            action_statement VARCHAR,
+            timestamp VARCHAR,
+            product_purls_json VARCHAR DEFAULT '[]',
+            product_refs_json VARCHAR DEFAULT '[]',
+            asset_selectors_json VARCHAR DEFAULT '[]',
+            author VARCHAR,
+            valid_for_suppression BOOLEAN NOT NULL DEFAULT FALSE,
+            validation_note VARCHAR,
+            requires_subcomponent_purl BOOLEAN NOT NULL DEFAULT FALSE,
+            PRIMARY KEY (run_id, statement_id)
+        )
+        """
+    )
 
 
 _RUN_SCOPED_CHILD_TABLES: Tuple[str, ...] = (
+    "vex_statements",
+    "remediation_handoffs",
     "remediation_action_findings",
     "remediation_actions",
     "ledger_events",
@@ -494,7 +691,10 @@ _RUN_SCOPED_CHILD_TABLES: Tuple[str, ...] = (
 def _clear_run_children(conn: duckdb.DuckDBPyConnection, run_id: str) -> None:
     """Remove all run-scoped child rows for ``run_id`` prior to overwriting or deleting a run."""
     for table in _RUN_SCOPED_CHILD_TABLES:
-        if table in ("remediation_action_findings", "remediation_actions") and not _table_exists(conn, table):
+        if (
+            table in ("vex_statements", "remediation_handoffs", "remediation_action_findings", "remediation_actions")
+            and not _table_exists(conn, table)
+        ):
             continue
         conn.execute(f"DELETE FROM {table} WHERE run_id = ?", [run_id])
     conn.execute("DELETE FROM diff_events WHERE base_run_id = ? OR target_run_id = ?", [run_id, run_id])
@@ -502,18 +702,9 @@ def _clear_run_children(conn: duckdb.DuckDBPyConnection, run_id: str) -> None:
 
 def delete_run(db: Any, run_id: str) -> None:
     """Atomically delete a run row and all associated child records from DuckDB."""
-    conn = _get_conn(db)
-    conn.execute("BEGIN TRANSACTION")
-    try:
+    with _db_transaction(db) as conn:
         _clear_run_children(conn, run_id)
         conn.execute("DELETE FROM runs WHERE run_id = ?", [run_id])
-        conn.execute("COMMIT")
-    except Exception:
-        try:
-            conn.execute("ROLLBACK")
-        except Exception:
-            pass
-        raise
 
 
 def ensure_run(
@@ -526,6 +717,7 @@ def ensure_run(
     config_sha256: Optional[str] = None,
     assets_sha256: Optional[str] = None,
     decisions_sha256: Optional[str] = None,
+    vex_sha256: Optional[str] = None,
     intel_metadata: Optional[Dict[str, Any]] = None,
     manifest_digest: Optional[str] = None,
     input_files: Optional[Sequence[str]] = None,
@@ -535,13 +727,117 @@ def ensure_run(
     """Create or update a row in `runs`."""
     conn = _get_conn(db)
     ts = created_at_utc or _utc_now_z()
-    intel_json = json.dumps(intel_metadata, sort_keys=True, ensure_ascii=True) if intel_metadata is not None else None
-    files_json = json.dumps(list(input_files), ensure_ascii=True) if input_files is not None else None
+    intel_json = _strict_json_dumps(intel_metadata, sort_keys=True) if intel_metadata is not None else None
+    files_json = _strict_json_dumps(list(input_files)) if input_files is not None else None
+    if vex_sha256 is not None and not isinstance(vex_sha256, str):
+        raise ValueError(f"vex_sha256 must be a string or None, got {type(vex_sha256).__name__}.")
+    vex_sha_clean = _safe_optional_str(vex_sha256)
+    run_cols = _table_columns(conn, "runs")
+    has_vex_col = "vex_sha256" in run_cols
+    if not has_vex_col and vex_sha_clean is not None:
+        conn.execute("ALTER TABLE runs ADD COLUMN IF NOT EXISTS vex_sha256 VARCHAR")
+        has_vex_col = True
 
     if overwrite:
-        conn.execute("BEGIN TRANSACTION")
-        try:
+        with _db_transaction(db) as conn:
             _clear_run_children(conn, run_id)
+            if has_vex_col:
+                conn.execute(
+                    """
+                    INSERT INTO runs (
+                        run_id, created_at_utc, vpp_version, profile,
+                        config_sha256, assets_sha256, decisions_sha256, vex_sha256,
+                        intel_metadata_json, manifest_digest, input_files_json, baseline_run_id
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT (run_id) DO UPDATE SET
+                        created_at_utc = EXCLUDED.created_at_utc,
+                        vpp_version = COALESCE(EXCLUDED.vpp_version, runs.vpp_version),
+                        profile = COALESCE(EXCLUDED.profile, runs.profile),
+                        config_sha256 = COALESCE(EXCLUDED.config_sha256, runs.config_sha256),
+                        assets_sha256 = COALESCE(EXCLUDED.assets_sha256, runs.assets_sha256),
+                        decisions_sha256 = COALESCE(EXCLUDED.decisions_sha256, runs.decisions_sha256),
+                        vex_sha256 = COALESCE(EXCLUDED.vex_sha256, runs.vex_sha256),
+                        intel_metadata_json = COALESCE(EXCLUDED.intel_metadata_json, runs.intel_metadata_json),
+                        manifest_digest = COALESCE(EXCLUDED.manifest_digest, runs.manifest_digest),
+                        input_files_json = COALESCE(EXCLUDED.input_files_json, runs.input_files_json),
+                        baseline_run_id = COALESCE(EXCLUDED.baseline_run_id, runs.baseline_run_id)
+                    """,
+                    [
+                        run_id,
+                        ts,
+                        vpp_version,
+                        profile,
+                        config_sha256,
+                        assets_sha256,
+                        decisions_sha256,
+                        vex_sha_clean,
+                        intel_json,
+                        manifest_digest,
+                        files_json,
+                        baseline_run_id,
+                    ],
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO runs (
+                        run_id, created_at_utc, vpp_version, profile,
+                        config_sha256, assets_sha256, decisions_sha256,
+                        intel_metadata_json, manifest_digest, input_files_json, baseline_run_id
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT (run_id) DO UPDATE SET
+                        created_at_utc = EXCLUDED.created_at_utc,
+                        vpp_version = COALESCE(EXCLUDED.vpp_version, runs.vpp_version),
+                        profile = COALESCE(EXCLUDED.profile, runs.profile),
+                        config_sha256 = COALESCE(EXCLUDED.config_sha256, runs.config_sha256),
+                        assets_sha256 = COALESCE(EXCLUDED.assets_sha256, runs.assets_sha256),
+                        decisions_sha256 = COALESCE(EXCLUDED.decisions_sha256, runs.decisions_sha256),
+                        intel_metadata_json = COALESCE(EXCLUDED.intel_metadata_json, runs.intel_metadata_json),
+                        manifest_digest = COALESCE(EXCLUDED.manifest_digest, runs.manifest_digest),
+                        input_files_json = COALESCE(EXCLUDED.input_files_json, runs.input_files_json),
+                        baseline_run_id = COALESCE(EXCLUDED.baseline_run_id, runs.baseline_run_id)
+                    """,
+                    [
+                        run_id,
+                        ts,
+                        vpp_version,
+                        profile,
+                        config_sha256,
+                        assets_sha256,
+                        decisions_sha256,
+                        intel_json,
+                        manifest_digest,
+                        files_json,
+                        baseline_run_id,
+                    ],
+                )
+    else:
+        if has_vex_col:
+            conn.execute(
+                """
+                INSERT INTO runs (
+                    run_id, created_at_utc, vpp_version, profile,
+                    config_sha256, assets_sha256, decisions_sha256, vex_sha256,
+                    intel_metadata_json, manifest_digest, input_files_json, baseline_run_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (run_id) DO NOTHING
+                """,
+                [
+                    run_id,
+                    ts,
+                    vpp_version,
+                    profile,
+                    config_sha256,
+                    assets_sha256,
+                    decisions_sha256,
+                    vex_sha_clean,
+                    intel_json,
+                    manifest_digest,
+                    files_json,
+                    baseline_run_id,
+                ],
+            )
+        else:
             conn.execute(
                 """
                 INSERT INTO runs (
@@ -549,17 +845,7 @@ def ensure_run(
                     config_sha256, assets_sha256, decisions_sha256,
                     intel_metadata_json, manifest_digest, input_files_json, baseline_run_id
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT (run_id) DO UPDATE SET
-                    created_at_utc = EXCLUDED.created_at_utc,
-                    vpp_version = COALESCE(EXCLUDED.vpp_version, runs.vpp_version),
-                    profile = COALESCE(EXCLUDED.profile, runs.profile),
-                    config_sha256 = COALESCE(EXCLUDED.config_sha256, runs.config_sha256),
-                    assets_sha256 = COALESCE(EXCLUDED.assets_sha256, runs.assets_sha256),
-                    decisions_sha256 = COALESCE(EXCLUDED.decisions_sha256, runs.decisions_sha256),
-                    intel_metadata_json = COALESCE(EXCLUDED.intel_metadata_json, runs.intel_metadata_json),
-                    manifest_digest = COALESCE(EXCLUDED.manifest_digest, runs.manifest_digest),
-                    input_files_json = COALESCE(EXCLUDED.input_files_json, runs.input_files_json),
-                    baseline_run_id = COALESCE(EXCLUDED.baseline_run_id, runs.baseline_run_id)
+                ON CONFLICT (run_id) DO NOTHING
                 """,
                 [
                     run_id,
@@ -575,37 +861,6 @@ def ensure_run(
                     baseline_run_id,
                 ],
             )
-            conn.execute("COMMIT")
-        except Exception:
-            try:
-                conn.execute("ROLLBACK")
-            except Exception:
-                pass
-            raise
-    else:
-        conn.execute(
-            """
-            INSERT INTO runs (
-                run_id, created_at_utc, vpp_version, profile,
-                config_sha256, assets_sha256, decisions_sha256,
-                intel_metadata_json, manifest_digest, input_files_json, baseline_run_id
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT (run_id) DO NOTHING
-            """,
-            [
-                run_id,
-                ts,
-                vpp_version,
-                profile,
-                config_sha256,
-                assets_sha256,
-                decisions_sha256,
-                intel_json,
-                manifest_digest,
-                files_json,
-                baseline_run_id,
-            ],
-        )
 
 
 def ingest_normalized_batches(
@@ -648,8 +903,21 @@ def ingest_normalized_batches(
     shadow_ip_aids: Dict[str, List[str]] = {}
     shadow_aid_real_host: Dict[str, Optional[str]] = {}
     shadow_aid_has_img: Set[str] = set()
+    shadow_cloud_to_aid: Dict[str, str] = {}
+    shadow_aid_cloud_arn: Dict[str, str] = {}
     alias_set: Set[Tuple[str, str, str]] = set()
     existing_alias_set: Set[Tuple[str, str, str]] = set()
+
+    matcher_supports_cloud = False
+    if asset_matcher is not None:
+        try:
+            resolve_params = inspect.signature(asset_matcher.resolve).parameters
+            matcher_supports_cloud = (
+                "cloud_arn" in resolve_params
+                or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in resolve_params.values())
+            )
+        except (TypeError, ValueError):
+            matcher_supports_cloud = False
 
     def _real_non_ip_host(raw_h: Optional[str]) -> Optional[str]:
         if not raw_h:
@@ -698,6 +966,10 @@ def ingest_normalized_batches(
             [run_id],
         ).fetchall():
             existing_alias_set.add((row[0], row[1], row[2]))
+            if row[1] == "cloud_arn" and row[0] in existing_shadow_asset_ids and row[2]:
+                carn_ex = str(row[2]).strip().lower()
+                shadow_cloud_to_aid.setdefault(carn_ex, row[0])
+                shadow_aid_cloud_arn.setdefault(row[0], carn_ex)
 
     if incremental:
         for row in conn.execute(
@@ -763,8 +1035,23 @@ def ingest_normalized_batches(
     evidence_buffer: List[Tuple[Any, ...]] = []
     evidence_flush_threshold = 25_000
 
-    json_dumps = json.dumps
+    strict_json_dumps = _strict_json_dumps
     severity_rank = _SEVERITY_RANK
+
+    def _extract_cloud_tuple(rec: Dict[str, Any]) -> Tuple[Optional[str], Optional[str], Optional[str], Tuple[str, ...]]:
+        meta = rec.get("asset_metadata")
+        meta_d = meta if isinstance(meta, dict) else {}
+        raw_carn = rec.get("cloud_arn") or meta_d.get("cloud_arn")
+        raw_cres = rec.get("cloud_resource_id") or meta_d.get("cloud_resource_id")
+        raw_cacct = rec.get("cloud_account") or meta_d.get("cloud_account")
+        raw_cal = rec.get("cloud_aliases") or meta_d.get("cloud_aliases") or ()
+        cal_tuple = tuple(str(x).strip() for x in raw_cal if x is not None and str(x).strip()) if isinstance(raw_cal, (list, tuple)) else ()
+        return (
+            str(raw_carn).strip() if raw_carn else None,
+            str(raw_cres).strip() if raw_cres else None,
+            str(raw_cacct).strip() if raw_cacct else None,
+            cal_tuple,
+        )
 
     def _resolve_asset(rec: Dict[str, Any]) -> Dict[str, Any]:
         raw_ip = rec.get("ip_address")
@@ -773,19 +1060,44 @@ def ingest_normalized_batches(
         raw_img = rec.get("image_or_repo")
         raw_explicit_aid = rec.get("asset_id")
         explicit_aid = (str(raw_explicit_aid).strip() if raw_explicit_aid is not None else "") or None
-        cache_key = (raw_ip, raw_host, raw_uri, raw_img, raw_explicit_aid)
+        raw_cloud_arn, raw_cloud_res_id, raw_cloud_acct, raw_cloud_aliases = _extract_cloud_tuple(rec)
+        norm_cloud_arn = normalize_cloud_resource_id(raw_cloud_arn) if raw_cloud_arn else None
+        cache_key = (
+            raw_ip,
+            raw_host,
+            raw_uri,
+            raw_img,
+            raw_explicit_aid,
+            raw_cloud_arn,
+            raw_cloud_res_id,
+            raw_cloud_acct,
+            raw_cloud_aliases,
+        )
         cached = asset_resolve_cache.get(cache_key)
         if cached is not None:
             return cached
 
         if asset_matcher is not None:
-            matched = asset_matcher.resolve(
-                ip=raw_ip,
-                hostname=raw_host,
-                target_uri=raw_uri,
-                image_or_repo=raw_img,
-                asset_id=explicit_aid,
-            )
+            if matcher_supports_cloud:
+                matched = asset_matcher.resolve(
+                    ip=raw_ip,
+                    hostname=raw_host,
+                    target_uri=raw_uri,
+                    image_or_repo=raw_img,
+                    asset_id=explicit_aid,
+                    cloud_arn=raw_cloud_arn,
+                    cloud_resource_id=raw_cloud_res_id,
+                    cloud_account=raw_cloud_acct,
+                    cloud_aliases=raw_cloud_aliases,
+                )
+            else:
+                matched = asset_matcher.resolve(
+                    ip=raw_ip,
+                    hostname=raw_host,
+                    target_uri=raw_uri,
+                    image_or_repo=raw_img,
+                    asset_id=explicit_aid,
+                )
             info = {
                 "asset_id": matched.asset_id,
                 "canonical_key": matched.canonical_key,
@@ -793,6 +1105,10 @@ def ingest_normalized_batches(
                 "ip_address": normalize_ip_value(raw_ip),
                 "target_uri": normalize_target_uri(raw_uri),
                 "image_or_repo": normalize_image_or_repo(raw_img),
+                "cloud_arn": norm_cloud_arn,
+                "cloud_resource_id": raw_cloud_res_id.lower() if raw_cloud_res_id else None,
+                "cloud_account": raw_cloud_acct,
+                "cloud_aliases": raw_cloud_aliases,
                 "declared_criticality": matched.declared_criticality,
                 "internet_facing": matched.internet_facing,
                 "owner": matched.owner,
@@ -809,6 +1125,7 @@ def ingest_normalized_batches(
                 target_uri=raw_uri,
                 image_or_repo=raw_img,
                 explicit_asset_id=explicit_aid,
+                cloud_resource_id=norm_cloud_arn,
             )
             aid = explicit_aid or make_asset_id_v2(ckey)
             info = {
@@ -818,6 +1135,10 @@ def ingest_normalized_batches(
                 "ip_address": normalize_ip_value(raw_ip),
                 "target_uri": normalize_target_uri(raw_uri),
                 "image_or_repo": normalize_image_or_repo(raw_img),
+                "cloud_arn": norm_cloud_arn,
+                "cloud_resource_id": raw_cloud_res_id.lower() if raw_cloud_res_id else None,
+                "cloud_account": raw_cloud_acct,
+                "cloud_aliases": raw_cloud_aliases,
                 "declared_criticality": None,
                 "internet_facing": None,
                 "owner": None,
@@ -834,46 +1155,52 @@ def ingest_normalized_batches(
         if host_ip_norm is not None:
             info["hostname"] = host_ip_norm
 
-        if (
-            explicit_aid is None
-            and info["inventory_status"] == "unmatched_shadow"
-            and info["ip_address"]
-            and not info["image_or_repo"]
-        ):
-            nip = info["ip_address"]
-            cur_real_host = _real_non_ip_host(raw_host or info["hostname"])
-            if cur_real_host is not None:
-                existing_vhost_aid = shadow_ip_host_to_aid.get((nip, cur_real_host))
-                if existing_vhost_aid is not None and existing_vhost_aid not in shadow_aid_has_img:
-                    info["asset_id"] = existing_vhost_aid
-                elif nip in shadow_ip_nameless_aid and shadow_ip_nameless_aid[nip] not in shadow_aid_has_img:
-                    claimed_aid = shadow_ip_nameless_aid.pop(nip)
-                    info["asset_id"] = claimed_aid
-                    shadow_aid_real_host[claimed_aid] = cur_real_host
-                    shadow_ip_host_to_aid[(nip, cur_real_host)] = claimed_aid
+        if explicit_aid is None and info["inventory_status"] == "unmatched_shadow":
+            if norm_cloud_arn and norm_cloud_arn in shadow_cloud_to_aid:
+                info["asset_id"] = shadow_cloud_to_aid[norm_cloud_arn]
+            elif info["ip_address"] and not info["image_or_repo"]:
+                nip = info["ip_address"]
+                cur_real_host = _real_non_ip_host(raw_host or info["hostname"])
+                if cur_real_host is not None:
+                    existing_vhost_aid = shadow_ip_host_to_aid.get((nip, cur_real_host))
+                    if existing_vhost_aid is not None and existing_vhost_aid not in shadow_aid_has_img:
+                        info["asset_id"] = existing_vhost_aid
+                    elif nip in shadow_ip_nameless_aid and shadow_ip_nameless_aid[nip] not in shadow_aid_has_img:
+                        claimed_aid = shadow_ip_nameless_aid.pop(nip)
+                        info["asset_id"] = claimed_aid
+                        shadow_aid_real_host[claimed_aid] = cur_real_host
+                        shadow_ip_host_to_aid[(nip, cur_real_host)] = claimed_aid
+                    else:
+                        new_aid = info["asset_id"]
+                        shadow_aid_real_host[new_aid] = cur_real_host
+                        shadow_ip_host_to_aid[(nip, cur_real_host)] = new_aid
+                        if new_aid not in shadow_ip_aids.get(nip, ()):
+                            shadow_ip_aids.setdefault(nip, []).append(new_aid)
                 else:
-                    new_aid = info["asset_id"]
-                    shadow_aid_real_host[new_aid] = cur_real_host
-                    shadow_ip_host_to_aid[(nip, cur_real_host)] = new_aid
-                    if new_aid not in shadow_ip_aids.get(nip, ()):
-                        shadow_ip_aids.setdefault(nip, []).append(new_aid)
-            else:
-                if nip in shadow_ip_nameless_aid and shadow_ip_nameless_aid[nip] not in shadow_aid_has_img:
-                    info["asset_id"] = shadow_ip_nameless_aid[nip]
-                elif len(shadow_ip_aids.get(nip, ())) == 1 and shadow_ip_aids[nip][0] not in shadow_aid_has_img:
-                    info["asset_id"] = shadow_ip_aids[nip][0]
-                else:
-                    new_aid = info["asset_id"]
-                    shadow_ip_nameless_aid[nip] = new_aid
-                    shadow_aid_real_host[new_aid] = None
-                    if new_aid not in shadow_ip_aids.get(nip, ()):
-                        shadow_ip_aids.setdefault(nip, []).append(new_aid)
+                    if nip in shadow_ip_nameless_aid and shadow_ip_nameless_aid[nip] not in shadow_aid_has_img:
+                        info["asset_id"] = shadow_ip_nameless_aid[nip]
+                    elif len(shadow_ip_aids.get(nip, ())) == 1 and shadow_ip_aids[nip][0] not in shadow_aid_has_img:
+                        info["asset_id"] = shadow_ip_aids[nip][0]
+                    else:
+                        new_aid = info["asset_id"]
+                        shadow_ip_nameless_aid[nip] = new_aid
+                        shadow_aid_real_host[new_aid] = None
+                        if new_aid not in shadow_ip_aids.get(nip, ()):
+                            shadow_ip_aids.setdefault(nip, []).append(new_aid)
+
+            if norm_cloud_arn:
+                existing_aid_carn = shadow_aid_cloud_arn.get(info["asset_id"])
+                if existing_aid_carn is not None and existing_aid_carn != norm_cloud_arn:
+                    distinct_ckey = f"cloud={norm_cloud_arn}"
+                    info["canonical_key"] = distinct_ckey
+                    info["asset_id"] = make_asset_id_v2(distinct_ckey)
+                shadow_cloud_to_aid.setdefault(norm_cloud_arn, info["asset_id"])
+                shadow_aid_cloud_arn.setdefault(info["asset_id"], norm_cloud_arn)
 
         asset_resolve_cache[cache_key] = info
         return info
 
-    conn.execute("BEGIN TRANSACTION")
-    try:
+    with _db_transaction(db) as conn:
         ensure_run(conn, run_id)
         with conn.appender("finding_evidence") as ev_appender:
             for batch in _iter_normalized_batches(batches):
@@ -885,7 +1212,18 @@ def ingest_normalized_batches(
                     raw_uri = rec_get("target_uri")
                     raw_img = rec_get("image_or_repo")
                     explicit_aid = rec_get("asset_id")
-                    t_key = (raw_ip, raw_host, raw_uri, raw_img, explicit_aid)
+                    raw_cloud_arn, raw_cloud_res_id, raw_cloud_acct, raw_cloud_aliases = _extract_cloud_tuple(rec)
+                    t_key = (
+                        raw_ip,
+                        raw_host,
+                        raw_uri,
+                        raw_img,
+                        explicit_aid,
+                        raw_cloud_arn,
+                        raw_cloud_res_id,
+                        raw_cloud_acct,
+                        raw_cloud_aliases,
+                    )
 
                     ainfo = asset_resolve_cache.get(t_key)
                     if ainfo is None:
@@ -980,6 +1318,28 @@ def ingest_normalized_batches(
                             img_alias = (aid, "image_or_repo", ainfo["image_or_repo"])
                             if img_alias not in existing_alias_set:
                                 alias_set.add(img_alias)
+                        if ainfo.get("cloud_arn"):
+                            carn_alias = (aid, "cloud_arn", ainfo["cloud_arn"])
+                            if carn_alias not in existing_alias_set:
+                                alias_set.add(carn_alias)
+                        if ainfo.get("cloud_resource_id"):
+                            cres_alias = (aid, "cloud_resource_id", ainfo["cloud_resource_id"])
+                            if cres_alias not in existing_alias_set:
+                                alias_set.add(cres_alias)
+                        if ainfo.get("cloud_account"):
+                            cacct_alias = (aid, "cloud_account", ainfo["cloud_account"])
+                            if cacct_alias not in existing_alias_set:
+                                alias_set.add(cacct_alias)
+                        for extra_ca in ainfo.get("cloud_aliases") or ():
+                            norm_extra = normalize_cloud_resource_id(extra_ca) or str(extra_ca).strip().lower()
+                            if (
+                                norm_extra
+                                and norm_extra != ainfo.get("cloud_arn")
+                                and norm_extra != ainfo.get("cloud_resource_id")
+                            ):
+                                ca_pair = (aid, "cloud_alias", norm_extra)
+                                if ca_pair not in existing_alias_set:
+                                    alias_set.add(ca_pair)
                     elif aff_port is not None and 0 < aff_port <= 65535:
                         asset_rec["open_ports"].add(aff_port)
 
@@ -1059,7 +1419,11 @@ def ingest_normalized_batches(
                     source_fmt = rec_get("source_format")
                     raw_sev = rec_get("severity")
                     raw_cvss_in = rec_get("scanner_cvss_score")
-                    raw_cvss = raw_cvss_in if type(raw_cvss_in) is float else _safe_float(raw_cvss_in)
+                    raw_cvss = (
+                        raw_cvss_in
+                        if (type(raw_cvss_in) is float and math.isfinite(raw_cvss_in))
+                        else _safe_float(raw_cvss_in)
+                    )
                     raw_loc = (
                         rec_get("raw_location")
                         or loc_uri
@@ -1090,14 +1454,20 @@ def ingest_normalized_batches(
                         evidence_buffer.clear()
 
                     raw_ing = rec_get("ingestion_confidence")
-                    ing_conf = raw_ing if type(raw_ing) is float else _safe_float(raw_ing)
+                    ing_conf = (
+                        raw_ing
+                        if (type(raw_ing) is float and math.isfinite(raw_ing))
+                        else _safe_float(raw_ing)
+                    )
                     det_mode = rec_get("detection_mode")
                     raw_sig_rel = rec_get("signal_reliability")
                     sig_rel: Optional[float] = None
                     if raw_sig_rel is not None:
-                        sig_rel = raw_sig_rel if type(raw_sig_rel) is float else _safe_float(raw_sig_rel)
-                        if sig_rel is not None and not math.isfinite(sig_rel):
-                            sig_rel = None
+                        sig_rel = (
+                            raw_sig_rel
+                            if (type(raw_sig_rel) is float and math.isfinite(raw_sig_rel))
+                            else _safe_float(raw_sig_rel)
+                        )
                     if sig_rel is None:
                         sr_key = (det_mode, ing_conf)
                         sig_rel = sig_rel_cache.get(sr_key)
@@ -1244,8 +1614,8 @@ def ingest_normalized_batches(
         new_asset_rows: List[Tuple[Any, ...]] = []
         update_asset_rows: List[Tuple[Any, ...]] = []
         for aid, a in assets_map.items():
-            ports_json = json_dumps(sorted(a["open_ports"])) if a["open_ports"] else "[]"
-            env_tags_json = json_dumps(a["env_tags_payload"], sort_keys=True, ensure_ascii=True)
+            ports_json = strict_json_dumps(sorted(a["open_ports"])) if a["open_ports"] else "[]"
+            env_tags_json = strict_json_dumps(a["env_tags_payload"], sort_keys=True)
             row_tuple = (
                 run_id,
                 aid,
@@ -1478,13 +1848,6 @@ def ingest_normalized_batches(
         existing_finding_cves.clear()
         findings_map.clear()
         json_list_cache.clear()
-        conn.execute("COMMIT")
-    except Exception:
-        try:
-            conn.execute("ROLLBACK")
-        except Exception:
-            pass
-        raise
 
     return {
         "run_id": run_id,
@@ -1498,7 +1861,7 @@ def ingest_normalized_batches(
 
 
 def upsert_enrichment_snapshots(db: Any, run_id: str, snapshots: Sequence[Dict[str, Any]]) -> int:
-    """Bulk upsert CVE enrichment snapshots for a run (with explicit v2.1 column mapping)."""
+    """Bulk upsert CVE enrichment snapshots for a run (with explicit v2.1/v2.2 column mapping)."""
     if not snapshots:
         return 0
     conn = _get_conn(db)
@@ -1507,11 +1870,7 @@ def upsert_enrichment_snapshots(db: Any, run_id: str, snapshots: Sequence[Dict[s
     dedup_rows: Dict[Tuple[str, str], Tuple[Any, ...]] = {}
     for s in snapshots:
         cve_key = str(s["cve_id"]).upper()
-        raw_reasons = s.get("pre_kev_reasons")
-        if raw_reasons is None and isinstance(s.get("pre_kev_reasons_json"), str):
-            reasons_json = str(s["pre_kev_reasons_json"])
-        else:
-            reasons_json = json.dumps(raw_reasons or [], ensure_ascii=True)
+        reasons_json = _serialize_json_field(s, "pre_kev_reasons", "pre_kev_reasons_json", default=[])
         dedup_rows[(run_id, cve_key)] = (
             run_id,
             cve_key,
@@ -1530,21 +1889,25 @@ def upsert_enrichment_snapshots(db: Any, run_id: str, snapshots: Sequence[Dict[s
             s.get("kev_required_action"),
             _safe_bool(s.get("verified_exploit")),
             _safe_bool(s.get("heuristic_exploit_mention")),
-            json.dumps(s.get("exploit_refs") or [], ensure_ascii=True),
-            json.dumps(s.get("ghsa_ids") or [], ensure_ascii=True),
-            json.dumps(s.get("osv_ids") or [], ensure_ascii=True),
+            _serialize_json_field(s, "exploit_refs", "exploit_refs_json", default=[]),
+            _serialize_json_field(s, "ghsa_ids", "ghsa_ids_json", default=[]),
+            _serialize_json_field(s, "osv_ids", "osv_ids_json", default=[]),
             _safe_float(s.get("enrichment_confidence")),
-            json.dumps(s.get("sources") or [], ensure_ascii=True),
+            _serialize_json_field(s, "sources", "sources_json", default=[]),
             _safe_float(s.get("epss_delta_7d")),
             _safe_float(s.get("epss_delta_30d")),
             _safe_float(s.get("epss_slope")),
             _safe_float(s.get("pre_kev_score")),
             _safe_bool(s.get("pre_kev_flag")),
             reasons_json,
+            bool(_safe_bool(s.get("in_vulncheck_kev"))),
+            bool(_safe_bool(s.get("vulncheck_ransomware"))),
+            _normalize_euvd_id(s.get("euvd_id")),
+            bool(_safe_bool(s.get("euvd_exploited"))),
+            _safe_euvd_score(s.get("euvd_score")),
         )
     rows = list(dedup_rows.values())
-    conn.execute("BEGIN TRANSACTION")
-    try:
+    with _db_transaction(db) as conn:
         conn.execute(
             """
             CREATE TEMP TABLE _stg_enrich (
@@ -1556,7 +1919,9 @@ def upsert_enrichment_snapshots(db: Any, run_id: str, snapshots: Sequence[Dict[s
                 heuristic_exploit_mention BOOLEAN, exploit_refs_json VARCHAR, ghsa_ids_json VARCHAR,
                 osv_ids_json VARCHAR, enrichment_confidence DOUBLE, sources_json VARCHAR,
                 epss_delta_7d DOUBLE, epss_delta_30d DOUBLE, epss_slope DOUBLE,
-                pre_kev_score DOUBLE, pre_kev_flag BOOLEAN, pre_kev_reasons_json VARCHAR
+                pre_kev_score DOUBLE, pre_kev_flag BOOLEAN, pre_kev_reasons_json VARCHAR,
+                in_vulncheck_kev BOOLEAN, vulncheck_ransomware BOOLEAN, euvd_id VARCHAR,
+                euvd_exploited BOOLEAN, euvd_score DOUBLE
             )
             """
         )
@@ -1571,7 +1936,8 @@ def upsert_enrichment_snapshots(db: Any, run_id: str, snapshots: Sequence[Dict[s
                 verified_exploit, heuristic_exploit_mention, exploit_refs_json,
                 ghsa_ids_json, osv_ids_json, enrichment_confidence, sources_json,
                 epss_delta_7d, epss_delta_30d, epss_slope, pre_kev_score,
-                pre_kev_flag, pre_kev_reasons_json
+                pre_kev_flag, pre_kev_reasons_json,
+                in_vulncheck_kev, vulncheck_ransomware, euvd_id, euvd_exploited, euvd_score
             )
             SELECT
                 run_id, cve_id, cvss_score, cvss_vector, cvss_version, cvss_provenance,
@@ -1580,7 +1946,8 @@ def upsert_enrichment_snapshots(db: Any, run_id: str, snapshots: Sequence[Dict[s
                 verified_exploit, heuristic_exploit_mention, exploit_refs_json,
                 ghsa_ids_json, osv_ids_json, enrichment_confidence, sources_json,
                 epss_delta_7d, epss_delta_30d, epss_slope, pre_kev_score,
-                pre_kev_flag, pre_kev_reasons_json
+                pre_kev_flag, pre_kev_reasons_json,
+                in_vulncheck_kev, vulncheck_ransomware, euvd_id, euvd_exploited, euvd_score
             FROM _stg_enrich
             ON CONFLICT (run_id, cve_id) DO UPDATE SET
                 cvss_score = EXCLUDED.cvss_score,
@@ -1608,17 +1975,15 @@ def upsert_enrichment_snapshots(db: Any, run_id: str, snapshots: Sequence[Dict[s
                 epss_slope = EXCLUDED.epss_slope,
                 pre_kev_score = EXCLUDED.pre_kev_score,
                 pre_kev_flag = EXCLUDED.pre_kev_flag,
-                pre_kev_reasons_json = EXCLUDED.pre_kev_reasons_json
+                pre_kev_reasons_json = EXCLUDED.pre_kev_reasons_json,
+                in_vulncheck_kev = EXCLUDED.in_vulncheck_kev,
+                vulncheck_ransomware = EXCLUDED.vulncheck_ransomware,
+                euvd_id = EXCLUDED.euvd_id,
+                euvd_exploited = EXCLUDED.euvd_exploited,
+                euvd_score = EXCLUDED.euvd_score
             """
         )
         conn.execute("DROP TABLE _stg_enrich")
-        conn.execute("COMMIT")
-    except Exception:
-        try:
-            conn.execute("ROLLBACK")
-        except Exception:
-            pass
-        raise
     return len(rows)
 
 
@@ -1630,26 +1995,16 @@ def upsert_aci_signals(db: Any, run_id: str, signals: Sequence[Dict[str, Any]]) 
     ensure_v21_schema(conn)
     dedup_rows: Dict[Tuple[str, Any], Tuple[Any, ...]] = {}
     for s in signals:
-        ml_caps_raw = s.get("ml_capabilities")
-        ml_caps_json = (
-            str(s["ml_capabilities_json"])
-            if ml_caps_raw is None and isinstance(s.get("ml_capabilities_json"), str)
-            else json.dumps(ml_caps_raw or {}, ensure_ascii=True)
-        )
-        ml_attr_raw = s.get("ml_attributions")
-        ml_attr_json = (
-            str(s["ml_attributions_json"])
-            if ml_attr_raw is None and isinstance(s.get("ml_attributions_json"), str)
-            else json.dumps(ml_attr_raw or [], ensure_ascii=True)
-        )
+        ml_caps_json = _serialize_json_field(s, "ml_capabilities", "ml_capabilities_json", default={})
+        ml_attr_json = _serialize_json_field(s, "ml_attributions", "ml_attributions_json", default=[])
         fid = s["finding_id"]
         dedup_rows[(run_id, fid)] = (
             run_id,
             fid,
             s["asset_id"],
-            json.dumps(s.get("capabilities") or [], ensure_ascii=True),
-            json.dumps(s.get("chains") or [], ensure_ascii=True),
-            json.dumps(s.get("matched_tokens") or [], ensure_ascii=True),
+            _serialize_json_field(s, "capabilities", "capabilities_json", default=[]),
+            _serialize_json_field(s, "chains", "chains_json", default=[]),
+            _serialize_json_field(s, "matched_tokens", "matched_tokens_json", default=[]),
             _safe_float(s.get("confidence")),
             _safe_float(s.get("uplift_score")),
             ml_caps_json,
@@ -1658,8 +2013,7 @@ def upsert_aci_signals(db: Any, run_id: str, signals: Sequence[Dict[str, Any]]) 
             s.get("ml_model_id"),
         )
     rows = list(dedup_rows.values())
-    conn.execute("BEGIN TRANSACTION")
-    try:
+    with _db_transaction(db) as conn:
         conn.execute(
             """
             CREATE TEMP TABLE _stg_aci (
@@ -1699,13 +2053,6 @@ def upsert_aci_signals(db: Any, run_id: str, signals: Sequence[Dict[str, Any]]) 
             """
         )
         conn.execute("DROP TABLE _stg_aci")
-        conn.execute("COMMIT")
-    except Exception:
-        try:
-            conn.execute("ROLLBACK")
-        except Exception:
-            pass
-        raise
     return len(rows)
 
 
@@ -1725,11 +2072,10 @@ def upsert_scores(db: Any, run_id: str, scores: Sequence[Dict[str, Any]]) -> int
             _safe_float(s.get("raw_risk_score")),
             _safe_float(s.get("operational_score")),
             s.get("risk_band"),
-            json.dumps(s.get("score_trace") or {}, sort_keys=True, ensure_ascii=True),
+            _serialize_json_field(s, "score_trace", "score_trace_json", default={}, sort_keys=True),
         )
     rows = list(dedup_rows.values())
-    conn.execute("BEGIN TRANSACTION")
-    try:
+    with _db_transaction(db) as conn:
         conn.execute(
             """
             CREATE TEMP TABLE _stg_scores (
@@ -1755,21 +2101,15 @@ def upsert_scores(db: Any, run_id: str, scores: Sequence[Dict[str, Any]]) -> int
             """
         )
         conn.execute("DROP TABLE _stg_scores")
-        conn.execute("COMMIT")
-    except Exception:
-        try:
-            conn.execute("ROLLBACK")
-        except Exception:
-            pass
-        raise
     return len(rows)
 
 
 def upsert_triage_decisions(db: Any, run_id: str, decisions: Sequence[Dict[str, Any]]) -> int:
-    """Bulk upsert triage decisions for a run."""
+    """Bulk upsert triage decisions for a run (including v2.2 VEX governance fields)."""
     if not decisions:
         return 0
     conn = _get_conn(db)
+    ensure_v21_schema(conn)
     dedup_rows: Dict[Tuple[str, Any], Tuple[Any, ...]] = {}
     for d in decisions:
         fid = d["finding_id"]
@@ -1785,12 +2125,14 @@ def upsert_triage_decisions(db: Any, run_id: str, decisions: Sequence[Dict[str, 
             _safe_int(d.get("sla_days")),
             d.get("decision_status"),
             d.get("decision_id"),
-            json.dumps(d.get("assumed_state") or {}, sort_keys=True, ensure_ascii=True),
+            _serialize_json_field(d, "assumed_state", "assumed_state_json", default={}, sort_keys=True),
             d.get("rationale_summary"),
+            _safe_optional_str(d.get("vex_status")),
+            _safe_optional_str(d.get("vex_statement_id")),
+            _safe_optional_str(d.get("vex_rationale")),
         )
     rows = list(dedup_rows.values())
-    conn.execute("BEGIN TRANSACTION")
-    try:
+    with _db_transaction(db) as conn:
         conn.execute(
             """
             CREATE TEMP TABLE _stg_td (
@@ -1798,7 +2140,8 @@ def upsert_triage_decisions(db: Any, run_id: str, decisions: Sequence[Dict[str, 
                 profile VARCHAR, priority_tier VARCHAR, oal_compat VARCHAR,
                 ssvc_action VARCHAR, sla_bucket VARCHAR, sla_days INTEGER,
                 decision_status VARCHAR, decision_id VARCHAR, assumed_state_json VARCHAR,
-                rationale_summary VARCHAR
+                rationale_summary VARCHAR,
+                vex_status VARCHAR, vex_statement_id VARCHAR, vex_rationale VARCHAR
             )
             """
         )
@@ -1806,8 +2149,18 @@ def upsert_triage_decisions(db: Any, run_id: str, decisions: Sequence[Dict[str, 
             app.append_rows(rows)
         conn.execute(
             """
-            INSERT INTO triage_decisions
-            SELECT * FROM _stg_td
+            INSERT INTO triage_decisions (
+                run_id, finding_id, asset_id, profile, priority_tier, oal_compat,
+                ssvc_action, sla_bucket, sla_days, decision_status, decision_id,
+                assumed_state_json, rationale_summary,
+                vex_status, vex_statement_id, vex_rationale
+            )
+            SELECT
+                run_id, finding_id, asset_id, profile, priority_tier, oal_compat,
+                ssvc_action, sla_bucket, sla_days, decision_status, decision_id,
+                assumed_state_json, rationale_summary,
+                vex_status, vex_statement_id, vex_rationale
+            FROM _stg_td
             ON CONFLICT (run_id, finding_id) DO UPDATE SET
                 asset_id = EXCLUDED.asset_id,
                 profile = EXCLUDED.profile,
@@ -1819,51 +2172,243 @@ def upsert_triage_decisions(db: Any, run_id: str, decisions: Sequence[Dict[str, 
                 decision_status = EXCLUDED.decision_status,
                 decision_id = EXCLUDED.decision_id,
                 assumed_state_json = EXCLUDED.assumed_state_json,
-                rationale_summary = EXCLUDED.rationale_summary
+                rationale_summary = EXCLUDED.rationale_summary,
+                vex_status = EXCLUDED.vex_status,
+                vex_statement_id = EXCLUDED.vex_statement_id,
+                vex_rationale = EXCLUDED.vex_rationale
             """
         )
         conn.execute("DROP TABLE _stg_td")
-        conn.execute("COMMIT")
-    except Exception:
-        try:
-            conn.execute("ROLLBACK")
-        except Exception:
-            pass
-        raise
     return len(rows)
 
 
-def insert_ledger_events(db: Any, run_id: str, events: Sequence[Dict[str, Any]]) -> int:
-    """Insert ledger events for a run."""
-    if not events:
+def upsert_vex_statements(
+    db: Any,
+    run_id: str,
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    replace_existing: bool = True,
+) -> int:
+    """Atomically upsert (or replace) validated VEX statements for a run in `vex_statements`."""
+    rid = _safe_optional_str(run_id)
+    if not rid:
+        raise ValueError("run_id must be a non-empty string for upsert_vex_statements().")
+    if isinstance(rows, (str, bytes, Mapping)):
+        raise ValueError("rows must be a sequence of VEX statement mappings.")
+    if not rows and not replace_existing:
         return 0
-    conn = _get_conn(db)
-    rows = [
-        (
-            run_id,
-            int(ev["seq"]),
-            str(ev["ts"]),
-            str(ev["component"]),
-            str(ev["event_type"]),
-            str(ev["subject_ref"]),
-            ev.get("why") if isinstance(ev.get("why"), str) else json.dumps(ev.get("why") or {}, sort_keys=True, ensure_ascii=True),
-            ev.get("evidence_digest"),
-            ev.get("prev_hash"),
-            ev.get("entry_hash"),
+
+    dedup_rows: Dict[Tuple[str, str], Tuple[Any, ...]] = {}
+    for raw_row in rows:
+        if not isinstance(raw_row, Mapping):
+            raise ValueError(f"Expected mapping row in upsert_vex_statements(), got {type(raw_row).__name__}.")
+        row_dict = dict(raw_row)
+        stmt_id = _safe_optional_str(row_dict.get("statement_id"))
+        src_fmt = _safe_optional_str(row_dict.get("source_format"))
+        doc_sha = _safe_optional_str(row_dict.get("document_sha256"))
+        vuln_id = _safe_optional_str(row_dict.get("vuln_id"))
+        status = _safe_optional_str(row_dict.get("status"))
+        if not stmt_id:
+            raise ValueError("VEX statement row is missing required non-empty 'statement_id'.")
+        if not src_fmt:
+            raise ValueError(f"VEX statement '{stmt_id}' is missing required non-empty 'source_format'.")
+        if not doc_sha:
+            raise ValueError(f"VEX statement '{stmt_id}' is missing required non-empty 'document_sha256'.")
+        if not vuln_id:
+            raise ValueError(f"VEX statement '{stmt_id}' is missing required non-empty 'vuln_id'.")
+        if not status:
+            raise ValueError(f"VEX statement '{stmt_id}' is missing required non-empty 'status'.")
+
+        purls_json = _serialize_json_field(row_dict, "product_purls", "product_purls_json", default=[])
+        refs_json = _serialize_json_field(row_dict, "product_refs", "product_refs_json", default=[])
+        assets_json = _serialize_json_field(row_dict, "asset_selectors", "asset_selectors_json", default=[])
+        valid_supp = bool(_safe_bool(row_dict.get("valid_for_suppression")))
+        req_subcomp_purl = bool(_safe_bool(row_dict.get("requires_subcomponent_purl")))
+
+        dedup_rows[(rid, stmt_id)] = (
+            rid,
+            stmt_id,
+            src_fmt,
+            _safe_optional_str(row_dict.get("document_id")),
+            doc_sha,
+            _safe_optional_str(row_dict.get("source_file")),
+            vuln_id.upper(),
+            status.lower(),
+            _safe_optional_str(row_dict.get("justification")),
+            _safe_optional_str(row_dict.get("impact_statement")),
+            _safe_optional_str(row_dict.get("action_statement")),
+            _safe_optional_str(row_dict.get("timestamp")),
+            purls_json,
+            refs_json,
+            assets_json,
+            _safe_optional_str(row_dict.get("author")),
+            valid_supp,
+            _safe_optional_str(row_dict.get("validation_note")),
+            req_subcomp_purl,
         )
-        for ev in events
-    ]
-    conn.execute("BEGIN TRANSACTION")
-    try:
-        with conn.appender("ledger_events") as app:
-            app.append_rows(rows)
-        conn.execute("COMMIT")
-    except Exception:
-        try:
-            conn.execute("ROLLBACK")
-        except Exception:
-            pass
-        raise
+
+    conn = _get_conn(db)
+    ensure_v21_schema(conn)
+    ensure_run(conn, rid)
+    tuple_rows = list(dedup_rows.values())
+
+    with _db_transaction(db) as tx_conn:
+        if replace_existing:
+            tx_conn.execute("DELETE FROM vex_statements WHERE run_id = ?", [rid])
+        if tuple_rows:
+            tx_conn.execute(
+                """
+                CREATE TEMP TABLE _stg_vex (
+                    run_id VARCHAR, statement_id VARCHAR, source_format VARCHAR,
+                    document_id VARCHAR, document_sha256 VARCHAR, source_file VARCHAR,
+                    vuln_id VARCHAR, status VARCHAR, justification VARCHAR,
+                    impact_statement VARCHAR, action_statement VARCHAR, timestamp VARCHAR,
+                    product_purls_json VARCHAR, product_refs_json VARCHAR,
+                    asset_selectors_json VARCHAR, author VARCHAR,
+                    valid_for_suppression BOOLEAN, validation_note VARCHAR,
+                    requires_subcomponent_purl BOOLEAN
+                )
+                """
+            )
+            try:
+                with tx_conn.appender("_stg_vex") as app:
+                    app.append_rows(tuple_rows)
+                tx_conn.execute(
+                    """
+                    INSERT INTO vex_statements (
+                        run_id, statement_id, source_format, document_id, document_sha256,
+                        source_file, vuln_id, status, justification, impact_statement,
+                        action_statement, timestamp, product_purls_json, product_refs_json,
+                        asset_selectors_json, author, valid_for_suppression, validation_note,
+                        requires_subcomponent_purl
+                    )
+                    SELECT
+                        run_id, statement_id, source_format, document_id, document_sha256,
+                        source_file, vuln_id, status, justification, impact_statement,
+                        action_statement, timestamp, product_purls_json, product_refs_json,
+                        asset_selectors_json, author, valid_for_suppression, validation_note,
+                        requires_subcomponent_purl
+                    FROM _stg_vex
+                    ON CONFLICT (run_id, statement_id) DO UPDATE SET
+                        source_format = EXCLUDED.source_format,
+                        document_id = EXCLUDED.document_id,
+                        document_sha256 = EXCLUDED.document_sha256,
+                        source_file = EXCLUDED.source_file,
+                        vuln_id = EXCLUDED.vuln_id,
+                        status = EXCLUDED.status,
+                        justification = EXCLUDED.justification,
+                        impact_statement = EXCLUDED.impact_statement,
+                        action_statement = EXCLUDED.action_statement,
+                        timestamp = EXCLUDED.timestamp,
+                        product_purls_json = EXCLUDED.product_purls_json,
+                        product_refs_json = EXCLUDED.product_refs_json,
+                        asset_selectors_json = EXCLUDED.asset_selectors_json,
+                        author = EXCLUDED.author,
+                        valid_for_suppression = EXCLUDED.valid_for_suppression,
+                        validation_note = EXCLUDED.validation_note,
+                        requires_subcomponent_purl = EXCLUDED.requires_subcomponent_purl
+                    """
+                )
+            finally:
+                tx_conn.execute("DROP TABLE IF EXISTS _stg_vex")
+    return len(tuple_rows)
+
+
+def list_vex_statements(
+    db: Any,
+    run_id: str,
+    *,
+    vuln_id: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """List persisted VEX statements for a run (gracefully returning [] on pre-v2.2 RO DBs)."""
+    conn = _get_conn(db)
+    if not _table_exists(conn, "vex_statements"):
+        return []
+    vex_cols = _table_columns(conn, "vex_statements")
+    has_req_sub_col = "requires_subcomponent_purl" in vex_cols
+    req_sub_select = ", requires_subcomponent_purl" if has_req_sub_col else ""
+    rid = str(run_id)
+    clauses = ["run_id = ?"]
+    params: List[Any] = [rid]
+    clean_vuln = _safe_optional_str(vuln_id)
+    if clean_vuln is not None:
+        clauses.append("UPPER(vuln_id) = UPPER(?)")
+        params.append(clean_vuln)
+    where_sql = " AND ".join(clauses)
+    cursor = conn.execute(
+        f"""
+        SELECT
+            run_id, statement_id, source_format, document_id, document_sha256,
+            source_file, vuln_id, status, justification, impact_statement,
+            action_statement, timestamp, product_purls_json, product_refs_json,
+            asset_selectors_json, author, valid_for_suppression, validation_note{req_sub_select}
+        FROM vex_statements
+        WHERE {where_sql}
+        ORDER BY vuln_id ASC, statement_id ASC
+        """,
+        params,
+    )
+    cols = [d[0] for d in cursor.description]
+    out: List[Dict[str, Any]] = []
+    for raw in cursor.fetchall():
+        item = dict(zip(cols, raw))
+        item["product_purls"] = _json_loads_safe(item.pop("product_purls_json", None), [])
+        item["product_refs"] = _json_loads_safe(item.pop("product_refs_json", None), [])
+        item["asset_selectors"] = _json_loads_safe(item.pop("asset_selectors_json", None), [])
+        item["valid_for_suppression"] = bool(item.get("valid_for_suppression"))
+        if has_req_sub_col:
+            item["requires_subcomponent_purl"] = bool(item.get("requires_subcomponent_purl"))
+        else:
+            has_nonempty_purls = isinstance(item["product_purls"], list) and any(
+                isinstance(x, str) and x.strip() for x in item["product_purls"]
+            )
+            has_nonempty_assets = isinstance(item["asset_selectors"], list) and any(
+                isinstance(x, str) and x.strip() for x in item["asset_selectors"]
+            )
+            item["requires_subcomponent_purl"] = (
+                str(item.get("source_format") or "").strip().lower() == "openvex"
+                and has_nonempty_purls
+                and has_nonempty_assets
+            )
+        out.append(item)
+    return out
+
+
+def insert_ledger_events(
+    db: Any,
+    run_id: str,
+    events: Sequence[Dict[str, Any]],
+    *,
+    replace_existing: bool = False,
+) -> int:
+    """Insert (or atomically replace) ledger events for a run."""
+    if not events and not replace_existing:
+        return 0
+    rows: List[Tuple[Any, ...]] = []
+    for ev in events:
+        seq_val = _safe_int(ev.get("seq"))
+        if seq_val is None:
+            raise ValueError(f"Invalid ledger event seq: {ev.get('seq')!r}")
+        rows.append(
+            (
+                run_id,
+                seq_val,
+                str(ev["ts"]),
+                str(ev["component"]),
+                str(ev["event_type"]),
+                str(ev["subject_ref"]),
+                _serialize_json_field(ev, "why", "why_json", default={}, sort_keys=True),
+                ev.get("evidence_digest"),
+                ev.get("prev_hash"),
+                ev.get("entry_hash"),
+            )
+        )
+    with _db_transaction(db) as conn:
+        if replace_existing:
+            conn.execute("DELETE FROM ledger_events WHERE run_id = ?", [run_id])
+        if rows:
+            with conn.appender("ledger_events") as app:
+                app.append_rows(rows)
     return len(rows)
 
 
@@ -1873,11 +2418,12 @@ def insert_diff_events(
     base_run_id: str,
     target_run_id: str,
     events: Sequence[Dict[str, Any]],
+    *,
+    replace_existing: bool = False,
 ) -> int:
-    """Insert diff events comparing base_run_id and target_run_id."""
-    if not events:
+    """Insert (or atomically replace) diff events comparing base_run_id and target_run_id."""
+    if not events and not replace_existing:
         return 0
-    conn = _get_conn(db)
     rows = [
         (
             diff_id,
@@ -1887,21 +2433,16 @@ def insert_diff_events(
             ev.get("finding_id"),
             ev.get("asset_id"),
             ev.get("cve_id"),
-            json.dumps(ev.get("details") or {}, sort_keys=True, ensure_ascii=True),
+            _serialize_json_field(ev, "details", "details_json", default={}, sort_keys=True),
         )
         for ev in events
     ]
-    conn.execute("BEGIN TRANSACTION")
-    try:
-        with conn.appender("diff_events") as app:
-            app.append_rows(rows)
-        conn.execute("COMMIT")
-    except Exception:
-        try:
-            conn.execute("ROLLBACK")
-        except Exception:
-            pass
-        raise
+    with _db_transaction(db) as conn:
+        if replace_existing:
+            conn.execute("DELETE FROM diff_events WHERE diff_id = ?", [diff_id])
+        if rows:
+            with conn.appender("diff_events") as app:
+                app.append_rows(rows)
     return len(rows)
 
 
@@ -1911,6 +2452,7 @@ _ALLOWED_EXACT_DECISION_STATUSES = frozenset(
         "deferred_valid",
         "accepted_valid",
         "mitigated",
+        "vex_not_affected",
         "deferred_invalidated",
         "accepted_invalidated",
         "mitigated_invalidated",
@@ -1919,8 +2461,91 @@ _ALLOWED_EXACT_DECISION_STATUSES = frozenset(
     }
 )
 _ALLOWED_DECISION_STATUS_FILTERS = _ALLOWED_EXACT_DECISION_STATUSES | frozenset(
-    {"waived", "invalidated", "non_active"}
+    {"waived", "invalidated", "non_active", "all"}
 )
+
+
+def _ext_intel_and_vex_sql_fragments(
+    snap_cols: Set[str],
+    td_cols: Set[str],
+) -> Tuple[str, str, str]:
+    """Return (fc_agg_ext_sql, select_ext_sql, select_vex_td_sql) safely gated on schema columns."""
+    has_vc_kev = "in_vulncheck_kev" in snap_cols
+    has_vc_ransom = "vulncheck_ransomware" in snap_cols
+    has_euvd_id = "euvd_id" in snap_cols
+    has_euvd_exp = "euvd_exploited" in snap_cols
+    has_euvd_score = "euvd_score" in snap_cols
+
+    fc_parts: List[str] = [
+        "BOOL_OR(COALESCE(es.in_vulncheck_kev, FALSE)) AS fc_in_vulncheck_kev"
+        if has_vc_kev
+        else "FALSE AS fc_in_vulncheck_kev",
+        "BOOL_OR(COALESCE(es.vulncheck_ransomware, FALSE)) AS fc_vulncheck_ransomware"
+        if has_vc_ransom
+        else "FALSE AS fc_vulncheck_ransomware",
+        (
+            "ARG_MIN(NULLIF(CAST(es.euvd_id AS VARCHAR), ''), "
+            "CASE WHEN NULLIF(CAST(es.euvd_id AS VARCHAR), '') IS NOT NULL THEN "
+            "(CASE WHEN COALESCE(es.euvd_exploited, FALSE) THEN '0:' ELSE '1:' END || UPPER(es.cve_id)) END) AS fc_euvd_id"
+            if (has_euvd_id and has_euvd_exp)
+            else (
+                "ARG_MIN(NULLIF(CAST(es.euvd_id AS VARCHAR), ''), "
+                "CASE WHEN NULLIF(CAST(es.euvd_id AS VARCHAR), '') IS NOT NULL THEN UPPER(es.cve_id) END) AS fc_euvd_id"
+                if has_euvd_id
+                else "CAST(NULL AS VARCHAR) AS fc_euvd_id"
+            )
+        ),
+        "BOOL_OR(COALESCE(es.euvd_exploited, FALSE)) AS fc_euvd_exploited"
+        if has_euvd_exp
+        else "FALSE AS fc_euvd_exploited",
+        "MAX(es.euvd_score) AS fc_euvd_score"
+        if has_euvd_score
+        else "CAST(NULL AS DOUBLE) AS fc_euvd_score",
+    ]
+    fc_agg_ext_sql = ", ".join(fc_parts) + ", "
+
+    ext_select_parts: List[str] = [
+        (
+            "(COALESCE(e.in_vulncheck_kev, FALSE) OR COALESCE(fc_agg.fc_in_vulncheck_kev, FALSE) "
+            "OR COALESCE(TRY_CAST(json_extract(s.score_trace_json, '$.in_vulncheck_kev') AS BOOLEAN), FALSE)) AS in_vulncheck_kev"
+            if has_vc_kev
+            else "COALESCE(TRY_CAST(json_extract(s.score_trace_json, '$.in_vulncheck_kev') AS BOOLEAN), FALSE) AS in_vulncheck_kev"
+        ),
+        (
+            "(COALESCE(e.vulncheck_ransomware, FALSE) OR COALESCE(fc_agg.fc_vulncheck_ransomware, FALSE) "
+            "OR COALESCE(TRY_CAST(json_extract(s.score_trace_json, '$.vulncheck_ransomware') AS BOOLEAN), FALSE)) AS vulncheck_ransomware"
+            if has_vc_ransom
+            else "COALESCE(TRY_CAST(json_extract(s.score_trace_json, '$.vulncheck_ransomware') AS BOOLEAN), FALSE) AS vulncheck_ransomware"
+        ),
+        (
+            "COALESCE(NULLIF(CAST(e.euvd_id AS VARCHAR), ''), "
+            "NULLIF(json_extract_string(s.score_trace_json, '$.euvd_id'), ''), fc_agg.fc_euvd_id) AS euvd_id"
+            if has_euvd_id
+            else "NULLIF(json_extract_string(s.score_trace_json, '$.euvd_id'), '') AS euvd_id"
+        ),
+        (
+            "(COALESCE(e.euvd_exploited, FALSE) OR COALESCE(fc_agg.fc_euvd_exploited, FALSE) "
+            "OR COALESCE(TRY_CAST(json_extract(s.score_trace_json, '$.euvd_exploited') AS BOOLEAN), FALSE)) AS euvd_exploited"
+            if has_euvd_exp
+            else "COALESCE(TRY_CAST(json_extract(s.score_trace_json, '$.euvd_exploited') AS BOOLEAN), FALSE) AS euvd_exploited"
+        ),
+        (
+            "COALESCE(e.euvd_score, TRY_CAST(json_extract(s.score_trace_json, '$.euvd_score') AS DOUBLE), "
+            "fc_agg.fc_euvd_score) AS euvd_score"
+            if has_euvd_score
+            else "TRY_CAST(json_extract(s.score_trace_json, '$.euvd_score') AS DOUBLE) AS euvd_score"
+        ),
+    ]
+    select_ext_sql = ", ".join(ext_select_parts) + ", "
+
+    vex_td_parts: List[str] = [
+        "td.vex_status" if "vex_status" in td_cols else "CAST(NULL AS VARCHAR) AS vex_status",
+        "td.vex_statement_id" if "vex_statement_id" in td_cols else "CAST(NULL AS VARCHAR) AS vex_statement_id",
+        "td.vex_rationale" if "vex_rationale" in td_cols else "CAST(NULL AS VARCHAR) AS vex_rationale",
+    ]
+    select_vex_td_sql = ", ".join(vex_td_parts) + ", "
+
+    return fc_agg_ext_sql, select_ext_sql, select_vex_td_sql
 
 
 def query_findings_page(
@@ -1946,8 +2571,10 @@ def query_findings_page(
     bounded_offset = max(0, int(offset))
     snap_cols = _table_columns(conn, "enrichment_snapshots")
     aci_cols = _table_columns(conn, "aci_signals")
+    td_cols = _table_columns(conn, "triage_decisions")
     has_pre_kev_col = "pre_kev_flag" in snap_cols
     has_ml_aci_cols = "ml_attributions_json" in aci_cols
+    fc_ext_agg_sql, ext_select_sql, vex_td_select_sql = _ext_intel_and_vex_sql_fragments(snap_cols, td_cols)
 
     clauses = ["f.run_id = ?"]
     params: List[Any] = [str(run_id)]
@@ -1991,6 +2618,7 @@ def query_findings_page(
     if inventory_status is not None:
         clauses.append("a.inventory_status = ?")
         params.append(str(inventory_status))
+    ds_filter_active = False
     if decision_status is not None:
         ds_norm = str(decision_status).strip().lower()
         if ds_norm not in _ALLOWED_DECISION_STATUS_FILTERS:
@@ -1998,19 +2626,25 @@ def query_findings_page(
                 f"Unsupported decision_status filter '{decision_status}'. "
                 f"Allowed: {', '.join(sorted(_ALLOWED_DECISION_STATUS_FILTERS))}."
             )
-        if ds_norm == "waived":
+        if ds_norm == "all":
+            ds_filter_active = False
+        elif ds_norm == "waived":
+            ds_filter_active = True
             clauses.append(
                 "LOWER(TRIM(COALESCE(td.decision_status, 'active'))) IN "
                 "('deferred_valid', 'accepted_valid', 'mitigated', 'deferred', 'accepted')"
             )
         elif ds_norm == "invalidated":
+            ds_filter_active = True
             clauses.append(
                 "LOWER(TRIM(COALESCE(td.decision_status, 'active'))) IN "
                 "('deferred_invalidated', 'accepted_invalidated', 'mitigated_invalidated')"
             )
         elif ds_norm == "non_active":
+            ds_filter_active = True
             clauses.append("LOWER(TRIM(COALESCE(td.decision_status, 'active'))) != 'active'")
         else:
+            ds_filter_active = True
             clauses.append("LOWER(TRIM(COALESCE(td.decision_status, 'active'))) = ?")
             params.append(ds_norm)
     has_search = search is not None and bool(str(search).strip())
@@ -2036,7 +2670,7 @@ def query_findings_page(
     need_a = (inventory_status is not None) or has_search
     need_e_count = (in_kev is not None) or (pre_kev is not None and has_pre_kev_col)
     need_s_count = need_e_count or has_search
-    need_td_count = (priority_tier is not None) or (sla_bucket is not None) or (decision_status is not None)
+    need_td_count = (priority_tier is not None) or (sla_bucket is not None) or ds_filter_active
 
     count_join_parts = ["FROM findings f"]
     count_prefix_params: List[Any] = []
@@ -2128,6 +2762,7 @@ def query_findings_page(
         "SELECT fc.finding_id, "
         "BOOL_OR(COALESCE(es.in_kev, FALSE)) AS fc_in_kev, "
         f"{fc_pre_kev_agg_sql}"
+        f"{fc_ext_agg_sql}"
         "BOOL_OR(COALESCE(es.verified_exploit, FALSE)) AS fc_verified_exploit, "
         "BOOL_OR(COALESCE(es.heuristic_exploit_mention, FALSE)) AS fc_heuristic_exploit, "
         "ARG_MIN(NULLIF(CAST(es.kev_date_added AS VARCHAR), ''), "
@@ -2180,6 +2815,7 @@ def query_findings_page(
         "e.cvss_score, e.cvss_vector, e.cvss_version, e.cvss_provenance, "
         "e.epss_score, e.epss_percentile, "
         f"{pre_kev_select_sql}"
+        f"{ext_select_sql}"
         "(COALESCE(e.in_kev, FALSE) OR COALESCE(fc_agg.fc_in_kev, FALSE) OR COALESCE(TRY_CAST(json_extract(s.score_trace_json, '$.in_kev') AS BOOLEAN), FALSE)) AS in_kev, "
         "CASE WHEN (COALESCE(e.in_kev, FALSE) OR COALESCE(fc_agg.fc_in_kev, FALSE) OR COALESCE(TRY_CAST(json_extract(s.score_trace_json, '$.in_kev') AS BOOLEAN), FALSE)) "
         "THEN COALESCE(CASE WHEN COALESCE(e.in_kev, FALSE) THEN NULLIF(CAST(e.kev_date_added AS VARCHAR), '') END, NULLIF(json_extract_string(s.score_trace_json, '$.kev_date_added'), ''), fc_agg.fc_kev_date_added) "
@@ -2196,6 +2832,7 @@ def query_findings_page(
         "s.raw_risk_score, s.operational_score, s.risk_band, s.score_trace_json, "
         "td.profile, td.priority_tier, td.oal_compat, td.ssvc_action, td.sla_bucket, "
         "td.sla_days, td.decision_status, td.decision_id, td.rationale_summary, "
+        f"{vex_td_select_sql}"
         "aci.confidence AS aci_confidence, aci.uplift_score AS aci_uplift_score, "
         f"aci.capabilities_json, aci.chains_json, {ml_aci_select_sql} "
         f"{outer_joins} "
@@ -2235,6 +2872,10 @@ def query_findings_page(
         item["cvss_provenance"] = eff_prov
         item["cvss_version"] = eff_ver
         item["cvss_vector"] = eff_vec
+        item["in_vulncheck_kev"] = bool(item.get("in_vulncheck_kev"))
+        item["vulncheck_ransomware"] = bool(item.get("vulncheck_ransomware"))
+        item["euvd_exploited"] = bool(item.get("euvd_exploited"))
+        item["euvd_score"] = _safe_float(item.get("euvd_score"))
         if item.get("in_kev"):
             item["kev_date_added"] = item.get("kev_date_added") or score_trace.get("kev_date_added")
             item["kev_due_date"] = item.get("kev_due_date") or score_trace.get("kev_due_date")
@@ -2246,12 +2887,16 @@ def query_findings_page(
 
 
 def get_finding_detail(db: Any, run_id: str, finding_id: str) -> Optional[Dict[str, Any]]:
-    """Fetch complete detail for a single finding, including all raw evidence, CVEs, v2.1 ML/Pre-KEV, and remediation actions."""
+    """Fetch complete detail for a single finding, including all raw evidence, CVEs, v2.1 ML/Pre-KEV, v2.2 VEX/extended intel, and remediation actions."""
     conn = _get_conn(db)
     snap_cols = _table_columns(conn, "enrichment_snapshots")
     aci_cols = _table_columns(conn, "aci_signals")
+    td_cols = _table_columns(conn, "triage_decisions")
     has_pre_kev_col = "pre_kev_flag" in snap_cols
     has_ml_aci_cols = "ml_attributions_json" in aci_cols
+    detail_fc_ext_sql, detail_ext_select_sql, detail_vex_td_sql = _ext_intel_and_vex_sql_fragments(
+        snap_cols, td_cols
+    )
 
     detail_fc_pre_kev_sql = (
         "BOOL_OR(COALESCE(es.pre_kev_flag, FALSE)) AS fc_pre_kev,"
@@ -2288,6 +2933,7 @@ def get_finding_detail(db: Any, run_id: str, finding_id: str) -> Optional[Dict[s
             e.cvss_score, e.cvss_vector, e.cvss_version, e.cvss_provenance,
             e.epss_score, e.epss_percentile, e.epss_model_version, e.epss_date,
             {pre_kev_select_sql}
+            {detail_ext_select_sql}
             (
                 COALESCE(e.in_kev, FALSE)
                 OR COALESCE(fc_agg.fc_in_kev, FALSE)
@@ -2349,6 +2995,7 @@ def get_finding_detail(db: Any, run_id: str, finding_id: str) -> Optional[Dict[s
             td.profile, td.priority_tier, td.oal_compat, td.ssvc_action, td.sla_bucket,
             td.sla_days, td.decision_status, td.decision_id, td.assumed_state_json,
             td.rationale_summary,
+            {detail_vex_td_sql}
             aci.capabilities_json, aci.chains_json, aci.matched_tokens_json,
             aci.confidence AS aci_confidence, aci.uplift_score AS aci_uplift_score
             {ml_aci_select_sql}
@@ -2362,6 +3009,7 @@ def get_finding_detail(db: Any, run_id: str, finding_id: str) -> Optional[Dict[s
                 fc.finding_id,
                 BOOL_OR(COALESCE(es.in_kev, FALSE)) AS fc_in_kev,
                 {detail_fc_pre_kev_sql}
+                {detail_fc_ext_sql}
                 BOOL_OR(COALESCE(es.verified_exploit, FALSE)) AS fc_verified_exploit,
                 BOOL_OR(COALESCE(es.heuristic_exploit_mention, FALSE)) AS fc_heuristic_exploit,
                 ARG_MIN(
@@ -2432,6 +3080,10 @@ def get_finding_detail(db: Any, run_id: str, finding_id: str) -> Optional[Dict[s
     detail["cvss_provenance"] = eff_prov
     detail["cvss_version"] = eff_ver
     detail["cvss_vector"] = eff_vec
+    detail["in_vulncheck_kev"] = bool(detail.get("in_vulncheck_kev"))
+    detail["vulncheck_ransomware"] = bool(detail.get("vulncheck_ransomware"))
+    detail["euvd_exploited"] = bool(detail.get("euvd_exploited"))
+    detail["euvd_score"] = _safe_float(detail.get("euvd_score"))
     if detail.get("in_kev"):
         detail["kev_date_added"] = detail.get("kev_date_added") or score_trace_dict.get("kev_date_added")
         detail["kev_due_date"] = detail.get("kev_due_date") or score_trace_dict.get("kev_due_date")
@@ -2488,24 +3140,33 @@ def upsert_remediation_actions(
 
     action_rows: List[Tuple[Any, ...]] = []
     for a in actions:
+        rank_val = _safe_int(a.get("rank", 1))
+        finding_cnt = _safe_int(a.get("finding_count"))
+        asset_cnt = _safe_int(a.get("asset_count"))
+        kev_cnt = _safe_int(a.get("kev_count"))
+        p1_cnt = _safe_int(a.get("p1_count"))
+        p2_cnt = _safe_int(a.get("p2_count"))
+        pre_kev_cnt = _safe_int(a.get("pre_kev_count"))
+        op_risk_red = _safe_float(a.get("operational_risk_reduced"))
+        cum_risk_share = _safe_float(a.get("cumulative_risk_share"))
         action_rows.append(
             (
                 str(run_id),
                 str(a["action_id"]),
-                int(a.get("rank", 1)),
+                rank_val if rank_val is not None else 1,
                 str(a.get("action_type") or "remediate_service"),
                 str(a.get("target_key") or ""),
                 str(a.get("title") or a.get("target_key") or a["action_id"]),
                 a.get("summary"),
-                int(a.get("finding_count") or 0),
-                int(a.get("asset_count") or 0),
-                int(a.get("kev_count") or 0),
-                int(a.get("p1_count") or 0),
-                int(a.get("p2_count") or 0),
-                int(a.get("pre_kev_count") or 0),
-                float(a.get("operational_risk_reduced") or 0.0),
-                float(a.get("cumulative_risk_share") or 0.0),
-                json.dumps(a.get("metadata") or {}, sort_keys=True, ensure_ascii=True),
+                finding_cnt if finding_cnt is not None else 0,
+                asset_cnt if asset_cnt is not None else 0,
+                kev_cnt if kev_cnt is not None else 0,
+                p1_cnt if p1_cnt is not None else 0,
+                p2_cnt if p2_cnt is not None else 0,
+                pre_kev_cnt if pre_kev_cnt is not None else 0,
+                op_risk_red if op_risk_red is not None else 0.0,
+                cum_risk_share if cum_risk_share is not None else 0.0,
+                _serialize_json_field(a, "metadata", "metadata_json", default={}, sort_keys=True),
             )
         )
 
@@ -2519,8 +3180,7 @@ def upsert_remediation_actions(
         for link in action_findings
     ]
 
-    conn.execute("BEGIN TRANSACTION")
-    try:
+    with _db_transaction(db) as conn:
         conn.execute("DELETE FROM remediation_action_findings WHERE run_id = ?", [str(run_id)])
         conn.execute("DELETE FROM remediation_actions WHERE run_id = ?", [str(run_id)])
         if action_rows:
@@ -2569,13 +3229,6 @@ def upsert_remediation_actions(
                 """
             )
             conn.execute("DROP TABLE _stg_remed_links")
-        conn.execute("COMMIT")
-    except Exception:
-        try:
-            conn.execute("ROLLBACK")
-        except Exception:
-            pass
-        raise
     return len(action_rows)
 
 
@@ -2645,6 +3298,232 @@ def get_remediation_for_finding(db: Any, run_id: str, finding_id: str) -> List[D
     return [dict(zip(cols, r)) for r in cursor.fetchall()]
 
 
+def _decode_remediation_handoff_row(cols: Sequence[str], raw: Tuple[Any, ...]) -> Dict[str, Any]:
+    item = dict(zip(cols, raw))
+    item["selector"] = _json_loads_safe(item.pop("selector_json", None), {})
+    item["action_ids"] = _json_loads_safe(item.pop("action_ids_json", None), [])
+    item["target_finding_ids"] = _json_loads_safe(item.pop("target_finding_ids_json", None), [])
+    item["target_asset_ids"] = _json_loads_safe(item.pop("target_asset_ids_json", None), [])
+    item["metadata"] = _json_loads_safe(item.pop("metadata_json", None), {})
+    raw_handoff = item.pop("handoff_json", None)
+    if not isinstance(raw_handoff, str) or not raw_handoff.strip():
+        raise ValueError(f"Stored remediation handoff '{item.get('handoff_id')}' has empty handoff_json.")
+    try:
+        parsed_handoff = json.loads(raw_handoff, parse_constant=_reject_non_finite_json_constant)
+    except (ValueError, TypeError) as exc:
+        raise ValueError(
+            f"Stored remediation handoff '{item.get('handoff_id')}' has invalid handoff_json: {exc}"
+        ) from exc
+    if not isinstance(parsed_handoff, dict):
+        raise ValueError(
+            f"Stored remediation handoff '{item.get('handoff_id')}' handoff_json must be a JSON object."
+        )
+    item["handoff"] = parsed_handoff
+    item["projected_findings_closed"] = int(item.get("projected_findings_closed") or 0)
+    proj_risk = _safe_float(item.get("projected_risk_reduced"))
+    item["projected_risk_reduced"] = proj_risk if proj_risk is not None else 0.0
+    return item
+
+
+def save_remediation_handoff(
+    db: Any,
+    handoff: Dict[str, Any],
+    *,
+    bundle_path: Optional[str] = None,
+    metadata: Optional[Dict[str, Any]] = None,
+) -> str:
+    """Atomically upsert a RemediationHandoff@1.0 record into `remediation_handoffs`."""
+    if not isinstance(handoff, dict):
+        raise ValueError(f"Expected dict handoff payload, got {type(handoff).__name__}.")
+    if metadata is not None and not isinstance(metadata, dict):
+        raise ValueError(f"Expected dict metadata or None, got {type(metadata).__name__}.")
+
+    handoff_id = str(handoff.get("handoff_id") or "").strip()
+    run_id = str(handoff.get("run_id") or "").strip()
+    created_at_utc = str(handoff.get("created_at_utc") or "").strip() or _utc_now_z()
+    schema_version = str(handoff.get("schema_version") or "").strip()
+    integrity = handoff.get("integrity") if isinstance(handoff.get("integrity"), dict) else {}
+    payload_sha256 = str(integrity.get("payload_sha256") or "").strip()
+
+    if not handoff_id:
+        raise ValueError("Handoff payload is missing required 'handoff_id'.")
+    if not run_id:
+        raise ValueError("Handoff payload is missing required 'run_id'.")
+    if not schema_version:
+        raise ValueError("Handoff payload is missing required 'schema_version'.")
+    if not payload_sha256:
+        raise ValueError("Handoff payload is missing required 'integrity.payload_sha256'.")
+
+    selector = handoff.get("selector") if isinstance(handoff.get("selector"), dict) else {}
+    actions_raw = handoff.get("actions") if isinstance(handoff.get("actions"), list) else []
+    action_ids = [
+        str(a["action_id"]).strip()
+        for a in actions_raw
+        if isinstance(a, dict) and str(a.get("action_id") or "").strip()
+    ]
+    vc = handoff.get("verification_contract") if isinstance(handoff.get("verification_contract"), dict) else {}
+    target_finding_ids = [
+        str(fid).strip()
+        for fid in (vc.get("expected_closed_finding_ids") or [])
+        if str(fid or "").strip()
+    ]
+    target_asset_ids = [
+        str(aid).strip()
+        for aid in (vc.get("touched_asset_ids") or [])
+        if str(aid or "").strip()
+    ]
+    pi = handoff.get("projected_impact") if isinstance(handoff.get("projected_impact"), dict) else {}
+    proj_closed = _safe_int(pi.get("findings_closed"))
+    proj_risk = _safe_float(pi.get("risk_reduced"))
+
+    selector_json = _strict_json_dumps(selector, sort_keys=True)
+    action_ids_json = _strict_json_dumps(action_ids)
+    target_fids_json = _strict_json_dumps(target_finding_ids)
+    target_aids_json = _strict_json_dumps(target_asset_ids)
+    handoff_json = _strict_json_dumps(handoff, sort_keys=True)
+    metadata_json = _strict_json_dumps(metadata if metadata is not None else {}, sort_keys=True)
+    bundle_path_str = str(bundle_path) if bundle_path is not None else None
+
+    ensure_v21_schema(db)
+    with _db_transaction(db) as conn:
+        conn.execute(
+            """
+            INSERT INTO remediation_handoffs (
+                handoff_id, run_id, created_at_utc, schema_version,
+                selector_json, action_ids_json, target_finding_ids_json, target_asset_ids_json,
+                projected_findings_closed, projected_risk_reduced,
+                payload_sha256, handoff_json, bundle_path, metadata_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (run_id, handoff_id) DO UPDATE SET
+                created_at_utc = EXCLUDED.created_at_utc,
+                schema_version = EXCLUDED.schema_version,
+                selector_json = EXCLUDED.selector_json,
+                action_ids_json = EXCLUDED.action_ids_json,
+                target_finding_ids_json = EXCLUDED.target_finding_ids_json,
+                target_asset_ids_json = EXCLUDED.target_asset_ids_json,
+                projected_findings_closed = EXCLUDED.projected_findings_closed,
+                projected_risk_reduced = EXCLUDED.projected_risk_reduced,
+                payload_sha256 = EXCLUDED.payload_sha256,
+                handoff_json = EXCLUDED.handoff_json,
+                bundle_path = COALESCE(EXCLUDED.bundle_path, remediation_handoffs.bundle_path),
+                metadata_json = EXCLUDED.metadata_json
+            """,
+            [
+                handoff_id,
+                run_id,
+                created_at_utc,
+                schema_version,
+                selector_json,
+                action_ids_json,
+                target_fids_json,
+                target_aids_json,
+                proj_closed if proj_closed is not None else len(target_finding_ids),
+                proj_risk if proj_risk is not None else 0.0,
+                payload_sha256,
+                handoff_json,
+                bundle_path_str,
+                metadata_json,
+            ],
+        )
+    return handoff_id
+
+
+def get_remediation_handoff(
+    db: Any,
+    handoff_id: str,
+    *,
+    run_id: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Fetch a stored remediation handoff by ID (returning None on pre-v2.2 RO DBs)."""
+    conn = _get_conn(db)
+    if not _table_exists(conn, "remediation_handoffs"):
+        return None
+    hid = str(handoff_id or "").strip()
+    if not hid:
+        return None
+    if run_id is not None:
+        cursor = conn.execute(
+            """
+            SELECT
+                handoff_id, run_id, created_at_utc, schema_version,
+                selector_json, action_ids_json, target_finding_ids_json, target_asset_ids_json,
+                projected_findings_closed, projected_risk_reduced,
+                payload_sha256, handoff_json, bundle_path, metadata_json
+            FROM remediation_handoffs
+            WHERE handoff_id = ? AND run_id = ?
+            ORDER BY created_at_utc DESC
+            LIMIT 1
+            """,
+            [hid, str(run_id)],
+        )
+    else:
+        cursor = conn.execute(
+            """
+            SELECT
+                handoff_id, run_id, created_at_utc, schema_version,
+                selector_json, action_ids_json, target_finding_ids_json, target_asset_ids_json,
+                projected_findings_closed, projected_risk_reduced,
+                payload_sha256, handoff_json, bundle_path, metadata_json
+            FROM remediation_handoffs
+            WHERE handoff_id = ?
+            ORDER BY created_at_utc DESC, run_id DESC
+            LIMIT 1
+            """,
+            [hid],
+        )
+    row = cursor.fetchone()
+    if row is None:
+        return None
+    cols = [d[0] for d in cursor.description]
+    return _decode_remediation_handoff_row(cols, row)
+
+
+def list_remediation_handoffs(
+    db: Any,
+    *,
+    run_id: Optional[str] = None,
+    limit: int = 100,
+) -> List[Dict[str, Any]]:
+    """List recorded remediation handoffs newest-first (returning [] on pre-v2.2 RO DBs)."""
+    conn = _get_conn(db)
+    if not _table_exists(conn, "remediation_handoffs"):
+        return []
+    if isinstance(limit, bool) or not isinstance(limit, int):
+        raise ValueError(f"limit must be an integer, got {limit!r}.")
+    bounded_limit = max(1, min(int(limit), 10_000))
+    if run_id is not None:
+        cursor = conn.execute(
+            """
+            SELECT
+                handoff_id, run_id, created_at_utc, schema_version,
+                selector_json, action_ids_json, target_finding_ids_json, target_asset_ids_json,
+                projected_findings_closed, projected_risk_reduced,
+                payload_sha256, handoff_json, bundle_path, metadata_json
+            FROM remediation_handoffs
+            WHERE run_id = ?
+            ORDER BY created_at_utc DESC, handoff_id ASC
+            LIMIT ?
+            """,
+            [str(run_id), bounded_limit],
+        )
+    else:
+        cursor = conn.execute(
+            """
+            SELECT
+                handoff_id, run_id, created_at_utc, schema_version,
+                selector_json, action_ids_json, target_finding_ids_json, target_asset_ids_json,
+                projected_findings_closed, projected_risk_reduced,
+                payload_sha256, handoff_json, bundle_path, metadata_json
+            FROM remediation_handoffs
+            ORDER BY created_at_utc DESC, handoff_id ASC
+            LIMIT ?
+            """,
+            [bounded_limit],
+        )
+    cols = [d[0] for d in cursor.description]
+    return [_decode_remediation_handoff_row(cols, r) for r in cursor.fetchall()]
+
+
 def get_run_summary_counts(db: Any, run_id: str) -> Dict[str, Any]:
     """Return aggregate counts and breakdown buckets for a run."""
     conn = _get_conn(db)
@@ -2691,6 +3570,65 @@ def get_run_summary_counts(db: Any, run_id: str) -> Dict[str, Any]:
             [rid],
         ).fetchone()
         remediation_action_count = int(ra_row[0] or 0) if ra_row else 0
+
+    vex_statement_count = 0
+    if _table_exists(conn, "vex_statements"):
+        vx_row = conn.execute(
+            "SELECT COUNT(*) FROM vex_statements WHERE run_id = ?",
+            [rid],
+        ).fetchone()
+        vex_statement_count = int(vx_row[0] or 0) if vx_row else 0
+
+    vulncheck_kev_findings = 0
+    if "in_vulncheck_kev" in snap_cols:
+        vc_row = conn.execute(
+            """
+            SELECT COUNT(DISTINCT f.finding_id)
+            FROM findings f
+            LEFT JOIN scores s ON s.run_id = f.run_id AND s.finding_id = f.finding_id
+            LEFT JOIN enrichment_snapshots e ON e.run_id = f.run_id
+              AND UPPER(e.cve_id) = COALESCE(UPPER(NULLIF(json_extract_string(s.score_trace_json, '$.primary_cve'), '')), UPPER(f.primary_cve))
+            LEFT JOIN (
+                SELECT DISTINCT fc.finding_id
+                FROM finding_cves fc
+                JOIN enrichment_snapshots es ON es.run_id = fc.run_id AND UPPER(es.cve_id) = UPPER(fc.cve_id)
+                WHERE fc.run_id = ? AND COALESCE(es.in_vulncheck_kev, FALSE)
+            ) fc_vc ON fc_vc.finding_id = f.finding_id
+            WHERE f.run_id = ? AND (COALESCE(e.in_vulncheck_kev, FALSE) OR (fc_vc.finding_id IS NOT NULL))
+            """,
+            [rid, rid],
+        ).fetchone()
+        vulncheck_kev_findings = int(vc_row[0] or 0) if vc_row else 0
+
+    euvd_exploited_findings = 0
+    if "euvd_exploited" in snap_cols:
+        euvd_row = conn.execute(
+            """
+            SELECT COUNT(DISTINCT f.finding_id)
+            FROM findings f
+            LEFT JOIN scores s ON s.run_id = f.run_id AND s.finding_id = f.finding_id
+            LEFT JOIN enrichment_snapshots e ON e.run_id = f.run_id
+              AND UPPER(e.cve_id) = COALESCE(UPPER(NULLIF(json_extract_string(s.score_trace_json, '$.primary_cve'), '')), UPPER(f.primary_cve))
+            LEFT JOIN (
+                SELECT DISTINCT fc.finding_id
+                FROM finding_cves fc
+                JOIN enrichment_snapshots es ON es.run_id = fc.run_id AND UPPER(es.cve_id) = UPPER(fc.cve_id)
+                WHERE fc.run_id = ? AND COALESCE(es.euvd_exploited, FALSE)
+            ) fc_euvd ON fc_euvd.finding_id = f.finding_id
+            WHERE f.run_id = ? AND (COALESCE(e.euvd_exploited, FALSE) OR (fc_euvd.finding_id IS NOT NULL))
+            """,
+            [rid, rid],
+        ).fetchone()
+        euvd_exploited_findings = int(euvd_row[0] or 0) if euvd_row else 0
+
+    vex_conflict_override_findings = 0
+    td_cols = _table_columns(conn, "triage_decisions")
+    if "vex_status" in td_cols:
+        vc_ov_row = conn.execute(
+            "SELECT COUNT(*) FROM triage_decisions WHERE run_id = ? AND LOWER(COALESCE(vex_status, '')) = 'conflict_override'",
+            [rid],
+        ).fetchone()
+        vex_conflict_override_findings = int(vc_ov_row[0] or 0) if vc_ov_row else 0
 
     finding_row = conn.execute(
         _KEV_CTES_SQL
@@ -2787,7 +3725,12 @@ def get_run_summary_counts(db: Any, run_id: str) -> Dict[str, Any]:
         "deduplicated_findings": int(finding_row[3] or 0),
         "kev_findings": int(finding_row[4] or 0),
         "pre_kev_findings": pre_kev_findings,
+        "vulncheck_kev_findings": vulncheck_kev_findings,
+        "euvd_exploited_findings": euvd_exploited_findings,
         "remediation_action_count": remediation_action_count,
+        "vex_statement_count": vex_statement_count,
+        "vex_not_affected_findings": int(by_decision_status.get("vex_not_affected", 0)),
+        "vex_conflict_override_findings": vex_conflict_override_findings,
         "by_priority_tier": by_priority_tier,
         "by_sla_bucket": by_sla_bucket,
         "by_decision_status": by_decision_status,
@@ -2852,11 +3795,14 @@ def get_shadow_assets(db: Any, run_id: str) -> List[Dict[str, Any]]:
 def list_runs(db: Any) -> List[Dict[str, Any]]:
     """List recorded runs ordered newest-first with asset and finding counts."""
     conn = _get_conn(db)
+    run_cols = _table_columns(conn, "runs")
+    vex_sha_sql = "r.vex_sha256" if "vex_sha256" in run_cols else "NULL AS vex_sha256"
     cursor = conn.execute(
-        """
+        f"""
         SELECT
             r.run_id, r.created_at_utc, r.vpp_version, r.profile,
             r.config_sha256, r.assets_sha256, r.decisions_sha256,
+            {vex_sha_sql},
             r.intel_metadata_json, r.manifest_digest, r.input_files_json,
             r.baseline_run_id,
             COALESCE(ac.cnt, 0) AS asset_count,

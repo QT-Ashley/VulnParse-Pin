@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<!-- Copyright 2025-2026 Quashawn Ashley -->
+<nmaprun scanner="nmap" args="nmap -sV --script vuln -p 8443,9090" start="1763460600" startstr="Wed Nov 18 10:10:00 2026" version="7.95">
+  <host starttime="1763460601" endtime="1763460605">
+    <status state="up" reason="syn-ack"/>
+    <address addr="203.0.113.20" addrtype="ipv4"/>
+    <hostnames>
+      <hostname name="edge-gw.bench.test" type="PTR"/>
+    </hostnames>
+    <ports>
+      <port protocol="tcp" portid="8443">
+        <state state="open" reason="syn-ack"/>
+        <service name="https-alt" product="Apache Tomcat" version="9.0.95"/>
+      </port>
+    </ports>
+  </host>
+  <host starttime="1763460606" endtime="1763460610">
+    <status state="up" reason="syn-ack"/>
+    <address addr="10.40.1.10" addrtype="ipv4"/>
+    <hostnames>
+      <hostname name="app-01.internal.bench.test" type="PTR"/>
+    </hostnames>
+    <ports>
+      <port protocol="tcp" portid="9090">
+        <state state="open" reason="syn-ack"/>
+        <service name="http-admin" product="Jetty" version="12.0.12"/>
+      </port>
+    </ports>
+  </host>
+</nmaprun>

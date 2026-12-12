@@ -13,7 +13,8 @@ CREATE TABLE IF NOT EXISTS runs (
     intel_metadata_json VARCHAR,
     manifest_digest VARCHAR,
     input_files_json VARCHAR,
-    baseline_run_id VARCHAR
+    baseline_run_id VARCHAR,
+    vex_sha256 VARCHAR
 );
 
 CREATE TABLE IF NOT EXISTS assets (
@@ -126,6 +127,11 @@ CREATE TABLE IF NOT EXISTS enrichment_snapshots (
     pre_kev_score DOUBLE,
     pre_kev_flag BOOLEAN DEFAULT FALSE,
     pre_kev_reasons_json VARCHAR DEFAULT '[]',
+    in_vulncheck_kev BOOLEAN DEFAULT FALSE,
+    vulncheck_ransomware BOOLEAN DEFAULT FALSE,
+    euvd_id VARCHAR,
+    euvd_exploited BOOLEAN DEFAULT FALSE,
+    euvd_score DOUBLE,
     PRIMARY KEY (run_id, cve_id)
 );
 
@@ -171,6 +177,9 @@ CREATE TABLE IF NOT EXISTS triage_decisions (
     decision_id VARCHAR,
     assumed_state_json VARCHAR,
     rationale_summary VARCHAR,
+    vex_status VARCHAR,
+    vex_statement_id VARCHAR,
+    vex_rationale VARCHAR,
     PRIMARY KEY (run_id, finding_id)
 );
 
@@ -225,4 +234,45 @@ CREATE TABLE IF NOT EXISTS remediation_action_findings (
     finding_id VARCHAR NOT NULL,
     is_primary_action BOOLEAN NOT NULL DEFAULT TRUE,
     PRIMARY KEY (run_id, action_id, finding_id)
+);
+
+CREATE TABLE IF NOT EXISTS remediation_handoffs (
+    handoff_id VARCHAR NOT NULL,
+    run_id VARCHAR NOT NULL,
+    created_at_utc VARCHAR NOT NULL,
+    schema_version VARCHAR NOT NULL,
+    selector_json VARCHAR,
+    action_ids_json VARCHAR,
+    target_finding_ids_json VARCHAR,
+    target_asset_ids_json VARCHAR,
+    projected_findings_closed INTEGER NOT NULL DEFAULT 0,
+    projected_risk_reduced DOUBLE NOT NULL DEFAULT 0.0,
+    payload_sha256 VARCHAR NOT NULL,
+    handoff_json VARCHAR NOT NULL,
+    bundle_path VARCHAR,
+    metadata_json VARCHAR DEFAULT '{}',
+    PRIMARY KEY (run_id, handoff_id)
+);
+
+CREATE TABLE IF NOT EXISTS vex_statements (
+    run_id VARCHAR NOT NULL,
+    statement_id VARCHAR NOT NULL,
+    source_format VARCHAR NOT NULL,
+    document_id VARCHAR,
+    document_sha256 VARCHAR NOT NULL,
+    source_file VARCHAR,
+    vuln_id VARCHAR NOT NULL,
+    status VARCHAR NOT NULL,
+    justification VARCHAR,
+    impact_statement VARCHAR,
+    action_statement VARCHAR,
+    timestamp VARCHAR,
+    product_purls_json VARCHAR DEFAULT '[]',
+    product_refs_json VARCHAR DEFAULT '[]',
+    asset_selectors_json VARCHAR DEFAULT '[]',
+    author VARCHAR,
+    valid_for_suppression BOOLEAN NOT NULL DEFAULT FALSE,
+    validation_note VARCHAR,
+    requires_subcomponent_purl BOOLEAN NOT NULL DEFAULT FALSE,
+    PRIMARY KEY (run_id, statement_id)
 );

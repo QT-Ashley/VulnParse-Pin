@@ -2,26 +2,26 @@
 
 VulnParse-Pin (`vpp`) is an offline-capable vulnerability intelligence and decision-support engine for teams that need consistent, auditable, and explainable risk prioritization from multi-scanner output.
 
-Starting with **v2.0.0** (`Apache-2.0`) and expanded in **v2.1.0**, it streams reports from infrastructure, container, DAST, and SAST scanners into a persistent **14-table DuckDB workspace (`.vpp.db`)**, enriches matched CVEs and PURLs with threat intelligence (including 90-day EPSS velocity and Pre-KEV breakout alerts), scores both CVE and non-CVE exposure findings (`Scoring@3.0` + `ACI@2.0` / `ACI@3.0`), evaluates CISA BOD 26-04 SSVC and deferral policies (`Triage@2.0`), groups findings into a minimal ranked patch plan (`Remediation@1.0`) for counterfactual what-if simulation (`vpp simulate`), compiles and audits `assets.yaml` inventories (`vpp assets`), detects scan-over-scan policy drift (`vpp diff`), and delivers audit-ready **Decision Defense Dossiers**, **Executive Roadmaps**, standalone **What-If Simulators**, a zero-dependency **local browser GUI (`vpp gui`)**, an optional **Textual TUI (`vpp ui`)**, a read-only-by-default **MCP server (`vpp mcp`)**, and cryptographically verified **`RunManifest` v2** records.
+Starting with **v2.0.0** (`Apache-2.0`) and expanded through **v2.1.x** and **v2.2.0**, it streams reports from infrastructure, container, cloud/OCSF, DAST, and SAST scanners into a persistent **16-table DuckDB workspace (`.vpp.db`)**, enriches matched CVEs and PURLs with threat intelligence (including 90-day EPSS velocity, Pre-KEV breakout alerts, VulnCheck KEV++, and ENISA EUVD), evaluates OpenVEX and CycloneDX VEX statements (`--vex`), scores both CVE and non-CVE exposure findings (`Scoring@3.0` + `ACI@2.0` / `ACI@3.0`), evaluates CISA BOD 26-04 SSVC and deferral policies (`Triage@2.0`), groups findings into a minimal ranked patch plan (`Remediation@1.0`) for counterfactual what-if simulation (`vpp simulate`) and cryptographically sealed handoff contracts (`RemediationHandoff@1.0`), compiles and audits `assets.yaml` / `assets.d/` inventories (`vpp assets`), detects scan-over-scan policy drift (`vpp diff`), and delivers audit-ready **Decision Defense Dossiers**, **Executive Roadmaps**, standalone **What-If Simulators**, `Agent-PR` bundles, a zero-dependency **local browser GUI (`vpp gui`)**, an optional **Textual TUI (`vpp ui`)**, a read-only-by-default **MCP server (`vpp mcp`)**, and cryptographically verified **`RunManifest` v2** records.
 
 ## What it is
 
 - A 13-subcommand CLI (`scan`, `demo`, `diff`, `ui`, `gui`, `export`, `verify`, `defer`, `intel`, `ml`, `mcp`, `assets`, `simulate`) with a core-install browser workbench (`vpp gui` / `vpp demo --gui`) and optional Textual terminal UI (`vulnparse-pin[ui]`)
-- A persistent 14-table DuckDB-backed pipeline: stream/normalize → hydrate snapshots → `NmapAdapter@1.0` → `ACI@2.0` / `ACI@3.0` → `Scoring@3.0` → `Triage@2.0` → `TopN@2.0` → `Remediation@1.0` → `Summary@2.0`
-- A transparent, dual-track prioritization and remediation engine supporting CVE threats (EPSS v5 + velocity, Pre-KEV breakout alerts, KEV, CVSS v2/v3/v4), non-CVE exposures weighted by Signal Reliability, and counterfactual minimum-patch simulation
-- A high-volume streaming architecture benchmarked up to `700,000` multi-scanner findings with sub-second UI queries
+- A persistent 16-table DuckDB-backed pipeline: stream/normalize → hydrate snapshots → `NmapAdapter@1.0` → `ACI@2.0` / `ACI@3.0` → `Scoring@3.0` → `Triage@2.0` (with fail-closed VEX governance) → `TopN@2.0` → `Remediation@1.0` → `Summary@2.0`
+- A transparent, dual-track prioritization and remediation engine supporting CVE threats (EPSS v5 + velocity, Pre-KEV breakout alerts, CISA KEV, VulnCheck KEV++, ENISA EUVD, CVSS v2/v3/v4), non-CVE exposures weighted by Signal Reliability (including `cloud_cspm: 0.85`), counterfactual minimum-patch simulation, and closed-loop `RemediationHandoff@1.0` verification
+- A high-volume streaming architecture benchmarked up to `1,000,000` multi-scanner findings (`560,706` unique) with bounded DuckDB memory pragmas, `0 B` post-commit WAL checkpointing, and sub-second UI queries
 
 ## What problem it solves
 
 Security, DevSecOps, and MSSP teams often face:
 
-- Siloed scanner formats (Nessus, OpenVAS, Qualys, Trivy/Semgrep SARIF, Nuclei, Nmap) with duplicate findings across tools and hundreds of overlapping alerts
+- Siloed scanner formats (Nessus, OpenVAS, Qualys, Trivy/Semgrep SARIF, OCSF cloud security findings, Nuclei, Nmap) with duplicate findings across tools and hundreds of overlapping alerts
 - Manual triage bottlenecks, shadow assets missing from CMDBs, and `assets.yaml` rules that drift out of date as cloud and network environments change
-- Fragmented enrichment across CISA KEV, FIRST EPSS v5, NVD, Exploit-DB, GHSA, and OSV
-- Deferrals and risk acceptances that silently go stale when a CVE enters KEV, shows Pre-KEV breakout momentum, spikes in EPSS, or becomes internet-facing
-- Opaque risk scores and raw per-CVE spreadsheets that fail to show leadership, clients, AI coding agents, or auditors which few patch actions cut the most risk
+- Fragmented enrichment across CISA KEV, FIRST EPSS v5, NVD, Exploit-DB, GHSA, OSV, VulnCheck KEV++, and ENISA EUVD
+- Deferrals and VEX claims that silently go stale or conflict with active exploitation evidence when a CVE enters KEV, shows Pre-KEV breakout momentum, spikes in EPSS, or becomes internet-facing
+- Opaque risk scores, unverified agent handoffs, and raw per-CVE spreadsheets that fail to show leadership, clients, AI coding agents, or auditors which few patch actions cut the most risk and whether those fixes actually closed the exposure
 
-VulnParse-Pin standardizes findings under canonical `aid_v2_` / `fid_v2_` identity, preserves all merged scanner evidence in `.vpp.db`, automates `assets.yaml` compilation and drift auditing (`vpp assets`), catches stale deferral assumptions and Pre-KEV momentum (`vpp diff --fail-on stale-assumption`, `vpp diff --fail-on pre-kev`), lets teams model patch outcomes before opening tickets (`vpp simulate`), and produces self-contained Decision Defense Dossiers and verified `RunManifest` chains.
+VulnParse-Pin standardizes findings under canonical `aid_v2_` / `fid_v2_` identity (including AWS ARN, GCP resource path, and Azure Resource ID cloud correlation), preserves all merged scanner evidence in `.vpp.db`, automates `assets.yaml` / `assets.d/` compilation and drift auditing (`vpp assets`), enforces fail-closed OpenVEX/CycloneDX VEX governance (`--vex`), catches stale deferral assumptions and Pre-KEV momentum (`vpp diff --fail-on stale-assumption`, `vpp diff --fail-on pre-kev`), lets teams model patch outcomes before opening tickets (`vpp simulate`), seals verifiable `RemediationHandoff@1.0` contracts (`vpp diff --verify-handoff`), and produces self-contained Decision Defense Dossiers and verified `RunManifest` chains.
 
 ## Philosophy and Principles
 
@@ -40,29 +40,29 @@ VulnParse-Pin standardizes findings under canonical `aid_v2_` / `fid_v2_` identi
 
 ## Core capabilities
 
-- **Supported Scanners**: Nessus XML/CSV, OpenVAS XML, Qualys XML/CSV, SARIF 2.1.0 (Trivy, Grype, Clair, Semgrep, CodeQL, Bandit), Nuclei JSONL, and Nmap XML context
-- **Threat Intelligence & Offline ML**: CISA KEV, FIRST EPSS v5 (with 90-day velocity slopes), NVD (CVSS v4.0/v3.x/v2.0), Exploit-DB, opt-in GHSA (`--ghsa`), optional offline OSV (`--osv`), and signed `< 2 MB` `ACI@3.0` / `Pre-KEV` distilled ML models (`vpp ml`)
-- **Inventory Compilers & Drift Audit (`vpp assets`)**: Compile `assets.yaml` from NetBox JSON/CSV, AWS EC2, GCP Compute, Azure VM, generic CSV, and Nmap XML with idempotent `--merge`, honest `internet_facing: null` private-only defaults, and Shadow-IT audit/bootstrap
-- **14-Table DuckDB Pass DAG**: `NmapAdapter@1.0`, `ACI@2.0` / `ACI@3.0`, `Scoring@3.0`, `Triage@2.0` (`default` and `bod-26-04`), `TopN@2.0`, `Remediation@1.0`, and `Summary@2.0`
-- **Outputs, Simulation & Workbenches**: `.vpp.db` DuckDB workspace, HTML/MD Decision Defense Dossiers, HTML/MD Executive Roadmaps, standalone `remediation_simulator.html` (`--format simulator-html`), QBR/simulation reports (`vpp simulate`), PR Diff Comments, JSON (`namespace`/`flatten`), CSV (`full`/`analyst`/`audit`), `RunManifest` v2, signed webhooks, zero-dependency `vpp gui` (7-tab browser workbench), optional `vpp ui` TUI, and `vpp mcp` server
+- **Supported Scanners**: Nessus XML/CSV, OpenVAS XML, Qualys XML/CSV, SARIF 2.1.0 (Trivy, Grype, Clair, Semgrep, CodeQL, Bandit), OCSF (`2002` Vulnerability Finding and `2003` Compliance Finding, including `.json.gz`/`.jsonl.gz`), Nuclei JSONL, and Nmap XML context
+- **Threat Intelligence, VEX & Offline ML**: CISA KEV, FIRST EPSS v5 (with 90-day velocity slopes), NVD (CVSS v4.0/v3.x/v2.0), Exploit-DB, opt-in GHSA (`--ghsa`), optional offline OSV (`--osv`), VulnCheck KEV++ & ENISA EUVD overlays (`--vulncheck-kev`, `--euvd`, `vpp intel sync`), OpenVEX v0.2.0 & CycloneDX 1.5/1.6 VEX ingestion (`--vex`), and signed `< 2 MB` `ACI@3.0` / `Pre-KEV` distilled ML models (`vpp ml`)
+- **Inventory Compilers, GitOps Overlays & Drift Audit (`vpp assets`)**: Compile `assets.yaml` from NetBox JSON/CSV, AWS EC2, GCP Compute, Azure VM, ServiceNow (`servicenow-json`), Qualys Asset (`qualys-asset-xml`, `qualys-asset-json`), CrowdStrike (`crowdstrike-hosts-json`), generic CSV, and Nmap XML with idempotent `--merge`, honest `internet_facing: null` private-only defaults, `assets.d/` / `decisions.d/` GitOps overlay directories, zero-DB-write fragment exports (`vpp defer --fragment-dir`), and Shadow-IT audit/bootstrap
+- **16-Table DuckDB Pass DAG**: `NmapAdapter@1.0`, `ACI@2.0` / `ACI@3.0`, `Scoring@3.0`, `Triage@2.0` (`default` and `bod-26-04` + fail-closed VEX governance), `TopN@2.0`, `Remediation@1.0`, and `Summary@2.0`
+- **Outputs, Handoffs, Simulation & Workbenches**: `.vpp.db` DuckDB workspace, HTML/MD Decision Defense Dossiers, HTML/MD Executive Roadmaps, standalone `remediation_simulator.html` (`--format simulator-html`), signed `RemediationHandoff@1.0` & `Agent-PR` bundles (`--format handoff-json|agent-pr-bundle`), closed-loop verification (`vpp diff --verify-handoff`), QBR/simulation reports (`vpp simulate`), PR Diff Comments, JSON (`namespace`/`flatten`), CSV (`full`/`analyst`/`audit`), `RunManifest` v2 (`vex_sha256`), signed webhooks, zero-dependency `vpp gui` (7-tab browser workbench with `Sec-Fetch-Site` and OCC `409 Conflict` guards), optional `vpp ui` TUI, and scoped `vpp mcp` server (7 read + 4 write tools, `--mcp-scopes`, `--allowed-host`)
 
 ## Architecture
 
 ```mermaid
 graph TD
-    A["Scanner Reports (Nessus/OpenVAS/Qualys/SARIF/Nuclei) + Nmap + assets.yaml/decisions.yaml"] --> B["Bounded Sniffing & Streaming Parsers (iter_batches)"]
-    B --> C["14-Table DuckDB Workspace (.vpp.db): Canonical aid_v2/fid_v2 + Dedup"]
-    C --> D["Matched-CVE/PURL Enrichment Snapshots (NVD/EPSS v5 + Velocity/KEV/ExploitDB/GHSA/OSV)"]
+    A["Scanner Reports (Nessus/OpenVAS/Qualys/SARIF/OCSF/Nuclei) + Nmap + assets.d/ + decisions.d/ + VEX"] --> B["Bounded Sniffing & Streaming Parsers (iter_batches)"]
+    B --> C["16-Table DuckDB Workspace (.vpp.db): Canonical aid_v2/fid_v2 + Cloud Correlation + Dedup"]
+    C --> D["Matched-CVE/PURL Enrichment Snapshots (NVD/EPSS v5 + Velocity/KEV/ExploitDB/GHSA/OSV/VulnCheck/EUVD)"]
     D --> E["Pass DAG: NmapAdapter@1.0 -> ACI@3.0 -> Scoring@3.0 -> Triage@2.0 -> TopN@2.0 -> Remediation@1.0 -> Summary@2.0"]
-    E --> F["DiffEngine (vpp diff), Assets Audit (vpp assets) & RunManifest v2 Ledger"]
-    E --> G["Outputs & Workbenches: Dossiers, Roadmaps, Simulator HTML, vpp simulate, vpp gui, vpp ui, vpp mcp"]
+    E --> F["DiffEngine (vpp diff + --verify-handoff), Assets Audit (vpp assets) & RunManifest v2 Ledger"]
+    E --> G["Outputs & Workbenches: Dossiers, Roadmaps, Simulator HTML, Handoff/Agent-PR, vpp gui, vpp ui, vpp mcp"]
 ```
 
 See [Architecture](Architecture.md), [Pipeline System](Pipeline%20System.md), and [Detection and Parsing](Detection%20and%20Parsing.md) for deep technical details.
 
 ## Performance
 
-VulnParse-Pin v2.1.2 is built on the v2.0 high-volume DuckDB engine using streaming `lxml`, chunked `JSONDecoder.raw_decode` SARIF parsing, DuckDB `appender` bulk writes, vectorized scoring, and parameterized SQL queries. Reproducible 500k–700k scale measurements and historical `v1.x` baselines are documented in [Benchmarks](Benchmarks.md) and [Performance Optimizations](Performance%20Optimizations.md).
+VulnParse-Pin **v2.2.0** builds on the v2.0 high-volume DuckDB engine using streaming `lxml`, chunked `JSONDecoder.raw_decode` SARIF and OCSF (`.gz`) parsing, DuckDB `appender` bulk writes, validated DuckDB resource pragmas (`VPP_DUCKDB_MEMORY_LIMIT`, `VPP_DUCKDB_THREADS`), post-commit `VppDatabase.checkpoint()`, bounded two-phase Dossier/simulator queries, and parameterized SQL queries. Full-lifecycle `1,000,000`-finding scale telemetry, 4-layer accuracy scorecard results (`46.03%` alert-volume reduction at 80% recall vs `CVSS >= 7.0` at `cutoff_year=2025`), and historical `v2.0` / `v1.x` baselines are documented in [Benchmarks](Benchmarks.md) and [Performance Optimizations](Performance%20Optimizations.md).
 
 ## Getting started
 

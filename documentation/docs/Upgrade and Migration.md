@@ -1,6 +1,42 @@
 # Upgrade and Migration
 
-This guide explains how to upgrade to **v2.1.2** from **`v2.1.1`**, **`v2.1.0`**, or **`v2.0.x`** (and covers migrating older **`v1.2.x`** or `v1.0.x` setups).
+This guide explains how to upgrade to **v2.2.0** from **`v2.1.2`**, **`v2.1.1`**, **`v2.1.0`**, or **`v2.0.x`** (and covers migrating older **`v1.2.x`** or `v1.0.x` setups).
+
+---
+
+## Upgrading from v2.1.2 to v2.2.0
+
+`v2.2.0` is an additive, backward-compatible release. Existing `.vpp.db` workspaces, CLI scripts, `config.yaml`, `assets.yaml`, and `decisions.yaml` files work with **zero breaking CLI changes** and no manual migration steps.
+
+### What Is New & Automatic in v2.2.0
+
+1. **Automatic DuckDB Workspace Migration (14 -> 16 Tables):** Opening an existing pre-`v2.2.0` `.vpp.db` workspace in writable mode automatically runs `ensure_v21_schema()` (`src/vulnparse_pin/storage/repositories.py`). This idempotently adds two new tables—`remediation_handoffs` and `vex_statements`—bringing the workspace to **16 tables**, along with additive columns on existing tables:
+   - `runs`: `vex_sha256`
+   - `enrichment_snapshots`: `in_vulncheck_kev`, `vulncheck_ransomware`, `euvd_id`, `euvd_exploited`, `euvd_score`
+   - `triage_decisions`: `vex_status`, `vex_statement_id`, `vex_rationale`
+   Read-only commands (`vpp gui`, `vpp simulate`, `vpp diff`, `vpp mcp` without `--allow-write`, `vpp verify`) remain safe against older `.vpp.db` files without mutating them.
+2. **Closed-Loop Remediation Handoffs (`RemediationHandoff@1.0`):** Export cryptographically sealed engineering handoffs (`vpp export --format handoff-json|agent-pr-bundle`, `vpp_create_handoff` MCP tool, and the GUI Handoff Builder) and verify closure on re-scan (`vpp diff --verify-handoff ... --fail-on handoff-unverified`).
+3. **Opt-In Cloud, VEX, Threat-Intel & GitOps Capabilities:**
+   - **OCSF Ingestion:** Native streaming parsing of OCSF Security Findings (`2002`) and Compliance Findings (`2003`) in `.json`, `.jsonl`, and bounded `.gz` files (`cloud_cspm: 0.85` signal reliability).
+   - **VEX Governance (`--vex`):** Ingest OpenVEX v0.2.0 and CycloneDX 1.5/1.6 VEX documents with fail-closed `VEX_CONFLICT_OVERRIDE` protection around CISA KEV, `BOD 26-04` `P1`, and active exploit evidence.
+   - **GitOps Overlay Directories (`assets.d/` & `decisions.d/`):** Pass directories instead of single YAML files to `--assets` and `--decisions`, emit single-decision fragments via `vpp defer --output-fragment`/`--fragment-dir` or GUI "Copy GitOps Fragment YAML", and protect concurrent edits with `ETag`/`If-Match` (`409 Conflict`) and `--expected-sha256` optimistic concurrency control.
+   - **VulnCheck KEV++ & ENISA EUVD Overlays:** Import offline snapshots (`--vulncheck-kev`, `--euvd`) or sync online (`vpp intel sync --feed vulncheck|euvd`) into `vulncheck_euvd_cache.sqlite3` while keeping CISA KEV as the sole `BOD 26-04` trigger.
+   - **Enterprise CMDB Adapters & Fetcher:** Compile `servicenow-json`, `qualys-asset-xml`, `qualys-asset-json`, and `crowdstrike-hosts-json` via `vpp assets compile`, optionally pulling snapshots over pinned-IP HTTPS with `scripts/pull_cmdb_snapshot.py`.
+   - **Least-Privilege MCP & Browser Hardening:** Scope agent write access with `vpp mcp --mcp-scopes read,export,handoff,defer,scan`, authorize explicit hostnames with `--allowed-host`, and enforce `Sec-Fetch-Site`/`Origin`/`Referer` guards in `vpp gui`.
+
+### Quick `v2.1.2 -> v2.2.0` Upgrade Steps
+
+```bash
+# PyPI / pipx / uv
+pip install --upgrade vulnparse-pin
+# or: pipx upgrade vulnparse-pin
+
+# Verify version and run the offline smoke test
+vpp --version
+vpp demo --no-ui
+```
+
+*(Native APT, DNF, and Homebrew users can run `sudo apt-get update && sudo apt-get install --only-upgrade vulnparse-pin`, `sudo dnf upgrade vulnparse-pin`, or `brew upgrade qt-ashley/tap-vpp/vulnparse-pin`.)*
 
 ---
 

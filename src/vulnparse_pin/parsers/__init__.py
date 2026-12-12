@@ -12,6 +12,7 @@ from .nessus_csv_parser import NessusCSVParser
 from .qualys_csv_parser import QualysCSVParser
 from .sarif_parser import SarifParser
 from .nuclei_jsonl_parser import NucleiJSONLParser
+from .ocsf_parser import OcsfParser
 
 PARSER_SPECS = [
     ParserSpec(name="openvas-xml", parser_cls=OpenVASXMLParser,
@@ -30,6 +31,10 @@ PARSER_SPECS = [
 
     ParserSpec(name="sarif-2.1.0", parser_cls=SarifParser,
                formats=("sarif", "json"), scanner="sarif", priority=12,
+               stability="stable"),
+
+    ParserSpec(name="ocsf", parser_cls=OcsfParser,
+               formats=("json", "jsonl", "gz"), scanner="ocsf", priority=13,
                stability="stable"),
 
     ParserSpec(name="nuclei-jsonl", parser_cls=NucleiJSONLParser,

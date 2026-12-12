@@ -526,10 +526,10 @@ class SarifParser(BaseParser):
             score += 0.25
             evidence.append(("schema", "sarif"))
         if saw_runs:
-            score += 0.20
+            score += 0.25
             evidence.append(("structure", "runs"))
         if saw_driver:
-            score += 0.15
+            score += 0.25
             evidence.append(("structure", "tool.driver"))
         if saw_results:
             score += 0.05

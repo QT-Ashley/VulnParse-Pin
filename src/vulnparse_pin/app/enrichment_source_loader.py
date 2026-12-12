@@ -4,7 +4,23 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import re
 from typing import TYPE_CHECKING, Any, Optional, Set
+
+_URL_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*://")
+
+
+def _is_remote_or_online_source(source: Any) -> bool:
+    """Return True if a configured feed source requests online access or carries a URL scheme."""
+    raw = str(source or "").strip()
+    if not raw:
+        return False
+    low = raw.lower()
+    if low == "online":
+        return True
+    if _URL_SCHEME_RE.match(raw):
+        return True
+    return low.startswith(("http:", "https:", "ftp:", "ftps:", "file:", "s3:", "gs:", "ssh:"))
 
 if TYPE_CHECKING:
     from vulnparse_pin.core.classes.dataclass import RunContext, ScanResult
@@ -89,11 +105,25 @@ class EnrichmentSourceLoader:
         osv_package_data = None
         ghsa_auth_token_rejections = 0
         nvd_status = "Enabled" if plan.nvd_enabled else "Disabled (--no-nvd)"
-        offline_mode = (
+        offline_mode = bool(getattr(plan, "offline", False)) or (
             bool(getattr(args, "offline", False))
             if args is not None and hasattr(args, "offline")
-            else bool(getattr(plan, "offline", False))
+            else False
         )
+
+        if offline_mode:
+            source_checks = (
+                ("exploit_source", plan.exploit_enabled, plan.exploit_source),
+                ("kev_source", plan.kev_enabled, plan.kev_source),
+                ("epss_source", plan.epss_enabled, plan.epss_source),
+                ("ghsa_source", plan.ghsa_enabled, plan.ghsa_source),
+                ("osv_source", plan.osv_enabled, plan.osv_source),
+            )
+            for field_name, enabled, source_val in source_checks:
+                if enabled and source_val and _is_remote_or_online_source(source_val):
+                    raise ValueError(
+                        f"Offline mode forbids online or URL {field_name}: {source_val!r}"
+                    )
 
         cves_in_scan: Set[str] = set()
         purls_in_scan: Set[str] = set()
@@ -207,6 +237,8 @@ class EnrichmentSourceLoader:
             ghsa_mode = str(plan.ghsa_source).strip().lower()
             loaded_ok = False
             if ghsa_mode == "online":
+                if offline_mode:
+                    raise ValueError("Offline mode forbids online GHSA prefetch.")
                 summary = ghsa.preload_online_for_cves(
                     cves_in_scan,
                     max_lookups=plan.ghsa_budget if plan.ghsa_budget is not None else 25,

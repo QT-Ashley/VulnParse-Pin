@@ -556,6 +556,7 @@ class QualysCSVParser(BaseParser):
                 "3": "Medium",
                 "2": "Low",
                 "1": "Informational",
+                "0": "Informational",
                 "critical": "Critical",
                 "high": "High",
                 "medium": "Medium",

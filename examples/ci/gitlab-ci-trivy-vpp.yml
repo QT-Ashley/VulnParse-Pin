@@ -1,67 +1,146 @@
-# Copy-pasteable 3-minute GitLab CI Pipeline: Trivy SARIF + VulnParse-Pin (vpp)
+# Copy-pasteable 3-minute GitLab CI Pipeline: Trivy SARIF + VulnParse-Pin (vpp v2.2.0)
 # Include or copy into .gitlab-ci.yml
-# Reference configs to copy/customize at repo root:
-#   - examples/configs/assets.example.yaml -> assets.yaml
-#   - examples/configs/decisions.example.yaml -> decisions.yaml
+# Reference configs to copy/customize at repo root (or use GitOps directories assets.d/ & decisions.d/):
+#   - examples/configs/assets.example.yaml -> assets.yaml (or assets.d/)
+#   - examples/configs/decisions.example.yaml -> decisions.yaml (or decisions.d/)
 stages:
   - security
 
 variables:
-  PIP_CACHE_DIR: "$CI_PROJECT_DIR/.cache/pip"
   VPP_DB_PATH: ".vpp.db"
   VPP_OUT_DIR: "out"
-  VPP_ASSETS_FILE: "assets.yaml"
-  VPP_DECISIONS_FILE: "decisions.yaml"
+  # Leave empty to auto-detect GitOps directories (assets.d/ / decisions.d/),
+  # falling back cleanly to assets.yaml / decisions.yaml.
+  VPP_ASSETS_PATH: ""
+  VPP_DECISIONS_PATH: ""
+
+trivy_scan:
+  stage: security
+  image:
+    name: aquasec/trivy:0.69.3@sha256:bcc376de8d77cfe086a917230e818dc9f8528e3c852f7b1aff648949b6258d1c
+    entrypoint: [""]
+
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH'
+    - if: '$CI_COMMIT_TAG'
+
+  script:
+    # Scan repository filesystem (swap for `trivy image ...` to scan built images)
+    - trivy fs . --scanners vuln,misconfig --format sarif --output trivy.sarif
+
+  artifacts:
+    when: always
+    expire_in: 1 day
+    paths:
+      - trivy.sarif
 
 vpp_trivy_gate:
   stage: security
-  image: python:3.12-slim
+  needs:
+    - trivy_scan
+  image: python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
+
+  variables:
+    # Fail-closed default: only $CI_DEFAULT_BRANCH may push updates to the shared .vpp.db cache.
+    VPP_DB_CACHE_POLICY: "pull"
+
+  rules:
+    - if: '$CI_COMMIT_BRANCH && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+      variables:
+        VPP_DB_CACHE_POLICY: "pull-push"
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      variables:
+        VPP_DB_CACHE_POLICY: "pull"
+    - if: '$CI_COMMIT_BRANCH'
+      variables:
+        VPP_DB_CACHE_POLICY: "pull"
+    - if: '$CI_COMMIT_TAG'
+      variables:
+        VPP_DB_CACHE_POLICY: "pull"
 
   cache:
     key: "vpp-db-$CI_DEFAULT_BRANCH"
-    fallback_keys:
-      - "vpp-db-$CI_COMMIT_REF_SLUG"
     paths:
       - .vpp.db
-      - .cache/pip
-    policy: pull-push
+    policy: "$VPP_DB_CACHE_POLICY"
 
   before_script:
-    - apt-get update && apt-get install -y --no-install-recommends curl ca-certificates && rm -rf /var/lib/apt/lists/*
-    - curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sh -s -- -b /usr/local/bin
-    - python -m pip install --upgrade pip
-    - pip install "vulnparse-pin>=2.0.0"
+    # For stricter supply-chain enforcement, install hash-locked dependencies from
+    # examples/deploy/requirements-runtime.txt (plus a pinned vulnparse-pin wheel hash):
+    #   python -m pip install --no-cache-dir --require-hashes --only-binary=:all: -r requirements-vpp.txt
+    # Or run the hardened read-only container image directly (override ENTRYPOINT ["vpp"]
+    # with entrypoint: [""] and remove this before_script pip install block since vpp is
+    # pre-installed in read-only /opt/vpp-venv for USER 10001):
+    #   image:
+    #     name: ghcr.io/qt-ashley/vulnparse-pin:2.2.0
+    #     entrypoint: [""]
+    - python -m pip install --no-cache-dir "vulnparse-pin==2.2.0"
 
   script:
-    - mkdir -p "$VPP_OUT_DIR"
-    # Scan repository filesystem (swap for `trivy image ...` to scan built images)
-    - trivy fs . --scanners vuln,misconfig --format sarif --output trivy.sarif
+    - rm -rf "$VPP_OUT_DIR" && mkdir -p "$VPP_OUT_DIR"
     - |
+      assets_path="${VPP_ASSETS_PATH:-${VPP_ASSETS_FILE:-}}"
+      if [ -z "$assets_path" ]; then
+        if [ -d "assets.d" ]; then
+          assets_path="assets.d"
+        else
+          assets_path="assets.yaml"
+        fi
+      fi
+      decisions_path="${VPP_DECISIONS_PATH:-${VPP_DECISIONS_FILE:-}}"
+      if [ -z "$decisions_path" ]; then
+        if [ -d "decisions.d" ]; then
+          decisions_path="decisions.d"
+        else
+          decisions_path="decisions.yaml"
+        fi
+      fi
       vpp scan trivy.sarif \
-        --assets "$VPP_ASSETS_FILE" \
-        --decisions "$VPP_DECISIONS_FILE" \
+        --assets "$assets_path" \
+        --decisions "$decisions_path" \
         --profile bod-26-04 \
         --db "$VPP_DB_PATH" \
-        --output-dossier "$VPP_OUT_DIR/dossier" \
         --output-runmanifest "$VPP_OUT_DIR/runmanifest.json"
     - vpp verify "$VPP_OUT_DIR/runmanifest.json"
+    # Export sealed Decision Defense Dossiers and Executive Roadmaps after vpp scan
+    # so dossier.html/dossier.md embed the sealed sha256:... RunManifest digest cleanly.
     - |
       vpp export \
         --db "$VPP_DB_PATH" \
+        --decisions "${decisions_path:-decisions.yaml}" \
+        --format dossier-html \
+        --output "$VPP_OUT_DIR/dossier.html"
+    - |
+      vpp export \
+        --db "$VPP_DB_PATH" \
+        --decisions "${decisions_path:-decisions.yaml}" \
+        --format dossier-md \
+        --output "$VPP_OUT_DIR/dossier.md"
+    - |
+      vpp export \
+        --db "$VPP_DB_PATH" \
+        --decisions "${decisions_path:-decisions.yaml}" \
         --format roadmap-html \
         --output "$VPP_OUT_DIR/executive_roadmap.html"
     - |
       vpp export \
         --db "$VPP_DB_PATH" \
+        --decisions "${decisions_path:-decisions.yaml}" \
         --format roadmap-md \
         --output "$VPP_OUT_DIR/executive_roadmap.md"
     - |
       run_count=$(python -c 'import os, duckdb; conn = duckdb.connect(os.environ["VPP_DB_PATH"], read_only=True); print(conn.execute("SELECT COUNT(*) FROM runs").fetchone()[0])')
-      diff_args=(--db "$VPP_DB_PATH" --decisions "$VPP_DECISIONS_FILE" --fail-on stale-assumption --output-pr-comment "$VPP_OUT_DIR/pr_comment.md" --output-md "$VPP_OUT_DIR/diff_report.md")
+      set -- \
+        --db "$VPP_DB_PATH" \
+        --decisions "${decisions_path:-decisions.yaml}" \
+        --fail-on stale-assumption \
+        --output-pr-comment "$VPP_OUT_DIR/pr_comment.md" \
+        --output-md "$VPP_OUT_DIR/diff_report.md"
       if [ "$run_count" -lt 2 ]; then
-        diff_args+=(--re-enrich)
+        set -- "$@" --re-enrich
       fi
-      vpp diff "${diff_args[@]}"
+      vpp diff "$@"
 
   artifacts:
     when: always

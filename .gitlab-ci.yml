@@ -66,7 +66,7 @@ workflow:
 
 gate:syntax-and-drift:
   stage: lint-and-sast
-  image: python:3.11-bookworm
+  image: python:3.11-bookworm@sha256:44a0a52367a650db49c0a09d2ecf3abf3940061538a3ec6ae456ba251bd3b149
   interruptible: true
   script:
     - |
@@ -145,11 +145,18 @@ docs:strict:
 
 test:python:
   stage: test-matrix
-  image: "python:${PYTHON_VERSION}-bookworm"
+  image: "${PYTHON_BOOKWORM_IMAGE}"
   interruptible: true
   parallel:
     matrix:
-      - PYTHON_VERSION: ["3.11", "3.12", "3.13", "3.14"]
+      - PYTHON_VERSION: "3.11"
+        PYTHON_BOOKWORM_IMAGE: "python:3.11-bookworm@sha256:44a0a52367a650db49c0a09d2ecf3abf3940061538a3ec6ae456ba251bd3b149"
+      - PYTHON_VERSION: "3.12"
+        PYTHON_BOOKWORM_IMAGE: "python:3.12-bookworm@sha256:d1f53c761efb83cc3c238a8ee02e85384c7482f2b282fcbc817e5a38e3d55cd7"
+      - PYTHON_VERSION: "3.13"
+        PYTHON_BOOKWORM_IMAGE: "python:3.13-bookworm@sha256:24350ce1cdf71fde4eb3d42047cb2e822b461d9ec32308138e0fec7d450c4135"
+      - PYTHON_VERSION: "3.14"
+        PYTHON_BOOKWORM_IMAGE: "python:3.14-bookworm@sha256:79db614891363dab29381bf6fd091cad93450a35e6dc2305465e327d7796bb0d"
   script:
     - |
       set -euo pipefail
@@ -289,7 +296,7 @@ test:python:
 
 build:python-dist:
   stage: build-dist
-  image: python:3.14-bookworm
+  image: python:3.14-bookworm@sha256:79db614891363dab29381bf6fd091cad93450a35e6dc2305465e327d7796bb0d
   interruptible: true
   script:
     - |
@@ -364,7 +371,7 @@ build:python-dist:
 
 rehearsal:linux-pkg-amd64:
   stage: release-rehearsal
-  image: python:3.12-bookworm
+  image: python:3.12-bookworm@sha256:d1f53c761efb83cc3c238a8ee02e85384c7482f2b282fcbc817e5a38e3d55cd7
   extends: .rehearsal_rules
   needs:
     - job: build:python-dist
@@ -445,7 +452,7 @@ rehearsal:smoke-rpm-amd64:
 
 rehearsal:apt-rpm-repo-signing:
   stage: release-rehearsal
-  image: ubuntu:24.04
+  image: ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
   extends: .rehearsal_rules
   needs:
     - job: rehearsal:linux-pkg-amd64
@@ -510,7 +517,7 @@ rehearsal:apt-rpm-repo-signing:
 
 rehearsal:homebrew-linux-formula:
   stage: release-rehearsal
-  image: python:3.12-bookworm
+  image: python:3.12-bookworm@sha256:d1f53c761efb83cc3c238a8ee02e85384c7482f2b282fcbc817e5a38e3d55cd7
   extends: .rehearsal_rules
   needs:
     - job: build:python-dist
@@ -554,7 +561,7 @@ rehearsal:homebrew-linux-formula:
         --out-dir bottle-out \
         --metadata-out bottle-meta/bottle-x86_64_linux.json
 
-      BOTTLE_TAR="bottle-out/vulnparse-pin--${RELEASE_VERSION}.x86_64_linux.bottle.tar.gz"
+      BOTTLE_TAR="bottle-out/vulnparse-pin-${RELEASE_VERSION}.x86_64_linux.bottle.tar.gz"
       tar -xzf "${BOTTLE_TAR}" -C "${SMOKE_DIR}"
       BOTTLE_BIN="${SMOKE_DIR}/vulnparse-pin/${RELEASE_VERSION}/bin"
       "${BOTTLE_BIN}/vpp" --version | grep -F "${RELEASE_VERSION}"
@@ -571,6 +578,7 @@ rehearsal:homebrew-linux-formula:
         --sdist-url "${SDIST_URL}" \
         --sdist-sha256 "${SDIST_SHA256}" \
         --bottle-metadata-dir bottle-meta \
+        --verify-bottle-dir bottle-out \
         --out rendered-formula/vulnparse-pin.rb
       ruby -c rendered-formula/vulnparse-pin.rb
   artifacts:
@@ -583,7 +591,7 @@ rehearsal:homebrew-linux-formula:
 
 rehearsal:container-readonly-smoke:
   stage: release-rehearsal
-  image: docker:27-cli
+  image: docker:27-cli@sha256:851f91d241214e7c6db86513b270d58776379aacc5eb9c4a87e5b47115e3065c
   tags:
     - docker
   resource_group: nas-heavy-dind
@@ -686,7 +694,7 @@ rehearsal:container-readonly-smoke:
 
 rehearsal:arm64-multiarch:
   stage: release-rehearsal
-  image: docker:27-cli
+  image: docker:27-cli@sha256:851f91d241214e7c6db86513b270d58776379aacc5eb9c4a87e5b47115e3065c
   tags:
     - docker
   resource_group: nas-heavy-dind
@@ -707,14 +715,14 @@ rehearsal:arm64-multiarch:
         fi
         sleep 1
       done
-      docker run --privileged --rm tonistiigi/binfmt --install arm64
+      docker run --privileged --rm tonistiigi/binfmt:latest@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0 --install arm64
       RELEASE_VERSION="$(sed -n 's/^__version__ *= *"\([^"]*\)"/\1/p' src/vulnparse_pin/__init__.py)"
       mkdir -p "${CI_PROJECT_DIR}/.ci-scratch-arm64/linux-out"
       docker run --rm --platform linux/arm64 \
         -e "RELEASE_VERSION=${RELEASE_VERSION}" \
         -v "${CI_PROJECT_DIR}:/src" \
         -w /src \
-        python:3.12-bookworm bash -euo pipefail -c '
+        python:3.12-bookworm@sha256:d1f53c761efb83cc3c238a8ee02e85384c7482f2b282fcbc817e5a38e3d55cd7 bash -euo pipefail -c '
           shopt -s nullglob
           wheels=(dist/*.whl)
           python3 packaging/build_linux_pkg.py \
@@ -748,7 +756,7 @@ rehearsal:arm64-multiarch:
 
 release:gitlab-packages:
   stage: release-gitlab
-  image: registry.gitlab.com/gitlab-org/release-cli:v0.15.0
+  image: registry.gitlab.com/gitlab-org/release-cli:v0.15.0@sha256:452bfc383a1bf77045b7a4935d76014159a8e14fb3a09c2dee2d4cff46ca8b10
   needs:
     - job: build:python-dist
       artifacts: true
@@ -795,7 +803,7 @@ release:gitlab-packages:
 
 mirror:github:
   stage: mirror
-  image: alpine/git:v2.45.0
+  image: alpine/git:v2.47.2@sha256:062a01ad7a0eb17cff382bc5e26086b4d710e56dfdfdf001109a49b6d9bd378c
   variables:
     GIT_DEPTH: "0"
     GIT_TERMINAL_PROMPT: "0"

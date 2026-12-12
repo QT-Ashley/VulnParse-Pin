@@ -51,6 +51,8 @@ def validate_feed_override_url_policy(
     flag_label = feed_flag or source_flag
     if not raw:
         raise ValueError(f"{flag_label} must not be empty.")
+    if "\x00" in raw:
+        raise ValueError(f"{flag_label} contains forbidden NUL byte.")
 
     mode = str(eff_mode or "online").strip().lower()
     has_scheme = is_http_url(raw) or has_url_scheme(raw)
@@ -149,11 +151,31 @@ def resolve_io_paths_and_modes(args, runtime: RuntimeBootstrapState, kev_feed: s
 
     exploit_db = None
     offline_flag = bool(getattr(args, "offline", False))
-    exploit_mode = "offline" if offline_flag and getattr(args, "exploit_db", None) else getattr(args, "exploit_source", "online")
-    if (not getattr(args, "no_exploit", False)) and (exploit_mode == "offline" or getattr(args, "exploit_db", None)):
-        raw_edb = getattr(args, "exploit_db", None)
-        if raw_edb is not None and Path(raw_edb).suffix.lower() == ".csv":
-            src = pfh.ensure_readable_file(raw_edb, label="Exploit-DB Input File")
+    raw_edb = getattr(args, "exploit_db", None)
+    exploit_source_mode = str(getattr(args, "exploit_source", "online") or "online").strip().lower()
+    exploit_mode = "offline" if (offline_flag or exploit_source_mode == "offline") else exploit_source_mode
+    if (not getattr(args, "no_exploit", False)) and (exploit_mode == "offline" or raw_edb is not None):
+        if raw_edb is not None:
+            edb_str = str(raw_edb).strip()
+            if not edb_str or "\x00" in edb_str:
+                raise ValueError("--exploit-db must not be empty.")
+            if edb_str.lower() == "online":
+                if offline_flag or exploit_mode == "offline":
+                    raise ValueError(
+                        "Offline mode does not allow '--exploit-db online'; supply a local .csv file path."
+                    )
+                raise ValueError(
+                    "--exploit-db expects a local .csv file path, not 'online'."
+                )
+            if is_http_url(edb_str) or has_url_scheme(edb_str):
+                raise ValueError(
+                    f"--exploit-db expects a local .csv file path, not a URL: {edb_str}"
+                )
+            if Path(edb_str).suffix.lower() != ".csv":
+                raise ValueError(
+                    f"--exploit-db must point to a local .csv file (rejected '{edb_str}')."
+                )
+            src = pfh.ensure_readable_file(edb_str, label="Exploit-DB Input File")
             dst = pfh.ensure_writable_file(
                 paths.cache_dir / "exploit_db" / "files_exploit.csv",
                 label="Exploit-DB Cache File",

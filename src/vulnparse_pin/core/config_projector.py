@@ -50,6 +50,17 @@ _DEFAULT_EXPOSURE_TRACK: Dict[str, Any] = {
 }
 
 
+_EXPOSURE_TRACK_BONUS_FIELDS = frozenset(
+    {
+        "aci_high_impact_bonus",
+        "aci_exposure_bonus",
+        "aci_chain_bonus",
+        "cwe_high_impact_bonus",
+        "exposure_bonus",
+    }
+)
+
+
 def _require_finite_float(val: Any, *, name: str) -> float:
     if isinstance(val, bool) or val is None:
         raise ValueError(f"{name} must be a finite real number, got {val!r}.")
@@ -59,6 +70,16 @@ def _require_finite_float(val: Any, *, name: str) -> float:
         raise ValueError(f"{name} must be a finite real number, got {val!r}.") from exc
     if not math.isfinite(f):
         raise ValueError(f"{name} must be finite, got {val!r}.")
+    return f
+
+
+def _require_non_negative_strict_number(val: Any, *, name: str) -> float:
+    """Require a finite non-negative int/float, rejecting bool, str, NaN, and Inf."""
+    if isinstance(val, (bool, str, bytes)) or val is None or not isinstance(val, (int, float)):
+        raise ValueError(f"{name} must be a finite non-negative number, got {val!r}.")
+    f = float(val)
+    if not math.isfinite(f) or f < 0.0:
+        raise ValueError(f"{name} must be a finite non-negative number, got {val!r}.")
     return f
 
 
@@ -266,6 +287,40 @@ class RuntimeConfigBundle:
         return self.v2_config
 
 
+def _apply_signal_reliability_layer(
+    sr: Any,
+    *,
+    merged: Dict[str, float],
+    enabled: bool,
+    source_label: str,
+) -> bool:
+    if not isinstance(sr, Mapping):
+        return enabled
+    if "enabled" in sr and sr["enabled"] is not None:
+        if not isinstance(sr["enabled"], bool):
+            raise ValueError(f"{source_label}.enabled must be a boolean, got {sr['enabled']!r}.")
+        enabled = sr["enabled"]
+    if "weights" in sr and sr["weights"] is not None:
+        if not isinstance(sr["weights"], Mapping):
+            raise ValueError(f"{source_label}.weights must be a mapping, got {type(sr['weights']).__name__}.")
+        for k, v in sr["weights"].items():
+            norm_k = str(k).strip().lower()
+            if norm_k:
+                merged[norm_k] = _require_finite_float(
+                    v, name=f"{source_label}.weights[{k!r}]"
+                )
+    else:
+        for k, v in sr.items():
+            if k in ("enabled", "weights"):
+                continue
+            norm_k = str(k).strip().lower()
+            if norm_k:
+                merged[norm_k] = _require_finite_float(
+                    v, name=f"{source_label}.weights[{k!r}]"
+                )
+    return enabled
+
+
 def _build_signal_reliability(
     global_cfg: Mapping[str, Any],
     scoring_cfg: Mapping[str, Any],
@@ -273,45 +328,33 @@ def _build_signal_reliability(
     merged = dict(DEFAULT_SIGNAL_RELIABILITY_WEIGHTS)
     enabled = True
 
+    # Precedence (lowest -> highest):
+    # 1. Built-in defaults
+    # 2. scoring.json signal_reliability
+    # 3. config.yaml enrichment.signal_reliability (legacy/enrichment fallback)
+    # 4. config.yaml root signal_reliability (explicit root config.yaml wins)
+    enabled = _apply_signal_reliability_layer(
+        scoring_cfg.get("signal_reliability"),
+        merged=merged,
+        enabled=enabled,
+        source_label="scoring.signal_reliability",
+    )
+
     enrichment = global_cfg.get("enrichment")
-    if isinstance(enrichment, Mapping) and isinstance(enrichment.get("signal_reliability"), Mapping):
-        esr = enrichment["signal_reliability"]
-        if "enabled" in esr:
-            enabled = bool(esr["enabled"])
-        has_weights = isinstance(esr.get("weights"), Mapping)
-        raw_w = esr["weights"] if has_weights else esr
-        for k, v in raw_w.items():
-            if not has_weights and k == "enabled":
-                continue
-            if has_weights or isinstance(v, (int, float)):
-                merged[str(k).strip().lower()] = _require_finite_float(
-                    v, name=f"enrichment.signal_reliability.weights[{k!r}]"
-                )
+    if isinstance(enrichment, Mapping):
+        enabled = _apply_signal_reliability_layer(
+            enrichment.get("signal_reliability"),
+            merged=merged,
+            enabled=enabled,
+            source_label="enrichment.signal_reliability",
+        )
 
-    root_sr = global_cfg.get("signal_reliability")
-    if isinstance(root_sr, Mapping):
-        if "enabled" in root_sr:
-            enabled = bool(root_sr["enabled"])
-        has_weights = isinstance(root_sr.get("weights"), Mapping)
-        raw_w = root_sr["weights"] if has_weights else root_sr
-        for k, v in raw_w.items():
-            if not has_weights and k == "enabled":
-                continue
-            if has_weights or isinstance(v, (int, float)):
-                merged[str(k).strip().lower()] = _require_finite_float(
-                    v, name=f"signal_reliability.weights[{k!r}]"
-                )
-
-    score_sr = scoring_cfg.get("signal_reliability")
-    if isinstance(score_sr, Mapping):
-        if "enabled" in score_sr and root_sr is None:
-            enabled = bool(score_sr["enabled"])
-        raw_w = score_sr.get("weights") if isinstance(score_sr.get("weights"), Mapping) else {}
-        for k, v in raw_w.items():
-            if root_sr is None or k not in (root_sr.get("weights") or {}):
-                merged[str(k).strip().lower()] = _require_finite_float(
-                    v, name=f"scoring.signal_reliability.weights[{k!r}]"
-                )
+    enabled = _apply_signal_reliability_layer(
+        global_cfg.get("signal_reliability"),
+        merged=merged,
+        enabled=enabled,
+        source_label="signal_reliability",
+    )
 
     return SignalReliabilityPolicy(enabled=enabled, weights=merged)
 
@@ -351,22 +394,51 @@ def build_scoring_policy_v2(
     )
     sig_rel = _build_signal_reliability(gcfg, scoring_cfg)
 
-    exp_track = dict(_DEFAULT_EXPOSURE_TRACK)
-    if isinstance(scoring_cfg.get("exposure_track"), Mapping):
-        for k, v in scoring_cfg["exposure_track"].items():
-            if k == "severity_base" and isinstance(v, Mapping):
+    exp_track: Dict[str, Any] = {
+        **{k: v for k, v in _DEFAULT_EXPOSURE_TRACK.items() if k != "severity_base"},
+        "severity_base": dict(_DEFAULT_EXPOSURE_TRACK["severity_base"]),
+    }
+    raw_exp_track = scoring_cfg.get("exposure_track")
+    if raw_exp_track is not None:
+        if not isinstance(raw_exp_track, Mapping):
+            raise ValueError(
+                f"exposure_track must be a mapping, got {type(raw_exp_track).__name__}."
+            )
+        for k, v in raw_exp_track.items():
+            if k == "severity_base":
+                if not isinstance(v, Mapping):
+                    raise ValueError(
+                        f"exposure_track.severity_base must be a mapping, got {type(v).__name__}."
+                    )
                 sb = dict(exp_track["severity_base"])
                 sb.update(
                     {
-                        str(sk).lower(): _require_finite_float(
+                        str(sk).strip().lower(): _require_non_negative_strict_number(
                             sv, name=f"exposure_track.severity_base[{sk!r}]"
                         )
                         for sk, sv in v.items()
                     }
                 )
                 exp_track["severity_base"] = sb
+            elif k == "aci_high_impact_caps":
+                if isinstance(v, (str, bytes)) or not isinstance(v, (list, tuple)):
+                    raise ValueError(
+                        f"exposure_track.aci_high_impact_caps must be a list of strings, got {v!r}."
+                    )
+                caps: list[str] = []
+                for idx, item in enumerate(v):
+                    if not isinstance(item, str) or not item.strip():
+                        raise ValueError(
+                            f"exposure_track.aci_high_impact_caps[{idx}] must be a non-empty string, got {item!r}."
+                        )
+                    caps.append(item.strip())
+                exp_track["aci_high_impact_caps"] = tuple(caps)
+            elif k in _EXPOSURE_TRACK_BONUS_FIELDS:
+                exp_track[k] = _require_non_negative_strict_number(
+                    v, name=f"exposure_track.{k}"
+                )
             else:
-                exp_track[k] = v
+                raise ValueError(f"Unknown exposure_track property: {k!r}.")
 
     raw_port_bonus = nmap_ctx.get("scoring_port_bonus")
     nmap_port_bonus = (

@@ -8,6 +8,7 @@ import errno
 from importlib import resources
 import os
 from pathlib import Path
+import re
 import stat
 import tempfile
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple, Union
@@ -15,6 +16,173 @@ from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tupl
 import duckdb
 
 from vulnparse_pin.io.pfhandler import _UMASK_LOCK, _is_trusted_darwin_root_symlink
+
+
+_DUCKDB_MEMORY_LIMIT_RE = re.compile(
+    r"\A(?:[1-9][0-9]{0,5}(?:\.[0-9]{1,2})?|0\.[0-9]{1,2})(?:[KMGT]i?B|B)\Z",
+    re.IGNORECASE,
+)
+_DUCKDB_THREADS_RE = re.compile(r"\A[1-9][0-9]{0,2}\Z")
+_MAX_DUCKDB_THREADS = 256
+_TEMP_DIR_FORBIDDEN_CHARS = frozenset("'\";`") | {chr(c) for c in range(0x00, 0x20)} | {chr(0x7F)}
+
+
+def _validate_duckdb_memory_limit(raw: Any, *, source: str) -> str:
+    """Validate a DuckDB memory_limit string against a strict allowlist (fail closed)."""
+    if not isinstance(raw, str):
+        raise ValueError(
+            f"Invalid DuckDB memory_limit from {source}: expected string (e.g. '4GB', '512MB'), "
+            f"got {type(raw).__name__}."
+        )
+    if any(ch in raw for ch in ("\x00", "\r", "\n")):
+        raise ValueError(
+            f"Invalid DuckDB memory_limit from {source}: control characters are not permitted."
+        )
+    cleaned = raw.strip(" \t")
+    if not cleaned or not _DUCKDB_MEMORY_LIMIT_RE.fullmatch(cleaned):
+        raise ValueError(
+            f"Invalid DuckDB memory_limit {raw!r} from {source}: expected positive size with unit "
+            "such as '512MB', '4GiB', or '12GB'."
+        )
+    num_match = re.match(r"\A([0-9]+(?:\.[0-9]+)?)", cleaned)
+    if num_match is None or float(num_match.group(1)) <= 0.0:
+        raise ValueError(
+            f"Invalid DuckDB memory_limit {raw!r} from {source}: limit must be greater than zero."
+        )
+    return cleaned
+
+
+def _validate_duckdb_threads(raw: Any, *, source: str) -> int:
+    """Validate a DuckDB threads count strictly within 1..256 (fail closed)."""
+    if isinstance(raw, bool):
+        raise ValueError(
+            f"Invalid DuckDB threads {raw!r} from {source}: expected integer in 1..{_MAX_DUCKDB_THREADS}."
+        )
+    if isinstance(raw, int):
+        if raw < 1 or raw > _MAX_DUCKDB_THREADS:
+            raise ValueError(
+                f"Invalid DuckDB threads {raw!r} from {source}: expected integer in 1..{_MAX_DUCKDB_THREADS}."
+            )
+        return raw
+    if isinstance(raw, str):
+        if any(ch in raw for ch in ("\x00", "\r", "\n")):
+            raise ValueError(
+                f"Invalid DuckDB threads from {source}: control characters are not permitted."
+            )
+        cleaned = raw.strip(" \t")
+        if not cleaned or not _DUCKDB_THREADS_RE.fullmatch(cleaned):
+            raise ValueError(
+                f"Invalid DuckDB threads {raw!r} from {source}: expected integer in 1..{_MAX_DUCKDB_THREADS}."
+            )
+        val = int(cleaned)
+        if val < 1 or val > _MAX_DUCKDB_THREADS:
+            raise ValueError(
+                f"Invalid DuckDB threads {raw!r} from {source}: expected integer in 1..{_MAX_DUCKDB_THREADS}."
+            )
+        return val
+    raise ValueError(
+        f"Invalid DuckDB threads from {source}: expected integer in 1..{_MAX_DUCKDB_THREADS}, "
+        f"got {type(raw).__name__}."
+    )
+
+
+def _validate_duckdb_temp_directory_path(raw: Union[Path, str]) -> Path:
+    """Validate a DuckDB temp_directory path (fail closed, no filesystem side effects)."""
+    if not isinstance(raw, (Path, str)):
+        raise ValueError(
+            f"Invalid DuckDB temp_directory: expected Path or str, got {type(raw).__name__}."
+        )
+    raw_str = str(raw)
+    if not raw_str.strip():
+        raise ValueError("Invalid DuckDB temp_directory: path must not be empty.")
+    if any(ch in _TEMP_DIR_FORBIDDEN_CHARS for ch in raw_str):
+        raise ValueError(
+            f"Invalid DuckDB temp_directory {raw_str!r}: forbidden quote, semicolon, or control character."
+        )
+    target = Path(raw_str).expanduser()
+    if not target.is_absolute():
+        target = Path(os.getcwd()) / target
+    expanded_str = str(target)
+    if any(ch in _TEMP_DIR_FORBIDDEN_CHARS for ch in expanded_str):
+        raise ValueError(
+            f"Invalid DuckDB temp_directory {expanded_str!r}: forbidden quote, semicolon, or control character."
+        )
+    _check_no_symlinks_or_loops(target, label="DuckDB temp directory")
+    try:
+        st = os.lstat(target)
+    except FileNotFoundError:
+        return target
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(f"Refusing symlink loop in DuckDB temp directory: {target}") from exc
+        raise ValueError(f"Could not inspect DuckDB temp directory: {target}") from exc
+    if stat.S_ISLNK(st.st_mode):
+        raise ValueError(f"Refusing symlink DuckDB temp directory: {target}")
+    if not stat.S_ISDIR(st.st_mode):
+        raise ValueError(f"Expected directory for DuckDB temp directory: {target}")
+    return target
+
+
+def _prepare_duckdb_temp_directory(target: Path) -> Path:
+    """Create and harden a validated DuckDB temp_directory with 0o700 POSIX permissions."""
+    prepared = ensure_safe_dir_non_pfh(target, label="DuckDB temp directory", dir_mode=0o700)
+    _check_no_symlinks_or_loops(prepared, label="DuckDB temp directory")
+    st = os.lstat(prepared)
+    if stat.S_ISLNK(st.st_mode):
+        raise ValueError(f"Refusing symlink DuckDB temp directory: {prepared}")
+    if not stat.S_ISDIR(st.st_mode):
+        raise ValueError(f"Expected directory for DuckDB temp directory: {prepared}")
+    if os.name == "posix":
+        os.chmod(prepared, 0o700)
+    return prepared
+
+
+def _resolve_duckdb_pragmas(
+    *,
+    memory_limit: Optional[str],
+    temp_directory: Optional[Union[Path, str]],
+    threads: Optional[int],
+) -> Tuple[Optional[str], Optional[Path], Optional[int]]:
+    """Resolve and strictly validate DuckDB resource pragmas from kwargs or environment."""
+    eff_memory: Optional[str] = None
+    if memory_limit is not None:
+        eff_memory = _validate_duckdb_memory_limit(memory_limit, source="memory_limit argument")
+    else:
+        env_mem = os.environ.get("VPP_DUCKDB_MEMORY_LIMIT")
+        if env_mem is not None and env_mem != "":
+            eff_memory = _validate_duckdb_memory_limit(env_mem, source="VPP_DUCKDB_MEMORY_LIMIT")
+
+    eff_threads: Optional[int] = None
+    if threads is not None:
+        eff_threads = _validate_duckdb_threads(threads, source="threads argument")
+    else:
+        env_threads = os.environ.get("VPP_DUCKDB_THREADS")
+        if env_threads is not None and env_threads != "":
+            eff_threads = _validate_duckdb_threads(env_threads, source="VPP_DUCKDB_THREADS")
+
+    eff_temp_dir: Optional[Path] = None
+    if temp_directory is not None:
+        eff_temp_dir = _validate_duckdb_temp_directory_path(temp_directory)
+
+    return eff_memory, eff_temp_dir, eff_threads
+
+
+def _regular_file_size_fail_closed(path: Path, *, label: str) -> int:
+    """Return file size in bytes (0 if absent), failing closed on symlinks or non-regular files."""
+    _check_no_symlinks_or_loops(path, label=label)
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return 0
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(f"Refusing symlink loop in {label}: {path}") from exc
+        raise ValueError(f"Could not inspect {label}: {path}") from exc
+    if stat.S_ISLNK(st.st_mode):
+        raise ValueError(f"Refusing symlink {label}: {path}")
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"Refusing non-regular file for {label}: {path}")
+    return int(st.st_size)
 
 
 def _check_no_symlinks_or_loops(target: Path, *, label: str) -> None:
@@ -178,9 +346,11 @@ def open_for_write_non_pfh(
         tmp_path = Path(fh.name)
         yield fh
         fh.flush()
+        if os.name == "posix" and hasattr(os, "fchmod"):
+            os.fchmod(fh.fileno(), fmode)
         fh.close()
         fh = None
-        if os.name == "posix":
+        if os.name == "posix" and not hasattr(os, "fchmod"):
             if fmode == 0o600:
                 _chmod_0600_if_exists(tmp_path)
             else:
@@ -188,11 +358,6 @@ def open_for_write_non_pfh(
         _check_no_symlinks_or_loops(target, label=label)
         os.replace(tmp_path, target)
         tmp_path = None
-        if os.name == "posix":
-            if fmode == 0o600:
-                _chmod_0600_if_exists(target)
-            else:
-                os.chmod(target, fmode)
     finally:
         if fh is not None:
             try:
@@ -206,6 +371,293 @@ def open_for_write_non_pfh(
                 pass
 
 
+def _stat_regular_snapshot_file(
+    path: Path,
+    *,
+    label: str,
+    allow_missing: bool,
+) -> Optional[Tuple[int, int, int, int]]:
+    """Inspect a snapshot source path via lstat, rejecting symlinks and non-regular files."""
+    _check_no_symlinks_or_loops(path, label=label)
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        if allow_missing:
+            return None
+        raise
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(f"Refusing symlink loop in {label}: {path}") from exc
+        raise
+    if stat.S_ISLNK(st.st_mode):
+        raise ValueError(f"Refusing symlink {label}: {path}")
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"Refusing non-regular file for {label}: {path}")
+    mtime_ns = st.st_mtime_ns if st.st_mtime_ns is not None else int(st.st_mtime * 1_000_000_000)
+    return (st.st_dev, st.st_ino, st.st_size, mtime_ns)
+
+
+def _unlink_snapshot_artifact_best_effort(path: Path) -> None:
+    """Best-effort unlink of a snapshot artifact (never unlinking a symlink)."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return
+    except OSError:
+        return
+    if stat.S_ISLNK(st.st_mode):
+        return
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def _copy_snapshot_file_0600(
+    src: Path,
+    dst: Path,
+    *,
+    label: str,
+    pfh: Optional[Any],
+    expected_dev_ino: Tuple[int, int],
+    allow_missing_src: bool,
+) -> Optional[int]:
+    """
+    Copy a single regular snapshot file into `dst` with mode 0o600 and `O_NOFOLLOW`.
+    Returns copied byte count, or `None` when a retryable concurrent source change
+    (inode rotation or WAL disappearance) is detected.
+    """
+    _check_no_symlinks_or_loops(dst, label=f"{label} snapshot destination")
+
+    src_fh: Any = None
+    src_fd = -1
+    dst_fh: Any = None
+    dst_fd = -1
+    created_dst = False
+    try:
+        if pfh is not None:
+            try:
+                src_fh = pfh.open_for_read(src, mode="rb", label=label, log=False)
+            except Exception as exc:
+                # Re-check symlinks first so symlink swaps always fail closed as ValueError.
+                _check_no_symlinks_or_loops(src, label=label)
+                if allow_missing_src and (
+                    isinstance(exc, FileNotFoundError)
+                    or isinstance(exc.__cause__, FileNotFoundError)
+                    or (not os.path.lexists(str(src)) and "does not exist" in str(exc).lower())
+                ):
+                    return None
+                raise
+            if hasattr(src_fh, "fileno"):
+                fst_src = os.fstat(src_fh.fileno())
+                if not stat.S_ISREG(fst_src.st_mode):
+                    raise ValueError(f"Refusing non-regular file for {label}: {src}")
+                if (fst_src.st_dev, fst_src.st_ino) != expected_dev_ino:
+                    _stat_regular_snapshot_file(src, label=label, allow_missing=allow_missing_src)
+                    return None
+        else:
+            open_read_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+            try:
+                src_fd = os.open(str(src), open_read_flags)
+            except FileNotFoundError:
+                if allow_missing_src:
+                    return None
+                raise
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    raise ValueError(f"Refusing symlink {label}: {src}") from exc
+                raise
+            fst_src = os.fstat(src_fd)
+            if not stat.S_ISREG(fst_src.st_mode):
+                raise ValueError(f"Refusing non-regular file for {label}: {src}")
+            if (fst_src.st_dev, fst_src.st_ino) != expected_dev_ino:
+                _stat_regular_snapshot_file(src, label=label, allow_missing=allow_missing_src)
+                return None
+            src_fh = os.fdopen(src_fd, "rb")
+            src_fd = -1
+
+        open_write_flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            if os.name == "posix":
+                with _UMASK_LOCK:
+                    prev_umask = os.umask(0o177)
+                    try:
+                        dst_fd = os.open(str(dst), open_write_flags, 0o600)
+                    finally:
+                        os.umask(prev_umask)
+            else:
+                dst_fd = os.open(str(dst), open_write_flags, 0o600)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise ValueError(f"Refusing symlink {label} snapshot destination: {dst}") from exc
+            raise
+        created_dst = True
+        fst_dst = os.fstat(dst_fd)
+        if not stat.S_ISREG(fst_dst.st_mode):
+            raise ValueError(f"Refusing non-regular file for {label} snapshot destination: {dst}")
+        if os.name == "posix" and hasattr(os, "fchmod"):
+            os.fchmod(dst_fd, 0o600)
+
+        dst_fh = os.fdopen(dst_fd, "wb")
+        dst_fd = -1
+
+        bytes_copied = 0
+        while True:
+            chunk = src_fh.read(1024 * 1024)
+            if not chunk:
+                break
+            dst_fh.write(chunk)
+            bytes_copied += len(chunk)
+        dst_fh.flush()
+        return bytes_copied
+    except Exception:
+        if dst_fh is not None:
+            try:
+                dst_fh.close()
+            except Exception:
+                pass
+            dst_fh = None
+        if dst_fd >= 0:
+            try:
+                os.close(dst_fd)
+            except OSError:
+                pass
+            dst_fd = -1
+        if created_dst:
+            _unlink_snapshot_artifact_best_effort(dst)
+        raise
+    finally:
+        if dst_fh is not None:
+            try:
+                dst_fh.close()
+            except Exception:
+                pass
+        if dst_fd >= 0:
+            try:
+                os.close(dst_fd)
+            except OSError:
+                pass
+        if src_fh is not None:
+            try:
+                src_fh.close()
+            except Exception:
+                pass
+        if src_fd >= 0:
+            try:
+                os.close(src_fd)
+            except OSError:
+                pass
+
+
+def copy_readonly_duckdb_snapshot(
+    src_db: Union[Path, str],
+    dst_db: Union[Path, str],
+    *,
+    pfh: Optional[Any] = None,
+    max_attempts: int = 3,
+) -> Path:
+    """
+    Capture a consistent, zero-source-write copy of a DuckDB database (and optional
+    `.wal` sidecar) into `dst_db` with mode 0o600, rejecting symlinks/non-regular files
+    and retrying on concurrent source mutation.
+    """
+    if isinstance(max_attempts, bool) or not isinstance(max_attempts, int) or max_attempts < 1:
+        raise ValueError(f"max_attempts must be a positive integer, got {max_attempts!r}.")
+
+    src_path = Path(src_db).expanduser()
+    dst_path = Path(dst_db).expanduser()
+    src_wal = Path(f"{src_path}.wal")
+    dst_wal = Path(f"{dst_path}.wal")
+
+    # Validate source paths before creating destination directories or files.
+    _check_no_symlinks_or_loops(src_path, label="DuckDB workspace path")
+    _check_no_symlinks_or_loops(src_wal, label="DuckDB WAL sidecar")
+    try:
+        _stat_regular_snapshot_file(src_path, label="DuckDB workspace path", allow_missing=False)
+    except FileNotFoundError:
+        if pfh is not None:
+            pfh.ensure_readable_file(src_path, label="DuckDB Workspace", log=False)
+        raise
+    if pfh is not None:
+        pfh.ensure_readable_file(src_path, label="DuckDB Workspace", log=False)
+
+    _check_no_symlinks_or_loops(dst_path, label="DuckDB snapshot destination")
+    _check_no_symlinks_or_loops(dst_wal, label="DuckDB WAL snapshot destination")
+    ensure_safe_dir_non_pfh(dst_path.parent, label="DuckDB snapshot destination directory")
+    _check_no_symlinks_or_loops(dst_path, label="DuckDB snapshot destination")
+    _check_no_symlinks_or_loops(dst_wal, label="DuckDB WAL snapshot destination")
+
+    try:
+        for _attempt in range(max_attempts):
+            db_before = _stat_regular_snapshot_file(
+                src_path,
+                label="DuckDB workspace path",
+                allow_missing=False,
+            )
+            assert db_before is not None
+            wal_before = _stat_regular_snapshot_file(
+                src_wal,
+                label="DuckDB WAL sidecar",
+                allow_missing=True,
+            )
+
+            db_bytes = _copy_snapshot_file_0600(
+                src_path,
+                dst_path,
+                label="DuckDB Workspace",
+                pfh=pfh,
+                expected_dev_ino=(db_before[0], db_before[1]),
+                allow_missing_src=False,
+            )
+            if db_bytes is None or db_bytes != db_before[2]:
+                _unlink_snapshot_artifact_best_effort(dst_path)
+                _unlink_snapshot_artifact_best_effort(dst_wal)
+                continue
+
+            if wal_before is not None:
+                wal_bytes = _copy_snapshot_file_0600(
+                    src_wal,
+                    dst_wal,
+                    label="DuckDB WAL sidecar",
+                    pfh=pfh,
+                    expected_dev_ino=(wal_before[0], wal_before[1]),
+                    allow_missing_src=True,
+                )
+                if wal_bytes is None or wal_bytes != wal_before[2]:
+                    _unlink_snapshot_artifact_best_effort(dst_path)
+                    _unlink_snapshot_artifact_best_effort(dst_wal)
+                    continue
+            else:
+                _unlink_snapshot_artifact_best_effort(dst_wal)
+
+            db_after = _stat_regular_snapshot_file(
+                src_path,
+                label="DuckDB workspace path",
+                allow_missing=False,
+            )
+            wal_after = _stat_regular_snapshot_file(
+                src_wal,
+                label="DuckDB WAL sidecar",
+                allow_missing=True,
+            )
+            if db_after == db_before and wal_after == wal_before:
+                return dst_path
+
+            _unlink_snapshot_artifact_best_effort(dst_path)
+            _unlink_snapshot_artifact_best_effort(dst_wal)
+    except Exception:
+        _unlink_snapshot_artifact_best_effort(dst_path)
+        _unlink_snapshot_artifact_best_effort(dst_wal)
+        raise
+
+    _unlink_snapshot_artifact_best_effort(dst_path)
+    _unlink_snapshot_artifact_best_effort(dst_wal)
+    raise RuntimeError(
+        f"Failed to capture a consistent read-only DuckDB snapshot of '{src_path}' "
+        f"after {max_attempts} attempts due to concurrent mutation."
+    )
+
+
 def _load_schema_sql() -> str:
     return resources.files("vulnparse_pin.storage").joinpath("schema.sql").read_text(encoding="utf-8")
 
@@ -217,16 +669,45 @@ class VppDatabase:
     and fast columnar bulk operations.
     """
 
-    def __init__(self, db_path: Union[Path, str], *, read_only: bool = False) -> None:
+    def __init__(
+        self,
+        db_path: Union[Path, str],
+        *,
+        read_only: bool = False,
+        memory_limit: Optional[str] = None,
+        temp_directory: Optional[Union[Path, str]] = None,
+        threads: Optional[int] = None,
+    ) -> None:
         self.read_only = bool(read_only)
         self._closed = False
+        self._in_tx = False
+
+        eff_memory, eff_temp_dir, eff_threads = _resolve_duckdb_pragmas(
+            memory_limit=memory_limit,
+            temp_directory=temp_directory,
+            threads=threads,
+        )
+        self.memory_limit: Optional[str] = eff_memory
+        self.temp_directory: Optional[Path] = eff_temp_dir
+        self.threads: Optional[int] = eff_threads
 
         if str(db_path).strip() == ":memory:":
             if self.read_only:
                 raise ValueError("Cannot open an uninitialized ':memory:' DuckDB workspace with read_only=True.")
+            if self.temp_directory is not None:
+                self.temp_directory = _prepare_duckdb_temp_directory(self.temp_directory)
             self.db_path: Union[Path, str] = ":memory:"
             self._conn = duckdb.connect(":memory:")
-            self.initialize_schema()
+            try:
+                self._apply_resource_pragmas()
+                self.initialize_schema()
+            except Exception:
+                try:
+                    self._conn.close()
+                except Exception:
+                    pass
+                self._closed = True
+                raise
             return
 
         path = Path(db_path).expanduser()
@@ -248,6 +729,9 @@ class VppDatabase:
         if self.read_only and is_new:
             raise FileNotFoundError(f"DuckDB workspace does not exist: {path}")
 
+        if self.temp_directory is not None:
+            self.temp_directory = _prepare_duckdb_temp_directory(self.temp_directory)
+
         self.db_path = path
         if os.name == "posix" and not self.read_only:
             # Restrict umask during connect so new .db/.wal files are born 0o600 without a race window.
@@ -260,12 +744,82 @@ class VppDatabase:
         else:
             self._conn = duckdb.connect(str(path), read_only=self.read_only)
 
-        if not self.read_only:
-            _chmod_0600_if_exists(path)
-            _chmod_0600_if_exists(Path(f"{path}.wal"))
-            self.initialize_schema()
-            _chmod_0600_if_exists(path)
-            _chmod_0600_if_exists(Path(f"{path}.wal"))
+        try:
+            self._apply_resource_pragmas()
+            if not self.read_only:
+                _chmod_0600_if_exists(path)
+                _chmod_0600_if_exists(Path(f"{path}.wal"))
+                self.initialize_schema()
+                _chmod_0600_if_exists(path)
+                _chmod_0600_if_exists(Path(f"{path}.wal"))
+        except Exception:
+            try:
+                with self._private_umask_if_writable():
+                    self._conn.close()
+            except Exception:
+                pass
+            self._closed = True
+            raise
+
+    def _apply_resource_pragmas(self) -> None:
+        """Apply strictly validated DuckDB memory_limit, threads, and temp_directory settings."""
+        if self.memory_limit is not None:
+            self._conn.execute(f"SET memory_limit = '{self.memory_limit}'")
+        if self.threads is not None:
+            self._conn.execute(f"SET threads = {self.threads}")
+        if self.temp_directory is not None:
+            safe_dir_str = str(self.temp_directory)
+            if any(ch in _TEMP_DIR_FORBIDDEN_CHARS for ch in safe_dir_str):
+                raise ValueError(f"Invalid DuckDB temp_directory {safe_dir_str!r}: forbidden character.")
+            self._conn.execute(f"SET temp_directory = '{safe_dir_str}'")
+
+    def checkpoint(self) -> Dict[str, int]:
+        """
+        Flush and compact the DuckDB WAL into the main `.vpp.db` file on writable file-backed
+        workspaces while enforcing symlink safety and 0o600 POSIX permissions.
+        Safely no-ops without mutating on `:memory:` or `read_only=True` connections.
+        """
+        conn = self.conn
+        if not isinstance(self.db_path, Path):
+            return {
+                "db_bytes_before": 0,
+                "wal_bytes_before": 0,
+                "db_bytes_after": 0,
+                "wal_bytes_after": 0,
+            }
+
+        wal_path = Path(f"{self.db_path}.wal")
+        _validate_duckdb_paths(self.db_path)
+        db_bytes_before = _regular_file_size_fail_closed(self.db_path, label="DuckDB workspace path")
+        wal_bytes_before = _regular_file_size_fail_closed(wal_path, label="DuckDB WAL sidecar")
+
+        if self.read_only:
+            return {
+                "db_bytes_before": db_bytes_before,
+                "wal_bytes_before": wal_bytes_before,
+                "db_bytes_after": db_bytes_before,
+                "wal_bytes_after": wal_bytes_before,
+            }
+
+        if self._in_tx:
+            raise RuntimeError("Cannot run VppDatabase.checkpoint() inside an active transaction.")
+
+        try:
+            with self._private_umask_if_writable():
+                conn.execute("CHECKPOINT")
+        finally:
+            _validate_duckdb_paths(self.db_path)
+            _chmod_0600_if_exists(self.db_path)
+            _chmod_0600_if_exists(wal_path)
+
+        db_bytes_after = _regular_file_size_fail_closed(self.db_path, label="DuckDB workspace path")
+        wal_bytes_after = _regular_file_size_fail_closed(wal_path, label="DuckDB WAL sidecar")
+        return {
+            "db_bytes_before": db_bytes_before,
+            "wal_bytes_before": wal_bytes_before,
+            "db_bytes_after": db_bytes_after,
+            "wal_bytes_after": wal_bytes_after,
+        }
 
     @property
     def conn(self) -> duckdb.DuckDBPyConnection:
@@ -304,30 +858,50 @@ class VppDatabase:
 
     @contextmanager
     def transaction(self) -> Iterator[duckdb.DuckDBPyConnection]:
+        if self._in_tx:
+            raise RuntimeError("Nested VppDatabase.transaction() is not supported.")
         conn = self.conn
         with self._private_umask_if_writable():
             conn.execute("BEGIN TRANSACTION")
+        self._in_tx = True
         try:
-            yield conn
-        except Exception:
             try:
-                with self._private_umask_if_writable():
-                    conn.execute("ROLLBACK")
-            except Exception:
-                pass
-            if isinstance(self.db_path, Path) and not self.read_only:
+                yield conn
+            except BaseException:
                 try:
+                    with self._private_umask_if_writable():
+                        conn.execute("ROLLBACK")
+                except Exception:
+                    pass
+                if isinstance(self.db_path, Path) and not self.read_only:
+                    try:
+                        _chmod_0600_if_exists(self.db_path)
+                        _chmod_0600_if_exists(Path(f"{self.db_path}.wal"))
+                    except OSError:
+                        pass
+                raise
+            else:
+                try:
+                    with self._private_umask_if_writable():
+                        conn.execute("COMMIT")
+                except BaseException:
+                    try:
+                        with self._private_umask_if_writable():
+                            conn.execute("ROLLBACK")
+                    except Exception:
+                        pass
+                    if isinstance(self.db_path, Path) and not self.read_only:
+                        try:
+                            _chmod_0600_if_exists(self.db_path)
+                            _chmod_0600_if_exists(Path(f"{self.db_path}.wal"))
+                        except OSError:
+                            pass
+                    raise
+                if isinstance(self.db_path, Path) and not self.read_only:
                     _chmod_0600_if_exists(self.db_path)
                     _chmod_0600_if_exists(Path(f"{self.db_path}.wal"))
-                except OSError:
-                    pass
-            raise
-        else:
-            with self._private_umask_if_writable():
-                conn.execute("COMMIT")
-            if isinstance(self.db_path, Path) and not self.read_only:
-                _chmod_0600_if_exists(self.db_path)
-                _chmod_0600_if_exists(Path(f"{self.db_path}.wal"))
+        finally:
+            self._in_tx = False
 
     def close(self) -> None:
         if not self._closed:
@@ -336,6 +910,7 @@ class VppDatabase:
                     self._conn.close()
             finally:
                 self._closed = True
+                self._in_tx = False
                 if isinstance(self.db_path, Path) and not self.read_only:
                     try:
                         _chmod_0600_if_exists(self.db_path)

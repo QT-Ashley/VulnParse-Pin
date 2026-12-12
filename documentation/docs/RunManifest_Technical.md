@@ -8,7 +8,7 @@ This document explains the internal mechanics of `RunManifest` v2 (`manifest_ver
 - `src/vulnparse_pin/core/classes/execution_manifest.py` (`LedgerService`, `DecisionLedgerEntry`, `EMPTY_LEDGER_ROOT`)
 - `src/vulnparse_pin/storage/schema.sql` (`runs`, `ledger_events` tables)
 - `src/vulnparse_pin/app/output.py` (`export_v2_outputs`)
-- `src/vulnparse_pin/cli/commands.py` (`_build_verify_pfh`, `_verify_listed_manifest_outputs`, `run_verify_command`)
+- `src/vulnparse_pin/cli/subcommands/export_verify_cmd.py` (`_build_verify_pfh`, `_verify_listed_manifest_outputs`, `run_verify_command`) and `src/vulnparse_pin/cli/subcommands/shared.py` (`_flush_ledger_to_db`) — re-exported via `src/vulnparse_pin/cli/commands.py`
 - `src/vulnparse_pin/core/schemas/runManifest.schema.json`
 
 ## Architecture & DuckDB Data Flow
@@ -16,7 +16,7 @@ This document explains the internal mechanics of `RunManifest` v2 (`manifest_ver
 During `vpp scan` and `vpp demo`:
 
 1. `LedgerService` appends hash-chained events in memory during ingestion, enrichment, passes, and webhook delivery.
-2. `_flush_ledger_to_db(db, run_id, ctx)` persists those entries into DuckDB `ledger_events`.
+2. `_flush_ledger_to_db(db, run_id, ctx)` (`cli/subcommands/shared.py`, re-exported via `cli/commands.py`) persists those entries into DuckDB `ledger_events`.
 3. `export_v2_outputs()` writes all requested output files (`json`, `csv`, `executive_markdown`, `technical_markdown`, `dossier_markdown`, `dossier_html`) **before** building the RunManifest so every written artifact exists on disk when hashed.
 4. `build_runmanifest_from_db(db, run_id, config_hashes=..., outputs=..., mode=...)` constructs the manifest directly from DuckDB tables (`runs`, `assets`, `findings`, `finding_cves`, `enrichment_snapshots`, `aci_signals`, `scores`, `triage_decisions`, `ledger_events`).
 5. `write_runmanifest()` validates the payload against `runManifest.schema.json` and runs `verify_runmanifest_integrity()` before writing to disk.

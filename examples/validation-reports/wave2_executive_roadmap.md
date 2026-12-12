@@ -9,8 +9,8 @@
 
 - **Run ID:** lab-wave-2
 - **Triage Profile:** bod-26-04
-- **Generated At (UTC):** 2026-12-08T06:02:43.885408Z
-- **RunManifest Digest:** sha256:5b647e2e2e4437da972a1e4c578e1449d1426fe1a8d6ddf0e635a8c0b0fed549
+- **Generated At (UTC):** 2026-12-10T10:50:25.517147Z
+- **RunManifest Digest:** sha256:446f9f3c9b5353d200b16877b032027908aa981c1ff214560a1d075b176e8a4c
 
 > **ALERT — 2 INVALIDATED DEFERRAL(S):** Prior risk-acceptance or deferral assumptions no longer hold and require immediate re-triage.
 
@@ -309,5 +309,5 @@
 
 ## Provenance & Integrity Footer
 
-- **Run ID:** lab-wave-2 | **Created (UTC):** 2026-12-08T06:02:42.755581Z | **Manifest Digest:** sha256:5b647e2e2e4437da972a1e4c578e1449d1426fe1a8d6ddf0e635a8c0b0fed549
+- **Run ID:** lab-wave-2 | **Created (UTC):** 2026-12-10T10:50:24.274406Z | **Manifest Digest:** sha256:446f9f3c9b5353d200b16877b032027908aa981c1ff214560a1d075b176e8a4c
 - **Threat Intel Feeds:** EPSS=v2025.03.14 (2026-11-30T00:00:00+0000), KEV=2026.11.30 (2026-11-30T00:00:00Z), NVD=Offline (5 CVEs)

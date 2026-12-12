@@ -1,16 +1,16 @@
 # Architecture Review Checklist
 
-Use this checklist for PRs that change streaming parsers, DuckDB schema/repositories, pass orchestration (`ACI@2.0`/`ACI@3.0`, `Scoring@3.0`, `Triage@2.0`, `Remediation@1.0`, `TopN@2.0`, `Summary@2.0`), `DiffEngine`, enrichment caches, offline ML (`src/vulnparse_pin/ml/`), MCP server (`src/vulnparse_pin/mcp/`), local browser GUI (`src/vulnparse_pin/ui/gui_server.py`), inventory compilation (`src/vulnparse_pin/core/inventory_compiler.py`), reporting templates, runtime security defaults, or dependencies.
+Use this checklist for PRs that change streaming parsers (including `ocsf_parser.py`), DuckDB schema/repositories (16 tables), pass orchestration (`ACI@2.0`/`ACI@3.0`, `Scoring@3.0`, `Triage@2.0` + VEX, `Remediation@1.0`, `TopN@2.0`, `Summary@2.0`), `DiffEngine` + `RemediationHandoff@1.0`, enrichment caches (6 SQLite indexes including `vulncheck_euvd.py`), offline ML (`src/vulnparse_pin/ml/`), MCP server (`src/vulnparse_pin/mcp/`), local browser GUI (`src/vulnparse_pin/ui/gui_server.py`), inventory compilation (`src/vulnparse_pin/core/inventory_compiler.py`), `assets.d/`/`decisions.d/` overlays, reporting templates, runtime security defaults, or dependencies.
 
 ## Trigger Criteria
 
 Run this checklist when any of the following is true:
 
-1. Parser detection, streaming readers, or XML/SARIF/CSV security guards change
-2. DuckDB `.vpp.db` schema (`schema.sql`), `ensure_v21_schema()`, or repository queries (`repositories.py`) change
-3. Pass order, dependency declarations, `Scoring@3.0` / `Triage@2.0` / `Remediation@1.0` / `DiffEngine` semantics change
-4. Enrichment cache signing, HTTPS streaming, or CVSS provenance precedence changes
-5. Offline ML registry/models (`src/vulnparse_pin/ml/`), MCP tools/HTTP server (`src/vulnparse_pin/mcp/`), GUI server (`src/vulnparse_pin/ui/gui_server.py`), or inventory compiler (`src/vulnparse_pin/core/inventory_compiler.py`) change
+1. Parser detection, streaming readers (including `.gz` `BoundedDecompressStream`), or XML/SARIF/OCSF/CSV security guards change
+2. DuckDB `.vpp.db` schema (`schema.sql`), `ensure_v21_schema()`, resource pragmas (`VPP_DUCKDB_MEMORY_LIMIT`, `VPP_DUCKDB_THREADS`, `temp_directory`), `checkpoint()`, or repository queries (`repositories.py`) change
+3. Pass order, dependency declarations, `Scoring@3.0` / `Triage@2.0` / VEX (`core/vex.py`) / `Remediation@1.0` / `RemediationHandoff@1.0` (`core/handoff.py`) / `DiffEngine` semantics change
+4. Enrichment cache signing, HTTPS streaming / pinned-IP SSRF, or CVSS provenance precedence changes
+5. Offline ML registry/models (`src/vulnparse_pin/ml/`), MCP tools/HTTP server (`src/vulnparse_pin/mcp/`), GUI server (`src/vulnparse_pin/ui/gui_server.py`), `prompt_sanitization.py`, or inventory compiler (`src/vulnparse_pin/core/inventory_compiler.py`) change
 6. Security-sensitive defaults (PFH, `_UMASK_LOCK`, read-only `vpp verify`/`vpp intel status`/`vpp mcp`/`vpp gui`, CSV sanitization, Jinja2/HTML escaping) change
 7. Runtime or optional dependencies are added or upgraded in `pyproject.toml`
 
@@ -24,18 +24,18 @@ Run this checklist when any of the following is true:
 
 ### 2. Streaming, DuckDB & Contract Integrity
 
-- [ ] Parsers stream in bounded memory (`iter_batches`) without whole-file `json.load()` or unpruned DOM trees.
-- [ ] All DuckDB SQL queries use `?` parameters and deterministic `ORDER BY` tie-breakers.
-- [ ] `.vpp.db`, `.wal`, and `.tmp` paths are validated via `_validate_duckdb_paths()` and created `0o600` under `_UMASK_LOCK`.
-- [ ] `Triage@2.0`, `DiffEngine`, and `RunManifest` / `ledger_events` contracts remain deterministic and schema-valid.
+- [ ] Parsers stream in bounded memory (`iter_batches`) without whole-file `json.load()` or unpruned DOM trees (and gzip inputs use `BoundedDecompressStream` ratio/byte/depth caps).
+- [ ] All DuckDB SQL queries use `?` parameters and deterministic `ORDER BY` tie-breakers, and DuckDB `memory_limit`/`threads`/`temp_directory` pragmas are strictly validated.
+- [ ] `.vpp.db`, `.wal`, and `.tmp` paths are validated via `_validate_duckdb_paths()`, created `0o600` under `_UMASK_LOCK`, and compacted post-commit via `VppDatabase.checkpoint()`.
+- [ ] `Triage@2.0`, fail-closed VEX evaluation (`VEX_CONFLICT_OVERRIDE`), `RemediationHandoff@1.0`, `DiffEngine`, and `RunManifest` (`vex_sha256`, `ledger_events`) contracts remain deterministic and schema-valid.
 
 ### 3. Security & Fail-Closed Defaults
 
-- [ ] `VP_FEED_CACHE_HMAC_KEY` and `VP_SQLITE_HMAC_KEY` reject SHA-256 downgrades and never auto-resign unsigned/tampered caches.
+- [ ] `VP_FEED_CACHE_HMAC_KEY` and `VP_SQLITE_HMAC_KEY` (across all 6 SQLite caches) reject SHA-256 downgrades and never auto-resign unsigned/tampered caches.
 - [ ] `VP_MODEL_HMAC_KEY` (`src/vulnparse_pin/ml/registry.py`) enforces `hmac-sha256` without downgrade, rejects symlinks / `S_IWOTH` files via `O_NOFOLLOW`, and enforces artifact byte caps (`< 2 MiB` distilled JSON, `< 64 KiB` `.sig.json`, `< 64 MiB` ONNX).
-- [ ] `VP_WEBHOOK_HMAC_KEY` (`WebhookRuntimeConfig`) signs HTTPS-only webhook payloads and blocks private/loopback/metadata targets by default.
-- [ ] `vpp mcp` (`streamable-http`) and `vpp gui` enforce loopback default, reject non-loopback binds without `--auth-token-env` (`>= 16` chars), validate single `Host` + `Origin` headers, block write mutations unless `--allow-write` is set, and (for `vpp gui`) require `X-VPP-CSRF` on `POST /api/rpc` alongside zero-CDN `Content-Security-Policy` headers.
-- [ ] Remote HTTPS downloads use `allow_redirects=False` with per-hop HTTPS validation and byte caps.
+- [ ] `VP_WEBHOOK_HMAC_KEY` (`WebhookRuntimeConfig`) and `VP_HANDOFF_HMAC_KEY` sign payloads and enforce pinned-IP HTTPS SSRF protection blocking private/loopback/metadata targets by default.
+- [ ] `vpp mcp` (`streamable-http`) and `vpp gui` enforce loopback default, reject non-loopback binds without `--auth-token-env` (`>= 16` chars) and explicit `--allowed-host` on wildcard binds, validate single `Host` + `Origin` + `Sec-Fetch-Site` headers, block write mutations unless `--allow-write` (and matching `--mcp-scopes`) is set, frame untrusted text via `prompt_sanitization.py`, and (for `vpp gui`) require `X-VPP-CSRF` and OCC `ETag`/`If-Match` (`409 Conflict`) alongside zero-CDN `Content-Security-Policy` headers.
+- [ ] Remote HTTPS downloads use `allow_redirects=False` with per-hop HTTPS validation (or pinned-IP SSRF validation) and byte caps.
 - [ ] `vpp verify` (`_build_verify_pfh`) and `vpp intel status` remain strictly read-only by default (zero `$HOME`/`XDG_*` writes).
 - [ ] HTML/Markdown templates enforce `autoescape` / `md_escape`, and CSV exports sanitize formulas by default unless `--no-csv-sanitize --confirm-unsafe-csv` are both given.
 

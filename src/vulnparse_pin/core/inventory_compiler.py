@@ -19,6 +19,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import threading
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple, Union
 
 from jsonschema import Draft202012Validator
@@ -34,8 +35,10 @@ from vulnparse_pin.core.assets_context import (
     _validate_decision_entry,
     atomic_write_yaml_bytes,
     locked_yaml_file,
+    read_regular_yaml_bytes_safe,
 )
 from vulnparse_pin.core.id import (
+    extract_cloud_resource_identity,
     normalize_hostname_value,
     normalize_image_or_repo,
     normalize_ip_value,
@@ -43,6 +46,7 @@ from vulnparse_pin.core.id import (
 )
 from vulnparse_pin.parsers._xml_security import (
     _detect_xml_encoding,
+    _strip_bom_and_ws_for_prolog,
     inspect_xml_prolog,
     prune_element,
     safe_iterparse,
@@ -62,9 +66,15 @@ SUPPORTED_INVENTORY_SOURCES: Tuple[str, ...] = (
     "azure-vm",
     "csv",
     "nmap-xml",
+    "servicenow-json",
+    "qualys-asset-xml",
+    "qualys-asset-json",
+    "crowdstrike-hosts-json",
 )
 
 _MAX_INVENTORY_BYTES = 64 * 1024 * 1024  # 64 MiB hard cap
+_MAX_CSV_FIELD_BYTES = 16 * 1024 * 1024  # 16 MiB CSV cell cap
+_CSV_LIMIT_LOCK = threading.Lock()
 _SAFE_YAML = YAML(typ="safe", pure=True)
 _ALLOWED_ROOT_KEYS = frozenset({"version", "defaults", "rules", "decisions"})
 _GLOB_CHARS = frozenset("*?[")
@@ -94,6 +104,28 @@ _RFC1918_AND_ULA: Tuple[Union[ipaddress.IPv4Network, ipaddress.IPv6Network], ...
     ipaddress.ip_network("172.16.0.0/12"),
     ipaddress.ip_network("192.168.0.0/16"),
     ipaddress.ip_network("fc00::/7"),
+)
+_CGNAT_V4 = ipaddress.ip_network("100.64.0.0/10")
+_XML_COMMENT_RE = re.compile(rb"<!--.*?-->", re.DOTALL)
+_XML_DOCTYPE_OR_ENTITY_RE = re.compile(rb"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
+_SNOW_CRIT_PREFIX_RE = re.compile(r"^([1-4])\s*[-–:]\s*.*$")
+_ENV_VALUE_TOKENS = frozenset(
+    {
+        "prod",
+        "production",
+        "staging",
+        "stage",
+        "dev",
+        "development",
+        "qa",
+        "uat",
+        "test",
+        "testing",
+        "sandbox",
+        "dr",
+        "preprod",
+        "pre-prod",
+    }
 )
 
 _PUBLIC_EXPOSURE_TOKENS = frozenset(
@@ -162,6 +194,27 @@ _EXPOSURE_TAG_SKIP_KEYS = frozenset(
         "mac",
         "nmap_os",
         "nmap_open_ports",
+        "servicenow_sys_id",
+        "servicenow_class",
+        "servicenow_os",
+        "servicenow_dns_domain",
+        "servicenow_owned_by",
+        "servicenow_support_group",
+        "servicenow_location",
+        "qualys_asset_id",
+        "qualys_os",
+        "qualys_cloud_provider",
+        "qualys_cloud_resource_id",
+        "crowdstrike_device_id",
+        "crowdstrike_machine_domain",
+        "crowdstrike_platform",
+        "crowdstrike_os_version",
+        "crowdstrike_external_ip",
+        "crowdstrike_service_provider",
+        "crowdstrike_cloud_account",
+        "crowdstrike_zone_group",
+        "crowdstrike_ou",
+        "crowdstrike_site_name",
     }
 )
 
@@ -233,6 +286,14 @@ _CRITICALITY_MAP: Dict[str, str] = {
     "p3": "low",
     "4": "low",
     "minimal": "low",
+    "1 - most critical": "critical",
+    "most critical": "critical",
+    "2 - somewhat critical": "high",
+    "somewhat critical": "high",
+    "3 - less critical": "medium",
+    "less critical": "medium",
+    "4 - not critical": "low",
+    "not critical": "low",
 }
 
 _NETBOX_CSV_MARKERS = frozenset(
@@ -422,7 +483,14 @@ def _normalize_criticality(value: Any) -> Optional[str]:
     s = _clean_str(value)
     if not s:
         return None
-    return _CRITICALITY_MAP.get(s.lower())
+    low = s.lower()
+    mapped = _CRITICALITY_MAP.get(low)
+    if mapped is not None:
+        return mapped
+    m = _SNOW_CRIT_PREFIX_RE.match(low)
+    if m:
+        return _CRITICALITY_MAP.get(m.group(1))
+    return None
 
 
 def _is_inactive_status(value: Any) -> bool:
@@ -547,8 +615,9 @@ def _normalize_image_candidate(raw: Any) -> Optional[str]:
 def _is_public_unicast_cidr(cidr_str: str) -> bool:
     """
     Return True if `cidr_str` represents a public global unicast IP/subnet
-    (non-private, non-loopback, non-link-local, non-reserved, non-multicast,
-    non-unspecified; includes RFC 5737 test nets consistent with NmapAdapterPass).
+    (non-private, non-CGNAT, non-loopback, non-link-local, non-reserved,
+    non-multicast, non-unspecified; includes RFC 5737 test nets consistent
+    with NmapAdapterPass).
     """
     try:
         net = ipaddress.ip_network(cidr_str, strict=False)
@@ -556,6 +625,8 @@ def _is_public_unicast_cidr(cidr_str: str) -> bool:
         return False
     if net.version == 4 and any(net.subnet_of(tn) for tn in _TEST_NET_V4):
         return True
+    if net.version == 4 and net.subnet_of(_CGNAT_V4):
+        return False
     if (
         net.is_private
         or net.is_loopback
@@ -600,10 +671,6 @@ def _evaluate_exposure_honesty(
             return False
         return None
 
-    # Public global unicast IP always implies internet_facing=True
-    if has_public_ip:
-        return True
-
     tag_explicit_true = explicit_internet_facing is True
     tag_explicit_false = explicit_internet_facing is False
 
@@ -645,6 +712,30 @@ def _evaluate_exposure_honesty(
             tag_explicit_true = True
         elif tok in _PRIVATE_EXPOSURE_TOKENS:
             tag_explicit_false = True
+
+    # For CrowdStrike Falcon hosts, external_ip is often a corporate egress NAT IP;
+    # honor explicit exposure tags/overrides before falling back to public external_ip inference.
+    if source_format == "crowdstrike-hosts-json":
+        if explicit_internet_facing is True:
+            return True
+        if explicit_internet_facing is False:
+            return False
+        if tag_explicit_true:
+            return True
+        if tag_explicit_false:
+            return False
+        if has_public_ip:
+            return True
+        return default_private_exposure
+
+    # Public global unicast IP implies internet_facing=True for cloud/network/CMDB sources
+    if has_public_ip:
+        return True
+
+    # For ServiceNow private-IP records, explicit u_internet_facing/internet_facing
+    # boolean columns take precedence over incidental environment/tag text tokens.
+    if source_format == "servicenow-json" and explicit_internet_facing is not None:
+        return explicit_internet_facing
 
     if tag_explicit_true:
         return True
@@ -830,6 +921,107 @@ def _parse_json_strict(raw_bytes: bytes, path: Path) -> Any:
         raise ValueError(f"Malformed JSON in inventory file {path}: {exc}") from exc
 
 
+def _looks_like_servicenow_record(item: Dict[str, Any]) -> bool:
+    if any(
+        k in item
+        for k in (
+            "sys_id",
+            "sys_class_name",
+            "busines_criticality",
+            "business_criticality",
+            "u_internet_facing",
+            "support_group",
+            "install_status",
+            "operational_status",
+        )
+    ):
+        return True
+    if ("dns_domain" in item or "owned_by" in item) and any(
+        k in item for k in ("ip_address", "host_name", "fqdn", "name")
+    ):
+        return True
+    return False
+
+
+def _looks_like_qualys_host_record(item: Dict[str, Any]) -> bool:
+    return any(
+        k in item
+        for k in (
+            "dnsHostName",
+            "networkInterface",
+            "ec2InstanceId",
+            "cloudResourceId",
+            "cloudProvider",
+            "qwebHostId",
+            "trackingMethod",
+            "agentInfo",
+        )
+    )
+
+
+def _looks_like_crowdstrike_record(item: Dict[str, Any]) -> bool:
+    if "device_id" in item:
+        return True
+    return any(
+        k in item for k in ("local_ip", "external_ip", "machine_domain", "service_provider", "zone_group")
+    ) and any(k in item for k in ("hostname", "platform_name", "os_version", "cid", "aid", "tags", "instance_id"))
+
+
+def _looks_like_azure_vm_record(item: Dict[str, Any]) -> bool:
+    if any(k in item for k in ("vmId", "privateIps", "publicIps", "powerState")):
+        return True
+    raw_type = item.get("type")
+    if isinstance(raw_type, str) and raw_type.strip().lower() == "microsoft.compute/virtualmachines":
+        return True
+    props = item.get("properties")
+    if isinstance(props, dict) and "vmId" in props:
+        return True
+    return False
+
+
+def _xml_local_name(tag: Any) -> str:
+    if not isinstance(tag, str):
+        return ""
+    if "}" in tag:
+        return tag.rsplit("}", 1)[-1]
+    return tag
+
+
+def _reject_any_doctype_in_xml_prolog(raw_bytes: bytes) -> None:
+    """Fail closed on ANY XML <!DOCTYPE> or <!ENTITY> declaration in Qualys XML prologs."""
+    sample = raw_bytes[: 1024 * 1024]
+    is_eof = len(raw_bytes) <= 1024 * 1024
+    root_reached, root_pos = inspect_xml_prolog(sample, is_eof=is_eof)
+    prolog_utf8 = _strip_bom_and_ws_for_prolog(sample, is_eof=is_eof)
+    prolog_slice = prolog_utf8[:root_pos] if root_reached else prolog_utf8
+    prolog_no_comments = _XML_COMMENT_RE.sub(b" ", prolog_slice)
+    if _XML_DOCTYPE_OR_ENTITY_RE.search(prolog_no_comments):
+        raise ValueError("Forbidden XML <!DOCTYPE>/<!ENTITY> declaration in Qualys XML.")
+    if not root_reached and len(raw_bytes) > 1024 * 1024:
+        raise ValueError("XML prolog exceeds maximum safe size before root element.")
+
+
+def _looks_like_gcp_compute_record(item: Dict[str, Any]) -> bool:
+    """Detect GCP Compute instance records via networkInterfaces or machineType without stealing other formats."""
+    if "networkInterfaces" in item:
+        return True
+    if "machineType" in item:
+        if (
+            _looks_like_azure_vm_record(item)
+            or any(k in item for k in ("primary_ip4", "primary_ip6", "primary_ip", "device_role", "results"))
+            or "ServiceResponse" in item
+            or "hostAssetList" in item
+            or "HostAsset" in item
+            or _looks_like_qualys_host_record(item)
+            or "resources" in item
+            or _looks_like_crowdstrike_record(item)
+            or _looks_like_servicenow_record(item)
+        ):
+            return False
+        return True
+    return False
+
+
 def _sniff_json_format(payload: Any, path: Path) -> str:
     if isinstance(payload, dict):
         if "Reservations" in payload and isinstance(payload["Reservations"], list):
@@ -838,36 +1030,54 @@ def _sniff_json_format(payload: Any, path: Path) -> str:
             return "aws-ec2"
         if "InstanceId" in payload:
             return "aws-ec2"
-        if "networkInterfaces" in payload:
+        if _looks_like_gcp_compute_record(payload):
             return "gcp-compute"
         if "items" in payload:
             items = payload["items"]
             if isinstance(items, list):
                 for item in items:
-                    if isinstance(item, dict) and ("networkInterfaces" in item or "machineType" in item):
+                    if isinstance(item, dict) and _looks_like_gcp_compute_record(item):
                         return "gcp-compute"
             elif isinstance(items, dict):
                 for zone_obj in items.values():
                     if isinstance(zone_obj, dict) and isinstance(zone_obj.get("instances"), list):
                         return "gcp-compute"
-        if any(k in payload for k in ("vmId", "privateIps", "publicIps", "powerState")):
-            return "azure-vm"
-        if payload.get("type") == "Microsoft.Compute/virtualMachines" or (
-            isinstance(payload.get("properties"), dict) and "vmId" in payload["properties"]
-        ):
+        if _looks_like_azure_vm_record(payload):
             return "azure-vm"
         if "value" in payload and isinstance(payload["value"], list):
             for item in payload["value"]:
-                if isinstance(item, dict) and (
-                    any(k in item for k in ("vmId", "privateIps", "publicIps", "powerState"))
-                    or item.get("type") == "Microsoft.Compute/virtualMachines"
-                    or (isinstance(item.get("properties"), dict) and "vmId" in item["properties"])
-                ):
+                if isinstance(item, dict) and _looks_like_azure_vm_record(item):
                     return "azure-vm"
         if "results" in payload and isinstance(payload["results"], list):
             return "netbox-json"
         if any(k in payload for k in ("primary_ip4", "primary_ip6", "primary_ip", "device_role")):
             return "netbox-json"
+        # Enterprise CMDB JSON formats (ServiceNow, Qualys CSAM, CrowdStrike Falcon)
+        if "ServiceResponse" in payload and isinstance(payload["ServiceResponse"], dict):
+            return "qualys-asset-json"
+        if "hostAssetList" in payload and isinstance(payload["hostAssetList"], list):
+            return "qualys-asset-json"
+        if "HostAsset" in payload and isinstance(payload["HostAsset"], (dict, list)):
+            return "qualys-asset-json"
+        if "data" in payload and isinstance(payload["data"], list):
+            for item in payload["data"]:
+                if isinstance(item, dict):
+                    if "HostAsset" in item or _looks_like_qualys_host_record(item):
+                        return "qualys-asset-json"
+                    if _looks_like_azure_vm_record(item):
+                        return "azure-vm"
+        if "resources" in payload and isinstance(payload["resources"], list):
+            return "crowdstrike-hosts-json"
+        if _looks_like_crowdstrike_record(payload):
+            return "crowdstrike-hosts-json"
+        if "result" in payload and isinstance(payload["result"], list):
+            return "servicenow-json"
+        if "result" in payload and isinstance(payload["result"], dict) and _looks_like_servicenow_record(payload["result"]):
+            return "servicenow-json"
+        if _looks_like_servicenow_record(payload):
+            return "servicenow-json"
+        if _looks_like_qualys_host_record(payload):
+            return "qualys-asset-json"
         raise ValueError(
             f"Could not auto-detect JSON inventory format for {path}; specify source explicitly."
         )
@@ -878,16 +1088,18 @@ def _sniff_json_format(payload: Any, path: Path) -> str:
                 continue
             if "Reservations" in item or "InstanceId" in item:
                 return "aws-ec2"
-            if "networkInterfaces" in item:
+            if _looks_like_gcp_compute_record(item):
                 return "gcp-compute"
-            if (
-                any(k in item for k in ("vmId", "privateIps", "publicIps", "powerState"))
-                or item.get("type") == "Microsoft.Compute/virtualMachines"
-                or (isinstance(item.get("properties"), dict) and "vmId" in item["properties"])
-            ):
+            if _looks_like_azure_vm_record(item):
                 return "azure-vm"
             if any(k in item for k in ("primary_ip4", "primary_ip6", "primary_ip", "device_role")):
                 return "netbox-json"
+            if "HostAsset" in item or _looks_like_qualys_host_record(item):
+                return "qualys-asset-json"
+            if _looks_like_crowdstrike_record(item):
+                return "crowdstrike-hosts-json"
+            if _looks_like_servicenow_record(item):
+                return "servicenow-json"
         raise ValueError(
             f"Could not auto-detect JSON inventory format for {path}; specify source explicitly."
         )
@@ -917,11 +1129,15 @@ def _sniff_inventory_source(path: Path, raw_bytes: bytes) -> Tuple[str, Optional
         if not has_xml_start:
             raise ValueError(f"Malformed XML inventory file {path}: input does not start with XML markup.")
         inspect_xml_prolog(raw_bytes[: 1024 * 1024], is_eof=False)
-        root_tag, _ = sniff_xml_head_events(raw_bytes[:65_536])
+        root_tag_raw, _ = sniff_xml_head_events(raw_bytes[:65_536])
+        root_tag = _xml_local_name(root_tag_raw) if root_tag_raw else None
         if root_tag == "nmaprun":
             return "nmap-xml", None
+        if root_tag in {"ServiceResponse", "HOST_LIST_OUTPUT"}:
+            return "qualys-asset-xml", None
         raise ValueError(
-            f"Unsupported XML inventory root '<{root_tag or 'unknown'}>' in {path}; expected <nmaprun>."
+            f"Unsupported XML inventory root '<{root_tag or 'unknown'}>' in {path}; "
+            "expected <nmaprun>, <ServiceResponse>, or <HOST_LIST_OUTPUT>."
         )
 
     # JSON detection
@@ -1367,7 +1583,7 @@ def _compile_gcp_compute(
             for zone_obj in payload["items"].values():
                 if isinstance(zone_obj, dict) and isinstance(zone_obj.get("instances"), list):
                     instances.extend(x for x in zone_obj["instances"] if isinstance(x, dict))
-        elif "networkInterfaces" in payload or "name" in payload:
+        elif "networkInterfaces" in payload or "machineType" in payload or "name" in payload:
             instances = [payload]
         else:
             raise ValueError(f"Unrecognized GCP Compute JSON structure in {path}.")
@@ -1688,14 +1904,17 @@ def _resolve_csv_column_bindings(
             elif vn in _CANONICAL_CSV_FIELD_SET and kn in norm_to_orig:
                 bindings[vn] = [norm_to_orig[kn]]
             elif kn in _CANONICAL_CSV_FIELD_SET:
-                # Header may appear in another file or exact raw header
-                matched = norm_to_orig.get(vn)
-                if matched:
-                    bindings[kn] = [matched]
+                available = ", ".join(repr(h) for h in fieldnames if h is not None and _clean_str(h))
+                raise ValueError(
+                    f"Column map header '{raw_v}' (for canonical field '{kn}') not found in CSV headers "
+                    f"[{available}]."
+                )
             elif vn in _CANONICAL_CSV_FIELD_SET:
-                matched = norm_to_orig.get(kn)
-                if matched:
-                    bindings[vn] = [matched]
+                available = ", ".join(repr(h) for h in fieldnames if h is not None and _clean_str(h))
+                raise ValueError(
+                    f"Column map header '{raw_k}' (for canonical field '{vn}') not found in CSV headers "
+                    f"[{available}]."
+                )
             else:
                 raise ValueError(
                     f"Unknown canonical field in column_map '{raw_k}={raw_v}'. "
@@ -1717,22 +1936,39 @@ def _compile_csv(
 ) -> Tuple[List[Dict[str, Any]], int]:
     try:
         text = raw_bytes.decode("utf-8-sig")
-    except UnicodeDecodeError as exc:
-        raise ValueError(f"CSV inventory file is not valid UTF-8 ({path}): {exc}") from exc
+    except UnicodeDecodeError:
+        try:
+            text = raw_bytes.decode("cp1252")
+        except UnicodeDecodeError as exc:
+            raise ValueError(
+                f"CSV inventory file is not valid UTF-8 or Windows-1252 ({path}): {exc}"
+            ) from exc
 
     # Strip embedded NUL control chars so csv.DictReader never crashes on adversarial cells
     clean_text = text.replace("\x00", "")
-    try:
-        reader = csv.DictReader(io.StringIO(clean_text))
-        fieldnames = reader.fieldnames
-    except csv.Error as exc:
-        raise ValueError(f"Malformed CSV inventory file {path}: {exc}") from exc
+    with _CSV_LIMIT_LOCK:
+        prev_field_limit = csv.field_size_limit()
+        try:
+            if prev_field_limit < _MAX_CSV_FIELD_BYTES:
+                csv.field_size_limit(_MAX_CSV_FIELD_BYTES)
+            try:
+                reader = csv.DictReader(io.StringIO(clean_text, newline=""))
+                fieldnames = reader.fieldnames
+            except csv.Error as exc:
+                raise ValueError(f"Malformed CSV inventory file {path}: {exc}") from exc
 
-    if not fieldnames or not any(_clean_str(h) for h in fieldnames):
-        raise ValueError(f"CSV inventory file is missing a header row: {path}")
+            if not fieldnames or not any(_clean_str(h) for h in fieldnames):
+                raise ValueError(f"CSV inventory file is missing a header row: {path}")
 
-    bindings = _resolve_csv_column_bindings(fieldnames, column_map)
-    norm_to_orig = {_normalize_header_name(h): h for h in fieldnames if h is not None and _clean_str(h)}
+            bindings = _resolve_csv_column_bindings(fieldnames, column_map)
+            norm_to_orig = {_normalize_header_name(h): h for h in fieldnames if h is not None and _clean_str(h)}
+
+            try:
+                rows = list(reader)
+            except csv.Error as exc:
+                raise ValueError(f"Malformed CSV row in {path}: {exc}") from exc
+        finally:
+            csv.field_size_limit(prev_field_limit)
 
     rules: List[Dict[str, Any]] = []
     skipped_inactive = 0
@@ -1745,11 +1981,6 @@ def _compile_csv(
             if v is not None:
                 vals.append(v)
         return vals
-
-    try:
-        rows = list(reader)
-    except csv.Error as exc:
-        raise ValueError(f"Malformed CSV row in {path}: {exc}") from exc
 
     is_netbox = source_format == "netbox-csv"
 
@@ -2037,6 +2268,1111 @@ def _compile_nmap_xml(
 
 
 # ---------------------------------------------------------------------------
+# Enterprise CMDB compilers (ServiceNow, Qualys CSAM XML/JSON, CrowdStrike)
+# ---------------------------------------------------------------------------
+
+_STRUCTURED_TAG_KEYS = frozenset(
+    {
+        "criticality",
+        "tier",
+        "business_criticality",
+        "busines_criticality",
+        "env",
+        "environment",
+        "owner",
+        "team",
+        "contact",
+        "internet_facing",
+        "internet-facing",
+        "internetfacing",
+        "is_internet_facing",
+        "public_facing",
+        "public-facing",
+        "public",
+        "exposed",
+        "exposure",
+        "zone",
+        "role",
+        "app",
+        "service",
+    }
+)
+
+
+def _apply_cmdb_tag_token(
+    raw_tag: Any,
+    *,
+    tags: Dict[str, Any],
+    raw_tag_tokens: List[str],
+    env_list: List[str],
+    current_crit: Optional[str],
+    current_owner: Optional[str],
+    current_facing: Optional[bool],
+    prefix_strip: Sequence[str] = (),
+    allow_slash_kv: bool = False,
+) -> Tuple[Optional[str], Optional[str], Optional[bool]]:
+    """Parse a CMDB/EDR tag string into structured criticality, owner, env, and exposure signals."""
+    cleaned = _clean_str(raw_tag)
+    if not cleaned:
+        return current_crit, current_owner, current_facing
+
+    body = cleaned
+    low_body = body.lower()
+    for pfx in prefix_strip:
+        if low_body.startswith(pfx):
+            body = body[len(pfx) :].strip()
+            low_body = body.lower()
+            break
+    if not body:
+        return current_crit, current_owner, current_facing
+
+    sep_kv: Optional[Tuple[str, str]] = None
+    if "=" in body:
+        k_raw, v_raw = body.split("=", 1)
+        sep_kv = (k_raw, v_raw)
+    elif ":" in body and "://" not in body:
+        k_raw, v_raw = body.split(":", 1)
+        sep_kv = (k_raw, v_raw)
+    elif allow_slash_kv and "/" in body and "://" not in body:
+        k_raw, v_raw = body.split("/", 1)
+        k_norm = (_clean_str(k_raw) or "").lower().replace("-", "_")
+        if k_norm in _STRUCTURED_TAG_KEYS:
+            sep_kv = (k_raw, v_raw)
+
+    if sep_kv is not None:
+        ck = _clean_str(sep_kv[0], max_len=128)
+        cv = _clean_str(sep_kv[1], max_len=512) or ""
+        if ck:
+            kl = ck.lower().replace("-", "_")
+            if kl in {"criticality", "tier", "business_criticality", "busines_criticality"}:
+                if current_crit is None:
+                    mapped_c = _normalize_criticality(cv)
+                    if mapped_c is not None:
+                        current_crit = mapped_c
+            elif kl in {"env", "environment"} and cv:
+                env_list.extend(_split_multi_value(cv))
+                raw_tag_tokens.append(cv)
+            elif kl in {"owner", "team", "contact"} and cv:
+                if current_owner is None:
+                    current_owner = cv
+            elif kl in _EXPLICIT_EXPOSURE_KEYS or kl in {"public", "exposure"}:
+                bval = _parse_bool_strict(cv)
+                if bval is not None:
+                    if current_facing is None:
+                        current_facing = bval
+                elif cv:
+                    raw_tag_tokens.append(cv)
+                    hyphenated = cv.lower().replace(" ", "-")
+                    if hyphenated != cv.lower():
+                        raw_tag_tokens.append(hyphenated)
+            else:
+                if cv:
+                    raw_tag_tokens.append(cv)
+            tags[ck] = cv
+        return current_crit, current_owner, current_facing
+
+    # Standalone tag token (e.g. "Internet-Facing", "DMZ", "Internal", "Prod", "Tier0")
+    tags[body[:128]] = "true"
+    raw_tag_tokens.append(body)
+    low = body.lower()
+    hyphenated = re.sub(r"\s+", "-", low)
+    if hyphenated != low:
+        raw_tag_tokens.append(hyphenated)
+
+    if current_crit is None and not low.isdigit():
+        mapped_c = _normalize_criticality(low) or _normalize_criticality(hyphenated)
+        if mapped_c is not None:
+            current_crit = mapped_c
+        elif low in {"business critical", "business-critical"}:
+            current_crit = "critical"
+
+    if low in _ENV_VALUE_TOKENS or hyphenated in _ENV_VALUE_TOKENS:
+        env_list.append(low)
+
+    return current_crit, current_owner, current_facing
+
+
+def _extract_snow_field(val: Any, *, prefer_value: bool = False) -> Optional[str]:
+    if val is None:
+        return None
+    if isinstance(val, dict):
+        keys = ("value", "display_value", "name", "label") if prefer_value else ("display_value", "value", "name", "label")
+        for key in keys:
+            found = _clean_str(val.get(key))
+            if found:
+                return found
+        return None
+    return _clean_str(val)
+
+
+def _extract_snow_bool(val: Any) -> Tuple[Optional[bool], Optional[str]]:
+    if val is None:
+        return None, None
+    if isinstance(val, dict):
+        for key in ("value", "display_value"):
+            bval = _parse_bool_strict(val.get(key))
+            if bval is not None:
+                return bval, None
+        return None, _extract_snow_field(val)
+    bval = _parse_bool_strict(val)
+    if bval is not None:
+        return bval, None
+    return None, _clean_str(val)
+
+
+def _extract_snow_criticality(val: Any) -> Optional[str]:
+    if val is None:
+        return None
+    if isinstance(val, dict):
+        for key in ("display_value", "value"):
+            crit = _normalize_criticality(val.get(key))
+            if crit is not None:
+                return crit
+        return None
+    return _normalize_criticality(val)
+
+
+def _is_servicenow_inactive(rec: Dict[str, Any]) -> bool:
+    if _is_inactive_status(rec.get("status")) or _is_inactive_status(rec.get("state")):
+        return True
+    install_st = rec.get("install_status")
+    if install_st is not None:
+        candidates = (
+            [install_st.get("display_value"), install_st.get("value")]
+            if isinstance(install_st, dict)
+            else [install_st]
+        )
+        for cand in candidates:
+            cs = _clean_str(cand)
+            if not cs:
+                continue
+            cl = cs.lower()
+            if cl in _INACTIVE_STATUSES or cl in {"7", "retired", "decommissioned", "absent", "stolen"}:
+                return True
+    op_st = rec.get("operational_status")
+    if op_st is not None:
+        candidates = (
+            [op_st.get("display_value"), op_st.get("value")]
+            if isinstance(op_st, dict)
+            else [op_st]
+        )
+        for cand in candidates:
+            cs = _clean_str(cand)
+            if not cs:
+                continue
+            cl = cs.lower()
+            if cl in _INACTIVE_STATUSES or cl in {"2", "6", "non-operational", "retired", "offline"}:
+                return True
+    return False
+
+
+def _compile_servicenow_json(
+    payload: Any,
+    *,
+    include_inactive: bool,
+    default_private_exposure: Optional[bool],
+    used_ids_lower: Set[str],
+    path: Path,
+) -> Tuple[List[Dict[str, Any]], int]:
+    if isinstance(payload, dict):
+        if "result" in payload:
+            res_val = payload["result"]
+            if isinstance(res_val, list):
+                records = res_val
+            elif isinstance(res_val, dict):
+                records = [res_val]
+            else:
+                raise ValueError(f"ServiceNow JSON 'result' must be a list or object in {path}.")
+        else:
+            records = [payload]
+    elif isinstance(payload, list):
+        records = payload
+    else:
+        raise ValueError(f"ServiceNow JSON root must be an object or array in {path}.")
+
+    rules: List[Dict[str, Any]] = []
+    skipped_inactive = 0
+
+    for rec in records:
+        if not isinstance(rec, dict):
+            continue
+        if not include_inactive and _is_servicenow_inactive(rec):
+            skipped_inactive += 1
+            continue
+
+        cidrs: List[str] = []
+        hostnames: List[str] = []
+        aliases: List[str] = []
+        tags: Dict[str, Any] = {}
+        raw_tag_tokens: List[str] = []
+        env_list: List[str] = []
+        explicit_facing: Optional[bool] = None
+        criticality: Optional[str] = None
+        owner: Optional[str] = None
+
+        sys_id = _extract_snow_field(rec.get("sys_id"), prefer_value=True)
+        if sys_id:
+            tags["servicenow_sys_id"] = sys_id
+            aliases.append(sys_id)
+
+        sys_class = _extract_snow_field(rec.get("sys_class_name"))
+        if sys_class:
+            tags["servicenow_class"] = sys_class
+
+        dns_domain = _extract_snow_field(rec.get("dns_domain"))
+        if dns_domain:
+            tags["servicenow_dns_domain"] = dns_domain
+
+        short_names: List[str] = []
+        for h_key in ("fqdn", "host_name", "name"):
+            h_val = _extract_snow_field(rec.get(h_key))
+            if not h_val:
+                continue
+            ip_c = _extract_host_ip_cidr(h_val)
+            if ip_c:
+                cidrs.append(ip_c)
+            else:
+                nh = _normalize_hostname_candidate(h_val, allow_glob=False)
+                if nh:
+                    hostnames.append(nh)
+                    if "." not in nh:
+                        short_names.append(nh)
+
+        if dns_domain:
+            dom_clean = dns_domain.strip().lstrip(".").rstrip(".")
+            if dom_clean:
+                for sn in short_names:
+                    combined_fqdn = _normalize_hostname_candidate(f"{sn}.{dom_clean}", allow_glob=False)
+                    if combined_fqdn:
+                        hostnames.append(combined_fqdn)
+
+        for ip_key in ("ip_address", "ip_addresses", "private_ip", "public_ip"):
+            raw_ip_val = rec.get(ip_key)
+            if raw_ip_val is None:
+                continue
+            if isinstance(raw_ip_val, dict):
+                raw_ip_val = _extract_snow_field(raw_ip_val)
+            for tok in _split_multi_value(raw_ip_val):
+                c = _extract_host_ip_cidr(tok)
+                if c:
+                    cidrs.append(c)
+
+        mac_val = _extract_snow_field(rec.get("mac_address"))
+        if mac_val:
+            tags["mac"] = mac_val.lower()
+
+        for cloud_key in ("object_id", "vm_inst_id", "correlation_id", "cloud_resource_id"):
+            cval = _extract_snow_field(rec.get(cloud_key), prefer_value=True)
+            if cval:
+                aliases.append(cval)
+                if cval.lower().startswith("i-") and "aws_instance_id" not in tags:
+                    tags["aws_instance_id"] = cval
+
+        # Exposure fields: u_internet_facing / internet_facing
+        for exp_key in ("u_internet_facing", "internet_facing"):
+            if exp_key in rec and rec[exp_key] is not None:
+                bval, tok_val = _extract_snow_bool(rec[exp_key])
+                if bval is not None:
+                    explicit_facing = bval
+                    break
+                if tok_val:
+                    raw_tag_tokens.append(tok_val)
+                    hyphenated = re.sub(r"\s+", "-", tok_val.lower())
+                    if hyphenated != tok_val.lower():
+                        raw_tag_tokens.append(hyphenated)
+
+        # Criticality: handle ServiceNow's historical 'busines_criticality' typo + 'business_criticality'
+        for crit_key in ("business_criticality", "busines_criticality", "criticality", "u_criticality"):
+            if crit_key in rec and rec[crit_key] is not None:
+                criticality = _extract_snow_criticality(rec[crit_key])
+                if criticality is not None:
+                    break
+
+        owned_by = _extract_snow_field(rec.get("owned_by"))
+        support_group = _extract_snow_field(rec.get("support_group"))
+        managed_by = _extract_snow_field(rec.get("managed_by"))
+        assignment_group = _extract_snow_field(rec.get("assignment_group"))
+        if owned_by:
+            tags["servicenow_owned_by"] = owned_by
+        if support_group:
+            tags["servicenow_support_group"] = support_group
+        owner = owned_by or support_group or managed_by or assignment_group
+
+        os_val = _extract_snow_field(rec.get("os"))
+        os_ver = _extract_snow_field(rec.get("os_version"))
+        if os_val and os_ver and os_ver.lower() not in os_val.lower():
+            tags["servicenow_os"] = f"{os_val} {os_ver}"
+        elif os_val:
+            tags["servicenow_os"] = os_val
+        elif os_ver:
+            tags["servicenow_os"] = os_ver
+
+        env_val = _extract_snow_field(rec.get("environment"))
+        if env_val:
+            tags["servicenow_environment"] = env_val
+            env_list.extend(_split_multi_value(env_val))
+
+        loc_val = _extract_snow_field(rec.get("location"))
+        if loc_val:
+            tags["servicenow_location"] = loc_val
+
+        for tag_key in ("tags", "u_tags"):
+            raw_t = rec.get(tag_key)
+            if isinstance(raw_t, list):
+                for item in raw_t:
+                    t_str = _extract_snow_field(item)
+                    if t_str:
+                        criticality, owner, explicit_facing = _apply_cmdb_tag_token(
+                            t_str,
+                            tags=tags,
+                            raw_tag_tokens=raw_tag_tokens,
+                            env_list=env_list,
+                            current_crit=criticality,
+                            current_owner=owner,
+                            current_facing=explicit_facing,
+                        )
+            elif isinstance(raw_t, dict):
+                for tk, tv in raw_t.items():
+                    tks = _clean_str(tk)
+                    tvs = _extract_snow_field(tv) or ""
+                    if tks:
+                        criticality, owner, explicit_facing = _apply_cmdb_tag_token(
+                            f"{tks}={tvs}" if tvs else tks,
+                            tags=tags,
+                            raw_tag_tokens=raw_tag_tokens,
+                            env_list=env_list,
+                            current_crit=criticality,
+                            current_owner=owner,
+                            current_facing=explicit_facing,
+                        )
+            elif isinstance(raw_t, str):
+                for part in _split_multi_value(raw_t):
+                    criticality, owner, explicit_facing = _apply_cmdb_tag_token(
+                        part,
+                        tags=tags,
+                        raw_tag_tokens=raw_tag_tokens,
+                        env_list=env_list,
+                        current_crit=criticality,
+                        current_owner=owner,
+                        current_facing=explicit_facing,
+                    )
+
+        preferred = sys_id or (hostnames[0] if hostnames else None) or (
+            cidrs[0].split("/", 1)[0] if cidrs else None
+        )
+        raw_id = f"cmdb-snow-{preferred}" if preferred else None
+        rule = _build_compiled_rule(
+            raw_id=raw_id,
+            id_prefix="cmdb-snow",
+            source_format="servicenow-json",
+            used_ids_lower=used_ids_lower,
+            aliases=aliases,
+            cidrs=cidrs,
+            hostnames=hostnames,
+            explicit_internet_facing=explicit_facing,
+            criticality=criticality,
+            owner=owner,
+            env=env_list,
+            tags=tags,
+            raw_tag_tokens=raw_tag_tokens,
+            default_private_exposure=default_private_exposure,
+        )
+        if rule is not None:
+            rules.append(rule)
+
+    return rules, skipped_inactive
+
+
+def _build_qualys_host_rule(
+    *,
+    source_format: str,
+    host_id: Optional[str],
+    hostnames_raw: Sequence[Optional[str]],
+    ips_raw: Sequence[Optional[str]],
+    macs_raw: Sequence[Optional[str]],
+    os_val: Optional[str],
+    cloud_provider: Optional[str],
+    ec2_instance_id: Optional[str],
+    azure_vm_id: Optional[str],
+    gcp_id: Optional[str],
+    cloud_resource_ids: Sequence[Optional[str]],
+    tag_names: Sequence[Optional[str]],
+    default_private_exposure: Optional[bool],
+    used_ids_lower: Set[str],
+) -> Optional[Dict[str, Any]]:
+    cidrs: List[str] = []
+    hostnames: List[str] = []
+    aliases: List[str] = []
+    tags: Dict[str, Any] = {}
+    raw_tag_tokens: List[str] = []
+    env_list: List[str] = []
+    explicit_facing: Optional[bool] = None
+    criticality: Optional[str] = None
+    owner: Optional[str] = None
+
+    qid = _clean_str(host_id)
+    if qid:
+        tags["qualys_asset_id"] = qid
+        aliases.append(qid)
+
+    for h_raw in hostnames_raw:
+        hs = _clean_str(h_raw)
+        if not hs:
+            continue
+        ip_c = _extract_host_ip_cidr(hs)
+        if ip_c:
+            cidrs.append(ip_c)
+        else:
+            nh = _normalize_hostname_candidate(hs, allow_glob=False)
+            if nh:
+                hostnames.append(nh)
+
+    for ip_raw in ips_raw:
+        for tok in _split_multi_value(ip_raw):
+            c = _extract_host_ip_cidr(tok)
+            if c:
+                cidrs.append(c)
+
+    for mac_raw in macs_raw:
+        ms = _clean_str(mac_raw)
+        if ms and "mac" not in tags:
+            tags["mac"] = ms.lower()
+
+    clean_os = _clean_str(os_val, max_len=256)
+    if clean_os:
+        tags["qualys_os"] = clean_os
+
+    clean_cp = _clean_str(cloud_provider)
+    if clean_cp:
+        tags["qualys_cloud_provider"] = clean_cp
+
+    clean_ec2 = _clean_str(ec2_instance_id)
+    if clean_ec2:
+        tags["aws_instance_id"] = clean_ec2
+        aliases.append(clean_ec2)
+
+    clean_az = _clean_str(azure_vm_id)
+    if clean_az:
+        tags["azure_vm_id"] = clean_az
+        aliases.append(clean_az)
+
+    clean_gcp = _clean_str(gcp_id)
+    if clean_gcp:
+        tags["gcp_id"] = clean_gcp
+        aliases.append(clean_gcp)
+
+    for crid_raw in cloud_resource_ids:
+        crid = _clean_str(crid_raw)
+        if not crid:
+            continue
+        aliases.append(crid)
+        if "qualys_cloud_resource_id" not in tags:
+            tags["qualys_cloud_resource_id"] = crid
+        if crid.lower().startswith("i-") and "aws_instance_id" not in tags:
+            tags["aws_instance_id"] = crid
+
+    for tname in tag_names:
+        criticality, owner, explicit_facing = _apply_cmdb_tag_token(
+            tname,
+            tags=tags,
+            raw_tag_tokens=raw_tag_tokens,
+            env_list=env_list,
+            current_crit=criticality,
+            current_owner=owner,
+            current_facing=explicit_facing,
+        )
+
+    preferred = qid or (hostnames[0] if hostnames else None) or (
+        cidrs[0].split("/", 1)[0] if cidrs else None
+    )
+    raw_id = f"cmdb-qualys-{preferred}" if preferred else None
+    return _build_compiled_rule(
+        raw_id=raw_id,
+        id_prefix="cmdb-qualys",
+        source_format=source_format,
+        used_ids_lower=used_ids_lower,
+        aliases=aliases,
+        cidrs=cidrs,
+        hostnames=hostnames,
+        explicit_internet_facing=explicit_facing,
+        criticality=criticality,
+        owner=owner,
+        env=env_list,
+        tags=tags,
+        raw_tag_tokens=raw_tag_tokens,
+        default_private_exposure=default_private_exposure,
+    )
+
+
+def _xml_child_text(elem: etree._Element, local_name: str) -> Optional[str]:
+    for child in elem:
+        if _xml_local_name(child.tag) == local_name:
+            return _clean_str(child.text)
+    return None
+
+
+def _xml_iter_descendants(elem: etree._Element, local_name: str) -> List[etree._Element]:
+    return [node for node in elem.iter() if node is not elem and _xml_local_name(node.tag) == local_name]
+
+
+def _compile_qualys_asset_xml(
+    raw_bytes: bytes,
+    *,
+    include_inactive: bool,
+    default_private_exposure: Optional[bool],
+    used_ids_lower: Set[str],
+    path: Path,
+) -> Tuple[List[Dict[str, Any]], int]:
+    _reject_any_doctype_in_xml_prolog(raw_bytes)
+
+    rules: List[Dict[str, Any]] = []
+    skipped_inactive = 0
+    root_name: Optional[str] = None
+
+    try:
+        for event, elem in safe_iterparse(io.BytesIO(raw_bytes), events=("start", "end")):
+            local = _xml_local_name(elem.tag)
+            if event == "start":
+                if root_name is None and local:
+                    root_name = local
+                    if root_name not in {"ServiceResponse", "HOST_LIST_OUTPUT"}:
+                        raise ValueError(
+                            f"Qualys XML missing <ServiceResponse> or <HOST_LIST_OUTPUT> root node "
+                            f"(found <{root_name}>): {path}"
+                        )
+                continue
+
+            if root_name == "ServiceResponse" and local == "HostAsset":
+                is_inactive = _is_inactive_status(_xml_child_text(elem, "state")) or _is_inactive_status(
+                    _xml_child_text(elem, "status")
+                )
+
+                host_id = _xml_child_text(elem, "id")
+                hostnames_raw: List[Optional[str]] = [
+                    _xml_child_text(elem, "fqdn"),
+                    _xml_child_text(elem, "dnsHostName"),
+                    _xml_child_text(elem, "name"),
+                    _xml_child_text(elem, "netbiosName"),
+                ]
+                ips_raw: List[Optional[str]] = [_xml_child_text(elem, "address")]
+                macs_raw: List[Optional[str]] = []
+
+                for iface in _xml_iter_descendants(elem, "HostAssetInterface"):
+                    ips_raw.append(_xml_child_text(iface, "address"))
+                    ips_raw.append(_xml_child_text(iface, "ipv6Address"))
+                    hostnames_raw.append(_xml_child_text(iface, "hostname"))
+                    macs_raw.append(_xml_child_text(iface, "macAddress"))
+
+                tag_names: List[Optional[str]] = []
+                for tag_el in _xml_iter_descendants(elem, "TagSimple"):
+                    tag_names.append(_xml_child_text(tag_el, "name"))
+
+                os_val = _xml_child_text(elem, "os")
+                cloud_provider = _xml_child_text(elem, "cloudProvider")
+                ec2_instance_id = _xml_child_text(elem, "ec2InstanceId")
+                azure_vm_id = _xml_child_text(elem, "azureVmId")
+                gcp_id = _xml_child_text(elem, "gcpInstanceId")
+                cloud_resource_ids: List[Optional[str]] = [_xml_child_text(elem, "cloudResourceId")]
+
+                for ec2_el in _xml_iter_descendants(elem, "Ec2AssetSourceSimple"):
+                    if _is_inactive_status(_xml_child_text(ec2_el, "instanceState")):
+                        is_inactive = True
+                    ec2_instance_id = ec2_instance_id or _xml_child_text(ec2_el, "instanceId")
+                    cloud_provider = cloud_provider or "AWS"
+                    ips_raw.append(_xml_child_text(ec2_el, "privateIpAddress"))
+                    ips_raw.append(_xml_child_text(ec2_el, "publicIpAddress"))
+                    hostnames_raw.append(_xml_child_text(ec2_el, "publicDnsName"))
+                    hostnames_raw.append(_xml_child_text(ec2_el, "privateDnsName"))
+                for az_el in _xml_iter_descendants(elem, "AzureAssetSourceSimple"):
+                    if _is_inactive_status(_xml_child_text(az_el, "state")):
+                        is_inactive = True
+                    azure_vm_id = azure_vm_id or _xml_child_text(az_el, "vmId")
+                    cloud_resource_ids.append(_xml_child_text(az_el, "resourceId"))
+                    cloud_provider = cloud_provider or "AZURE"
+                    ips_raw.append(_xml_child_text(az_el, "privateIpAddress"))
+                    ips_raw.append(_xml_child_text(az_el, "publicIpAddress"))
+                for gcp_el in _xml_iter_descendants(elem, "GcpAssetSourceSimple"):
+                    if _is_inactive_status(_xml_child_text(gcp_el, "state")):
+                        is_inactive = True
+                    gcp_id = gcp_id or _xml_child_text(gcp_el, "instanceId")
+                    cloud_resource_ids.append(_xml_child_text(gcp_el, "resourceId"))
+                    cloud_provider = cloud_provider or "GCP"
+                    ips_raw.append(_xml_child_text(gcp_el, "privateIpAddress"))
+                    ips_raw.append(_xml_child_text(gcp_el, "publicIpAddress"))
+
+                if not include_inactive and is_inactive:
+                    skipped_inactive += 1
+                    prune_element(elem)
+                    continue
+
+                prune_element(elem)
+                rule = _build_qualys_host_rule(
+                    source_format="qualys-asset-xml",
+                    host_id=host_id,
+                    hostnames_raw=hostnames_raw,
+                    ips_raw=ips_raw,
+                    macs_raw=macs_raw,
+                    os_val=os_val,
+                    cloud_provider=cloud_provider,
+                    ec2_instance_id=ec2_instance_id,
+                    azure_vm_id=azure_vm_id,
+                    gcp_id=gcp_id,
+                    cloud_resource_ids=cloud_resource_ids,
+                    tag_names=tag_names,
+                    default_private_exposure=default_private_exposure,
+                    used_ids_lower=used_ids_lower,
+                )
+                if rule is not None:
+                    rules.append(rule)
+                continue
+
+            if root_name == "HOST_LIST_OUTPUT" and local == "HOST":
+                host_id = _xml_child_text(elem, "ID")
+                ips_raw = [_xml_child_text(elem, "IP"), _xml_child_text(elem, "IPV6")]
+                hostnames_raw = [_xml_child_text(elem, "DNS"), _xml_child_text(elem, "NETBIOS")]
+                for dns_data in _xml_iter_descendants(elem, "DNS_DATA"):
+                    hostnames_raw.append(_xml_child_text(dns_data, "FQDN"))
+                    h_part = _xml_child_text(dns_data, "HOSTNAME")
+                    d_part = _xml_child_text(dns_data, "DOMAIN")
+                    hostnames_raw.append(h_part)
+                    if h_part and d_part and "." not in h_part:
+                        hostnames_raw.append(f"{h_part}.{d_part}")
+
+                tag_names = []
+                for tag_el in _xml_iter_descendants(elem, "TAG"):
+                    tag_names.append(_xml_child_text(tag_el, "NAME"))
+
+                os_val = _xml_child_text(elem, "OS")
+                cloud_provider = _xml_child_text(elem, "CLOUD_PROVIDER")
+                ec2_instance_id = _xml_child_text(elem, "EC2_INSTANCE_ID")
+                cloud_resource_ids = [_xml_child_text(elem, "CLOUD_RESOURCE_ID")]
+
+                prune_element(elem)
+                rule = _build_qualys_host_rule(
+                    source_format="qualys-asset-xml",
+                    host_id=host_id,
+                    hostnames_raw=hostnames_raw,
+                    ips_raw=ips_raw,
+                    macs_raw=(),
+                    os_val=os_val,
+                    cloud_provider=cloud_provider,
+                    ec2_instance_id=ec2_instance_id,
+                    azure_vm_id=None,
+                    gcp_id=None,
+                    cloud_resource_ids=cloud_resource_ids,
+                    tag_names=tag_names,
+                    default_private_exposure=default_private_exposure,
+                    used_ids_lower=used_ids_lower,
+                )
+                if rule is not None:
+                    rules.append(rule)
+                continue
+    except etree.XMLSyntaxError as exc:
+        raise ValueError(f"Malformed Qualys XML in {path}: {exc}") from exc
+
+    if root_name not in {"ServiceResponse", "HOST_LIST_OUTPUT"}:
+        raise ValueError(f"Qualys XML missing <ServiceResponse> or <HOST_LIST_OUTPUT> root node: {path}")
+
+    return rules, skipped_inactive
+
+
+def _extract_qualys_json_records(payload: Any, path: Path) -> List[Dict[str, Any]]:
+    raw_items: List[Any] = []
+    if isinstance(payload, dict):
+        if "ServiceResponse" in payload:
+            sr = payload["ServiceResponse"]
+            if not isinstance(sr, dict):
+                raise ValueError(f"Qualys JSON 'ServiceResponse' must be an object in {path}.")
+            data = sr.get("data")
+            if data is None:
+                raw_items = []
+            elif isinstance(data, list):
+                raw_items = data
+            elif isinstance(data, dict):
+                ha = data.get("HostAsset")
+                if isinstance(ha, list):
+                    raw_items = ha
+                elif isinstance(ha, dict):
+                    raw_items = [ha]
+                else:
+                    raw_items = [data]
+            else:
+                raise ValueError(f"Qualys JSON 'ServiceResponse.data' must be a list or object in {path}.")
+        elif "hostAssetList" in payload:
+            hal = payload["hostAssetList"]
+            if not isinstance(hal, list):
+                raise ValueError(f"Qualys JSON 'hostAssetList' must be a list in {path}.")
+            raw_items = hal
+        elif "data" in payload:
+            data = payload["data"]
+            if data is None:
+                raw_items = []
+            elif isinstance(data, list):
+                raw_items = data
+            elif isinstance(data, dict):
+                raw_items = [data]
+            else:
+                raise ValueError(f"Qualys JSON 'data' must be a list or object in {path}.")
+        elif "HostAsset" in payload:
+            ha = payload["HostAsset"]
+            if isinstance(ha, list):
+                raw_items = ha
+            elif isinstance(ha, dict):
+                raw_items = [ha]
+            else:
+                raise ValueError(f"Qualys JSON 'HostAsset' must be a list or object in {path}.")
+        else:
+            raw_items = [payload]
+    elif isinstance(payload, list):
+        raw_items = payload
+    else:
+        raise ValueError(f"Qualys JSON root must be an object or array in {path}.")
+
+    records: List[Dict[str, Any]] = []
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        if isinstance(item.get("HostAsset"), dict):
+            records.append(item["HostAsset"])
+        else:
+            records.append(item)
+    return records
+
+
+def _compile_qualys_asset_json(
+    payload: Any,
+    *,
+    include_inactive: bool,
+    default_private_exposure: Optional[bool],
+    used_ids_lower: Set[str],
+    path: Path,
+) -> Tuple[List[Dict[str, Any]], int]:
+    records = _extract_qualys_json_records(payload, path)
+    rules: List[Dict[str, Any]] = []
+    skipped_inactive = 0
+
+    for rec in records:
+        host_id = _clean_str(rec.get("id"))
+        hostnames_raw: List[Optional[str]] = [
+            _clean_str(rec.get("fqdn")),
+            _clean_str(rec.get("dnsHostName")),
+            _clean_str(rec.get("name")),
+            _clean_str(rec.get("netbiosName")),
+        ]
+        ips_raw: List[Optional[str]] = [_clean_str(rec.get("address"))]
+        macs_raw: List[Optional[str]] = []
+
+        # networkInterface: {"list": [{"HostAssetInterface": {...}}]} or dict/list variants
+        ni_container = rec.get("networkInterface")
+        ni_items: List[Any] = []
+        if isinstance(ni_container, dict):
+            ni_list = ni_container.get("list")
+            if isinstance(ni_list, list):
+                ni_items = ni_list
+            elif isinstance(ni_list, dict):
+                ni_items = [ni_list]
+            elif "HostAssetInterface" in ni_container:
+                hai = ni_container["HostAssetInterface"]
+                ni_items = hai if isinstance(hai, list) else [hai]
+        elif isinstance(ni_container, list):
+            ni_items = ni_container
+        for ni_entry in ni_items:
+            if not isinstance(ni_entry, dict):
+                continue
+            hai_val = ni_entry.get("HostAssetInterface")
+            sub_ifaces = hai_val if isinstance(hai_val, list) else ([hai_val] if isinstance(hai_val, dict) else [ni_entry])
+            for iface in sub_ifaces:
+                if not isinstance(iface, dict):
+                    continue
+                ips_raw.append(_clean_str(iface.get("address")))
+                ips_raw.append(_clean_str(iface.get("ipv6Address")))
+                hostnames_raw.append(_clean_str(iface.get("hostname")))
+                macs_raw.append(_clean_str(iface.get("macAddress")))
+
+        # tags: {"list": [{"TagSimple": {"name": ...}}]} or dict/list variants
+        tags_container = rec.get("tags")
+        tag_entries: List[Any] = []
+        if isinstance(tags_container, dict):
+            t_list = tags_container.get("list")
+            if isinstance(t_list, list):
+                tag_entries = t_list
+            elif isinstance(t_list, dict):
+                tag_entries = [t_list]
+            elif "TagSimple" in tags_container:
+                ts = tags_container["TagSimple"]
+                tag_entries = ts if isinstance(ts, list) else [ts]
+        elif isinstance(tags_container, list):
+            tag_entries = tags_container
+        tag_names: List[Optional[str]] = []
+        for t_entry in tag_entries:
+            if isinstance(t_entry, dict):
+                ts_val = t_entry.get("TagSimple")
+                sub_tags = ts_val if isinstance(ts_val, list) else ([ts_val] if isinstance(ts_val, dict) else [t_entry])
+                for inner in sub_tags:
+                    if isinstance(inner, dict):
+                        tag_names.append(_clean_str(inner.get("name")))
+            elif t_entry is not None:
+                tag_names.append(_clean_str(t_entry))
+
+        os_val = _clean_str(rec.get("os"))
+        cloud_provider = _clean_str(rec.get("cloudProvider"))
+        ec2_instance_id = _clean_str(rec.get("ec2InstanceId"))
+        azure_vm_id = _clean_str(rec.get("azureVmId"))
+        gcp_id = _clean_str(rec.get("gcpInstanceId"))
+        cloud_resource_ids: List[Optional[str]] = [_clean_str(rec.get("cloudResourceId"))]
+
+        is_inactive = _is_inactive_status(rec.get("state")) or _is_inactive_status(rec.get("status"))
+
+        # sourceInfo: {"list": [{"Ec2AssetSourceSimple": {...}}, ...]}
+        src_info = rec.get("sourceInfo")
+        src_entries: List[Any] = []
+        if isinstance(src_info, dict) and isinstance(src_info.get("list"), list):
+            src_entries = src_info["list"]
+        elif isinstance(src_info, list):
+            src_entries = src_info
+        for s_entry in src_entries:
+            if not isinstance(s_entry, dict):
+                continue
+            ec2_obj = s_entry.get("Ec2AssetSourceSimple")
+            if isinstance(ec2_obj, dict):
+                if _is_inactive_status(ec2_obj.get("instanceState")):
+                    is_inactive = True
+                ec2_instance_id = ec2_instance_id or _clean_str(ec2_obj.get("instanceId"))
+                cloud_provider = cloud_provider or "AWS"
+                ips_raw.append(_clean_str(ec2_obj.get("privateIpAddress")))
+                ips_raw.append(_clean_str(ec2_obj.get("publicIpAddress")))
+                hostnames_raw.append(_clean_str(ec2_obj.get("publicDnsName")))
+                hostnames_raw.append(_clean_str(ec2_obj.get("privateDnsName")))
+            az_obj = s_entry.get("AzureAssetSourceSimple")
+            if isinstance(az_obj, dict):
+                if _is_inactive_status(az_obj.get("state")):
+                    is_inactive = True
+                azure_vm_id = azure_vm_id or _clean_str(az_obj.get("vmId"))
+                cloud_resource_ids.append(_clean_str(az_obj.get("resourceId")))
+                cloud_provider = cloud_provider or "AZURE"
+                ips_raw.append(_clean_str(az_obj.get("privateIpAddress")))
+                ips_raw.append(_clean_str(az_obj.get("publicIpAddress")))
+            gcp_obj = s_entry.get("GcpAssetSourceSimple")
+            if isinstance(gcp_obj, dict):
+                if _is_inactive_status(gcp_obj.get("state")):
+                    is_inactive = True
+                gcp_id = gcp_id or _clean_str(gcp_obj.get("instanceId"))
+                cloud_resource_ids.append(_clean_str(gcp_obj.get("resourceId")))
+                cloud_provider = cloud_provider or "GCP"
+                ips_raw.append(_clean_str(gcp_obj.get("privateIpAddress")))
+                ips_raw.append(_clean_str(gcp_obj.get("publicIpAddress")))
+
+        if not include_inactive and is_inactive:
+            skipped_inactive += 1
+            continue
+
+        rule = _build_qualys_host_rule(
+            source_format="qualys-asset-json",
+            host_id=host_id,
+            hostnames_raw=hostnames_raw,
+            ips_raw=ips_raw,
+            macs_raw=macs_raw,
+            os_val=os_val,
+            cloud_provider=cloud_provider,
+            ec2_instance_id=ec2_instance_id,
+            azure_vm_id=azure_vm_id,
+            gcp_id=gcp_id,
+            cloud_resource_ids=cloud_resource_ids,
+            tag_names=tag_names,
+            default_private_exposure=default_private_exposure,
+            used_ids_lower=used_ids_lower,
+        )
+        if rule is not None:
+            rules.append(rule)
+
+    return rules, skipped_inactive
+
+
+def _compile_crowdstrike_hosts_json(
+    payload: Any,
+    *,
+    include_inactive: bool,
+    default_private_exposure: Optional[bool],
+    used_ids_lower: Set[str],
+    path: Path,
+) -> Tuple[List[Dict[str, Any]], int]:
+    if isinstance(payload, dict):
+        if "resources" in payload:
+            if not isinstance(payload["resources"], list):
+                raise ValueError(f"CrowdStrike JSON 'resources' must be a list in {path}.")
+            records = payload["resources"]
+        else:
+            records = [payload]
+    elif isinstance(payload, list):
+        records = payload
+    else:
+        raise ValueError(f"CrowdStrike JSON root must be an object or array in {path}.")
+
+    rules: List[Dict[str, Any]] = []
+    skipped_inactive = 0
+
+    for rec in records:
+        if not isinstance(rec, dict):
+            continue
+        if not include_inactive and _is_inactive_status(rec.get("status")):
+            skipped_inactive += 1
+            continue
+
+        cidrs: List[str] = []
+        hostnames: List[str] = []
+        aliases: List[str] = []
+        tags: Dict[str, Any] = {}
+        raw_tag_tokens: List[str] = []
+        env_list: List[str] = []
+        explicit_facing: Optional[bool] = None
+        criticality: Optional[str] = None
+        owner: Optional[str] = None
+
+        device_id = _clean_str(rec.get("device_id") or rec.get("aid"))
+        if device_id:
+            tags["crowdstrike_device_id"] = device_id
+            aliases.append(device_id)
+
+        raw_host = _clean_str(rec.get("hostname"))
+        machine_domain = _clean_str(rec.get("machine_domain"))
+        if machine_domain:
+            tags["crowdstrike_machine_domain"] = machine_domain
+        if raw_host:
+            ip_c = _extract_host_ip_cidr(raw_host)
+            if ip_c:
+                cidrs.append(ip_c)
+            else:
+                nh = _normalize_hostname_candidate(raw_host, allow_glob=False)
+                if nh:
+                    hostnames.append(nh)
+                    if machine_domain and "." not in nh:
+                        dom_clean = machine_domain.strip().lstrip(".").rstrip(".")
+                        if dom_clean:
+                            fqdn_c = _normalize_hostname_candidate(f"{nh}.{dom_clean}", allow_glob=False)
+                            if fqdn_c:
+                                hostnames.append(fqdn_c)
+
+        local_ip_c = _extract_host_ip_cidr(rec.get("local_ip"))
+        if local_ip_c:
+            cidrs.append(local_ip_c)
+
+        ext_ip_raw = _clean_str(rec.get("external_ip"))
+        ext_ip_c = _extract_host_ip_cidr(ext_ip_raw)
+        if ext_ip_c:
+            cidrs.append(ext_ip_c)
+            tags["crowdstrike_external_ip"] = ext_ip_c.split("/", 1)[0]
+
+        conn_ip_c = _extract_host_ip_cidr(rec.get("connection_ip"))
+        if conn_ip_c:
+            cidrs.append(conn_ip_c)
+
+        mac_val = _clean_str(rec.get("mac_address") or rec.get("connection_mac_address"))
+        if mac_val:
+            tags["mac"] = mac_val.lower()
+
+        platform_name = _clean_str(rec.get("platform_name"))
+        if platform_name:
+            tags["crowdstrike_platform"] = platform_name
+        os_ver = _clean_str(rec.get("os_version") or rec.get("os_product_name"))
+        if os_ver:
+            tags["crowdstrike_os_version"] = os_ver
+
+        sp = _clean_str(rec.get("service_provider"))
+        if sp:
+            tags["crowdstrike_service_provider"] = sp
+        sp_acct = _clean_str(rec.get("service_provider_account_id"))
+        if sp_acct:
+            tags["crowdstrike_cloud_account"] = sp_acct
+        zone_group = _clean_str(rec.get("zone_group"))
+        if zone_group:
+            tags["crowdstrike_zone_group"] = zone_group
+
+        instance_id = _clean_str(rec.get("instance_id"))
+        if instance_id:
+            aliases.append(instance_id)
+            sp_low = (sp or "").lower()
+            if "aws" in sp_low or instance_id.lower().startswith("i-"):
+                tags["aws_instance_id"] = instance_id
+            elif "azure" in sp_low:
+                tags["azure_vm_id"] = instance_id
+            elif "gcp" in sp_low or "google" in sp_low:
+                tags["gcp_id"] = instance_id
+                if zone_group:
+                    tags["gcp_zone"] = zone_group
+
+        raw_ou = rec.get("ou")
+        if isinstance(raw_ou, list):
+            ou_parts = [_clean_str(x) for x in raw_ou]
+            ou_clean = "/".join(p for p in ou_parts if p)
+            if ou_clean:
+                tags["crowdstrike_ou"] = ou_clean
+        else:
+            ou_clean = _clean_str(raw_ou)
+            if ou_clean:
+                tags["crowdstrike_ou"] = ou_clean
+
+        site_name = _clean_str(rec.get("site_name"))
+        if site_name:
+            tags["crowdstrike_site_name"] = site_name
+
+        raw_tags = rec.get("tags")
+        if isinstance(raw_tags, list):
+            for tag_entry in raw_tags:
+                criticality, owner, explicit_facing = _apply_cmdb_tag_token(
+                    tag_entry,
+                    tags=tags,
+                    raw_tag_tokens=raw_tag_tokens,
+                    env_list=env_list,
+                    current_crit=criticality,
+                    current_owner=owner,
+                    current_facing=explicit_facing,
+                    prefix_strip=("sensorgroupingtags/", "falcongroupingtags/"),
+                    allow_slash_kv=True,
+                )
+        elif isinstance(raw_tags, str):
+            for part in _split_multi_value(raw_tags):
+                criticality, owner, explicit_facing = _apply_cmdb_tag_token(
+                    part,
+                    tags=tags,
+                    raw_tag_tokens=raw_tag_tokens,
+                    env_list=env_list,
+                    current_crit=criticality,
+                    current_owner=owner,
+                    current_facing=explicit_facing,
+                    prefix_strip=("sensorgroupingtags/", "falcongroupingtags/"),
+                    allow_slash_kv=True,
+                )
+
+        if explicit_facing is None and "internet_facing" in rec and rec["internet_facing"] is not None:
+            explicit_facing = _parse_bool_strict(rec.get("internet_facing"))
+
+        preferred = device_id or (hostnames[0] if hostnames else None) or (
+            cidrs[0].split("/", 1)[0] if cidrs else None
+        )
+        raw_id = f"cmdb-cs-{preferred}" if preferred else None
+        rule = _build_compiled_rule(
+            raw_id=raw_id,
+            id_prefix="cmdb-cs",
+            source_format="crowdstrike-hosts-json",
+            used_ids_lower=used_ids_lower,
+            aliases=aliases,
+            cidrs=cidrs,
+            hostnames=hostnames,
+            explicit_internet_facing=explicit_facing,
+            criticality=criticality,
+            owner=owner,
+            env=env_list,
+            tags=tags,
+            raw_tag_tokens=raw_tag_tokens,
+            default_private_exposure=default_private_exposure,
+        )
+        if rule is not None:
+            rules.append(rule)
+
+    return rules, skipped_inactive
+
+
+# ---------------------------------------------------------------------------
 # Public API 1: compile_inventory_sources
 # ---------------------------------------------------------------------------
 
@@ -2052,7 +3388,8 @@ def compile_inventory_sources(
 ) -> Dict[str, Any]:
     """
     Compile one or more inventory exports (NetBox, AWS EC2, GCP Compute, Azure VM,
-    generic CSV, or Nmap XML) into schema-validated VulnParse-Pin v2 asset rules.
+    generic CSV, Nmap XML, ServiceNow CMDB JSON, Qualys CSAM XML/JSON, or
+    CrowdStrike Falcon Hosts JSON) into schema-validated VulnParse-Pin v2 asset rules.
     """
     source_norm = (_clean_str(source) or "auto").lower()
     if source_norm not in SUPPORTED_INVENTORY_SOURCES:
@@ -2133,6 +3470,41 @@ def compile_inventory_sources(
             file_rules, skipped = _compile_nmap_xml(
                 raw_bytes,
                 include_inactive=bool(include_inactive),
+                used_ids_lower=used_ids_lower,
+                path=path,
+            )
+        elif detected == "servicenow-json":
+            payload = pre_parsed_json if pre_parsed_json is not None else _parse_json_strict(raw_bytes, path)
+            file_rules, skipped = _compile_servicenow_json(
+                payload,
+                include_inactive=bool(include_inactive),
+                default_private_exposure=default_private_exposure,
+                used_ids_lower=used_ids_lower,
+                path=path,
+            )
+        elif detected == "qualys-asset-xml":
+            file_rules, skipped = _compile_qualys_asset_xml(
+                raw_bytes,
+                include_inactive=bool(include_inactive),
+                default_private_exposure=default_private_exposure,
+                used_ids_lower=used_ids_lower,
+                path=path,
+            )
+        elif detected == "qualys-asset-json":
+            payload = pre_parsed_json if pre_parsed_json is not None else _parse_json_strict(raw_bytes, path)
+            file_rules, skipped = _compile_qualys_asset_json(
+                payload,
+                include_inactive=bool(include_inactive),
+                default_private_exposure=default_private_exposure,
+                used_ids_lower=used_ids_lower,
+                path=path,
+            )
+        elif detected == "crowdstrike-hosts-json":
+            payload = pre_parsed_json if pre_parsed_json is not None else _parse_json_strict(raw_bytes, path)
+            file_rules, skipped = _compile_crowdstrike_hosts_json(
+                payload,
+                include_inactive=bool(include_inactive),
+                default_private_exposure=default_private_exposure,
                 used_ids_lower=used_ids_lower,
                 path=path,
             )
@@ -2691,14 +4063,18 @@ def audit_assets_against_db(
     cols = [d[0] for d in cursor.description]
     raw_rows = cursor.fetchall()
 
-    # Load aliases per asset for accurate live re-evaluation
-    aliases_by_asset: Dict[str, List[str]] = {}
-    for aid, _atype, aval in conn.execute(
+    # Load aliases per asset (preserving alias_type) for accurate live re-evaluation
+    aliases_by_asset: Dict[str, List[Tuple[str, str]]] = {}
+    for aid, atype, aval in conn.execute(
         "SELECT asset_id, alias_type, alias_value FROM asset_aliases WHERE run_id = ? ORDER BY alias_type ASC, alias_value ASC",
         [rid],
     ).fetchall():
         if aid and aval:
-            aliases_by_asset.setdefault(str(aid), []).append(str(aval))
+            clean_aval = str(aval).strip()
+            if clean_aval:
+                aliases_by_asset.setdefault(str(aid), []).append(
+                    (str(atype or "").strip().lower(), clean_aval)
+                )
 
     rule_hit_counts: Dict[str, int] = {}
     assets: List[Dict[str, Any]] = []
@@ -2713,16 +4089,106 @@ def audit_assets_against_db(
         item["kev_count"] = int(item.get("kev_count") or 0)
 
         if asset_matcher is not None:
+            asset_alias_rows = aliases_by_asset.get(str(item["asset_id"]), ())
+            cloud_arn: Optional[str] = None
+            cloud_resource_id: Optional[str] = None
+            cloud_aliases: List[str] = []
+
+            canon_key = _clean_str(item.get("canonical_key"))
+            if canon_key and canon_key.startswith("cloud="):
+                ck_ident = extract_cloud_resource_identity(canon_key[6:].strip())
+                if ck_ident is not None:
+                    cloud_arn = ck_ident.canonical_id
+                    if ck_ident.resource_id:
+                        cloud_resource_id = ck_ident.resource_id
+                    cloud_aliases.append(ck_ident.canonical_id)
+
+            for atype, aval in asset_alias_rows:
+                if atype == "cloud_account":
+                    continue
+                if atype == "cloud_arn":
+                    if cloud_arn is None:
+                        cloud_arn = aval
+                    if aval not in cloud_aliases:
+                        cloud_aliases.append(aval)
+                elif atype == "cloud_resource_id":
+                    if cloud_resource_id is None:
+                        cloud_resource_id = aval
+                    if aval not in cloud_aliases:
+                        cloud_aliases.append(aval)
+                elif atype == "cloud_alias":
+                    parsed_ci = extract_cloud_resource_identity(aval)
+                    if parsed_ci is not None and cloud_arn is None:
+                        cloud_arn = parsed_ci.canonical_id
+                    if aval not in cloud_aliases:
+                        cloud_aliases.append(aval)
+                elif atype == "rule_alias":
+                    parsed_ci = extract_cloud_resource_identity(aval)
+                    if parsed_ci is not None and cloud_arn is None:
+                        cloud_arn = parsed_ci.canonical_id
+                    if aval not in cloud_aliases:
+                        cloud_aliases.append(aval)
+                else:
+                    parsed_ci = extract_cloud_resource_identity(aval)
+                    if parsed_ci is not None:
+                        if cloud_arn is None:
+                            cloud_arn = parsed_ci.canonical_id
+                        if aval not in cloud_aliases:
+                            cloud_aliases.append(aval)
+
+            if cloud_arn is not None and cloud_resource_id is None:
+                parsed_arn = extract_cloud_resource_identity(cloud_arn)
+                if parsed_arn is not None and parsed_arn.resource_id:
+                    cloud_resource_id = parsed_arn.resource_id
+
             live_ctx = asset_matcher.resolve(
                 ip=item.get("ip_address"),
                 hostname=item.get("hostname"),
                 target_uri=item.get("target_uri"),
                 image_or_repo=item.get("image_or_repo"),
                 asset_id=item.get("asset_id"),
+                cloud_arn=cloud_arn,
+                cloud_resource_id=cloud_resource_id,
+                cloud_aliases=cloud_aliases,
             )
             if live_ctx.inventory_status != "matched":
-                for alias_val in aliases_by_asset.get(str(item["asset_id"]), ()):
-                    probe = asset_matcher.resolve(asset_id=alias_val)
+                for atype, alias_val in asset_alias_rows:
+                    if atype == "cloud_account":
+                        continue
+                    if atype == "ip":
+                        probe = asset_matcher.resolve(ip=alias_val, cloud_arn=cloud_arn)
+                    elif atype == "hostname":
+                        probe = asset_matcher.resolve(hostname=alias_val, cloud_arn=cloud_arn)
+                    elif atype == "target_uri":
+                        probe = asset_matcher.resolve(target_uri=alias_val, cloud_arn=cloud_arn)
+                    elif atype == "image_or_repo":
+                        probe = asset_matcher.resolve(image_or_repo=alias_val, cloud_arn=cloud_arn)
+                    elif atype == "cloud_arn":
+                        probe = asset_matcher.resolve(cloud_arn=alias_val, cloud_aliases=[alias_val])
+                    elif atype == "cloud_resource_id":
+                        probe = asset_matcher.resolve(
+                            cloud_arn=cloud_arn,
+                            cloud_resource_id=alias_val,
+                            cloud_aliases=[alias_val],
+                        )
+                    elif atype == "cloud_alias":
+                        probe_arn = (
+                            alias_val
+                            if extract_cloud_resource_identity(alias_val) is not None
+                            else cloud_arn
+                        )
+                        probe = asset_matcher.resolve(cloud_arn=probe_arn, cloud_aliases=[alias_val])
+                    else:
+                        probe_arn = (
+                            alias_val
+                            if extract_cloud_resource_identity(alias_val) is not None
+                            else cloud_arn
+                        )
+                        probe = asset_matcher.resolve(
+                            asset_id=alias_val,
+                            cloud_arn=probe_arn,
+                            cloud_aliases=[alias_val],
+                        )
                     if probe.inventory_status == "matched":
                         live_ctx = probe
                         break
@@ -3195,7 +4661,7 @@ def promote_shadow_asset_rule(
     with lock_cm as target_p:
         existing_doc: Dict[str, Any] = {"version": "v2", "rules": []}
         if os.path.lexists(str(target_p)):
-            raw_bytes = _read_bytes_safe(target_p, label="Assets Config", pfh=pfh)
+            raw_bytes = read_regular_yaml_bytes_safe(target_p, label="Assets Config", pfh=pfh)
             try:
                 raw_text = raw_bytes.decode("utf-8")
             except UnicodeDecodeError as exc:

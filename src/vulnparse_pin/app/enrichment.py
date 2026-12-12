@@ -7,13 +7,15 @@ from dataclasses import dataclass
 import concurrent.futures as cf
 from datetime import datetime, timezone
 import json
+import math
 import os
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Set, Tuple
 
 from vulnparse_pin.core.classes.dataclass import ScanResult, RunContext
 from vulnparse_pin.core.classes.decision_reasons import DecisionReasonCodes
 from vulnparse_pin.utils.enricher import (
+    _extract_advisory_cve_ids,
     _extract_advisory_ids,
     _get_stats,
     _is_valid_cve_id,
@@ -21,6 +23,7 @@ from vulnparse_pin.utils.enricher import (
     _parse_bounded_prob,
     _score_confidence_from_sources,
     enrich_scan_results,
+    normalize_ransomware_flag,
     resolve_cvss_with_provenance,
     update_enrichment_status,
 )
@@ -199,6 +202,74 @@ def _extract_source_value(sources: Any, *keys: str, default: Any = None) -> Any:
     return default
 
 
+def _safe_extended_euvd_score(val: Any) -> Optional[float]:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(f) or f < 0.0 or f > 10.0:
+        return None
+    return 0.0 if f == 0.0 else f
+
+
+def _coerce_bool_strict(val: Any, *, default: bool = False) -> bool:
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, int):
+        if val == 1:
+            return True
+        if val == 0:
+            return False
+        return default
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in ("true", "1", "yes", "y", "known"):
+            return True
+        if low in ("false", "0", "no", "n", "unknown"):
+            return False
+        return default
+    return default
+
+
+def _normalize_euvd_id_text(val: Any) -> Optional[str]:
+    if not isinstance(val, str):
+        return None
+    cleaned = val.strip()
+    if not cleaned:
+        return None
+    return cleaned.upper() if cleaned.lower().startswith("euvd-") else cleaned
+
+
+def _extract_vulncheck_fields(rec: Any) -> Tuple[bool, bool]:
+    if rec is None:
+        return False, False
+    if isinstance(rec, Mapping):
+        in_vc = _coerce_bool_strict(rec.get("in_vulncheck_kev", True), default=True)
+        ransom = _coerce_bool_strict(rec.get("vulncheck_ransomware", False), default=False)
+        return in_vc, ransom
+    in_vc = _coerce_bool_strict(getattr(rec, "in_vulncheck_kev", True), default=True)
+    ransom = _coerce_bool_strict(getattr(rec, "vulncheck_ransomware", False), default=False)
+    return in_vc, ransom
+
+
+def _extract_euvd_fields(rec: Any) -> Tuple[Optional[str], bool, Optional[float]]:
+    if rec is None:
+        return None, False, None
+    if isinstance(rec, Mapping):
+        euvd_id = _normalize_euvd_id_text(rec.get("euvd_id"))
+        exploited = _coerce_bool_strict(rec.get("euvd_exploited", False), default=False)
+        score = _safe_extended_euvd_score(rec.get("euvd_score"))
+        return euvd_id, exploited, score
+    euvd_id = _normalize_euvd_id_text(getattr(rec, "euvd_id", None))
+    exploited = _coerce_bool_strict(getattr(rec, "euvd_exploited", False), default=False)
+    score = _safe_extended_euvd_score(getattr(rec, "euvd_score", None))
+    return euvd_id, exploited, score
+
+
 def populate_enrichment_snapshots(
     db: Any,
     run_id: str,
@@ -213,8 +284,9 @@ def populate_enrichment_snapshots(
     `enrichment_snapshots` table (plus update `runs.intel_metadata_json`).
     """
     conn = _resolve_duckdb_conn(db)
+    from vulnparse_pin.io.pfhandler import FilePathError, FilePermissionError
     from vulnparse_pin.ml import PreKEVModel, compute_epss_velocity, resolve_ml_policy
-    from vulnparse_pin.storage.repositories import ensure_v21_schema
+    from vulnparse_pin.storage.repositories import _db_transaction, ensure_v21_schema
     from vulnparse_pin.utils.enricher import EPSSFeedCache
 
     ensure_v21_schema(conn)
@@ -389,23 +461,30 @@ def populate_enrichment_snapshots(
             if isinstance(items, list):
                 epss_history_by_cve[str(c).strip().upper()] = list(items)
 
+    epss_disabled = bool(_extract_source_value(sources, "epss_disabled", default=False))
     if raw_cves:
-        cache_dir = getattr(getattr(ctx, "paths", None), "cache_dir", None)
-        if cache_dir and isinstance(cache_dir, (str, os.PathLike)):
-            epss_sq_path = Path(cache_dir) / "epss_cache.sqlite3"
-            if os.path.lexists(str(epss_sq_path)) and getattr(ctx, "pfh", None) is not None:
-                try:
-                    sqlite_hist = EPSSFeedCache(ctx).query_history(raw_cves)
-                    for c_up, pts in sqlite_hist.items():
-                        if c_up not in epss_history_by_cve:
-                            epss_history_by_cve[c_up] = list(pts)
-                        else:
-                            seen_dates = {str(p[0])[:10] for p in epss_history_by_cve[c_up]}
-                            for pt in pts:
-                                if str(pt[0])[:10] not in seen_dates:
-                                    epss_history_by_cve[c_up].append(pt)
-                except Exception:
-                    pass
+        if not epss_disabled:
+            cache_dir = getattr(getattr(ctx, "paths", None), "cache_dir", None)
+            if cache_dir and isinstance(cache_dir, (str, os.PathLike)):
+                epss_sq_path = Path(cache_dir) / "epss_cache.sqlite3"
+                has_epss_sq_or_sidecar = os.path.lexists(str(epss_sq_path)) or any(
+                    os.path.lexists(f"{epss_sq_path}{sfx}") for sfx in ("-wal", "-shm", "-journal")
+                )
+                if has_epss_sq_or_sidecar and getattr(ctx, "pfh", None) is not None:
+                    try:
+                        sqlite_hist = EPSSFeedCache(ctx, read_only=True).query_history(raw_cves)
+                        for c_up, pts in sqlite_hist.items():
+                            if c_up not in epss_history_by_cve:
+                                epss_history_by_cve[c_up] = list(pts)
+                            else:
+                                seen_dates = {str(p[0])[:10] for p in epss_history_by_cve[c_up]}
+                                for pt in pts:
+                                    if str(pt[0])[:10] not in seen_dates:
+                                        epss_history_by_cve[c_up].append(pt)
+                    except (PermissionError, FilePathError, FilePermissionError):
+                        raise
+                    except Exception:
+                        pass
 
         need_duckdb_hist = [
             c for c in raw_cves if len({str(p[0])[:10] for p in epss_history_by_cve.get(c, ())}) < 2
@@ -446,6 +525,41 @@ def populate_enrichment_snapshots(
     )
     pre_kev_flagged_count = 0
 
+    # Extract optional VulnCheck KEV++ and ENISA EUVD extended intelligence overlays
+    # (advisory/supplementary only; CISA KEV remains the sole statutory `in_kev` source).
+    raw_vc_records = _extract_source_value(sources, "vulncheck_records", "vulncheck_kev")
+    vc_records_map: Dict[str, Any] = {}
+    if isinstance(raw_vc_records, Mapping):
+        for c, rec in raw_vc_records.items():
+            if isinstance(c, str) and _is_valid_cve_id(c):
+                vc_records_map[c.strip().upper()] = rec
+    elif isinstance(raw_vc_records, (list, tuple)):
+        for rec in raw_vc_records:
+            rec_cve = rec.get("cve_id") if isinstance(rec, Mapping) else getattr(rec, "cve_id", None)
+            if isinstance(rec_cve, str) and _is_valid_cve_id(rec_cve):
+                vc_records_map[rec_cve.strip().upper()] = rec
+
+    raw_euvd_records = _extract_source_value(sources, "euvd_records", "euvd")
+    euvd_records_map: Dict[str, Any] = {}
+    if isinstance(raw_euvd_records, Mapping):
+        for c, rec in raw_euvd_records.items():
+            if isinstance(c, str) and _is_valid_cve_id(c):
+                euvd_records_map[c.strip().upper()] = rec
+    elif isinstance(raw_euvd_records, (list, tuple)):
+        for rec in raw_euvd_records:
+            rec_cve = rec.get("cve_id") if isinstance(rec, Mapping) else getattr(rec, "cve_id", None)
+            if isinstance(rec_cve, str) and _is_valid_cve_id(rec_cve):
+                euvd_records_map[rec_cve.strip().upper()] = rec
+
+    vc_euvd_cache = _extract_source_value(sources, "vulncheck_euvd_cache")
+    extended_overlay_map: Dict[str, Any] = {}
+    if vc_euvd_cache is not None and raw_cves and hasattr(vc_euvd_cache, "lookup_many"):
+        extended_overlay_map = dict(vc_euvd_cache.lookup_many(sorted(raw_cves)) or {})
+
+    vulncheck_kev_hits = 0
+    euvd_hits = 0
+    euvd_exploited_hits = 0
+
     # 3. Build bulk rows for matched CVEs ONLY
     sorted_cves = sorted(raw_cves)
     snapshot_rows: List[tuple[Any, ...]] = []
@@ -453,14 +567,33 @@ def populate_enrichment_snapshots(
         nvd_rec = nvd_cache.get(cve) if nvd_cache is not None and hasattr(nvd_cache, "get") else None
         ghsa_advs = list(ghsa_data.get(cve, []) or [])
         if not ghsa_advs and ghsa_source_obj is not None and hasattr(ghsa_source_obj, "lookup_by_purl"):
-            for p in purls_by_cve.get(cve, ()):
-                ghsa_advs.extend(ghsa_source_obj.lookup_by_purl(p))
+            seen_ghsa_ids: Set[str] = set()
+            for p in sorted(purls_by_cve.get(cve, ())):
+                for adv in ghsa_source_obj.lookup_by_purl(p) or []:
+                    if cve not in _extract_advisory_cve_ids(adv):
+                        continue
+                    aid = str(adv.get("id") or adv.get("ghsa_id") or "") if isinstance(adv, Mapping) else ""
+                    if aid and aid in seen_ghsa_ids:
+                        continue
+                    if aid:
+                        seen_ghsa_ids.add(aid)
+                    ghsa_advs.append(adv)
         osv_advs = list(osv_data.get(cve, []) or [])
-        if not osv_advs and osv_source_obj is not None and hasattr(osv_source_obj, "lookup_by_cve"):
-            osv_advs = osv_source_obj.lookup_by_cve(cve)
-            if not osv_advs:
-                for p in purls_by_cve.get(cve, ()):
-                    osv_advs.extend(osv_source_obj.lookup_by_purl(p))
+        if not osv_advs and osv_source_obj is not None:
+            if hasattr(osv_source_obj, "lookup_by_cve"):
+                osv_advs = list(osv_source_obj.lookup_by_cve(cve) or [])
+            if not osv_advs and hasattr(osv_source_obj, "lookup_by_purl"):
+                seen_osv_ids: Set[str] = set()
+                for p in sorted(purls_by_cve.get(cve, ())):
+                    for adv in osv_source_obj.lookup_by_purl(p) or []:
+                        if cve not in _extract_advisory_cve_ids(adv):
+                            continue
+                        aid = str(adv.get("id") or adv.get("osv_id") or "") if isinstance(adv, Mapping) else ""
+                        if aid and aid in seen_osv_ids:
+                            continue
+                        if aid:
+                            seen_osv_ids.add(aid)
+                        osv_advs.append(adv)
 
         resolved_cvss = resolve_cvss_with_provenance(
             ctx,
@@ -486,6 +619,49 @@ def populate_enrichment_snapshots(
         epss_score = epss_scores.get(cve)
         epss_pct = epss_percentiles.get(cve)
 
+        # Merge extended threat-intel overlay (VulnCheck KEV++ and ENISA EUVD) without touching CISA in_kev
+        overlay = extended_overlay_map.get(cve)
+        if isinstance(overlay, Mapping):
+            in_vulncheck_kev = _coerce_bool_strict(overlay.get("in_vulncheck_kev", False), default=False)
+            vulncheck_ransomware = _coerce_bool_strict(overlay.get("vulncheck_ransomware", False), default=False)
+            euvd_id: Optional[str] = _normalize_euvd_id_text(overlay.get("euvd_id"))
+            euvd_exploited = _coerce_bool_strict(overlay.get("euvd_exploited", False), default=False)
+            euvd_score = _safe_extended_euvd_score(overlay.get("euvd_score"))
+        elif overlay is not None:
+            in_vulncheck_kev = _coerce_bool_strict(getattr(overlay, "in_vulncheck_kev", False), default=False)
+            vulncheck_ransomware = _coerce_bool_strict(getattr(overlay, "vulncheck_ransomware", False), default=False)
+            euvd_id = _normalize_euvd_id_text(getattr(overlay, "euvd_id", None))
+            euvd_exploited = _coerce_bool_strict(getattr(overlay, "euvd_exploited", False), default=False)
+            euvd_score = _safe_extended_euvd_score(getattr(overlay, "euvd_score", None))
+        else:
+            in_vulncheck_kev = False
+            vulncheck_ransomware = False
+            euvd_id = None
+            euvd_exploited = False
+            euvd_score = None
+
+        vc_rec = vc_records_map.get(cve)
+        if vc_rec is not None:
+            vc_in, vc_ransom = _extract_vulncheck_fields(vc_rec)
+            in_vulncheck_kev = in_vulncheck_kev or vc_in
+            vulncheck_ransomware = vulncheck_ransomware or vc_ransom
+
+        euvd_rec = euvd_records_map.get(cve)
+        if euvd_rec is not None:
+            rec_euvd_id, rec_euvd_exp, rec_euvd_score = _extract_euvd_fields(euvd_rec)
+            if rec_euvd_id is not None:
+                euvd_id = rec_euvd_id
+            euvd_exploited = euvd_exploited or rec_euvd_exp
+            if rec_euvd_score is not None:
+                euvd_score = max(euvd_score, rec_euvd_score) if euvd_score is not None else rec_euvd_score
+
+        if in_vulncheck_kev:
+            vulncheck_kev_hits += 1
+        if euvd_id is not None or euvd_exploited or euvd_score is not None:
+            euvd_hits += 1
+        if euvd_exploited:
+            euvd_exploited_hits += 1
+
         raw_exploit_refs = exploit_data.get(cve, []) if isinstance(exploit_data, dict) else []
         exploit_refs = [dict(r) for r in raw_exploit_refs if isinstance(r, dict)] if isinstance(raw_exploit_refs, list) else []
         verified_exploit = bool(exploit_refs)
@@ -507,6 +683,10 @@ def populate_enrichment_snapshots(
             used_sources.append("ghsa")
         if osv_ids:
             used_sources.append("osv")
+        if in_vulncheck_kev:
+            used_sources.append("vulncheck_kev")
+        if euvd_id is not None or euvd_exploited or euvd_score is not None:
+            used_sources.append("euvd")
         used_sources = sorted(set(used_sources))
 
         confidence, _ = _score_confidence_from_sources(
@@ -537,13 +717,19 @@ def populate_enrichment_snapshots(
             )
             pre_kev_score: Optional[float] = pk_pred.pre_kev_score
             pre_kev_flag = bool(pk_pred.pre_kev_flag)
-            pre_kev_reasons = pk_pred.pre_kev_reasons
+            pre_kev_reasons = list(pk_pred.pre_kev_reasons)
             if pre_kev_flag:
                 pre_kev_flagged_count += 1
         else:
             pre_kev_score = None
             pre_kev_flag = False
             pre_kev_reasons = []
+
+        if not in_kev:
+            if in_vulncheck_kev and "vulncheck_kev_corroborated" not in pre_kev_reasons:
+                pre_kev_reasons.append("vulncheck_kev_corroborated")
+            if euvd_exploited and "euvd_exploited_corroborated" not in pre_kev_reasons:
+                pre_kev_reasons.append("euvd_exploited_corroborated")
 
         snapshot_rows.append(
             (
@@ -560,45 +746,51 @@ def populate_enrichment_snapshots(
                 in_kev,
                 kev_rec.get("date_added") if in_kev else None,
                 kev_rec.get("due_date") if in_kev else None,
-                bool(kev_rec.get("known_ransomware", False)) if in_kev else None,
+                ("true" if normalize_ransomware_flag(kev_rec.get("known_ransomware")) else "false") if in_kev else None,
                 kev_rec.get("required_action") if in_kev else None,
                 verified_exploit,
                 heuristic_mention,
-                json.dumps(exploit_refs),
-                json.dumps(ghsa_ids),
-                json.dumps(osv_ids),
+                json.dumps(exploit_refs, allow_nan=False),
+                json.dumps(ghsa_ids, allow_nan=False),
+                json.dumps(osv_ids, allow_nan=False),
                 confidence,
-                json.dumps(used_sources),
+                json.dumps(used_sources, allow_nan=False),
                 velocity.epss_delta_7d,
                 velocity.epss_delta_30d,
                 velocity.epss_slope,
                 pre_kev_score,
                 pre_kev_flag,
-                json.dumps(pre_kev_reasons, ensure_ascii=True),
+                json.dumps(pre_kev_reasons, ensure_ascii=True, allow_nan=False),
+                in_vulncheck_kev,
+                vulncheck_ransomware,
+                euvd_id,
+                euvd_exploited,
+                euvd_score,
             )
         )
 
     if snapshot_rows:
-        conn.execute("BEGIN TRANSACTION")
-        try:
-            conn.execute(
+        with _db_transaction(db) as tx_conn:
+            tx_conn.execute(
                 """
                 CREATE TEMP TABLE _stg_enrich_snap (
                     run_id VARCHAR, cve_id VARCHAR, cvss_score DOUBLE, cvss_vector VARCHAR,
                     cvss_version VARCHAR, cvss_provenance VARCHAR, epss_score DOUBLE,
                     epss_percentile DOUBLE, epss_model_version VARCHAR, epss_date VARCHAR,
                     in_kev BOOLEAN, kev_date_added VARCHAR, kev_due_date VARCHAR,
-                    kev_ransomware BOOLEAN, kev_required_action VARCHAR, verified_exploit BOOLEAN,
+                    kev_ransomware VARCHAR, kev_required_action VARCHAR, verified_exploit BOOLEAN,
                     heuristic_exploit_mention BOOLEAN, exploit_refs_json VARCHAR, ghsa_ids_json VARCHAR,
                     osv_ids_json VARCHAR, enrichment_confidence DOUBLE, sources_json VARCHAR,
                     epss_delta_7d DOUBLE, epss_delta_30d DOUBLE, epss_slope DOUBLE,
-                    pre_kev_score DOUBLE, pre_kev_flag BOOLEAN, pre_kev_reasons_json VARCHAR
+                    pre_kev_score DOUBLE, pre_kev_flag BOOLEAN, pre_kev_reasons_json VARCHAR,
+                    in_vulncheck_kev BOOLEAN, vulncheck_ransomware BOOLEAN, euvd_id VARCHAR,
+                    euvd_exploited BOOLEAN, euvd_score DOUBLE
                 )
                 """
             )
-            with conn.appender("_stg_enrich_snap") as app:
+            with tx_conn.appender("_stg_enrich_snap") as app:
                 app.append_rows(snapshot_rows)
-            conn.execute(
+            tx_conn.execute(
                 """
                 INSERT OR REPLACE INTO enrichment_snapshots (
                     run_id, cve_id, cvss_score, cvss_vector, cvss_version, cvss_provenance,
@@ -607,7 +799,8 @@ def populate_enrichment_snapshots(
                     verified_exploit, heuristic_exploit_mention, exploit_refs_json,
                     ghsa_ids_json, osv_ids_json, enrichment_confidence, sources_json,
                     epss_delta_7d, epss_delta_30d, epss_slope, pre_kev_score,
-                    pre_kev_flag, pre_kev_reasons_json
+                    pre_kev_flag, pre_kev_reasons_json,
+                    in_vulncheck_kev, vulncheck_ransomware, euvd_id, euvd_exploited, euvd_score
                 )
                 SELECT
                     run_id, cve_id, cvss_score, cvss_vector, cvss_version, cvss_provenance,
@@ -616,18 +809,18 @@ def populate_enrichment_snapshots(
                     verified_exploit, heuristic_exploit_mention, exploit_refs_json,
                     ghsa_ids_json, osv_ids_json, enrichment_confidence, sources_json,
                     epss_delta_7d, epss_delta_30d, epss_slope, pre_kev_score,
-                    pre_kev_flag, pre_kev_reasons_json
+                    pre_kev_flag, pre_kev_reasons_json,
+                    in_vulncheck_kev, vulncheck_ransomware, euvd_id, euvd_exploited, euvd_score
                 FROM _stg_enrich_snap
                 """
             )
-            conn.execute("DROP TABLE _stg_enrich_snap")
-            conn.execute("COMMIT")
-        except Exception:
-            try:
-                conn.execute("ROLLBACK")
-            except Exception:
-                pass
-            raise
+            tx_conn.execute("DROP TABLE _stg_enrich_snap")
+
+    vc_cache_sha256: Optional[str] = None
+    if vc_euvd_cache is not None and hasattr(vc_euvd_cache, "metadata"):
+        cache_meta = vc_euvd_cache.metadata()
+        if isinstance(cache_meta, Mapping) and cache_meta.get("sha256"):
+            vc_cache_sha256 = str(cache_meta["sha256"])
 
     intel_metadata = {
         "epss_model_version": epss_model_version or source_summary.get("epss_model_version"),
@@ -639,6 +832,12 @@ def populate_enrichment_snapshots(
         "nvd_status": _extract_source_value(sources, "nvd_status") or source_summary.get("nvd"),
         "ghsa_enabled": bool(ghsa_data or ghsa_source_obj is not None),
         "osv_enabled": bool(osv_data or osv_source_obj is not None),
+        "vulncheck_kev_enabled": bool(vc_records_map or vc_euvd_cache is not None),
+        "euvd_enabled": bool(euvd_records_map or vc_euvd_cache is not None),
+        "vulncheck_kev_hits": vulncheck_kev_hits,
+        "euvd_hits": euvd_hits,
+        "euvd_exploited_hits": euvd_exploited_hits,
+        "vulncheck_euvd_cache_sha256": vc_cache_sha256,
         "populated_cves": len(snapshot_rows),
         "pre_kev_flagged_cves": pre_kev_flagged_count,
         "ml_mode": ml_pol.mode,
@@ -662,7 +861,7 @@ def populate_enrichment_snapshots(
         merged_meta.update(intel_metadata)
         conn.execute(
             "UPDATE runs SET intel_metadata_json = ? WHERE run_id = ?",
-            [json.dumps(merged_meta), run_id],
+            [json.dumps(merged_meta, allow_nan=False), run_id],
         )
     except Exception:
         pass
@@ -729,7 +928,11 @@ def run_enrichment_pipeline(
         nvd_enabled=(not args.no_nvd),
         kev_source=str(kev_source) if kev_source is not None else None,
         epss_source=str(epss_source) if epss_source is not None else None,
-        exploit_source=(str(exploit_db) if args.exploit_source == "offline" and exploit_db is not None else args.exploit_source),
+        exploit_source=(
+            str(exploit_db)
+            if (args.exploit_source == "offline" or offline_mode) and exploit_db is not None
+            else args.exploit_source
+        ),
         refresh_cache=args.refresh_cache,
         allow_regen=args.allow_regen,
         ghsa_enabled=bool(ghsa_source),

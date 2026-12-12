@@ -364,11 +364,15 @@ async def test_tui_ux_edge_cases_corrupt_zero_byte_empty_pagination_and_readonly
         await pilot.pause()
         assert "[OK] Exported run" in app_bad_yaml.last_status_message
 
-    # DeferralModal failure when decisions.yaml cannot be written (directory target)
+    # DeferralModal failure when decisions.yaml cannot be written (symlink target rejected fail-closed)
+    sym_target = tmp_path / "real_fail_decisions.yaml"
+    sym_target.write_text("version: v2\ndecisions: []\n", encoding="utf-8")
+    sym_fail_decisions = tmp_path / "sym_fail_decisions.yaml"
+    sym_fail_decisions.symlink_to(sym_target)
     app_fail_defer = VppApp(
         db_path=one_run_db,
         run_id="solo-run",
-        decisions_path=dir_as_decisions,
+        decisions_path=sym_fail_decisions,
         output_dir=tmp_path / "out2",
         page_size=10,
     )

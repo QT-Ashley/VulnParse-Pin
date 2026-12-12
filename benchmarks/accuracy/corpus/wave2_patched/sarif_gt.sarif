@@ -1,0 +1,74 @@
+{
+  "version": "2.1.0",
+  "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+  "runs": [
+    {
+      "tool": {
+        "driver": {
+          "name": "Semgrep",
+          "semanticVersion": "1.95.0",
+          "rules": [
+            {
+              "id": "python.django.security.audit.xss.template-unescaped",
+              "name": "UnescapedTemplateOutput",
+              "shortDescription": {
+                "text": "Potential Reflected XSS via Unescaped Template Rendering"
+              },
+              "fullDescription": {
+                "text": "Static analysis detected unescaped user-supplied parameter passed to HTML template response helper."
+              },
+              "properties": {
+                "tags": ["security", "CWE-79"],
+                "security-severity": "9.8",
+                "cvss3_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"
+              }
+            }
+          ]
+        }
+      },
+      "properties": {
+        "targetUri": "https://edge-gw.bench.test"
+      },
+      "results": [
+        {
+          "ruleId": "python.django.security.audit.xss.template-unescaped",
+          "level": "error",
+          "message": {
+            "text": "Static taint flow from request.args to HTML template without autoescape."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "src/edge_gw/views.py"
+                },
+                "region": {
+                  "startLine": 88
+                }
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "tool": {
+        "driver": {
+          "name": "Trivy",
+          "semanticVersion": "0.56.2",
+          "rules": []
+        }
+      },
+      "properties": {
+        "imageName": "ghcr.io/bench/edge-gw"
+      },
+      "invocations": [
+        {
+          "executionSuccessful": true,
+          "endTimeUtc": "2026-11-18T10:15:00Z"
+        }
+      ],
+      "results": []
+    }
+  ]
+}

@@ -1,0 +1,231 @@
+{
+  "schema_license": "Apache-2.0",
+  "copyright": "2025-2026 Quashawn Ashley",
+  "findings": [
+    {
+      "class_uid": 2002,
+      "category_uid": 2,
+      "activity_id": 1,
+      "severity_id": 5,
+      "status_id": 1,
+      "time": 1763467200000,
+      "metadata": {
+        "version": "1.1.0",
+        "product": {
+          "name": "Amazon Inspector",
+          "vendor_name": "AWS"
+        }
+      },
+      "cloud": {
+        "provider": "AWS",
+        "region": "us-east-1",
+        "account": {
+          "uid": "123456789012",
+          "name": "prod-core"
+        }
+      },
+      "finding_info": {
+        "uid": "arn:aws:inspector2:us-east-1:123456789012:finding/ec2-openssl-rce-001",
+        "title": "CVE-2024-21762 - Out-of-bounds write in TLS edge service",
+        "desc": "Remote unauthenticated attacker can execute arbitrary code via crafted HTTP request.",
+        "types": [
+          "Software and Configuration Checks/Vulnerabilities/CVE"
+        ],
+        "analytic": {
+          "name": "AWS Inspector EC2 Package Scanner",
+          "uid": "inspector-ec2-pkg-v2"
+        },
+        "created_time": 1763467200000,
+        "src_url": "https://console.aws.amazon.com/inspector/v2/home?region=us-east-1#/findings"
+      },
+      "resources": [
+        {
+          "uid": "arn:aws:ec2:us-east-1:123456789012:instance/i-0a1b2c3d4e5f67890",
+          "uid_alt": "i-0a1b2c3d4e5f67890",
+          "name": "prod-api-01.aws.internal",
+          "type": "AWS::EC2::Instance",
+          "ip": "10.20.1.50",
+          "region": "us-east-1",
+          "labels": [
+            "env:prod",
+            "tier:critical"
+          ]
+        }
+      ],
+      "vulnerabilities": [
+        {
+          "cve": {
+            "uid": "CVE-2024-21762",
+            "cwe": {
+              "uid": "CWE-787",
+              "caption": "Out-of-bounds Write"
+            },
+            "cvss": [
+              {
+                "version": "3.1",
+                "base_score": 9.8,
+                "vector_string": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"
+              }
+            ],
+            "references": [
+              "https://nvd.nist.gov/vuln/detail/CVE-2024-21762"
+            ]
+          },
+          "is_exploit_available": true,
+          "is_fix_available": true,
+          "affected_packages": [
+            {
+              "name": "openssl",
+              "version": "3.0.11-1",
+              "fixed_in_version": "3.0.13-1",
+              "package_manager": "dpkg",
+              "purl": "pkg:deb/debian/openssl@3.0.11-1"
+            }
+          ],
+          "remediation": {
+            "desc": "Upgrade openssl package to 3.0.13-1 or later and restart TLS daemons.",
+            "kb_articles": [
+              "DSA-5612-1"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "class_uid": 2002,
+      "category_uid": 2,
+      "activity_id": 1,
+      "severity_id": 4,
+      "status_id": 2,
+      "time_dt": "2026-11-18T12:05:00Z",
+      "metadata": {
+        "version": "1.4.0",
+        "product": {
+          "name": "Amazon Inspector ECR",
+          "vendor_name": "AWS"
+        }
+      },
+      "cloud": {
+        "provider": "AWS",
+        "region": "us-east-1",
+        "account": {
+          "uid": "123456789012"
+        }
+      },
+      "finding_info": {
+        "uid": "arn:aws:inspector2:us-east-1:123456789012:finding/ecr-log4j-002",
+        "title": "CVE-2021-44228 - Apache Log4j2 JNDI RCE in ECR Container Image",
+        "desc": "Vulnerable log4j-core JAR detected inside ECR container image layer.",
+        "types": [
+          "Software and Configuration Checks/Vulnerabilities/Container"
+        ]
+      },
+      "resources": [
+        {
+          "uid": "arn:aws:ecr:us-east-1:123456789012:repository/acme/edge-gateway",
+          "name": "acme/edge-gateway",
+          "type": "AWS::ECR::Image",
+          "region": "us-east-1",
+          "data": {
+            "repository_name": "acme/edge-gateway",
+            "image_tags": [
+              "2.4.1"
+            ],
+            "image_digest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+          },
+          "tags": [
+            {
+              "name": "service",
+              "value": "edge-gateway"
+            }
+          ]
+        }
+      ],
+      "vulnerabilities": [
+        {
+          "cve": {
+            "uid": "CVE-2021-44228",
+            "cwes": [
+              {
+                "uid": "CWE-502"
+              },
+              {
+                "uid": "CWE-917"
+              }
+            ],
+            "cvss": [
+              {
+                "version": "3.1",
+                "base_score": 10.0,
+                "vector_string": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:H"
+              }
+            ]
+          },
+          "advisory": {
+            "uid": "GHSA-jfh8-c2jp-5v3q"
+          },
+          "is_exploit_available": true,
+          "affected_packages": [
+            {
+              "name": "log4j-core",
+              "version": "2.14.1",
+              "fixed_in_version": "2.17.1",
+              "purl": "pkg:maven/org.apache.logging.log4j/log4j-core@2.14.1"
+            }
+          ]
+        }
+      ],
+      "remediation": {
+        "desc": "Rebuild image with log4j-core 2.17.1 or newer."
+      }
+    },
+    {
+      "class_uid": 2002,
+      "category_uid": 2,
+      "activity_id": 1,
+      "severity_id": 3,
+      "status_id": 1,
+      "time_dt": "2026-11-18T12:10:00Z",
+      "metadata": {
+        "version": "1.4.0",
+        "product": {
+          "name": "AWS Security Hub",
+          "vendor_name": "AWS"
+        }
+      },
+      "cloud": {
+        "provider": "AWS",
+        "region": "us-east-1",
+        "account": {
+          "uid": "123456789012"
+        }
+      },
+      "finding_info": {
+        "uid": "sh-imds-v1-exposure-003",
+        "title": "EC2 Instance Metadata Service v1 (IMDSv1) Enabled",
+        "desc": "Instance permits unauthenticated IMDSv1 requests susceptible to SSRF credential theft.",
+        "types": [
+          "Software and Configuration Checks/AWS Security Best Practices"
+        ]
+      },
+      "resources": [
+        {
+          "uid": "arn:aws:ec2:us-east-1:123456789012:instance/i-0a1b2c3d4e5f67890",
+          "type": "AWS::EC2::Instance",
+          "region": "us-east-1"
+        }
+      ],
+      "vulnerabilities": [
+        {
+          "cwe": {
+            "uid": "CWE-918"
+          },
+          "desc": "IMDSv1 allows SSRF pivoting to IAM instance role credentials."
+        }
+      ],
+      "remediation": {
+        "desc": "Require IMDSv2 by setting HttpTokens=required on the EC2 instance."
+      }
+    }
+  ]
+}

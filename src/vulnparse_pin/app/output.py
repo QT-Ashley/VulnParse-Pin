@@ -16,6 +16,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from vulnparse_pin.app.runtime_helpers import authorize_output_dir, authorize_output_path
 from vulnparse_pin.cli.errors import VppError
+from vulnparse_pin.core.assets_context import compute_yaml_target_sha256
 from vulnparse_pin.core.classes.dataclass import Asset, Finding, ScanMetaData, ScanResult
 from vulnparse_pin.core.classes.decision_reasons import DecisionReasonCodes
 from vulnparse_pin.core.classes.execution_manifest import EMPTY_LEDGER_ROOT
@@ -140,7 +141,7 @@ def invoke_duckdb_json_export(
     if pretty_print and not supports_pretty and json_path.is_file() and not json_path.is_symlink():
         if json_path.stat().st_size <= _MAX_PRETTY_REFORMAT_BYTES:
             payload = json.loads(json_path.read_text(encoding="utf-8"))
-            pretty_text = json.dumps(payload, indent=4) + "\n"
+            pretty_text = json.dumps(payload, indent=4, allow_nan=False) + "\n"
             if pfh is not None:
                 write_text_via_pfh(pfh, json_path, pretty_text, label="JSON Output File")
             else:
@@ -171,7 +172,7 @@ def invoke_duckdb_csv_export(
 
 
 _SUPPRESSED_WEBHOOK_STATUSES = frozenset(
-    {"deferred_valid", "accepted_valid", "mitigated", "deferred", "accepted"}
+    {"deferred_valid", "accepted_valid", "mitigated", "deferred", "accepted", "vex_not_affected"}
 )
 
 
@@ -482,6 +483,16 @@ def _build_v2_webhook_scan_result(db: Any, run_id: str, args: Any) -> Tuple[Scan
     return scan_result, scanner_input
 
 
+def _checkpoint_db_if_writable(db: Any) -> Optional[Dict[str, int]]:
+    """Compact DuckDB WAL on writable workspaces after finalizing scan/deferral persistence."""
+    if db is None or bool(getattr(db, "read_only", False)) or bool(getattr(db, "_in_tx", False)):
+        return None
+    checkpoint_fn = getattr(db, "checkpoint", None)
+    if not callable(checkpoint_fn):
+        return None
+    return checkpoint_fn()
+
+
 def _flush_ledger_events_to_db(db: Any, run_id: str, ctx: Any) -> int:
     services = getattr(ctx, "services", None)
     ledger = getattr(services, "ledger", None) if services is not None else None
@@ -489,10 +500,7 @@ def _flush_ledger_events_to_db(db: Any, run_id: str, ctx: Any) -> int:
         return 0
     snap = ledger.snapshot()
     rows = [asdict(entry) for entry in snap.entries]
-    db.execute("DELETE FROM ledger_events WHERE run_id = ?", [run_id])
-    if not rows:
-        return 0
-    return insert_ledger_events(db, run_id, rows)
+    return insert_ledger_events(db, run_id, rows, replace_existing=True)
 
 
 def _append_rechained_ledger_events_to_db(db: Any, run_id: str, ctx: Any) -> int:
@@ -557,16 +565,12 @@ def record_deferral_db_update(
     if bool(getattr(db, "read_only", False)):
         return 0
     pfh = getattr(ctx, "pfh", None)
-    digest_h = sha256()
-    if pfh is not None and hasattr(pfh, "open_for_read"):
-        with pfh.open_for_read(decisions_path, mode="rb", label="Decisions Config", log=False) as fh:
-            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
-                digest_h.update(chunk)
-    else:
-        with open(decisions_path, "rb") as fh:
-            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
-                digest_h.update(chunk)
-    decisions_sha256 = f"sha256:{digest_h.hexdigest()}"
+    decisions_sha256 = compute_yaml_target_sha256(
+        decisions_path,
+        label="Decisions Config",
+        pfh=pfh,
+        prefixed=True,
+    )
 
     conn = getattr(db, "conn", db)
     conn.execute(
@@ -594,7 +598,9 @@ def record_deferral_db_update(
                 "decisions_sha256": decisions_sha256,
             },
         )
-    return _append_rechained_ledger_events_to_db(db, str(run_id), ctx)
+    appended = _append_rechained_ledger_events_to_db(db, str(run_id), ctx)
+    _checkpoint_db_if_writable(db)
+    return appended
 
 
 def export_v2_outputs(
@@ -643,6 +649,27 @@ def export_v2_outputs(
     pretty_print = bool(getattr(args, "pretty_print", False))
 
     rm_path: Optional[Path] = _authorize_runmanifest_output(pfh, rm_req) if rm_req else None
+
+    services = getattr(ctx, "services", None)
+    eff_vex_registry = getattr(ctx, "vex_registry", None)
+    if eff_vex_registry is None and services is not None:
+        eff_vex_registry = getattr(services, "vex_registry", None)
+    eff_config_hashes = dict(config_hashes) if config_hashes is not None else None
+    if eff_vex_registry is not None:
+        from vulnparse_pin.core.passes.Triage.triage_pass import (
+            _persist_vex_registry_to_db,
+            _resolve_vex_sha256,
+        )
+
+        if not bool(getattr(db, "read_only", False)):
+            vex_sha = _persist_vex_registry_to_db(db, run_id, eff_vex_registry, only_if_missing=True)
+        else:
+            vex_sha = _resolve_vex_sha256(eff_vex_registry)
+        if vex_sha is not None:
+            if eff_config_hashes is None:
+                eff_config_hashes = {}
+            if not eff_config_hashes.get("vex_sha256"):
+                eff_config_hashes["vex_sha256"] = vex_sha
 
     if json_req:
         json_path = authorize_output_path(pfh, json_req, label="JSON Output File")
@@ -741,7 +768,6 @@ def export_v2_outputs(
             pfh, Path(md_tech_req), md_tech_text, label="Markdown Technical Report"
         )
 
-    services = getattr(ctx, "services", None)
     webhook_cfg = getattr(services, "webhook_config", None) if services is not None else None
     if webhook_cfg is not None and bool(getattr(webhook_cfg, "enabled", False)):
         validate_webhook_runtime_config(ctx)
@@ -805,7 +831,7 @@ def export_v2_outputs(
         build_rm_db = getattr(_rm, "build_runmanifest_from_db", None)
         if callable(build_rm_db):
             rm_kwargs: Dict[str, Any] = {
-                "config_hashes": config_hashes,
+                "config_hashes": eff_config_hashes,
                 "outputs": outputs_meta,
                 "mode": str(getattr(args, "runmanifest_mode", "compact") or "compact"),
             }
@@ -820,13 +846,11 @@ def export_v2_outputs(
             manifest = build_rm_db(db, run_id, **rm_kwargs)
             write_runmanifest(ctx, manifest, rm_path)
             digest = (manifest.get("verification") or {}).get("manifest_digest")
-            if digest:
-                try:
-                    db.execute("UPDATE runs SET manifest_digest = ? WHERE run_id = ?", [digest, run_id])
-                except Exception:
-                    pass
+            if digest and not bool(getattr(db, "read_only", False)):
+                db.execute("UPDATE runs SET manifest_digest = ? WHERE run_id = ?", [digest, run_id])
             written["runmanifest"] = rm_path
 
+    _checkpoint_db_if_writable(db)
     return written
 
 
@@ -933,7 +957,7 @@ def run_output_and_summary(
     if args.pretty_print and not args.output:
         logger.print_info("Displaying results to console...")
         out = _json_payload_for_output(args, scan_result)
-        print(json.dumps(out, indent=4, default=json_default_fn))
+        print(json.dumps(out, indent=4, default=json_default_fn, allow_nan=False))
 
     if kev_source or epss_source:
         logger.phase("Summary")

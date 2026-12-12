@@ -104,6 +104,35 @@ def validate_version(version: str) -> str:
     return version
 
 
+def normalize_nfpm_semver(version: str) -> str:
+    """Normalize a validated version to strict SemVer for nFPM (e.g. 2.2.0.rc1 -> 2.2.0-rc1).
+
+    Ensures nFPM with ``version_schema: "semver"`` parses prerelease suffixes cleanly
+    and emits RPM ``Version`` with a tilde (e.g. ``2.2.0~rc1``) and zero hyphens.
+    """
+    valid = validate_version(version)
+    match = re.fullmatch(
+        r"([0-9]+\.[0-9]+\.[0-9]+)(?:[.-]([0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*))?\Z",
+        valid,
+    )
+    if not match:
+        raise ValueError(f"Invalid version for nFPM SemVer normalization: {version!r}")
+    base_ver, pre_tag = match.groups()
+    if not pre_tag:
+        return base_ver
+    return f"{base_ver}-{pre_tag}"
+
+
+def rpm_version_for_semver(version: str) -> str:
+    """Return the RPM Version header value for a SemVer release or prerelease (zero hyphens)."""
+    semver = normalize_nfpm_semver(version)
+    if "-" not in semver:
+        return semver
+    base_ver, pre_tag = semver.split("-", 1)
+    rpm_pre = pre_tag.replace("-", "_")
+    return f"{base_ver}~{rpm_pre}"
+
+
 def validate_release(release: str) -> str:
     """Validate package release number strictly (fail-closed)."""
     if not isinstance(release, str):
@@ -836,7 +865,7 @@ def render_nfpm_config(
 ) -> str:
     """Render packaging/nfpm.yaml.tmpl safely with JSON/YAML-quoted scalars."""
     norm_arch = normalize_arch(arch)
-    valid_ver = validate_version(version)
+    valid_ver = normalize_nfpm_semver(version)
     valid_rel = validate_release(release)
 
     tmpl_path = template_path or NFPM_TEMPLATE_PATH

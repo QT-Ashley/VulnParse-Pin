@@ -5,7 +5,36 @@ from __future__ import annotations
 
 import heapq
 import ipaddress
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
+
+
+class _RevStr:
+    """Reverse-ordered string wrapper so min-heap eviction keeps lexicographically smaller IDs."""
+
+    __slots__ = ("value",)
+
+    def __init__(self, value: str) -> None:
+        self.value = value
+
+    def __lt__(self, other: "_RevStr") -> bool:
+        return self.value > other.value
+
+    def __le__(self, other: "_RevStr") -> bool:
+        return self.value >= other.value
+
+    def __gt__(self, other: "_RevStr") -> bool:
+        return self.value < other.value
+
+    def __ge__(self, other: "_RevStr") -> bool:
+        return self.value <= other.value
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, _RevStr):
+            return NotImplemented
+        return self.value == other.value
+
+    def __repr__(self) -> str:
+        return f"_RevStr({self.value!r})"
 
 
 def _score_trace_priority_signals(rec: Dict[str, Any]) -> Tuple[int, int, int]:
@@ -82,15 +111,24 @@ def _rank_findings_chunk_worker(
     scoring_data: Dict[str, Dict[str, Any]],
     finding_attrs: Dict[str, Dict[str, Any]],
     max_findings: int,
+    nmap_open_ports_by_asset: Optional[Dict[str, Any]] = None,
+    aci_finding_data: Optional[Dict[str, Dict[str, Any]]] = None,
+    aci_enabled: bool = False,
+    aci_min_confidence: float = 0.0,
+    aci_max_uplift: float = 0.0,
 ) -> Dict[str, List[Dict[str, Any]]]:
     """
     Process worker: rank findings for a chunk of assets.
     Returns: {asset_id: [ranked_finding_dict, ...]}
     """
     results: Dict[str, List[Dict[str, Any]]] = {}
+    nmap_map = nmap_open_ports_by_asset or {}
+    aci_map = aci_finding_data or {}
+    limit = max(0, int(max_findings))
 
     for asset_id, rank_basis, finding_ids in chunk:
-        rows: List[Tuple[float, int, int, int, str, Dict[str, Any]]] = []
+        rows: List[Tuple[float, float, int, int, int, int, str, Dict[str, Any]]] = []
+        nmap_confirmed_ports = nmap_map.get(asset_id, ())
 
         for fid in finding_ids:
             rec = scoring_data.get(fid)
@@ -104,6 +142,26 @@ def _rank_findings_chunk_worker(
             band = str(rec.get("risk_band", "unknown"))
             reasons = _split_reason_text(rec.get("reason", ""))
             exploit_count, kev_count, cve_count = _score_trace_priority_signals(rec)
+
+            aci_uplift = 0.0
+            aci_rec = aci_map.get(fid)
+            if aci_enabled and isinstance(aci_rec, dict):
+                try:
+                    confidence = float(aci_rec.get("confidence", 0.0))
+                    uplift = float(aci_rec.get("rank_uplift", 0.0))
+                except (TypeError, ValueError):
+                    confidence = 0.0
+                    uplift = 0.0
+                if confidence >= float(aci_min_confidence):
+                    aci_uplift = max(0.0, min(float(aci_max_uplift), uplift))
+
+            if aci_uplift > 0.0 and isinstance(aci_rec, dict):
+                capabilities = aci_rec.get("capabilities", [])
+                if not isinstance(capabilities, (list, tuple)):
+                    capabilities = []
+                conf = float(aci_rec.get("confidence", 0.0) or 0.0)
+                caps_preview = ",".join(str(c) for c in capabilities[:3]) if capabilities else "unspecified"
+                reasons = tuple(reasons) + (f"ACI Uplift (+{aci_uplift:.2f}) conf={conf:.2f} caps={caps_preview}",)
 
             attrs = finding_attrs.get(fid, {})
             port = attrs.get("port")
@@ -123,12 +181,13 @@ def _rank_findings_chunk_worker(
                 "plugin_id": str(plugin_id) if plugin_id is not None else None,
             }
 
-            rows.append((score, exploit_count, kev_count, cve_count, fid, ref_dict))
+            nmap_hit = 1 if isinstance(port, int) and port in nmap_confirmed_ports else 0
+            rows.append((score, aci_uplift, exploit_count, kev_count, cve_count, nmap_hit, fid, ref_dict))
 
-        rows.sort(key=lambda x: (-x[0], -x[1], -x[2], -x[3], x[4]))
+        rows.sort(key=lambda x: (-x[0], -x[1], -x[2], -x[3], -x[4], -x[5], x[6]))
 
         ranked = []
-        for i, (_, _, _, _, _, ref_dict) in enumerate(rows[:max_findings], start=1):
+        for i, (_, _, _, _, _, _, _, ref_dict) in enumerate(rows[:limit], start=1):
             ref_dict["rank"] = i
             ranked.append(ref_dict)
 
@@ -399,20 +458,25 @@ def _topn_asset_chunk_worker(
     decay: Tuple[float, ...],
     include_global_top: bool,
     global_top_max: int,
+    nmap_open_ports_by_asset: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     out_inference: Dict[str, Dict[str, Any]] = {}
     out_findings: Dict[str, List[Dict[str, Any]]] = {}
-    out_assets: List[Tuple[float, float, int, int, int, int, int, int, str, Tuple[float, ...]]] = []
-    global_heap: List[Tuple[float, float, str, str, int, int, int, int, Dict[str, Any]]] = []
+    out_assets: List[Tuple[float, float, int, int, int, int, int, int, int, str, Tuple[float, ...]]] = []
+    global_heap: List[Tuple[float, float, int, int, int, int, _RevStr, _RevStr, int, Dict[str, Any]]] = []
     entry_counter = 0
+    nmap_map = nmap_open_ports_by_asset or {}
+    per_asset_limit = max(0, int(max_findings_per_asset))
+    global_limit = int(global_top_max)
 
     for asset_id, finding_ids in chunk:
         obs = asset_obs_by_id.get(asset_id, {"asset_id": asset_id, "ip": None, "hostname": None, "open_ports": ()})
         out_inference[asset_id] = _infer_exposure_worker(obs, inference_cfg)
         crit_label = str(obs.get("criticality") or "").strip().lower()
         crit_rank = {"extreme": 4, "high": 3, "medium": 2, "low": 1}.get(crit_label, 0)
+        nmap_confirmed_ports = nmap_map.get(asset_id, ())
 
-        rows: List[Tuple[float, float, int, int, int, str, Dict[str, Any]]] = []
+        rows: List[Tuple[float, float, int, int, int, int, str, Dict[str, Any]]] = []
         asset_scores: List[float] = []
         crit_high = 0
         scorable_count = 0
@@ -470,7 +534,8 @@ def _topn_asset_chunk_worker(
                 "plugin_id": str(plugin_id) if plugin_id is not None else None,
             }
 
-            rows.append((score, aci_uplift, exploit_count, kev_count, cve_count, fid, ref_dict))
+            nmap_hit = 1 if isinstance(port, int) and port in nmap_confirmed_ports else 0
+            rows.append((score, aci_uplift, exploit_count, kev_count, cve_count, nmap_hit, fid, ref_dict))
             asset_scores.append(score)
             scorable_count += 1
             if band.lower() in ("critical", "high"):
@@ -481,28 +546,27 @@ def _topn_asset_chunk_worker(
                 kev_findings += 1
             cve_breadth += cve_count
 
-            if include_global_top:
-                key = (score, aci_uplift, exploit_count, kev_count, cve_count, asset_id, fid)
-                if len(global_heap) < global_top_max:
-                    heapq.heappush(global_heap, (key[0], key[1], key[5], key[6], key[2], key[3], key[4], entry_counter, ref_dict))
+            if include_global_top and global_limit > 0:
+                item_key = (
+                    score,
+                    aci_uplift,
+                    exploit_count,
+                    kev_count,
+                    cve_count,
+                    nmap_hit,
+                    _RevStr(str(asset_id)),
+                    _RevStr(str(fid)),
+                )
+                if len(global_heap) < global_limit:
+                    heapq.heappush(global_heap, (*item_key, entry_counter, ref_dict))
                     entry_counter += 1
-                else:
-                    min_key = (
-                        global_heap[0][0],
-                        global_heap[0][1],
-                        global_heap[0][4],
-                        global_heap[0][5],
-                        global_heap[0][6],
-                        global_heap[0][2],
-                        global_heap[0][3],
-                    )
-                    if key > min_key:
-                        heapq.heapreplace(global_heap, (key[0], key[1], key[5], key[6], key[2], key[3], key[4], entry_counter, ref_dict))
-                        entry_counter += 1
+                elif item_key > global_heap[0][:8]:
+                    heapq.heapreplace(global_heap, (*item_key, entry_counter, ref_dict))
+                    entry_counter += 1
 
-        rows.sort(key=lambda x: (-x[0], -x[1], -x[2], -x[3], -x[4], x[5]))
+        rows.sort(key=lambda x: (-x[0], -x[1], -x[2], -x[3], -x[4], -x[5], x[6]))
         ranked_findings: List[Dict[str, Any]] = []
-        for i, (_, _, _, _, _, _, ref_dict) in enumerate(rows[:max_findings_per_asset], start=1):
+        for i, (_, _, _, _, _, _, _, ref_dict) in enumerate(rows[:per_asset_limit], start=1):
             ref_dict["rank"] = i
             ranked_findings.append(ref_dict)
         out_findings[asset_id] = ranked_findings
@@ -523,6 +587,7 @@ def _topn_asset_chunk_worker(
                 aci_asset_uplift = 0.0
             aci_asset_uplift = max(0.0, min(float(aci_max_uplift), aci_asset_uplift))
 
+        nmap_confirmed = 1 if nmap_confirmed_ports else 0
         out_assets.append(
             (
                 asset_score,
@@ -533,14 +598,15 @@ def _topn_asset_chunk_worker(
                 cve_breadth,
                 crit_rank,
                 scorable_count,
+                nmap_confirmed,
                 asset_id,
                 top_scores,
             )
         )
 
     global_candidates = [
-        (score, aci_uplift, asset_id, fid, exploit_count, kev_count, cve_count, entry_order, ref_dict)
-        for score, aci_uplift, asset_id, fid, exploit_count, kev_count, cve_count, entry_order, ref_dict in global_heap
+        (score, aci_uplift, exploit_count, kev_count, cve_count, nmap_hit, rev_aid.value, rev_fid.value, ref_dict)
+        for score, aci_uplift, exploit_count, kev_count, cve_count, nmap_hit, rev_aid, rev_fid, _entry_order, ref_dict in global_heap
     ]
 
     return {

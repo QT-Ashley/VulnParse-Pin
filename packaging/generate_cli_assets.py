@@ -18,7 +18,7 @@ import sys
 from typing import Any, Mapping, Sequence
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_MAN_DATE = "2026-12-01"
+DEFAULT_MAN_DATE = "2026-12-10"
 DEFAULT_PROGS: tuple[str, ...] = ("vpp", "vulnparse-pin")
 
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
@@ -43,6 +43,7 @@ _EXACT_DIR_OPTIONS = frozenset({
     "--template-dir",
     "--workspace-root",
     "--model-dir",
+    "--fragment-dir",
 })
 _EXACT_FILE_OPTIONS = frozenset({
     "--file",
@@ -54,6 +55,7 @@ _EXACT_FILE_OPTIONS = frozenset({
     "-o",
     "--output-all",
     "--output_all",
+    "--output-fragment",
     "--log-file",
     "--corpus",
     "--exploit-db",
@@ -65,6 +67,12 @@ _EXACT_FILE_OPTIONS = frozenset({
     "--nvd-source",
     "--osv",
     "--ghsa",
+    "--vulncheck-kev",
+    "--euvd",
+    "--vex",
+    "--verify-handoff",
+    "--base",
+    "--target",
     "--nmap",
     "--nmap-ctx",
     "--merge",

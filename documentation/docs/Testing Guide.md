@@ -1,6 +1,6 @@
 # Testing Guide
 
-This guide explains how to run tests, check `v2.1.2` feature suites, and verify performance benchmarks in VulnParse-Pin.
+This guide explains how to run tests, check `v2.2.0` feature suites, and verify performance and accuracy benchmarks in VulnParse-Pin.
 
 ## Prerequisites
 
@@ -22,14 +22,26 @@ pip install -e ".[dev,ui]"
 > [!NOTE]
 > `test_tui_pilot.py` and interactive `vpp ui` checks require the `[ui]` extra (`textual>=2.1.0`), whereas `vpp gui` and `test_gui_workbench.py` run with zero extra dependencies. Optional extras `[ml]` (`onnxruntime`) and `[ml-train]` (`scikit-learn`) unlock ONNX inference and model retraining checks. Full CI parity installs from the hash-locked `packaging/requirements-ci.txt` closure (`--require-hashes --only-binary=:all:` plus `--no-isolation` local wheel build for `.[dev,ui,mcp,sbom]`) alongside the system packages `groff-base`, `gnupg`, `zstd`, `rpm`, and `createrepo-c`.
 
-## Test Suite Layout (`v2.1.2`)
+## Test Suite Layout (`v2.2.0`)
+
+### Core v2.2 Handoffs, GitOps, OCSF, VEX, CMDB & Accuracy Suites
+
+- `tests/test_v22_phase1_gates.py`: Phase 1 adversarial security and protocol gate tests covering HTTP `Expect: 100-continue` pre-auth checks, wildcard `--allowed-host` fail-closed rules, strict IPv6 host normalization, `stdio` frame header smuggling defense, and finite/non-boolean numeric guards (`V22-001`–`V22-018`)
+- `tests/test_mcp_gui_hardening_and_handoff.py`: MCP `--mcp-scopes` least-privilege gating, `vpp_create_handoff`, `RemediationHandoff@1.0` sealing and `vpp diff --verify-handoff` verification, `prompt_sanitization.py` untrusted framing, and GUI `Sec-Fetch-Site`/`Origin`/`Referer`/OCC checks
+- `tests/test_accuracy_benchmark_gates.py`: Unified Layer 1 temporal backtest and Layer 2 multi-scanner accuracy benchmark gates, plus adversarial leakage and symlink guards (`benchmarks/accuracy/run_accuracy_suite.py --strict`)
+- `tests/test_scale_operational_caveats.py`: Scale operational caveats (`VPP_DUCKDB_MEMORY_LIMIT`, `VPP_DUCKDB_THREADS`, `temp_directory`), WAL checkpointing, read-only snapshot isolation, and large-workspace lifecycle checks
+- `tests/test_ocsf_parser_and_cloud_correlation.py`: OCSF Security Finding (`class_uid: 2002`) and Compliance Finding (`class_uid: 2003`) streaming parser, `BoundedDecompressStream` gzip bomb limits, `cloud_cspm` reliability weighting, and cloud resource correlation
+- `tests/test_vex_ingestion_and_governance.py`: OpenVEX v0.2.0 and CycloneDX 1.5/1.6 VEX ingestion (`--vex`), `vex_statements` DuckDB persistence, `VEX_CONFLICT_OVERRIDE` governance under CISA KEV / `BOD 26-04` / exploit evidence, and incomplete-statement guards
+- `tests/test_vulncheck_euvd_overlays.py`: Offline/online VulnCheck KEV++ and ENISA EUVD overlay ingestion, `vulncheck_euvd_cache.sqlite3` HMAC/SHA-256 verification, SSRF guards, and `BOD 26-04` statutory KEV boundary isolation
+- `tests/test_enterprise_cmdb_adapters.py`: Enterprise CMDB adapters (`servicenow-json`, `qualys-asset-xml`, `qualys-asset-json`, `crowdstrike-hosts-json`) and `scripts/pull_cmdb_snapshot.py` pinned-IP SSRF and `0o600` atomic write guards
+- `tests/test_gitops_overlays_and_occ.py`: GitOps `assets.d/` and `decisions.d/` directory overlays (lexicographic discovery, 32/64 MiB caps, duplicate ID conflict rejection), `vpp defer --output-fragment`/`--fragment-dir`, GUI `gui_render_decision_fragment`, and HTTP `409 Conflict` / `--expected-sha256` OCC
 
 ### Core v2.1 ML, Remediation, Workbench & Inventory Suites
 
 - `tests/test_ml_aci_v3.py`: `ACI@3.0` distilled ML capability inference, `ml.mode: shadow` parity (scores unchanged unless `active`), signed artifact validation (`VP_MODEL_HMAC_KEY`), and size/symlink guards
 - `tests/test_epss_velocity_pre_kev.py`: `EPSSFeedCache` 90-day `epss_history` tracking, EPSS velocity deltas (`7d`/`30d`/slope), Pre-KEV predictions, and `enrichment_snapshots` persistence
 - `tests/test_vpp_ml_cli.py`: `vpp ml` subcommands (`status`, `eval`, `calibrate`, `train`) and JSON outputs
-- `tests/test_remediation_optimizer.py`: `Remediation@1.0` minimum-patch-set clustering, set-cover ranking, `remediation_actions` / `remediation_action_findings` tables (14-table DuckDB schema), and read-only simulation
+- `tests/test_remediation_optimizer.py`: `Remediation@1.0` minimum-patch-set clustering, set-cover ranking, `remediation_actions` / `remediation_action_findings` tables (16-table DuckDB schema), and read-only simulation
 - `tests/test_simulate_cli_and_qbr.py`: `vpp simulate` flags (`--top`, `--goal`, `--action-id`, `--target`), QBR Markdown/JSON exports, and standalone `simulator-html`
 - `tests/test_mcp_server.py`: `vpp mcp` (`stdio` and `streamable-http`), `--allow-write` gating, `Host`/`Origin`/Bearer security checks, and SEP-1865 workbench resource
 - `tests/test_gui_workbench.py`: `vpp gui` local HTTP workbench (`X-VPP-CSRF`, zero-CDN CSP, read-only default vs `--allow-write` deferral/Shadow-IT promotion, exports)
@@ -53,7 +65,7 @@ pip install -e ".[dev,ui]"
 
 ### Core v2.0 DuckDB, Pipeline, CLI & TUI Suites
 
-- `tests/test_storage_duckdb.py`: 14-table DuckDB `.vpp.db` schema (including `v2.0.x -> v2.1.0` automatic migration), `0o600` POSIX permissions, symlink rejection, appender ingestion, deduplication, and parameterized UI/summary queries
+- `tests/test_storage_duckdb.py`: 16-table DuckDB `.vpp.db` schema (including `v2.0.x -> v2.1.0 -> v2.2.0` automatic migration), `0o600` POSIX permissions, symlink rejection, appender ingestion, deduplication, and parameterized UI/summary queries
 - `tests/test_assets_context.py`: `AssetContextMatcher` (5-tier IP/FQDN/URI/CIDR/glob matching & shadow assets) and `DecisionsRegistry` predicates + comment-preserving `upsert_decision`
 - `tests/test_bod_26_04.py`: `--profile bod-26-04` vs `default` SSVC actions (`Act`/`Attend`/`Track*`/`Track`), SLA buckets, and `static_sast` P1-cap guardrail
 - `tests/test_scoring_v2.py`: `Scoring@3.0` dual-track (`cve_threat` + `exposure_weakness`), EPSS v5 monotonic piecewise breakpoints, Signal Reliability weighting, and `score_trace`
@@ -93,6 +105,12 @@ pytest tests/ -v
 
 # Quiet summary run
 pytest -q
+```
+
+### Targeted v2.2 Handoffs, GitOps, OCSF, VEX, CMDB & Accuracy verification
+
+```bash
+pytest tests/test_v22_phase1_gates.py tests/test_mcp_gui_hardening_and_handoff.py tests/test_accuracy_benchmark_gates.py tests/test_scale_operational_caveats.py tests/test_ocsf_parser_and_cloud_correlation.py tests/test_vex_ingestion_and_governance.py tests/test_vulncheck_euvd_overlays.py tests/test_enterprise_cmdb_adapters.py tests/test_gitops_overlays_and_occ.py -v
 ```
 
 ### Targeted v2.1 ML, Remediation, Workbench & Inventory verification
@@ -162,7 +180,13 @@ pytest tests/test_iter1_intel_sec.py tests/test_iter1_math_diff.py tests/test_it
 
 - **`tests/test_topn_exposure_inference.py`**: Consolidated regression and reliability suite covering finding-text and exposure inference rules (replacing the former `test_topn_finding_text_inference.py` and `test_topn_inference_reliability_benchmark.py`). Run it whenever adjusting `tn_triage.json`, exposure rules, or TopN ranking logic.
 
-## Scale & Performance Validation (`benchmarks/bench_scale.py`)
+## Accuracy & Scale Validation (`benchmarks/accuracy/run_accuracy_suite.py` & `benchmarks/bench_scale.py`)
+
+Run the unified Layer 1 (temporal Pre-KEV/EPSS backtest) and Layer 2 (multi-scanner, OCSF, VEX, deduplication, `BOD 26-04` SLA, and closed-loop handoff) accuracy benchmark suite with strict gate enforcement:
+
+```bash
+python benchmarks/accuracy/run_accuracy_suite.py --strict
+```
 
 Use `benchmarks/bench_scale.py` to benchmark end-to-end streaming ingestion, matched-CVE snapshot hydration, the DuckDB pass DAG, and paged UI/summary queries in isolated subprocesses:
 

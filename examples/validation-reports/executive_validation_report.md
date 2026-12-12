@@ -11,7 +11,7 @@ This report translates a real, end-to-end **6-scanner vulnerability management e
 - **3 Image Rebuilds Eliminate 95.8% of Total Risk:** Applying only the **Top 3** container rebuild actions resolves **232 of 243 findings** and cuts total operational risk by **95.8%** — while just **2 actions** clear **100% of CISA KEV** findings (135 findings, **55.2%** risk reduction).
 - **Stale Waivers Caught Before an Audit:** Between Wave 1 and Wave 2, VulnParse-Pin detected **2 invalidated deferrals** (including `CVE-2021-33503`, whose prior risk acceptance broke when it entered CISA KEV and crossed its EPSS limit) and exited `vpp diff --fail-on stale-assumption` with fail-closed CI code **`2`**.
 - **Pre-KEV Early Warning & SAST Noise Caps:** Caught **2 Pre-KEV breakout findings** from live EPSS velocity surges, merged **OpenVAS + Nuclei + Nmap** detections on Shadow IT host `198.51.100.99` into a single asset without duplicate rows, and applied the `0.55` SAST signal-reliability guardrail across **3 static findings** (capping **2** at `P2`/`60-day` while letting **1** ML-corroborated exposed command-injection risk surface at `P1`/`14-day`).
-- **Cryptographic Audit Proof Offline:** Sealed the Wave 2 run with a hash-chained `RunManifest` digest (`sha256:5b647e2e2e4437da972a1e4c578e1449d1426fe1a8d6ddf0e635a8c0b0fed549`) that passed `vpp verify` cleanly (`PASS`) with zero external network calls.
+- **Cryptographic Audit Proof Offline:** Sealed the Wave 2 run with a hash-chained `RunManifest` digest (`sha256:446f9f3c9b5353d200b16877b032027908aa981c1ff214560a1d075b176e8a4c`) that passed `vpp verify` cleanly (`PASS`) with zero external network calls.
 
 ---
 

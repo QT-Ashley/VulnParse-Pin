@@ -1,6 +1,6 @@
 # Config Seam Contract
 
-This document defines the shipped v2.1.0 configuration architecture separating file discovery/provisioning, schema & semantic validation, `v1 -> v2` projection, and typed runtime policy bundles, plus workspace inventory/decision context configs.
+This document defines the shipped v2.2.0 configuration architecture separating file discovery/provisioning, schema & semantic validation, `v1 -> v2` projection, and typed runtime policy bundles, plus workspace inventory/decision context configs and GitOps directory overlays.
 
 ## Objective
 
@@ -9,7 +9,7 @@ Enforce clean boundaries across four stages of runtime configuration plus two wo
 1. **File discovery and provisioning** (`ConfigSource`)
 2. **Draft 2020-12 schema and semantic validation** (`ConfigValidator`)
 3. **Version compatibility projection & typed runtime bundle** (`ConfigProjector`)
-4. **Workspace context configs** (`assets.yaml` via `AssetContextMatcher`, `decisions.yaml` via `DecisionsRegistry`)
+4. **Workspace context configs** (`assets.yaml` / `assets.d/` via `AssetContextMatcher`, `decisions.yaml` / `decisions.d/` via `DecisionsRegistry`)
 
 ## Implemented Contracts
 
@@ -44,10 +44,10 @@ Enforce clean boundaries across four stages of runtime configuration plus two wo
 
 ### Contract D: Workspace Context Configs (`src/vulnparse_pin/core/assets_context.py`, `src/vulnparse_pin/core/inventory_compiler.py`)
 
-Optional per-engagement / per-repository context files are loaded separately from global `AppPaths` configs and validated against Draft 2020-12 schemas:
+Optional per-engagement / per-repository context files or GitOps overlay directories are loaded separately from global `AppPaths` configs and validated against Draft 2020-12 schemas:
 
-- **`assets.yaml` (`--assets`):** Validated against `assets.schema.json` (`version: v1|v2`, `defaults`, `rules[]`, optional inline `decisions[]`) via `AssetContextMatcher.from_file(path, pfh=ctx.pfh)`. Automated compilation, idempotent rule merging, coverage/drift auditing, and Shadow-IT stub bootstrapping are handled by `src/vulnparse_pin/core/inventory_compiler.py` (`vpp assets compile|audit|bootstrap`), which validates compiled output against `assets.schema.json` and writes atomically via `PermFileHandler` + `locked_yaml_file()`.
-- **`decisions.yaml` (`--decisions`):** Validated against `decisions.schema.json` (`version: v1|v2`, `decisions[]`) via `DecisionsRegistry.from_file(path, pfh=ctx.pfh)`.
+- **`assets.yaml` or `assets.d/` (`--assets`):** Validated against `assets.schema.json` (`version: v1|v2`, `defaults`, `rules[]`, optional inline `decisions[]`) via `AssetContextMatcher.from_file(path, pfh=ctx.pfh)` and single-pass `AssetContextMatcher.from_file_with_sha256(...)`. Directory overlays (`assets.d/`) discover immediate `*.yaml`/`*.yml` fragments in deterministic lexicographic order via `discover_yaml_overlay_files()` (ignoring hidden `.*` entries, rejecting symlinks/non-regular files fail-closed, enforcing `32 MiB`/file and `64 MiB` aggregate caps, failing closed on conflicting `defaults`, duplicate rule `id`, or conflicting inline decision `id`, and hashing canonical `[[filename, sha256_hex], ...]`). Automated compilation (`netbox-json`, `netbox-csv`, `aws-ec2`, `gcp-compute`, `azure-vm`, `csv`, `nmap-xml`, `servicenow-json`, `qualys-asset-xml`, `qualys-asset-json`, `crowdstrike-hosts-json`), idempotent rule merging, coverage/drift auditing, and Shadow-IT stub bootstrapping are handled by `src/vulnparse_pin/core/inventory_compiler.py` (`vpp assets compile|audit|bootstrap`), which validates compiled output against `assets.schema.json` and writes atomically via `PermFileHandler` + `locked_yaml_file()`.
+- **`decisions.yaml` or `decisions.d/` (`--decisions`):** Validated against `decisions.schema.json` (`version: v1|v2`, `decisions[]`) via `DecisionsRegistry.from_file(path, pfh=ctx.pfh)` and `DecisionsRegistry.from_file_with_sha256(...)`. Directory overlays (`decisions.d/`) apply identical lexicographic ordering, symlink/cap guards (`32 MiB`/file, `64 MiB` aggregate), and fail-closed duplicate `decision_id` conflict detection; zero-DB-write fragment export (`vpp defer --output-fragment` / `--fragment-dir`) and directory-locked `.vpp.lock` OCC (`409 Conflict` / `ETag` / `If-Match`) enforce `assert_fragment_target_not_protected()` and atomic fragment + DuckDB rollback.
 
 ## Related Docs
 

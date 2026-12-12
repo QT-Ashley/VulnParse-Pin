@@ -1,0 +1,75 @@
+{
+  "@context": "https://openvex.dev/ns/v0.2.0",
+  "@id": "https://vulnparse-pin.bench.test/vex/openvex-gt-v1",
+  "author": "Quashawn Ashley (VulnParse-Pin Accuracy Corpus, Apache-2.0)",
+  "role": "security-engineering",
+  "timestamp": "2026-11-18T12:00:00Z",
+  "version": 1,
+  "tooling": "VulnParse-Pin Accuracy Corpus Generator (Apache-2.0)",
+  "statements": [
+    {
+      "@id": "stmt-openvex-nonkev-tough-cookie",
+      "vulnerability": {
+        "name": "CVE-2023-26136",
+        "aliases": [
+          "GHSA-jchw-253m-c5p7"
+        ],
+        "description": "tough-cookie Prototype Pollution in CookieJar (non-KEV accuracy corpus case)."
+      },
+      "timestamp": "2026-11-18T11:30:00Z",
+      "products": [
+        {
+          "@id": "pkg:npm/tough-cookie@4.1.2",
+          "identifiers": {
+            "purl": "pkg:npm/tough-cookie@4.1.2"
+          }
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "edge-gw configures CookieJar with rejectPublicSuffixes=true and never invokes setCookieSync with untrusted __proto__ domain keys."
+    },
+    {
+      "@id": "stmt-openvex-kev-log4shell-override",
+      "vulnerability": {
+        "name": "CVE-2021-44228",
+        "aliases": [
+          "GHSA-jfh8-c2jp-5v3q"
+        ],
+        "description": "Apache Log4j2 JNDI Remote Code Execution (CISA KEV conflict override accuracy case)."
+      },
+      "timestamp": "2026-11-18T11:45:00Z",
+      "products": [
+        {
+          "@id": "ghcr.io/bench/edge-gw",
+          "subcomponents": [
+            {
+              "@id": "pkg:maven/org.apache.logging.log4j/log4j-core@2.14.1",
+              "identifiers": {
+                "purl": "pkg:maven/org.apache.logging.log4j/log4j-core@2.14.1"
+              }
+            }
+          ]
+        }
+      ],
+      "status": "not_affected",
+      "justification": "inline_mitigations_already_exist",
+      "impact_statement": "Vendor asserts JVM flag formatMsgNoLookups=true mitigates JNDI lookups; VulnParse-Pin must override suppression via VEX_CONFLICT_OVERRIDE when CISA KEV or BOD 26-04 P1 applies."
+    },
+    {
+      "@id": "stmt-openvex-incomplete-missing-justification",
+      "vulnerability": {
+        "name": "CVE-2024-90001",
+        "description": "Database wire protocol resource exhaustion DoS (incomplete not_affected statement missing required justification)."
+      },
+      "timestamp": "2026-11-18T11:50:00Z",
+      "products": [
+        {
+          "@id": "db-01.internal.bench.test"
+        }
+      ],
+      "status": "not_affected",
+      "impact_statement": "Claimed unaffected without canonical OpenVEX justification; must fail closed as advisory_incomplete and never suppress."
+    }
+  ]
+}

@@ -333,7 +333,7 @@ jobs:
             --out-dir bottle-out \
             --metadata-out "bottle-meta/bottle-${BOTTLE_TAG}.json"
 
-          BOTTLE_TAR="bottle-out/vulnparse-pin--${RELEASE_VERSION}.${BOTTLE_TAG}.bottle.tar.gz"
+          BOTTLE_TAR="bottle-out/vulnparse-pin-${RELEASE_VERSION}.${BOTTLE_TAG}.bottle.tar.gz"
           tar -xzf "${BOTTLE_TAR}" -C "${SMOKE_DIR}"
           BOTTLE_BIN="${SMOKE_DIR}/vulnparse-pin/${RELEASE_VERSION}/bin"
           "${BOTTLE_BIN}/vpp" --version | grep -F "${RELEASE_VERSION}"
@@ -565,6 +565,7 @@ jobs:
                       "--sdist-url", sdist_url,
                       "--sdist-sha256", sdist_sha,
                       "--bottle-metadata-dir", "bottle-meta",
+                      "--verify-bottle-dir", "dist",
                       "--out", str(formula_out),
                   ],
                   check=True,

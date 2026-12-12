@@ -614,7 +614,8 @@ def test_write_gated_scan_propose_deferral_and_export(
         ],
     )
     by_id = {r["id"]: r for r in resps}
-    assert len(by_id[1]["result"]["tools"]) == 10
+    assert len(by_id[1]["result"]["tools"]) == 11
+    assert "vpp_create_handoff" in {t["name"] for t in by_id[1]["result"]["tools"]}
 
     scan_sc = by_id[2]["result"]["structuredContent"]
     assert scan_sc["summary"]["total_findings"] > 0

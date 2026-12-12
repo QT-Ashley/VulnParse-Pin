@@ -2,7 +2,7 @@
 
 RunManifest v2 is VulnParse-Pin's provenance, integrity, and audit-defense artifact (`manifest_version: "2.0"`). Built directly from `.vpp.db` via `build_runmanifest_from_db()` (`src/vulnparse_pin/utils/runmanifest.py`), it captures:
 
-- Run metadata (`run_id`, `profile`, `assets_sha256`, `decisions_sha256`, runtime version).
+- Run metadata (`run_id`, `profile`, `assets_sha256`, `decisions_sha256`, `vex_sha256`, runtime version).
 - SHA-256 input & configuration fingerprints (`inputs.input_files_sha256`, `config_hashes`).
 - Output file paths and SHA-256 digests (`outputs`, `output_hashes`) across the exported artifact bundle.
 - Threat-intelligence metadata & snapshot statistics (`enrichment_summary`).
@@ -27,13 +27,13 @@ Top-level sections (`runManifest.schema.json`, Draft 2020-12):
 
 - `manifest_version` (`"2.0"`)
 - `runmanifest_mode` (`"compact"` or `"expanded"`)
-- `run_id`, `profile`, `assets_sha256`, `decisions_sha256`
+- `run_id`, `profile`, `assets_sha256`, `decisions_sha256`, `vex_sha256` (when `--vex` is supplied)
 - `generated_at_utc`
 - `runtime` (`vulnparse_version`, `python_version`, `platform`)
-- `inputs` (`target_path`, `target_sha256`, `input_files`, `input_files_sha256`, `baseline_run_id`)
-- `config_hashes` (`config_yaml_sha256`, `scoring_json_sha256`, `tn_triage_json_sha256`, `assets_sha256`, `decisions_sha256`)
+- `inputs` (`target_path`, `target_sha256`, `input_files`, `input_files_sha256`, `baseline_run_id`, `vex_sha256`)
+- `config_hashes` (`config_yaml_sha256`, `scoring_json_sha256`, `tn_triage_json_sha256`, `assets_sha256`, `decisions_sha256`, `vex_sha256`)
 - `outputs` & `output_hashes` (in `--output-all`, hashes all 6 written output keys: `json`, `csv`, `executive_markdown`, `technical_markdown`, `dossier_markdown`, `dossier_html`)
-- `enrichment_summary` (`kev_enabled`, `epss_enabled`, `nvd_enabled`, `exploit_enabled`, `ghsa_enabled`, `osv_enabled`, `intel_metadata`, `stats`)
+- `enrichment_summary` (`kev_enabled`, `epss_enabled`, `nvd_enabled`, `exploit_enabled`, `ghsa_enabled`, `osv_enabled`, `vulncheck_kev_enabled`, `euvd_enabled`, `intel_metadata` including `vulncheck_euvd_cache_sha256`, `stats`)
 - `pass_summaries`
 - `decision_ledger`
 - `ml_governance` (`ml_mode` [`off` | `shadow` | `active`], `provider` [`auto` | `core` | `onnx`], `model_ids[]`, `model_hashes{}` mapping each model ID to its `sha256:...` digest)
@@ -48,7 +48,7 @@ The embedded `decision_ledger` mirrors the DuckDB `ledger_events` table with an 
 - `entry_hash` protects every entry body and `evidence_digest`.
 - `chain_root` anchors the final entry hash.
 
-The ledger records ingestion quality gates (CSV drops, malformed skips, strict-ingestion / confidence rejections), ACI summaries, Scoring summaries, Triage outcomes, and webhook emission statuses.
+The ledger records ingestion quality gates (CSV drops, malformed skips, `INGESTION_UNSUPPORTED_OCSF_CLASS_SKIPPED`, strict-ingestion / confidence rejections), ACI summaries, Scoring summaries, Triage outcomes (including `VEX_CONFLICT_OVERRIDE` when active evidence overrides a VEX `not_affected` claim), remediation handoffs (`REMEDIATION_HANDOFF_CREATED`), GUI/MCP write audits, and webhook emission statuses.
 
 ## Output Modes
 

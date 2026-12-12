@@ -29,6 +29,7 @@ DEFAULT_SIGNAL_RELIABILITY_WEIGHTS: Dict[str, float] = {
     "credentialed_host": 1.0,
     "sca_container": 0.90,
     "uncredentialed_banner": 0.85,
+    "cloud_cspm": 0.85,
     "static_sast": 0.55,
     "network_probe": 0.80,
 }
@@ -40,6 +41,50 @@ DEFAULT_EPSS_BREAKPOINTS: list[list[float]] = [
     [0.50, 4.2],
     [1.0, 5.0],
 ]
+
+_EXPOSURE_TRACK_BONUS_FIELDS = frozenset(
+    {
+        "aci_high_impact_bonus",
+        "aci_exposure_bonus",
+        "aci_chain_bonus",
+        "cwe_high_impact_bonus",
+        "exposure_bonus",
+    }
+)
+_EXPOSURE_TRACK_ALLOWED_FIELDS = frozenset(
+    {"severity_base", "aci_high_impact_caps", *_EXPOSURE_TRACK_BONUS_FIELDS}
+)
+
+
+def _project_explicit_signal_reliability(sig_rel: dict, *, label: str) -> Dict[str, Any]:
+    """Preserve only explicitly provided signal_reliability keys without injecting defaults."""
+    unknown_keys = sorted(set(sig_rel.keys()) - {"enabled", "weights"})
+    if unknown_keys:
+        raise RuntimeError(
+            f"{label} signal_reliability contains unsupported key(s): {', '.join(unknown_keys)}."
+        )
+    projected: Dict[str, Any] = {}
+    if "enabled" in sig_rel and sig_rel["enabled"] is not None:
+        if not isinstance(sig_rel["enabled"], bool):
+            raise RuntimeError(
+                f"{label} signal_reliability.enabled must be a boolean (got {sig_rel['enabled']!r})."
+            )
+        projected["enabled"] = sig_rel["enabled"]
+    if "weights" in sig_rel and sig_rel["weights"] is not None:
+        if not isinstance(sig_rel["weights"], dict):
+            raise RuntimeError(f"{label} signal_reliability.weights must be an object.")
+        weights_out: Dict[str, float] = {}
+        for k, v in sig_rel["weights"].items():
+            w = ConfigValidator._coerce_finite_float(
+                v, field_path=f"signal_reliability.weights.{k}"
+            )
+            if w < 0.0 or w > 2.0:
+                raise RuntimeError(
+                    f"{label} signal_reliability.weights.{k} must be between 0.0 and 2.0 (got {w!r})."
+                )
+            weights_out[str(k).strip().lower()] = w
+        projected["weights"] = weights_out
+    return projected
 
 
 def normalize_triage_profile(raw_profile: Any) -> str:
@@ -65,19 +110,22 @@ def _project_global_v1_to_v2(global_cfg: dict) -> dict:
         out["profile"] = "default"
 
     sig_rel = out.get("signal_reliability")
-    if not isinstance(sig_rel, dict):
-        out["signal_reliability"] = {
-            "enabled": True,
-            "weights": dict(DEFAULT_SIGNAL_RELIABILITY_WEIGHTS),
-        }
-    else:
-        weights = dict(DEFAULT_SIGNAL_RELIABILITY_WEIGHTS)
-        if isinstance(sig_rel.get("weights"), dict):
-            weights.update({str(k): float(v) for k, v in sig_rel["weights"].items()})
-        out["signal_reliability"] = {
-            "enabled": bool(sig_rel.get("enabled", True)),
-            "weights": weights,
-        }
+    if isinstance(sig_rel, dict):
+        out["signal_reliability"] = _project_explicit_signal_reliability(
+            sig_rel, label="Global config"
+        )
+    elif sig_rel is not None:
+        raise RuntimeError("Global config signal_reliability must be an object.")
+
+    enrich_cfg = out.get("enrichment")
+    if isinstance(enrich_cfg, dict) and "signal_reliability" in enrich_cfg:
+        enr_sig_rel = enrich_cfg.get("signal_reliability")
+        if isinstance(enr_sig_rel, dict):
+            enrich_cfg["signal_reliability"] = _project_explicit_signal_reliability(
+                enr_sig_rel, label="Global config enrichment"
+            )
+        elif enr_sig_rel is not None:
+            raise RuntimeError("Global config enrichment.signal_reliability must be an object.")
 
     triage = out.get("triage")
     if not isinstance(triage, dict):
@@ -151,11 +199,10 @@ def _project_scoring_v1_to_v2(scoring_cfg: dict) -> dict:
         evp.setdefault("heuristic_exploit", 0.0)
 
     sig_rel = out.get("signal_reliability")
-    if not isinstance(sig_rel, dict):
-        out["signal_reliability"] = {
-            "enabled": True,
-            "weights": dict(DEFAULT_SIGNAL_RELIABILITY_WEIGHTS),
-        }
+    if isinstance(sig_rel, dict):
+        out["signal_reliability"] = _project_explicit_signal_reliability(
+            sig_rel, label="Scoring config"
+        )
 
     return out
 
@@ -352,13 +399,65 @@ class ConfigValidator:
             "cvss_provenance_weights",
         ):
             section = scoring_config.get(section_name)
-            if isinstance(section, dict):
+            if section is not None:
+                if not isinstance(section, dict):
+                    raise RuntimeError(
+                        f"Scoring config {section_name} must be an object (got {type(section).__name__})."
+                    )
                 ConfigValidator._validate_numeric_mapping(section, field_prefix=section_name)
+
+    @staticmethod
+    def _require_strict_non_negative_number(val: Any, *, field_path: str) -> float:
+        """Require a real finite non-negative int/float, rejecting bool, str, NaN, and Inf."""
+        if isinstance(val, bool):
+            raise RuntimeError(f"Scoring config {field_path} must be numeric, got bool ({val!r}).")
+        if isinstance(val, (str, bytes)) or not isinstance(val, (int, float)):
+            raise RuntimeError(
+                f"Scoring config {field_path} must be numeric, got {type(val).__name__} ({val!r})."
+            )
+        num = float(val)
+        if not math.isfinite(num):
+            raise RuntimeError(f"Scoring config {field_path} must be a finite number (got {val!r}).")
+        if num < 0.0:
+            raise RuntimeError(f"Scoring config {field_path} must be >= 0 (got {val!r}).")
+        return num
 
     @staticmethod
     def _validate_numeric_mapping(mapping: dict, *, field_prefix: str) -> None:
         for k, val in mapping.items():
             full_key = f"{field_prefix}.{k}"
+            if field_prefix == "exposure_track":
+                if isinstance(val, float) and not math.isfinite(val):
+                    raise RuntimeError(f"Scoring config {full_key} must be a finite number (got {val!r}).")
+                if k not in _EXPOSURE_TRACK_ALLOWED_FIELDS:
+                    raise RuntimeError(
+                        f"Scoring config {full_key} is not a supported exposure_track property."
+                    )
+                if k == "severity_base":
+                    if not isinstance(val, dict):
+                        raise RuntimeError(
+                            f"Scoring config {full_key} must be an object (got {type(val).__name__})."
+                        )
+                    for sk, sv in val.items():
+                        ConfigValidator._require_strict_non_negative_number(
+                            sv, field_path=f"{full_key}.{sk}"
+                        )
+                elif k == "aci_high_impact_caps":
+                    if isinstance(val, (str, bytes)) or not isinstance(val, (list, tuple)):
+                        raise RuntimeError(
+                            f"Scoring config {full_key} must be a list of strings (got {type(val).__name__})."
+                        )
+                    for idx, item in enumerate(val):
+                        if not isinstance(item, str) or not item.strip():
+                            raise RuntimeError(
+                                f"Scoring config {full_key}[{idx}] must be a non-empty string (got {item!r})."
+                            )
+                else:
+                    ConfigValidator._require_strict_non_negative_number(val, field_path=full_key)
+                continue
+            if field_prefix == "exposure_track.severity_base":
+                ConfigValidator._require_strict_non_negative_number(val, field_path=full_key)
+                continue
             if isinstance(val, dict):
                 ConfigValidator._validate_numeric_mapping(val, field_prefix=full_key)
             elif isinstance(val, list):

@@ -182,6 +182,7 @@ class Services:
     run_id: Optional[str] = None
     asset_matcher: Optional[Any] = None
     decisions_registry: Optional[Any] = None
+    vex_registry: Optional[Any] = None
 
 
 @dataclass(frozen=True)
@@ -221,10 +222,11 @@ class RunContext:
     run_id: Optional[str] = None
     asset_matcher: Optional[Any] = None
     decisions_registry: Optional[Any] = None
+    vex_registry: Optional[Any] = None
 
     def __post_init__(self) -> None:
         if self.services is not None:
-            for attr in ("enrichment_stats", "db", "run_id", "asset_matcher", "decisions_registry"):
+            for attr in ("enrichment_stats", "db", "run_id", "asset_matcher", "decisions_registry", "vex_registry"):
                 if getattr(self, attr) is None:
                     svc_val = getattr(self.services, attr, None)
                     if svc_val is not None:

@@ -410,12 +410,47 @@
           <tr><td>Shadow Assets New / Resolved</td><td>{{ diff.summary.shadow_assets_new | default(0) }} / {{ diff.summary.shadow_assets_resolved | default(0) }}</td></tr>
         </tbody>
       </table>
+      {% if diff.handoff_verifications %}
+      <h3>Closed-Loop Handoff Verification</h3>
+      <p>Post-patch verification of remediation handoff contracts against the target scan, confirming cryptographic integrity, expected finding closures, and absence of new P1 or CISA KEV exposures on touched assets.</p>
+      <table>
+        <thead>
+          <tr>
+            <th>Handoff ID</th>
+            <th>Status</th>
+            <th>Integrity</th>
+            <th>Findings Closed</th>
+            <th>Remaining</th>
+            <th>New P1/KEV Regressions</th>
+            <th>Risk Reduced (Obs / Proj)</th>
+            <th>Summary</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for hv in diff.handoff_verifications %}
+          <tr>
+            <td><code>{{ hv.handoff_id or 'unknown' }}</code></td>
+            <td><span class="badge {% if hv.status == 'VERIFIED_CLOSED' %}badge-ok{% elif hv.status == 'PARTIALLY_CLOSED' %}badge-p2{% else %}badge-p1{% endif %}">{{ hv.status or 'UNKNOWN' }}</span></td>
+            <td>{{ 'Verified' if hv.integrity_verified else 'Unverified' }}</td>
+            <td>{{ (hv.closed_finding_ids | default([])) | length }} / {{ hv.expected_findings_count | default(((hv.closed_finding_ids | default([])) | length) + ((hv.remaining_finding_ids | default([])) | length)) }}</td>
+            <td>{{ (hv.remaining_finding_ids | default([])) | length }}</td>
+            <td>{{ (hv.new_p1_or_kev_finding_ids | default([])) | length }}</td>
+            <td>{{ hv.observed_risk_reduced | fmt_score }} / {{ hv.projected_risk_reduced | fmt_score }}</td>
+            <td>{{ hv.summary or '' }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+      {% endif %}
     </section>
     {% endif %}
 
     <section>
       <h2>Shadow / Unmatched Asset Disclosure</h2>
       {% if shadow_assets %}
+      {% if shadow_assets_truncated %}
+      <p><em>Showing top {{ shadow_assets | length }} of {{ total_shadow_assets }} unmatched shadow assets.</em></p>
+      {% endif %}
       <table>
         <thead><tr><th>Asset ID</th><th>Host / IP / Target</th><th>Exposed</th><th>Findings</th><th>KEV</th><th>Max Op Score</th></tr></thead>
         <tbody>

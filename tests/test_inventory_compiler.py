@@ -225,6 +225,10 @@ def test_pillar1_all_seven_sources_and_auto_detection(tmp_path: Path) -> None:
         "azure-vm",
         "csv",
         "nmap-xml",
+        "servicenow-json",
+        "qualys-asset-xml",
+        "qualys-asset-json",
+        "crowdstrike-hosts-json",
     )
 
     fixtures = _write_seven_source_fixtures(tmp_path)

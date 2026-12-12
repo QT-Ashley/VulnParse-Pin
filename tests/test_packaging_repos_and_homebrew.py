@@ -1472,7 +1472,7 @@ def test_homebrew_bottle_tarball_layout_and_formula_render(tmp_path: Path) -> No
         metadata_out=meta_out,
     )
     bottle_path = Path(res["path"])
-    assert bottle_path.name == "vulnparse-pin--2.1.0.arm64_sequoia.bottle.tar.gz"
+    assert bottle_path.name == "vulnparse-pin-2.1.0.arm64_sequoia.bottle.tar.gz"
     assert re.match(r"^[0-9a-f]{64}$", res["sha256"])
     assert bottle_path.read_bytes()[4:8] == b"\x00\x00\x00\x00"  # deterministic gzip mtime=0
     assert json.loads(meta_out.read_text("utf-8"))["sha256"] == res["sha256"]
@@ -2186,7 +2186,7 @@ def test_b_p1_3_and_b_p2_3_homebrew_audit_fail_closed_and_output_symlink_refusal
     # 6. Pre-write os.lstat symlink refusal on bottle_path, metadata_out, and render-formula args.out (incl. dangling)
     sym_out_dir = tmp_path / "sym-bottle-out"
     sym_out_dir.mkdir()
-    dangling_bottle = sym_out_dir / "vulnparse-pin--2.1.0.x86_64_linux.bottle.tar.gz"
+    dangling_bottle = sym_out_dir / "vulnparse-pin-2.1.0.x86_64_linux.bottle.tar.gz"
     dangling_bottle.symlink_to(tmp_path / "nonexistent-target.tar.gz")
     with pytest.raises(ValueError, match="symlink"):
         hb.build_bottle_tarball(
@@ -3235,3 +3235,151 @@ def test_f07_ephemeral_gpg_signer_hostile_tmpdir_macro_safety_and_cached_binarie
     assert "rpmsign" in recorded_good
     assert recorded_good.count("rpmkeys") >= 2
     assert not poison_hit.exists(), "Poisoned gpg/gpgconf/rpmsign/rpmkeys/rpm on PATH was unexpectedly executed"
+
+
+def test_homebrew_single_hyphen_release_url_parity_and_verify_bottle_dir(tmp_path: Path) -> None:
+    """Homebrew GitHub Releases bottles must use single-hyphen URL filenames and fail closed on --/missing/tamper/symlink."""
+    assets_dir = _create_dummy_cli_assets(tmp_path / "cli-assets")
+
+    def _make_libexec_with_textual(root: Path, ver: str) -> Path:
+        site_pkgs = root / "site-packages"
+        vpp_di = site_pkgs / f"vulnparse_pin-{ver.replace('-', '')}.dist-info"
+        vpp_di.mkdir(parents=True)
+        (vpp_di / "METADATA").write_text(
+            f"Metadata-Version: 2.4\nName: VulnParse-Pin\nVersion: {ver}\nLicense-Expression: Apache-2.0\n",
+            encoding="utf-8",
+        )
+        txt_di = site_pkgs / "textual-2.1.0.dist-info"
+        txt_di.mkdir(parents=True)
+        (txt_di / "METADATA").write_text(
+            "Metadata-Version: 2.4\nName: textual\nVersion: 2.1.0\nLicense-Expression: MIT\n",
+            encoding="utf-8",
+        )
+        (site_pkgs / "vulnparse_pin").mkdir()
+        (site_pkgs / "vulnparse_pin" / "__init__.py").write_text(f'__version__ = "{ver}"\n', encoding="utf-8")
+        return root
+
+    # 1. Single-hyphen output matches Homebrew Bottle::Filename#url_encode for stable and pre-release versions
+    for ver, tag in (("9.8.7", "arm64_sequoia"), ("9.8.7-rc1", "x86_64_linux")):
+        expected_fn = f"vulnparse-pin-{ver}.{tag}.bottle.tar.gz"
+        assert hb.expected_release_bottle_filename("vulnparse-pin", ver, tag) == expected_fn
+        assert "--" not in expected_fn
+        libexec = _make_libexec_with_textual(tmp_path / f"libexec-{ver}", ver)
+        out_dir = tmp_path / f"out-{ver}"
+        meta_dir = tmp_path / f"meta-{ver}"
+        meta_file = meta_dir / f"bottle-{tag}.json"
+        assert (
+            hb.main(
+                [
+                    "build",
+                    "--version",
+                    ver,
+                    "--bottle-tag",
+                    tag,
+                    "--libexec-dir",
+                    str(libexec),
+                    "--cli-assets-dir",
+                    str(assets_dir),
+                    "--out-dir",
+                    str(out_dir),
+                    "--metadata-out",
+                    str(meta_file),
+                ]
+            )
+            == 0
+        )
+        assert (out_dir / expected_fn).is_file()
+        assert not (out_dir / f"vulnparse-pin--{ver}.{tag}.bottle.tar.gz").exists()
+        meta_payload = json.loads(meta_file.read_text(encoding="utf-8"))
+        assert meta_payload["filename"] == expected_fn
+
+        formula_out = tmp_path / f"formula-{ver}.rb"
+        assert (
+            hb.main(
+                [
+                    "render-formula",
+                    "--version",
+                    ver,
+                    "--sdist-url",
+                    f"https://github.com/QT-Ashley/VulnParse-Pin/releases/download/v{ver}/vulnparse_pin-{ver}.tar.gz",
+                    "--sdist-sha256",
+                    "a" * 64,
+                    "--bottle-metadata-dir",
+                    str(meta_dir),
+                    "--verify-bottle-dir",
+                    str(out_dir),
+                    "--out",
+                    str(formula_out),
+                ]
+            )
+            == 0
+        )
+        assert formula_out.is_file()
+
+    # 2. Adversarial fail-closed verification gates on verify_rendered_formula_assets & metadata filename
+    ver = "9.8.7"
+    tag = "arm64_sequoia"
+    good_dir = tmp_path / f"out-{ver}"
+    good_formula = (tmp_path / f"formula-{ver}.rb").read_text(encoding="utf-8")
+    good_name = f"vulnparse-pin-{ver}.{tag}.bottle.tar.gz"
+    good_bytes = (good_dir / good_name).read_bytes()
+
+    # 2a. Legacy double-hyphen bottle triggers explicit 404 guard (even if single-hyphen also absent/present)
+    legacy_dir = tmp_path / "legacy-double-hyphen"
+    legacy_dir.mkdir()
+    (legacy_dir / f"vulnparse-pin--{ver}.{tag}.bottle.tar.gz").write_bytes(good_bytes)
+    with pytest.raises(ValueError, match="double-hyphen"):
+        hb.verify_rendered_formula_assets(formula_text=good_formula, bottle_dir=legacy_dir, version=ver)
+
+    # 2b. Missing single-hyphen bottle fails closed
+    empty_dir = tmp_path / "empty-bottles"
+    empty_dir.mkdir()
+    with pytest.raises(FileNotFoundError, match="missing"):
+        hb.verify_rendered_formula_assets(formula_text=good_formula, bottle_dir=empty_dir, version=ver)
+
+    # 2c. Tampered bottle bytes fail closed on SHA-256 mismatch
+    tamper_dir = tmp_path / "tampered-bottles"
+    tamper_dir.mkdir()
+    (tamper_dir / good_name).write_bytes(good_bytes + b"tamper")
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        hb.verify_rendered_formula_assets(formula_text=good_formula, bottle_dir=tamper_dir, version=ver)
+
+    # 2d. Symlinked bottle asset fails closed (os.lstat)
+    sym_dir = tmp_path / "symlink-bottles"
+    sym_dir.mkdir()
+    (sym_dir / good_name).symlink_to(good_dir / good_name)
+    with pytest.raises(ValueError, match="Symlink"):
+        hb.verify_rendered_formula_assets(formula_text=good_formula, bottle_dir=sym_dir, version=ver)
+
+    # 2e. Metadata JSON with legacy double-hyphen filename fails closed inside render-formula
+    bad_meta_dir = tmp_path / "bad-meta-double-hyphen"
+    bad_meta_dir.mkdir()
+    bad_meta = json.loads((tmp_path / f"meta-{ver}" / f"bottle-{tag}.json").read_text(encoding="utf-8"))
+    bad_meta["filename"] = f"vulnparse-pin--{ver}.{tag}.bottle.tar.gz"
+    (bad_meta_dir / f"bottle-{tag}.json").write_text(json.dumps(bad_meta), encoding="utf-8")
+    with pytest.raises(ValueError, match="filename mismatch"):
+        hb.main(
+            [
+                "render-formula",
+                "--version",
+                ver,
+                "--sdist-url",
+                f"https://github.com/QT-Ashley/VulnParse-Pin/releases/download/v{ver}/vulnparse_pin-{ver}.tar.gz",
+                "--sdist-sha256",
+                "a" * 64,
+                "--bottle-metadata-dir",
+                str(bad_meta_dir),
+                "--out",
+                str(tmp_path / "should-not-write.rb"),
+            ]
+        )
+
+    # 3. Workflow parity: zero legacy double-hyphen bottle names and --verify-bottle-dir wired across all 3 pipelines
+    for rel_wf in (
+        ".github/workflows/release.yml",
+        ".github/workflows/release-rehearsal.yml",
+        ".gitlab-ci.yml",
+    ):
+        wf_text = (REPO_ROOT / rel_wf).read_text(encoding="utf-8")
+        assert "vulnparse-pin--" not in wf_text, f"Legacy double-hyphen bottle reference still in {rel_wf}"
+        assert "--verify-bottle-dir" in wf_text, f"{rel_wf} must verify rendered formula bottle URLs via --verify-bottle-dir"

@@ -42,7 +42,9 @@ Dockerfile.lab.dockerignore
 docker-compose.lab.yml
 scripts/*
 !scripts/generate_validation_showcase.py
+!scripts/generate_v22_validation_reports.py
 !scripts/check_release_drift.py
+!scripts/pull_cmdb_snapshot.py
 .lab_targets/
 .agents/
 FINDINGS_BOARD.md
@@ -52,6 +54,8 @@ FINDINGS_BOARD.md
 !samples/operational_v21/**
 !examples/validation-reports/
 !examples/validation-reports/**
+!examples/v22-accuracy-and-scale-reports/
+!examples/v22-accuracy-and-scale-reports/**
 !packaging/
 !packaging/**
 
@@ -62,12 +66,18 @@ FINDINGS_BOARD.md
 !benchmarks/ml/scorecard.json
 !benchmarks/ml/corpus/
 !benchmarks/ml/corpus/**
+!benchmarks/accuracy/accuracy_scorecard.json
+!benchmarks/accuracy/corpus/
+!benchmarks/accuracy/corpus/**
 
 # Sensitive keys, signatures, env files, runtime DBs & built package artifacts (ordered after all ! negations)
 .env
 .env.*
 *.env
 .vpp*.db*
+*.vpp.db*
+nas-vpp-lab.sh
+nas-ug-lab.sh
 *.key
 *.pem
 *.asc
@@ -81,3 +91,5 @@ packaging/**/__pycache__/
 packaging/**/*.py[cod]
 benchmarks/ml/corpus/**/__pycache__/
 benchmarks/ml/corpus/**/*.py[cod]
+benchmarks/accuracy/**/__pycache__/
+benchmarks/accuracy/**/*.py[cod]

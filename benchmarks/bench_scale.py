@@ -41,12 +41,26 @@ from vulnparse_pin.core.assets_context import AssetContextMatcher, DecisionsRegi
 from vulnparse_pin.core.classes.dataclass import FeedCachePolicy, FeedSpec, RunContext, Services
 from vulnparse_pin.core.classes.execution_manifest import LedgerService
 from vulnparse_pin.core.config_projector import ConfigProjector
-from vulnparse_pin.core.passes import run_v2_duckdb_pipeline
+from vulnparse_pin.core.diff_engine import DiffEngine
+from vulnparse_pin.core.handoff import build_remediation_handoff
+from vulnparse_pin.core.id import (
+    canonicalize_target_key,
+    make_asset_id_v2,
+    make_finding_id_v2,
+    normalize_hostname_value,
+    normalize_image_or_repo,
+    normalize_ip_value,
+    normalize_target_uri,
+)
+from vulnparse_pin.core.passes import run_v2_duckdb_pipeline, simulate_remediation
 from vulnparse_pin.core.schema_detector import SchemaDetector
 from vulnparse_pin.io.pfhandler import PermFileHandler
 from vulnparse_pin.parsers import PARSER_SPECS
-from vulnparse_pin.storage.db import VppDatabase
+from vulnparse_pin.reporting.renderer import render_dossier_html, render_dossier_markdown
+from vulnparse_pin.storage.db import VppDatabase, copy_readonly_duckdb_snapshot, open_for_write_non_pfh
 from vulnparse_pin.storage.repositories import (
+    _CVE_RE,
+    _safe_int,
     get_run_summary_counts,
     get_shadow_assets,
     query_findings_page,
@@ -138,6 +152,23 @@ class ScaleBenchmarkResult:
     db_size_mib: float
     profile: str
     batch_size: int
+    lifecycle: bool = False
+    hosts_requested: Optional[int] = None
+    wave1_sec: Optional[float] = None
+    wal_bytes_before_checkpoint: Optional[int] = None
+    wal_bytes_after_checkpoint: Optional[int] = None
+    checkpoint_sec: Optional[float] = None
+    db_bytes: Optional[int] = None
+    handoff_sec: Optional[float] = None
+    projected_findings_closed: Optional[int] = None
+    handoff_id: Optional[str] = None
+    ro_query_ms: Optional[float] = None
+    render_sec: Optional[float] = None
+    dossier_md_bytes: Optional[int] = None
+    dossier_html_bytes: Optional[int] = None
+    diff_verify_sec: Optional[float] = None
+    handoff_verification_status: Optional[str] = None
+    verified_closed_count: Optional[int] = None
 
 
 def _peak_rss_mib() -> float:
@@ -172,8 +203,11 @@ def _build_cve_pool(total: int) -> List[str]:
     return cves
 
 
-def _build_host_pool(total: int) -> List[_HostSpec]:
-    host_count = max(12, min(1200, total // 250))
+def _build_host_pool(total: int, host_count_override: Optional[int] = None) -> List[_HostSpec]:
+    if host_count_override is not None:
+        host_count = max(1, int(host_count_override))
+    else:
+        host_count = max(12, min(1200, total // 250))
     hosts: List[_HostSpec] = []
     for i in range(host_count):
         octet3 = (i // 200) + 1
@@ -181,11 +215,15 @@ def _build_host_pool(total: int) -> List[_HostSpec]:
         is_shadow = (i % 7) == 6
         is_edge = (i % 4) == 0
         if is_shadow:
-            ip = f"198.51.100.{octet4}"
+            shadow_o3 = 100 + ((i // 200) % 100)
+            ip = f"198.51.{shadow_o3}.{octet4}"
             hostname = f"shadow-node-{i:04d}.unmanaged.test"
             ports = (22, 80, 8443)
         elif is_edge:
-            ip = f"203.0.113.{octet4}"
+            if i < 200:
+                ip = f"203.0.113.{octet4}"
+            else:
+                ip = f"198.18.{octet3}.{octet4}"
             hostname = f"edge-svc-{i:04d}.prod.acme.test"
             ports = (80, 443, 8443)
         elif i % 3 == 0:
@@ -252,6 +290,7 @@ def _generate_assets_and_decisions(
             "  - id: rule-edge-net",
             "    cidrs:",
             "      - 203.0.113.0/24",
+            "      - 198.18.0.0/15",
             "    internet_facing: true",
             "    criticality: critical",
             "    owner: edge-ops",
@@ -806,6 +845,186 @@ def _iter_multi_scanner_batches(
                 yield batch
 
 
+def _build_wave1_asset_lookup(db: VppDatabase, run_id: str) -> Dict[Tuple[str, str], str]:
+    """Map normalized Wave 1 asset identifiers and aliases back to canonical asset_id."""
+    lookup: Dict[Tuple[str, str], str] = {}
+    rows = db.execute(
+        "SELECT asset_id, ip_address, hostname, target_uri, image_or_repo FROM assets WHERE run_id = ?",
+        [run_id],
+    ).fetchall()
+    for aid, ip_addr, host, uri, img in rows:
+        aid_s = str(aid)
+        n_ip = normalize_ip_value(ip_addr) if ip_addr else None
+        n_host = normalize_hostname_value(host) if host else None
+        n_uri = normalize_target_uri(uri) if uri else None
+        n_img = normalize_image_or_repo(img) if img else None
+        if n_ip and n_host:
+            lookup[("ip_host", f"{n_ip}|{n_host}")] = aid_s
+        if n_ip:
+            lookup.setdefault(("ip", n_ip), aid_s)
+        if n_host:
+            lookup.setdefault(("host", n_host), aid_s)
+        if n_uri:
+            lookup.setdefault(("uri", n_uri), aid_s)
+        if n_img:
+            lookup.setdefault(("img", n_img), aid_s)
+
+    alias_rows = db.execute(
+        "SELECT asset_id, alias_type, alias_value FROM asset_aliases WHERE run_id = ?",
+        [run_id],
+    ).fetchall()
+    for aid, atype, aval in alias_rows:
+        if not aval:
+            continue
+        aid_s = str(aid)
+        if atype == "ip":
+            n_ip = normalize_ip_value(aval)
+            if n_ip:
+                lookup.setdefault(("ip", n_ip), aid_s)
+        elif atype == "hostname":
+            n_host = normalize_hostname_value(aval)
+            if n_host:
+                lookup.setdefault(("host", n_host), aid_s)
+        elif atype in ("target_uri", "uri"):
+            n_uri = normalize_target_uri(aval)
+            if n_uri:
+                lookup.setdefault(("uri", n_uri), aid_s)
+        elif atype == "image_or_repo":
+            n_img = normalize_image_or_repo(aval)
+            if n_img:
+                lookup.setdefault(("img", n_img), aid_s)
+    return lookup
+
+
+def _record_finding_id_for_filter(
+    rec: Dict[str, Any],
+    *,
+    matcher: AssetContextMatcher,
+    wave1_asset_lookup: Dict[Tuple[str, str], str],
+    asset_cache: Dict[Tuple[Any, ...], str],
+) -> str:
+    """Compute canonical v2 finding_id for a normalized scanner record matching repositories.py."""
+    raw_ip = rec.get("ip_address")
+    raw_host = rec.get("hostname")
+    raw_uri = rec.get("target_uri")
+    raw_img = rec.get("image_or_repo")
+    raw_explicit_aid = rec.get("asset_id")
+    explicit_aid = (str(raw_explicit_aid).strip() if raw_explicit_aid is not None else "") or None
+    cache_key = (raw_ip, raw_host, raw_uri, raw_img, raw_explicit_aid)
+    aid = asset_cache.get(cache_key)
+    if aid is None:
+        matched = matcher.resolve(
+            ip=raw_ip,
+            hostname=raw_host,
+            target_uri=raw_uri,
+            image_or_repo=raw_img,
+            asset_id=explicit_aid,
+        )
+        if matched.inventory_status != "unmatched_shadow":
+            aid = matched.asset_id
+        else:
+            n_ip = normalize_ip_value(raw_ip) if raw_ip else None
+            n_host = normalize_hostname_value(raw_host) if raw_host else None
+            n_uri = normalize_target_uri(raw_uri) if raw_uri else None
+            n_img = normalize_image_or_repo(raw_img) if raw_img else None
+            aid = (
+                (wave1_asset_lookup.get(("ip_host", f"{n_ip}|{n_host}")) if (n_ip and n_host) else None)
+                or (wave1_asset_lookup.get(("img", n_img)) if n_img else None)
+                or (wave1_asset_lookup.get(("uri", n_uri)) if n_uri else None)
+                or (wave1_asset_lookup.get(("ip", n_ip)) if n_ip else None)
+                or (wave1_asset_lookup.get(("host", n_host)) if n_host else None)
+                or matched.asset_id
+            )
+            if not aid:
+                ckey = canonicalize_target_key(
+                    ip=raw_ip,
+                    hostname=raw_host,
+                    target_uri=raw_uri,
+                    image_or_repo=raw_img,
+                    explicit_asset_id=explicit_aid,
+                )
+                aid = make_asset_id_v2(ckey)
+        asset_cache[cache_key] = aid
+
+    raw_cves = rec.get("cves") or []
+    if isinstance(raw_cves, str):
+        raw_cves = [raw_cves]
+    explicit_pcve = rec.get("primary_cve")
+    primary_cve: Optional[str] = None
+    if explicit_pcve:
+        ep_s = str(explicit_pcve).strip()
+        if _CVE_RE.match(ep_s):
+            primary_cve = ep_s.upper()
+    if primary_cve is None:
+        clean_cves: List[str] = []
+        for item in raw_cves:
+            if not item:
+                continue
+            s = str(item).strip()
+            if _CVE_RE.match(s):
+                u = s.upper()
+                if u not in clean_cves:
+                    clean_cves.append(u)
+        if clean_cves:
+            primary_cve = clean_cves[0] if len(clean_cves) == 1 else sorted(clean_cves)[0]
+
+    if primary_cve is not None:
+        return make_finding_id_v2(aid, f"cve={primary_cve}")
+
+    raw_sig = rec.get("scanner_sig") or ""
+    scanner_sig = raw_sig.strip() if type(raw_sig) is str else str(raw_sig).strip()
+    raw_title = rec.get("title")
+    title = (
+        raw_title.strip()
+        if type(raw_title) is str and raw_title.strip()
+        else str(raw_title or scanner_sig or "Untitled Finding").strip()
+    )
+    raw_proto = rec.get("protocol")
+    proto = raw_proto.strip().lower() if type(raw_proto) is str and raw_proto.strip() else None
+    raw_port = rec.get("affected_port")
+    aff_port = raw_port if type(raw_port) is int else _safe_int(raw_port)
+    loc_uri = rec.get("location_uri")
+    raw_line = rec.get("line_number")
+    line_num = raw_line if type(raw_line) is int else _safe_int(raw_line)
+    purl = rec.get("package_purl")
+    loc_part = str(loc_uri or raw_uri or "").strip()
+    sig_part = scanner_sig.lower()
+    norm_title = " ".join(title.lower().split())[:120]
+    dedup_key = (
+        f"nocve|sig={sig_part}|svc={proto or '-'}:{aff_port if aff_port is not None else '-'}|"
+        f"loc={loc_part}|line={line_num if line_num is not None else '-'}|"
+        f"purl={purl or '-'}|title={norm_title}"
+    )
+    return make_finding_id_v2(aid, dedup_key)
+
+
+def _iter_filtered_wave2_batches(
+    ctx: RunContext,
+    scan_files: Sequence[Path],
+    batch_size: int,
+    *,
+    excluded_finding_ids: Set[str],
+    matcher: AssetContextMatcher,
+    wave1_asset_lookup: Dict[Tuple[str, str], str],
+) -> Iterator[List[Dict[str, Any]]]:
+    """Stream Wave 2 scanner batches excluding findings patched by the Wave 1 handoff."""
+    asset_cache: Dict[Tuple[Any, ...], str] = {}
+    for batch in _iter_multi_scanner_batches(ctx, scan_files, batch_size):
+        kept = [
+            rec
+            for rec in batch
+            if _record_finding_id_for_filter(
+                rec,
+                matcher=matcher,
+                wave1_asset_lookup=wave1_asset_lookup,
+                asset_cache=asset_cache,
+            )
+            not in excluded_finding_ids
+        ]
+        if kept:
+            yield kept
+
+
 def run_single_scale(
     num_findings: int,
     *,
@@ -813,6 +1032,8 @@ def run_single_scale(
     batch_size: int = 10_000,
     seed: int = 42,
     keep_temp: bool = False,
+    hosts: Optional[int] = None,
+    lifecycle: bool = False,
 ) -> ScaleBenchmarkResult:
     rng = random.Random(seed)
     tmp_dir = Path(tempfile.mkdtemp(prefix=f"vpp_bench_{num_findings}_"))
@@ -822,30 +1043,30 @@ def run_single_scale(
         # 0. Generate synthetic multi-scanner dataset + intel snapshots (timed separately)
         t_gen0 = time.perf_counter()
         cves = _build_cve_pool(num_findings)
-        hosts = _build_host_pool(num_findings)
+        host_pool = _build_host_pool(num_findings, host_count_override=hosts)
         n_nessus, n_trivy, n_nuclei, n_semgrep = _split_counts(num_findings)
 
         scan_files: List[Path] = []
         if n_nessus > 0:
             p = tmp_dir / "synthetic.nessus"
-            _write_nessus_xml(p, n_nessus, hosts, cves)
+            _write_nessus_xml(p, n_nessus, host_pool, cves)
             scan_files.append(p)
         if n_trivy > 0:
             p = tmp_dir / "synthetic_trivy.sarif"
-            _write_trivy_sarif(p, n_trivy, hosts, cves)
+            _write_trivy_sarif(p, n_trivy, host_pool, cves)
             scan_files.append(p)
         if n_nuclei > 0:
             p = tmp_dir / "synthetic_nuclei.jsonl"
-            _write_nuclei_jsonl(p, n_nuclei, hosts, cves)
+            _write_nuclei_jsonl(p, n_nuclei, host_pool, cves)
             scan_files.append(p)
         if n_semgrep > 0:
             p = tmp_dir / "synthetic_semgrep.sarif"
-            _write_semgrep_sarif(p, n_semgrep, hosts)
+            _write_semgrep_sarif(p, n_semgrep, host_pool)
             scan_files.append(p)
 
         nmap_path = tmp_dir / "synthetic_nmap.xml"
-        _write_nmap_xml(nmap_path, hosts)
-        assets_path, decisions_path = _generate_assets_and_decisions(tmp_dir, hosts)
+        _write_nmap_xml(nmap_path, host_pool)
+        assets_path, decisions_path = _generate_assets_and_decisions(tmp_dir, host_pool)
         intel_paths = _generate_intel_snapshot(tmp_dir / "intel", cves, rng)
         synth_gen_s = time.perf_counter() - t_gen0
 
@@ -907,21 +1128,22 @@ def run_single_scale(
             nvd_cache.target_cves = set(matched_cves)
             nvd_cache._parse_feed(str(intel_paths["nvd"]))
 
+        enrichment_sources = {
+            "nvd_cache": nvd_cache,
+            "epss_data": epss_data,
+            "kev_data": kev_data,
+            "exploit_data": exploit_data,
+        }
         populate_enrichment_snapshots(
             db,
             run_id,
             ctx,
-            {
-                "nvd_cache": nvd_cache,
-                "epss_data": epss_data,
-                "kev_data": kev_data,
-                "exploit_data": exploit_data,
-            },
+            enrichment_sources,
             target_cves=matched_cves,
         )
         enrichment_s = time.perf_counter() - t2_0
 
-        # Stage 3: Full v2 DuckDB pipeline (Nmap + ACI@2.0 + Scoring@3.0 + Triage@2.0 + TopN@2.0 + Summary@2.0)
+        # Stage 3: Full v2 DuckDB pipeline (Nmap + ACI@2.0 + Scoring@3.0 + Triage@2.0 + Remediation@1.0 + TopN@2.0 + Summary@2.0)
         t3_0 = time.perf_counter()
         run_v2_duckdb_pipeline(
             ctx,
@@ -931,6 +1153,7 @@ def run_single_scale(
             decisions_registry=decisions_registry,
         )
         pipeline_s = time.perf_counter() - t3_0
+        wave1_s = time.perf_counter() - t_pipe0
 
         # Stage 4: Paged UI query + summary query + shadow assets query
         t4_0 = time.perf_counter()
@@ -942,14 +1165,156 @@ def run_single_scale(
 
         total_s = time.perf_counter() - t_pipe0
 
+        wal_before: Optional[int] = None
+        wal_after: Optional[int] = None
+        checkpoint_sec: Optional[float] = None
+        lifecycle_db_bytes: Optional[int] = None
+        handoff_sec: Optional[float] = None
+        projected_closed: Optional[int] = None
+        handoff_id: Optional[str] = None
+        ro_query_ms: Optional[float] = None
+        render_sec: Optional[float] = None
+        dossier_md_bytes: Optional[int] = None
+        dossier_html_bytes: Optional[int] = None
+        diff_verify_sec: Optional[float] = None
+        handoff_status: Optional[str] = None
+        verified_closed_cnt: Optional[int] = None
+
+        if lifecycle:
+            # 1b. Post-Wave-1 WAL compaction & byte accounting
+            t_cp0 = time.perf_counter()
+            cp_stats = db.checkpoint()
+            checkpoint_sec = round(time.perf_counter() - t_cp0, 4)
+            wal_before = int(cp_stats["wal_bytes_before"])
+            wal_after = int(cp_stats["wal_bytes_after"])
+            lifecycle_db_bytes = int(cp_stats["db_bytes_after"]) + wal_after
+
+            # 2. Counterfactual simulation + RemediationHandoff@1.0 sealing
+            t_ho0 = time.perf_counter()
+            sim_result = simulate_remediation(db, run_id, top_n=1)
+            handoff = build_remediation_handoff(db, run_id=run_id, top_n=1)
+            handoff_sec = round(time.perf_counter() - t_ho0, 4)
+            projected_closed = int((handoff.get("projected_impact") or {}).get("findings_closed") or 0)
+            sim_delta_closed = int((sim_result.get("delta") or {}).get("finding_count") or 0)
+            if projected_closed < 1 or projected_closed != sim_delta_closed:
+                raise RuntimeError(
+                    f"Handoff/simulate projection mismatch: handoff={projected_closed}, simulate={sim_delta_closed}"
+                )
+            handoff_id = str(handoff["handoff_id"])
+
+            # 3. Concurrent zero-source-write RO snapshot & GUI/MCP query latency probe
+            snap_path = tmp_dir / "ro_probe.vpp.db"
+            try:
+                copy_readonly_duckdb_snapshot(db_path, snap_path)
+                t_ro0 = time.perf_counter()
+                with VppDatabase(snap_path, read_only=True) as ro_db:
+                    ro_rows, ro_p1_total = query_findings_page(
+                        ro_db, run_id, priority_tier="P1", limit=100, offset=0
+                    )
+                    _ = len(ro_rows)
+                    ro_summary = get_run_summary_counts(ro_db, run_id)
+                    if int(ro_summary["total_findings"]) != int(summary_counts["total_findings"]):
+                        raise RuntimeError("RO snapshot summary mismatch against Wave 1 DB.")
+                    if int(ro_p1_total) != int(p1_total):
+                        raise RuntimeError("RO snapshot P1 count mismatch against Wave 1 DB.")
+                    _ = get_shadow_assets(ro_db, run_id)
+                ro_query_ms = round((time.perf_counter() - t_ro0) * 1000.0, 2)
+            finally:
+                snap_path.unlink(missing_ok=True)
+                Path(f"{snap_path}.wal").unlink(missing_ok=True)
+
+            # 4. Bounded Dossier Markdown + HTML render
+            t_ren0 = time.perf_counter()
+            dossier_md = render_dossier_markdown(db, run_id)
+            dossier_html = render_dossier_html(db, run_id)
+            render_sec = round(time.perf_counter() - t_ren0, 4)
+            dossier_md_bytes = len(dossier_md.encode("utf-8"))
+            dossier_html_bytes = len(dossier_html.encode("utf-8"))
+            del dossier_md
+            del dossier_html
+
+            # 5. Wave 2 patched scan + DiffEngine closed-loop handoff verification
+            expected_closed_fids = {
+                str(fid)
+                for fid in ((handoff.get("verification_contract") or {}).get("expected_closed_finding_ids") or [])
+                if fid
+            }
+            wave1_asset_lookup = _build_wave1_asset_lookup(db, run_id)
+            run_id_w2 = f"{run_id}-wave2"
+            ctx_w2 = _make_bench_ctx(tmp_dir, db, run_id_w2, profile)
+            db.ensure_run(
+                run_id_w2,
+                vpp_version="2.0.0",
+                profile=profile,
+                input_files=[p.name for p in scan_files],
+                baseline_run_id=run_id,
+            )
+            db.ingest_normalized_batches(
+                run_id_w2,
+                _iter_filtered_wave2_batches(
+                    ctx_w2,
+                    scan_files,
+                    batch_size,
+                    excluded_finding_ids=expected_closed_fids,
+                    matcher=matcher,
+                    wave1_asset_lookup=wave1_asset_lookup,
+                ),
+                asset_matcher=matcher,
+            )
+            matched_cves_w2 = {
+                r[0]
+                for r in db.execute(
+                    "SELECT DISTINCT cve_id FROM finding_cves WHERE run_id = ?",
+                    [run_id_w2],
+                ).fetchall()
+                if r[0]
+            }
+            populate_enrichment_snapshots(
+                db,
+                run_id_w2,
+                ctx_w2,
+                enrichment_sources,
+                target_cves=matched_cves_w2,
+            )
+            run_v2_duckdb_pipeline(
+                ctx_w2,
+                bundle=bundle,
+                profile=profile,
+                nmap_path=str(nmap_path),
+                decisions_registry=decisions_registry,
+            )
+            db.checkpoint()
+
+            t_diff0 = time.perf_counter()
+            diff_report = DiffEngine(db, decisions_registry=decisions_registry).compare(
+                run_id,
+                run_id_w2,
+                persist=False,
+                verify_handoffs=[handoff],
+                auto_verify_recorded_handoffs=False,
+            )
+            diff_verify_sec = round(time.perf_counter() - t_diff0, 4)
+            if len(diff_report.handoff_verifications) != 1:
+                raise RuntimeError(
+                    f"Expected 1 handoff verification result, got {len(diff_report.handoff_verifications)}."
+                )
+            hv = diff_report.handoff_verifications[0]
+            handoff_status = str(hv.status)
+            verified_closed_cnt = len(hv.closed_finding_ids)
+            if handoff_status != "VERIFIED_CLOSED":
+                raise RuntimeError(
+                    f"Lifecycle Wave 2 handoff verification failed: status={handoff_status}, summary={hv.summary}"
+                )
+
         # Flush DuckDB WAL cleanly before reading .vpp.db disk footprint
         db.close()
         db = None
-        db_bytes = db_path.stat().st_size if db_path.exists() else 0
+        final_db_bytes = db_path.stat().st_size if db_path.exists() else 0
         wal_path = Path(f"{db_path}.wal")
         if wal_path.exists():
-            db_bytes += wal_path.stat().st_size
-        db_size_mib = db_bytes / (1024.0 * 1024.0)
+            final_db_bytes += wal_path.stat().st_size
+        reported_db_bytes = lifecycle_db_bytes if lifecycle_db_bytes is not None else final_db_bytes
+        db_size_mib = reported_db_bytes / (1024.0 * 1024.0)
 
         raw_cnt = int(ingest_stats["raw_findings_ingested"])
         uniq_cnt = int(ingest_stats["unique_findings_ingested"])
@@ -975,6 +1340,23 @@ def run_single_scale(
             db_size_mib=round(db_size_mib, 2),
             profile=profile,
             batch_size=batch_size,
+            lifecycle=bool(lifecycle),
+            hosts_requested=int(hosts) if hosts is not None else None,
+            wave1_sec=round(wave1_s, 3) if lifecycle else None,
+            wal_bytes_before_checkpoint=wal_before,
+            wal_bytes_after_checkpoint=wal_after,
+            checkpoint_sec=checkpoint_sec,
+            db_bytes=reported_db_bytes if lifecycle else None,
+            handoff_sec=handoff_sec,
+            projected_findings_closed=projected_closed,
+            handoff_id=handoff_id,
+            ro_query_ms=ro_query_ms,
+            render_sec=render_sec,
+            dossier_md_bytes=dossier_md_bytes,
+            dossier_html_bytes=dossier_html_bytes,
+            diff_verify_sec=diff_verify_sec,
+            handoff_verification_status=handoff_status,
+            verified_closed_count=verified_closed_cnt,
         )
     finally:
         if db is not None:
@@ -989,6 +1371,27 @@ def run_single_scale(
 
 
 def _format_markdown_table(results: Sequence[ScaleBenchmarkResult]) -> str:
+    if any(r.lifecycle for r in results):
+        headers = (
+            "| Raw Findings | Unique | Assets (Shadow) | Wave1 (s) | Checkpoint (s) | "
+            "WAL Before -> After (B) | Handoff (s) / Closed | RO Query (ms) | "
+            "Render (s) | Diff Verify (s) / Status | Peak RSS (MiB) | `.vpp.db` (MiB) |"
+        )
+        sep = "| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
+        rows = [headers, sep]
+        for r in results:
+            rows.append(
+                f"| {r.raw_findings:,} | {r.unique_findings:,} | "
+                f"{r.total_assets:,} ({r.shadow_assets:,}) | "
+                f"{(r.wave1_sec or r.total_s):.3f} | {(r.checkpoint_sec or 0.0):.4f} | "
+                f"{(r.wal_bytes_before_checkpoint or 0):,} -> {(r.wal_bytes_after_checkpoint or 0):,} | "
+                f"{(r.handoff_sec or 0.0):.3f} / {(r.projected_findings_closed or 0):,} | "
+                f"{(r.ro_query_ms or 0.0):.2f} | {(r.render_sec or 0.0):.3f} | "
+                f"{(r.diff_verify_sec or 0.0):.3f} / {r.handoff_verification_status or 'N/A'} | "
+                f"{r.peak_rss_mib:.2f} | {r.db_size_mib:.2f} |"
+            )
+        return "\n".join(rows)
+
     headers = (
         "| Raw Findings | Unique Findings | Assets (Shadow) | Parse+Ingest (s) | "
         "Enrich (s) | Pipeline DAG (s) | UI+Summary (s) | Total (s) | "
@@ -1016,6 +1419,8 @@ def _run_isolated_subprocess(
     batch_size: int,
     seed: int,
     keep_temp: bool,
+    hosts: Optional[int] = None,
+    lifecycle: bool = False,
 ) -> ScaleBenchmarkResult:
     cmd = [
         sys.executable,
@@ -1030,6 +1435,10 @@ def _run_isolated_subprocess(
         str(seed),
         "--_single-json",
     ]
+    if hosts is not None:
+        cmd.extend(["--hosts", str(hosts)])
+    if lifecycle:
+        cmd.append("--lifecycle")
     if keep_temp:
         cmd.append("--keep-temp")
     proc = subprocess.run(cmd, check=True, capture_output=True, text=True)
@@ -1041,14 +1450,26 @@ def _run_isolated_subprocess(
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Reproducible multi-scanner v2.0 DuckDB scale benchmark for VulnParse-Pin."
+        description="Reproducible multi-scanner v2 DuckDB scale & full-lifecycle benchmark for VulnParse-Pin."
     )
     parser.add_argument(
         "--findings",
         action="append",
         type=int,
         dest="findings",
-        help="Target raw finding count (repeatable, e.g. --findings 500000 --findings 700000). Defaults to 500000 and 700000.",
+        help="Target raw finding count (repeatable, e.g. --findings 250000 --findings 500000 --findings 1000000).",
+    )
+    parser.add_argument(
+        "--hosts",
+        type=int,
+        default=None,
+        help="Optional explicit synthetic host pool size (e.g. 500..2000).",
+    )
+    parser.add_argument(
+        "--lifecycle",
+        action="store_true",
+        default=False,
+        help="Execute full operational lifecycle (Wave 1 + checkpoint + handoff + RO snapshot + Dossier render + Wave 2 diff verification).",
     )
     parser.add_argument(
         "--profile",
@@ -1086,7 +1507,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
 
     args = parser.parse_args(argv)
-    targets = args.findings or [500_000, 700_000]
+    if args.hosts is not None and args.hosts < 1:
+        parser.error(f"--hosts must be >= 1, got {args.hosts}")
+    if args.findings:
+        targets = args.findings
+    elif args.lifecycle:
+        targets = [250_000, 500_000, 1_000_000]
+    else:
+        targets = [500_000, 700_000]
     for t in targets:
         if t < 1:
             parser.error(f"--findings must be >= 1, got {t}")
@@ -1099,8 +1527,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 batch_size=args.batch_size,
                 seed=args.seed,
                 keep_temp=args.keep_temp,
+                hosts=args.hosts,
+                lifecycle=args.lifecycle,
             )
-        print(json.dumps(asdict(res)))
+        print(json.dumps(asdict(res), allow_nan=False))
         return 0
 
     results: List[ScaleBenchmarkResult] = []
@@ -1112,6 +1542,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 batch_size=args.batch_size,
                 seed=args.seed,
                 keep_temp=args.keep_temp,
+                hosts=args.hosts,
+                lifecycle=args.lifecycle,
             )
         )
     else:
@@ -1123,6 +1555,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     batch_size=args.batch_size,
                     seed=args.seed,
                     keep_temp=args.keep_temp,
+                    hosts=args.hosts,
+                    lifecycle=args.lifecycle,
                 )
             )
 
@@ -1134,22 +1568,38 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "cpu_count": os.cpu_count(),
         "profile": args.profile,
         "batch_size": args.batch_size,
+        "lifecycle": bool(args.lifecycle),
+        "hosts": args.hosts,
     }
 
-    print("### VulnParse-Pin v2.0.0 Scale Benchmark Results\n")
+    heading = (
+        "### VulnParse-Pin Full-Lifecycle Scale Benchmark Results\n"
+        if args.lifecycle
+        else "### VulnParse-Pin v2.0.0 Scale Benchmark Results\n"
+    )
+    print(heading)
     print(
         f"- **Environment**: Python `{env_info['python']}`, `{env_info['platform']}`, "
-        f"`{env_info['cpu_count']}` CPUs, profile `{args.profile}`, batch size `{args.batch_size}`\n"
+        f"`{env_info['cpu_count']}` CPUs, profile `{args.profile}`, batch size `{args.batch_size}`"
+        + (f", hosts `{args.hosts}`" if args.hosts is not None else "")
+        + (", mode `lifecycle`" if args.lifecycle else "")
+        + "\n"
     )
     print(_format_markdown_table(results))
 
     if args.json_out is not None:
-        args.json_out.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "environment": env_info,
             "results": [asdict(r) for r in results],
         }
-        args.json_out.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        with open_for_write_non_pfh(
+            args.json_out,
+            label="Scale benchmark JSON output",
+            encoding="utf-8",
+            file_mode=0o644,
+            dir_mode=0o755,
+        ) as fh:
+            fh.write(json.dumps(payload, indent=2, allow_nan=False) + "\n")
         print(f"\nWrote JSON results to {args.json_out}")
 
     return 0

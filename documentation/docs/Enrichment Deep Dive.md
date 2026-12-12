@@ -1,12 +1,12 @@
 # Enrichment Deep Dive
 
-This document explains VulnParse-Pin v2.1.0 (`Apache-2.0`) threat-intelligence enrichment sources, unified CVSS provenance, EPSS velocity and Pre-KEV hydration, DuckDB snapshot hydration (`enrichment_snapshots`), and fail-closed security controls.
+This document explains VulnParse-Pin **v2.2.0** (`Apache-2.0`) threat-intelligence enrichment sources, unified CVSS provenance, EPSS velocity and Pre-KEV hydration, VulnCheck KEV++ & ENISA EUVD overlays, DuckDB snapshot hydration (`enrichment_snapshots`), and fail-closed security controls.
 
 ## Purpose
 
-Enrichment augments normalized findings with external threat intelligence and authoritative severity/exploitability provenance without overwriting raw scanner observations. In v2.1.0, matched CVE and Package URL (`package_purl`) intelligence—alongside trailing EPSS velocity metrics and optional offline `PreKEVModel` breakout predictions—is hydrated per `run_id` into DuckDB's `enrichment_snapshots` table and `runs.intel_metadata_json`.
+Enrichment augments normalized findings with external threat intelligence and authoritative severity/exploitability provenance without overwriting raw scanner observations. In **v2.2.0**, matched CVE and Package URL (`package_purl`) intelligence—alongside trailing EPSS velocity metrics, optional offline `PreKEVModel` breakout predictions, and VulnCheck KEV++ / ENISA EUVD extended intelligence—is hydrated per `run_id` into DuckDB's `enrichment_snapshots` table and `runs.intel_metadata_json`.
 
-## Enrichment Sources (6 Source Families)
+## Enrichment Sources (7 Source Families / 6 Signed SQLite Caches)
 
 | Source | Cache / Storage | Lookup Keys | Key Signals Hydrated |
 | --- | --- | --- | --- |
@@ -15,6 +15,7 @@ Enrichment augments normalized findings with external threat intelligence and au
 | **NVD** | `nvd/feeds/*.json.gz` + `nvd_cache.sqlite3` | `CVE` | CVSS v4.0/v3.1/v3.0/v2.0 vector & score, `cvss_provenance` (`NVD` vs `CNA`), `source_identifier` |
 | **GHSA** | `ghsa_cache.sqlite3` (API or offline JSON/dir) | `CVE`, `GHSA`, `package_purl` | Advisory IDs, CVSS v4/v3, references (`ghsa_package_index` PURL matching) |
 | **OSV** | `osv_cache.sqlite3` (offline JSON/dir/`.zip`) | `CVE`, `GHSA`, `package_purl` | Advisory IDs, CVSS v4/v3/v2, references (`osv_package_index` PURL matching) |
+| **VulnCheck KEV++ & ENISA EUVD** | `vulncheck_euvd_cache.sqlite3` + `.sig.json` | `CVE` | `in_vulncheck_kev`, `vulncheck_ransomware`, `euvd_id`, `euvd_exploited`, `euvd_score` |
 | **Exploit-DB** | `files_exploit.csv` (`FeedCacheManager`) + text heuristic | `CVE`, finding text | `verified_exploit`, `exploit_refs_json`, separated from `heuristic_exploit_mention` |
 
 ### CISA KEV (`KEVFeedCache`)
@@ -46,6 +47,13 @@ Enrichment augments normalized findings with external threat intelligence and au
 - Optional offline advisory source activated via `--osv <PATH>` (JSON file, ecosystem directory, or `.zip` bundle) or `vpp intel sync --feed osv --osv <PATH>`.
 - Indexes advisories in `osv_cache.sqlite3` (`osv_advisories`, `osv_cve_index`, `osv_ghsa_index`, `osv_package_index`) with `<= 900`-parameter chunked queries and strict zip path-traversal / zip-bomb validation (`OSVSecurityError`).
 
+### VulnCheck KEV++ & ENISA EUVD (`vulncheck_euvd.py`, `VulnCheckEuvdCache`)
+
+- Implemented in `src/vulnparse_pin/utils/vulncheck_euvd.py`, persisting records in the 6th signed `0o600` SQLite cache (`vulncheck_euvd_cache.sqlite3` + `.sig.json`).
+- **Offline snapshots:** Accepts `--vulncheck-kev <PATH>` and `--euvd <PATH>` on `vpp scan` and `vpp intel sync` (JSON, JSONL/NDJSON, CSV; `MAX_SNAPSHOT_BYTES = 64 MiB`, symlink/loop rejection via `O_NOFOLLOW`, `NaN`/`Infinity` rejection).
+- **Opt-in pinned-IP HTTPS refresh:** `vpp intel sync --feed vulncheck --vulncheck-online [--vulncheck-token-env VULNCHECK_API_TOKEN]` and `vpp intel sync --feed euvd --euvd-online` enforce HTTPS-only, pinned public-IP SSRF guards, redirect rejection, and a `64 MiB` response cap (blocked fail-closed under `--offline`).
+- **Statutory boundary preservation:** `compute_extended_intel_bonus()` adds a bounded supplemental scoring bonus (`+1.5` VulnCheck / `+1.0` EUVD, capped at `<= +1.5`) under `--profile default` when `in_kev == False`, while contributing `0.0` under `--profile bod-26-04` and when CISA KEV is already active.
+
 ### Exploit-DB & Negation-Aware Heuristics
 
 - **Verified exploit references:** `files_exploit.csv` (from Exploit-DB or `--exploit-db <CSV>`) populates `verified_exploit = True` and `exploit_refs_json`.
@@ -68,14 +76,14 @@ NVD > CNA > GHSA > OSV > Scanner-Supplied > Missing
 In `vpp scan`, `populate_enrichment_snapshots()` (`src/vulnparse_pin/app/enrichment.py`):
 
 1. Queries `.vpp.db` for only the distinct CVEs (`finding_cves` / `findings.primary_cve`) and `package_purl`s present in the current `run_id`.
-2. Hydrates KEV, EPSS v5 (plus `epss_delta_7d`, `epss_delta_30d`, `epss_slope`, and `PreKEVModel` fields when `ml.mode != "off"`), NVD, GHSA, OSV, and Exploit-DB records and computes source-attributed confidence (`enrichment.confidence`, `model_version: v2`).
+2. Hydrates KEV, EPSS v5 (plus `epss_delta_7d`, `epss_delta_30d`, `epss_slope`, and `PreKEVModel` fields when `ml.mode != "off"`), NVD, GHSA, OSV, VulnCheck KEV++, ENISA EUVD, and Exploit-DB records and computes source-attributed confidence (`enrichment.confidence`, `model_version: v2`).
 3. Bulk-inserts snapshot rows via DuckDB `appender` into `_stg_enrich_snap` -> `INSERT OR REPLACE INTO enrichment_snapshots` and updates `runs.intel_metadata_json`.
 
 ## Integrity, Network & Inspection Controls
 
-- **HMAC anti-downgrade:** When `VP_FEED_CACHE_HMAC_KEY` (`FeedCacheManager`) or `VP_SQLITE_HMAC_KEY` (all 5 SQLite caches) is set, plain `sha256` sidecars or unsigned pre-existing DBs fail verification closed with zero auto-resign; tampered SQLite caches are quarantined to `.tampered.<UTCSTAMP>`.
-- **HTTPS streaming:** Remote fetches use `_open_https_stream` / `stream_https_get_bytes` (`allow_redirects=False` with per-hop HTTPS validation, `MAX_REMOTE_FEED_BYTES = 200 MiB`, `MAX_DECOMPRESSED_FEED_BYTES = 2 GiB`, `MAX_NVD_META_BYTES = 1 MiB`).
-- **Read-only inspection:** `vpp intel status` verifies cache integrity and row counts read-only (`?mode=ro`) without mutating files or resigning caches.
+- **HMAC anti-downgrade & hard-fail SQLite guards:** When `VP_FEED_CACHE_HMAC_KEY` (`FeedCacheManager`) or `VP_SQLITE_HMAC_KEY` (all 6 SQLite caches) is set, plain `sha256` sidecars or unsigned pre-existing DBs fail verification closed with zero auto-resign; tampered SQLite caches (NVD, EPSS, KEV, GHSA, OSV) and `FeedCacheManager` files are quarantined to unique `.tampered.<UTCSTAMP>.<pid>.<hex>` backups (failing closed on symlink/non-regular collisions). All 6 SQLite caches reject `symlink`, `non-regular`, `world-writable`, `unreadable` (`0o000` even under UID 0), and `unexpected-sidecar` (`-wal`/`-shm`/`-journal`, including orphan sidecars) states fail-closed—even under `--refresh-cache` or `--allow-regen`—and detect post-verification TOCTOU swaps.
+- **HTTPS streaming & pre-egress validation:** Remote fetches use `_open_https_stream` / `stream_https_get_bytes` (`allow_redirects=False` with per-hop HTTPS validation, `MAX_REMOTE_FEED_BYTES = 200 MiB`, `MAX_DECOMPRESSED_FEED_BYTES = 2 GiB`, `MAX_NVD_META_BYTES = 1 MiB`). Local feed override paths (`--nvd`, `--ghsa`, `--osv`, `--kev-feed`, `--epss-feed`, `--exploit-db`, `--vulncheck-kev`, `--euvd`) are validated upfront before any network egress.
+- **Read-only inspection & single-feed sync isolation:** `vpp intel status` verifies cache integrity and row counts read-only (`?mode=ro` + `PRAGMA query_only = ON` + `PRAGMA quick_check`) without mutating files or resigning caches. Single-feed `vpp intel sync` for `kev`, `epss`, `exploit_db`, `ghsa`, `osv`, `vulncheck`, or `euvd` skips NVD cache initialization.
 
 ## Related pages
 

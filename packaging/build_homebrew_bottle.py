@@ -59,6 +59,15 @@ def validate_bottle_tag(tag: str) -> str:
     return tag
 
 
+def expected_release_bottle_filename(formula_name: str, version: str, bottle_tag: str) -> str:
+    """Return the single-hyphen filename Homebrew Bottle::Filename#url_encode fetches from GitHub Releases."""
+    validate_version(version)
+    validate_bottle_tag(bottle_tag)
+    if formula_name != "vulnparse-pin":
+        raise ValueError(f"Unsupported formula_name: {formula_name!r}")
+    return f"{formula_name}-{version}.{bottle_tag}.bottle.tar.gz"
+
+
 def validate_sha256(digest: str, label: str = "sha256") -> str:
     if not digest or not SHA256_RE.match(digest):
         raise ValueError(f"Invalid {label} (expected 64 lowercase hex chars): {digest!r}")
@@ -454,7 +463,7 @@ def build_bottle_tarball(
     _assert_not_symlink_dir_if_exists(out_dir, "out_dir")
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    bottle_filename = f"{formula_name}--{version}.{bottle_tag}.bottle.tar.gz"
+    bottle_filename = expected_release_bottle_filename(formula_name, version, bottle_tag)
     bottle_path = out_dir / bottle_filename
     _assert_not_symlink_output(bottle_path, "bottle_path")
     if metadata_out is not None:
@@ -608,6 +617,80 @@ def render_formula(
     return rendered
 
 
+_FORMULA_ROOT_URL_RE = re.compile(r'^\s*root_url\s+"([^"]+)"\s*$', re.MULTILINE)
+_FORMULA_BOTTLE_SHA_RE = re.compile(
+    r'^\s*sha256\s+cellar:\s+:any_skip_relocation,\s+([a-z0-9_]+):\s+"([0-9a-f]{64})"\s*$',
+    re.MULTILINE,
+)
+
+
+def verify_rendered_formula_assets(
+    *,
+    formula_text: str,
+    bottle_dir: Path,
+    version: str,
+    formula_name: str = "vulnparse-pin",
+) -> int:
+    """Verify every bottle declared in a rendered formula exists in bottle_dir with single-hyphen GitHub Releases name & matching SHA-256."""
+    clean_version = validate_version(version)
+    if formula_name != "vulnparse-pin":
+        raise ValueError(f"Unsupported formula_name: {formula_name!r}")
+
+    st_dir = os.lstat(bottle_dir)
+    if stat.S_ISLNK(st_dir.st_mode) or not stat.S_ISDIR(st_dir.st_mode):
+        raise ValueError(f"bottle_dir must be a real non-symlink directory: {bottle_dir}")
+
+    root_match = _FORMULA_ROOT_URL_RE.search(formula_text)
+    if not root_match:
+        raise ValueError("Rendered formula is missing bottle root_url declaration")
+    root_url = root_match.group(1).strip()
+    validate_sdist_url(root_url)
+    if "ghcr.io" in root_url.lower():
+        raise ValueError(
+            f"Unexpected GHCR root_url {root_url!r}; single-hyphen GitHub Releases bottle check does not apply"
+        )
+
+    matches = _FORMULA_BOTTLE_SHA_RE.findall(formula_text)
+    if not matches:
+        raise ValueError("Rendered formula contains no bottle sha256 entries to verify")
+
+    seen_tags: set[str] = set()
+    for tag, expected_sha in matches:
+        clean_tag = validate_bottle_tag(tag)
+        if clean_tag in seen_tags:
+            raise ValueError(f"Duplicate bottle tag in rendered formula: {clean_tag!r}")
+        seen_tags.add(clean_tag)
+
+        legacy_double_hyphen = bottle_dir / f"{formula_name}--{clean_version}.{clean_tag}.bottle.tar.gz"
+        if os.path.lexists(legacy_double_hyphen):
+            raise ValueError(
+                f"Legacy double-hyphen bottle filename {legacy_double_hyphen.name!r} detected in {bottle_dir}; "
+                "Homebrew Bottle::Filename#url_encode fetches single-hyphen filenames from GitHub Releases "
+                "(double-hyphen assets return HTTP 404)."
+            )
+
+        expected_name = expected_release_bottle_filename(formula_name, clean_version, clean_tag)
+        bottle_file = bottle_dir / expected_name
+        try:
+            st_file = os.lstat(bottle_file)
+        except FileNotFoundError as exc:
+            raise FileNotFoundError(
+                f"Expected Homebrew release bottle asset missing from {bottle_dir}: {expected_name}"
+            ) from exc
+        if stat.S_ISLNK(st_file.st_mode):
+            raise ValueError(f"Symlink bottle asset forbidden in {bottle_dir}: {bottle_file}")
+        if not stat.S_ISREG(st_file.st_mode):
+            raise ValueError(f"Expected regular file for bottle asset in {bottle_dir}: {bottle_file}")
+
+        actual_sha = hashlib.sha256(bottle_file.read_bytes()).hexdigest()
+        if actual_sha != expected_sha:
+            raise ValueError(
+                f"Bottle SHA-256 mismatch for {expected_name}: expected {expected_sha}, got {actual_sha}"
+            )
+
+    return len(seen_tags)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Build Homebrew bottles and render Formula/vulnparse-pin.rb."
@@ -640,6 +723,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Directory containing bottle-*.json metadata files produced by `build`.",
     )
     r_cmd.add_argument("--template", type=Path, default=DEFAULT_TEMPLATE_PATH)
+    r_cmd.add_argument(
+        "--verify-bottle-dir",
+        type=Path,
+        default=None,
+        help="Verify rendered formula bottle URLs and SHA-256 digests against built bottle tarballs in this directory.",
+    )
     r_cmd.add_argument("--out", type=Path, required=True)
 
     args = parser.parse_args(argv)
@@ -671,6 +760,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 payload = json.loads(meta_file.read_text(encoding="utf-8"))
                 tag = str(payload["tag"])
                 sha = str(payload["sha256"])
+                if "filename" in payload:
+                    expected_fn = expected_release_bottle_filename("vulnparse-pin", args.version, tag)
+                    actual_fn = str(payload["filename"])
+                    if actual_fn != expected_fn:
+                        raise ValueError(
+                            f"Bottle metadata filename mismatch in {meta_file.name}: "
+                            f"got {actual_fn!r}, expected single-hyphen GitHub Releases filename {expected_fn!r}"
+                        )
                 if tag in bottles and bottles[tag] != sha:
                     raise ValueError(f"Conflicting SHA-256 for bottle tag {tag}")
                 bottles[tag] = sha
@@ -688,6 +785,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             bottle_sha256s=bottles,
             template_path=args.template,
         )
+        if args.verify_bottle_dir is not None:
+            verify_rendered_formula_assets(
+                formula_text=rendered,
+                bottle_dir=args.verify_bottle_dir,
+                version=args.version,
+            )
         _assert_not_symlink_dir_if_exists(args.out.parent, "formula output directory")
         _assert_not_symlink_output(args.out, "formula output path")
         args.out.parent.mkdir(parents=True, exist_ok=True)

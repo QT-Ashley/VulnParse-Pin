@@ -2,6 +2,11 @@
 
 Welcome to the VulnParse-Pin documentation index! This page serves as a comprehensive guide to all the documentation available for VulnParse-Pin, organized into sections for easy navigation. Whether you're new to VulnParse-Pin or looking to deepen your understanding, you'll find resources here to help you get started and explore the technical details.
 
+## What's Proven & New in v2.2.0
+
+- **Proven Accuracy, Per-Scanner & 1M-Scale Validation:** Explore the offline-reproducible 4-layer validation campaign (`46.03%` alert-volume reduction vs. `CVSS >= 7.0`, `1.0` dedup F1 with `0` false merges, `7,687.66–37,983.69` findings/s across 11 parser streams, `88.70%` 9-format fusion compression, `3,841.06–7,899.12` records/s across 11 CMDB compilers, and `1,000,000`-finding full-lifecycle scale on 32 GB Linux) in [Accuracy and Validation Benchmarks](Accuracy%20and%20Validation%20Benchmarks.md) and the sanitized public reports under [`examples/v22-accuracy-and-scale-reports/`](https://github.com/QT-Ashley/VulnParse-Pin/tree/main/examples/v22-accuracy-and-scale-reports).
+- **6-Domain Operational Workflows:** Put `vpp` to work across scanner assessment, federal BOD 26-04 triage, CI/CD PR gates, air-gapped intel sync, scoped MCP/browser workbench review, and closed-loop remediation with [Workflow Examples](Workflow%20Examples.md) and [Remediation Handoff and GitOps Workflows](Remediation%20Handoff%20and%20GitOps%20Workflows.md).
+
 ## Start here
 
 - [Overview](Overview.md)
@@ -10,6 +15,7 @@ Welcome to the VulnParse-Pin documentation index! This page serves as a comprehe
 - [Operator Tutorial](Operator%20Tutorial.md)
 - [Usage](Usage.md)
 - [Workflow Examples](Workflow%20Examples.md)
+- [Remediation Handoff and GitOps Workflows](Remediation%20Handoff%20and%20GitOps%20Workflows.md)
 - [Deployment Options](Deployment%20Options.md)
 - [Upgrade and Migration](Upgrade%20and%20Migration.md)
 - [Troubleshooting](Troubleshooting.md)
@@ -60,6 +66,8 @@ Welcome to the VulnParse-Pin documentation index! This page serves as a comprehe
 - [ADR-0002: Enrichment Seam Architecture](adr/ADR-0002-enrichment-seam.md)
 - [ADR-0003: Agentic MCP Server & SEP-1865 Workbench Seam](adr/ADR-0003-mcp-agentic-seam.md)
 - [ADR-0004: Explainable Offline ML Seam](adr/ADR-0004-explainable-offline-ml.md)
+- [ADR-0005: Closed-Loop Remediation Handoff & Zero-Server GitOps Seam](adr/ADR-0005-remediation-handoff-and-gitops.md)
+- [ADR-0006: OCSF Cloud Ingestion, Native VEX Governance & Extended Intelligence Seam](adr/ADR-0006-ocsf-and-vex-governance.md)
 - [Architecture Review Checklist](Architecture%20Review%20Checklist.md)
 - [Deprecation and Versioning Policy](Deprecation%20and%20Versioning%20Policy.md)
 
@@ -68,6 +76,7 @@ Welcome to the VulnParse-Pin documentation index! This page serves as a comprehe
 - [Configs](Configs.md)
 - [Testing Guide](Testing%20Guide.md)
 - [Performance Optimizations](Performance%20Optimizations.md)
+- [Accuracy and Validation Benchmarks](Accuracy%20and%20Validation%20Benchmarks.md)
 - [Benchmarks](Benchmarks.md)
 - [Presentation Overlays](Presentation%20Overlays.md)
 - [RunManifest Technical Deep Dive](RunManifest_Technical.md)

@@ -2,6 +2,7 @@
 # Copyright 2025-2026 Quashawn Ashley
 
 import contextlib
+import errno
 import hashlib
 import hmac
 from io import BytesIO
@@ -10,19 +11,27 @@ from pathlib import Path
 import secrets
 import sqlite3
 import stat
+import threading
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, Iterator, List, Mapping, Optional, Set, Tuple
 import gzip
 import csv
 import re
 import os
 import json
 import requests
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+from vulnparse_pin.io.pfhandler import _UMASK_LOCK, _is_trusted_darwin_root_symlink
 from vulnparse_pin.utils.logger import SEVERITY_COLOR, EnrichmentMissLogger, colorize
 from vulnparse_pin.utils.enrichment_stats import stats
 from vulnparse_pin.utils.cve_selector import select_authoritative_cve
 from vulnparse_pin.utils.feed_cache import BoundedDecompressStream, stream_https_get_bytes
+from vulnparse_pin.utils.ghsa_enrichment import _normalize_ecosystem, parse_purl
 from vulnparse_pin.utils.sqlite_hardening import (
+    assert_no_sqlite_journal_sidecars,
     assert_sqlite_regular_non_symlink,
     harden_sqlite_permissions,
     inspect_sqlite_sig_safe,
@@ -132,11 +141,102 @@ def _assert_https_redirect_target(resp: requests.Response, *, label: str) -> Non
 #    '''
 
 
+def normalize_ransomware_flag(value: Any) -> bool:
+    """Strictly normalize KEV ransomware flags without Python's bool('false') -> True footgun."""
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return False
+    return str(value).strip().lower() in {"true", "known", "1", "yes"}
+
+
+_normalize_ransomware_flag = normalize_ransomware_flag
+
+
+def _read_bounded_local_bytes(stream: Any, *, max_bytes: int, label: str) -> bytes:
+    """Read a local binary stream in bounded chunks, failing closed with ValueError if > max_bytes."""
+    try:
+        st_size = os.fstat(stream.fileno()).st_size
+    except (AttributeError, OSError, ValueError, TypeError):
+        st_size = None
+    if st_size is not None and st_size > max_bytes:
+        raise ValueError(
+            f"{label} exceeds configured size limit. "
+            f"Size={st_size} bytes, limit={max_bytes} bytes."
+        )
+    chunks: List[bytes] = []
+    total = 0
+    while True:
+        to_read = min(1024 * 1024, (max_bytes - total) + 1)
+        chunk = stream.read(to_read)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise ValueError(
+                f"{label} exceeds configured size limit. "
+                f"Read={total} bytes, limit={max_bytes} bytes."
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _check_sqlite_no_symlinks(path: Any, *, label: str) -> None:
+    """Fail closed with PermissionError if any segment or target of `path` is a symlink or loop."""
+    raw_str = str(path)
+    if "\x00" in raw_str:
+        raise PermissionError(f"Refusing path containing NUL byte for {label}.")
+    target = Path(raw_str).expanduser()
+    if not target.is_absolute():
+        target = Path(os.getcwd()) / target
+
+    anchor = Path(target.anchor) if target.anchor else Path("/")
+    parts = target.parts[1:] if target.anchor else target.parts
+    cur = anchor
+    for part in parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            cur = cur.parent
+            continue
+        cur = cur / part
+        try:
+            st = os.lstat(cur)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise PermissionError(f"Refusing symlink loop in {label}: {cur}") from exc
+            raise PermissionError(f"Could not inspect {label} for symlinks: {cur}") from exc
+        if stat.S_ISLNK(st.st_mode):
+            darwin_target = _is_trusted_darwin_root_symlink(cur, st)
+            if darwin_target is not None:
+                cur = darwin_target
+                continue
+            raise PermissionError(f"Refusing symlink {label}: {cur}")
+
+
+def _is_ro_mount_error(exc: BaseException) -> bool:
+    """Return True strictly for read-only filesystem/permission errors (never symlink/world-writable/sidecar)."""
+    msg = str(exc).lower()
+    if any(k in msg for k in ("symlink", "non-regular", "world-writable", "not readable", "sidecar")):
+        return False
+    if isinstance(exc, OSError) and getattr(exc, "errno", None) in (errno.EROFS, errno.EACCES, errno.EPERM):
+        return True
+    cause = getattr(exc, "__cause__", None)
+    if isinstance(cause, OSError) and getattr(cause, "errno", None) in (errno.EROFS, errno.EACCES, errno.EPERM):
+        return True
+    if isinstance(exc, sqlite3.OperationalError) and "readonly" in msg:
+        return True
+    return False
+
+
 class _SignedSQLiteFeedCache:
     """
     Shared tamper-evident SQLite cache base enforcing 0o600 permissions,
-    world-writable rejection, HMAC/SHA-256 .sig.json verification, and
-    quarantine-on-tamper reset.
+    world-writable rejection, cross-process `fcntl.flock` synchronization,
+    verified read-only mount support, HMAC/SHA-256 .sig.json verification,
+    and symlink-safe quarantine-on-tamper reset.
     """
 
     def __init__(
@@ -145,12 +245,20 @@ class _SignedSQLiteFeedCache:
         *,
         db_filename: str,
         label: str,
+        force_read_only: bool = False,
     ) -> None:
         self.ctx = ctx
         self._label = label
+        self._force_read_only = bool(force_read_only)
+        self._lock = threading.RLock()
         self._sqlite_enabled = False
+        self._sqlite_read_only = False
         self._sqlite_path: Optional[str] = None
         self._sqlite_sig_path: Optional[str] = None
+        self._sqlite_lock_path: Optional[str] = None
+        self._proc_lock_depth = 0
+        self._proc_lock_exclusive = False
+        self._proc_lock_fd: Optional[int] = None
         self._init_db(db_filename)
 
     def _sqlite_secret(self) -> Optional[bytes]:
@@ -160,9 +268,214 @@ class _SignedSQLiteFeedCache:
     def _create_schema(self, conn: sqlite3.Connection) -> None:  # pragma: no cover - overridden
         raise NotImplementedError
 
+    def _open_lock_fd(self, *, exclusive: bool) -> Optional[int]:
+        if not self._sqlite_lock_path:
+            return None
+        lock_path = Path(self._sqlite_lock_path)
+        _check_sqlite_no_symlinks(lock_path, label=f"{self._label} Lockfile")
+
+        nofollow_flag = getattr(os, "O_NOFOLLOW", 0)
+        nonblock_flag = getattr(os, "O_NONBLOCK", 0)
+        rw_flags = os.O_CREAT | os.O_RDWR | nofollow_flag | nonblock_flag
+        ro_flags = os.O_RDONLY | nofollow_flag | nonblock_flag
+
+        def _open_rw_0600() -> int:
+            if os.name == "posix":
+                with _UMASK_LOCK:
+                    prev_umask = os.umask(0o177)
+                    try:
+                        return os.open(str(lock_path), rw_flags, 0o600)
+                    finally:
+                        os.umask(prev_umask)
+            return os.open(str(lock_path), rw_flags, 0o600)
+
+        def _validate_open_fd(fd_num: int, *, tighten_mode: bool) -> int:
+            try:
+                fst = os.fstat(fd_num)
+                if not stat.S_ISREG(fst.st_mode):
+                    raise PermissionError(f"Refusing non-regular {self._label} Lockfile: {lock_path}")
+                if tighten_mode and os.name == "posix" and hasattr(os, "fchmod"):
+                    if (fst.st_mode & 0o077) != 0:
+                        os.fchmod(fd_num, 0o600)
+            except Exception:
+                try:
+                    os.close(fd_num)
+                except OSError:
+                    pass
+                raise
+            return fd_num
+
+        if exclusive:
+            if self._sqlite_read_only:
+                raise PermissionError(f"{self._label} is read-only; refusing exclusive write lock.")
+            try:
+                fd = _open_rw_0600()
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    raise PermissionError(f"Refusing symlink {self._label} Lockfile: {lock_path}") from exc
+                if exc.errno == errno.EISDIR:
+                    raise PermissionError(f"Refusing non-regular {self._label} Lockfile: {lock_path}") from exc
+                raise PermissionError(f"Unable to open {self._label} Lockfile: {exc}") from exc
+            return _validate_open_fd(fd, tighten_mode=True)
+
+        # Shared lock path: open existing lockfile read-only first
+        try:
+            fd = os.open(str(lock_path), ro_flags)
+            return _validate_open_fd(fd, tighten_mode=False)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise PermissionError(f"Refusing symlink {self._label} Lockfile: {lock_path}") from exc
+            if exc.errno == errno.EISDIR:
+                raise PermissionError(f"Refusing non-regular {self._label} Lockfile: {lock_path}") from exc
+            raise PermissionError(f"Unable to open {self._label} Lockfile: {exc}") from exc
+
+        if self._sqlite_read_only:
+            return None
+        parent_dir = lock_path.parent
+        if os.path.lexists(str(parent_dir)) and not os.access(str(parent_dir), os.W_OK):
+            return None
+
+        try:
+            fd = _open_rw_0600()
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise PermissionError(f"Refusing symlink {self._label} Lockfile: {lock_path}") from exc
+            if exc.errno == errno.EISDIR:
+                raise PermissionError(f"Refusing non-regular {self._label} Lockfile: {lock_path}") from exc
+            if exc.errno in (errno.EACCES, errno.EROFS, errno.EPERM):
+                try:
+                    fd = os.open(str(lock_path), ro_flags)
+                    return _validate_open_fd(fd, tighten_mode=False)
+                except FileNotFoundError:
+                    return None
+                except OSError as ro_exc:
+                    if ro_exc.errno == errno.ELOOP:
+                        raise PermissionError(f"Refusing symlink {self._label} Lockfile: {lock_path}") from ro_exc
+                    if ro_exc.errno == errno.EISDIR:
+                        raise PermissionError(f"Refusing non-regular {self._label} Lockfile: {lock_path}") from ro_exc
+                    if ro_exc.errno in (errno.EACCES, errno.EROFS, errno.EPERM):
+                        return None
+                    raise PermissionError(f"Unable to open {self._label} Lockfile: {ro_exc}") from ro_exc
+            raise PermissionError(f"Unable to open {self._label} Lockfile: {exc}") from exc
+        return _validate_open_fd(fd, tighten_mode=True)
+
+    @contextlib.contextmanager
+    def _process_lock(self, *, exclusive: bool) -> Iterator[None]:
+        """Reentrant per-instance and cross-process `fcntl.flock` lock on `<db_path>.lock`."""
+        with self._lock:
+            if self._proc_lock_depth > 0:
+                if exclusive and not self._proc_lock_exclusive:
+                    raise RuntimeError(f"Cannot upgrade shared {self._label} lock to exclusive reentrantly.")
+                self._proc_lock_depth += 1
+                try:
+                    yield
+                finally:
+                    self._proc_lock_depth -= 1
+                return
+
+            if self._sqlite_path:
+                _check_sqlite_no_symlinks(self._sqlite_path, label=self._label)
+            if self._sqlite_sig_path:
+                _check_sqlite_no_symlinks(self._sqlite_sig_path, label=f"{self._label} Signature")
+            if self._sqlite_lock_path:
+                _check_sqlite_no_symlinks(self._sqlite_lock_path, label=f"{self._label} Lockfile")
+
+            if fcntl is None or not self._sqlite_lock_path:
+                if self._sqlite_lock_path and os.path.lexists(self._sqlite_lock_path):
+                    assert_sqlite_regular_non_symlink(self._sqlite_lock_path, label=f"{self._label} Lockfile")
+                self._proc_lock_depth = 1
+                self._proc_lock_exclusive = bool(exclusive)
+                self._proc_lock_fd = None
+                try:
+                    yield
+                finally:
+                    self._proc_lock_depth = 0
+                    self._proc_lock_exclusive = False
+                    self._proc_lock_fd = None
+                return
+
+            fd = self._open_lock_fd(exclusive=exclusive)
+            try:
+                if fd is not None:
+                    lock_op = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+                    fcntl.flock(fd, lock_op)
+            except Exception:
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                raise
+
+            self._proc_lock_depth = 1
+            self._proc_lock_exclusive = bool(exclusive)
+            self._proc_lock_fd = fd
+            try:
+                yield
+            finally:
+                unlock_err: Optional[OSError] = None
+                try:
+                    if fd is not None:
+                        try:
+                            fcntl.flock(fd, fcntl.LOCK_UN)
+                        except OSError as exc:
+                            unlock_err = exc
+                finally:
+                    self._proc_lock_depth = 0
+                    self._proc_lock_exclusive = False
+                    self._proc_lock_fd = None
+                    if fd is not None:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+                if unlock_err is not None:
+                    raise unlock_err
+
+    @contextlib.contextmanager
+    def _open_sqlite_safe(self, *, read_only: bool, secure_create: bool = False) -> Iterator[sqlite3.Connection]:
+        """Open SQLite via symlink-checked helper, using `?mode=ro` (`uri=True`) for reads."""
+        if not self._sqlite_path:
+            raise PermissionError(f"{self._label} path is not initialized.")
+        _check_sqlite_no_symlinks(self._sqlite_path, label=self._label)
+        assert_sqlite_regular_non_symlink(self._sqlite_path, label=self._label)
+        assert_no_sqlite_journal_sidecars(
+            self._sqlite_path,
+            label=self._label,
+            symlink_checker=_check_sqlite_no_symlinks,
+        )
+        if os.name != "nt" and os.path.lexists(self._sqlite_path):
+            st = os.lstat(self._sqlite_path)
+            if bool(st.st_mode & stat.S_IWOTH):
+                raise PermissionError(f"{self._label} is world-writable; refusing to continue.")
+            if (st.st_mode & 0o444) == 0:
+                raise PermissionError(f"{self._label} is not readable: {self._sqlite_path}")
+
+        if read_only:
+            ro_uri = f"{Path(os.path.abspath(self._sqlite_path)).as_uri()}?mode=ro"
+            conn = sqlite3.connect(ro_uri, uri=True)
+            try:
+                conn.execute("PRAGMA query_only = ON")
+                yield conn
+            finally:
+                conn.close()
+            return
+
+        if self._sqlite_read_only:
+            raise PermissionError(f"{self._label} is read-only; refusing write connection.")
+        with open_sqlite_connection(self._sqlite_path, secure_create=secure_create) as conn:
+            yield conn
+
     def _harden_permissions(self) -> None:
         if not self._sqlite_path:
             return
+        if self._sqlite_read_only:
+            raise PermissionError(f"{self._label} is read-only; refusing chmod.")
+        _check_sqlite_no_symlinks(self._sqlite_path, label=self._label)
         harden_sqlite_permissions(
             self.ctx.pfh,
             self._sqlite_path,
@@ -174,6 +487,8 @@ class _SignedSQLiteFeedCache:
     def _compute_digest(self) -> Optional[str]:
         if not self._sqlite_path:
             return None
+        _check_sqlite_no_symlinks(self._sqlite_path, label=self._label)
+        assert_sqlite_regular_non_symlink(self._sqlite_path, label=self._label)
         digest = hashlib.sha256()
         with self.ctx.pfh.open_for_read(self._sqlite_path, mode="rb", label=self._label, log=False) as f:
             for chunk in iter(lambda: f.read(1024 * 1024), b""):
@@ -183,6 +498,13 @@ class _SignedSQLiteFeedCache:
     def _write_signature(self) -> None:
         if not self._sqlite_enabled or not self._sqlite_path or not self._sqlite_sig_path:
             return
+        if self._sqlite_read_only:
+            raise PermissionError(f"{self._label} is read-only; refusing signature write.")
+        assert_no_sqlite_journal_sidecars(
+            self._sqlite_path,
+            label=self._label,
+            symlink_checker=_check_sqlite_no_symlinks,
+        )
         digest = self._compute_digest()
         if not digest:
             return
@@ -200,6 +522,7 @@ class _SignedSQLiteFeedCache:
             "updated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
             "schema": 1,
         }
+        _check_sqlite_no_symlinks(self._sqlite_sig_path, label=f"{self._label} Signature")
         assert_sqlite_regular_non_symlink(self._sqlite_sig_path, label=f"{self._label} Signature")
         sig_path = Path(
             self.ctx.pfh.ensure_writable_file(
@@ -209,10 +532,12 @@ class _SignedSQLiteFeedCache:
                 overwrite=True,
             )
         )
+        _check_sqlite_no_symlinks(sig_path, label=f"{self._label} Signature")
         assert_sqlite_regular_non_symlink(sig_path, label=f"{self._label} Signature")
         serialized = json.dumps(payload, indent=2, allow_nan=False)
         if os.name == "posix":
             tmp_path = sig_path.with_name(f".{sig_path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp")
+            _check_sqlite_no_symlinks(tmp_path, label=f"{self._label} Signature Temp")
             open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
             if hasattr(os, "O_NOFOLLOW"):
                 open_flags |= os.O_NOFOLLOW
@@ -251,6 +576,21 @@ class _SignedSQLiteFeedCache:
     def _verify_signature(self) -> bool:
         if not self._sqlite_enabled or not self._sqlite_path:
             return False
+        _check_sqlite_no_symlinks(self._sqlite_path, label=self._label)
+        assert_sqlite_regular_non_symlink(self._sqlite_path, label=self._label)
+        assert_no_sqlite_journal_sidecars(
+            self._sqlite_path,
+            label=self._label,
+            symlink_checker=_check_sqlite_no_symlinks,
+        )
+        if os.name != "nt" and os.path.lexists(self._sqlite_path):
+            st_db = os.lstat(self._sqlite_path)
+            if bool(st_db.st_mode & stat.S_IWOTH):
+                raise PermissionError(f"{self._label} is world-writable; refusing to continue.")
+            if (st_db.st_mode & 0o444) == 0:
+                raise PermissionError(f"{self._label} is not readable: {self._sqlite_path}")
+        if self._sqlite_sig_path:
+            _check_sqlite_no_symlinks(self._sqlite_sig_path, label=f"{self._label} Signature")
         if not inspect_sqlite_sig_safe(self._sqlite_sig_path, label=f"{self._label} Signature"):
             return False
         try:
@@ -283,28 +623,91 @@ class _SignedSQLiteFeedCache:
                 return False
             return hmac.compare_digest(expected_sig, current_sig)
         except PermissionError as exc:
-            if "symlink" in str(exc).lower() or "non-regular" in str(exc).lower():
+            msg = str(exc).lower()
+            if any(k in msg for k in ("symlink", "non-regular", "world-writable", "not readable", "sidecar")):
                 raise
             return False
         except (OSError, ValueError, TypeError, json.JSONDecodeError):
             return False
 
     def _quarantine_and_reset(self) -> None:
-        ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        try:
-            if self._sqlite_path and os.path.lexists(self._sqlite_path):
-                os.replace(self._sqlite_path, f"{self._sqlite_path}.tampered.{ts}")
-            if self._sqlite_sig_path and os.path.lexists(self._sqlite_sig_path):
-                os.replace(self._sqlite_sig_path, f"{self._sqlite_sig_path}.tampered.{ts}")
-        except OSError:
-            pass
-        if not self._sqlite_path:
-            return
-        with open_sqlite_connection(self._sqlite_path, secure_create=True) as conn:
-            with conn:
-                self._create_schema(conn)
-        self._harden_permissions()
-        self._write_signature()
+        if self._sqlite_read_only:
+            raise PermissionError(f"{self._label} is read-only; refusing quarantine or reset.")
+        with self._process_lock(exclusive=True):
+            if self._sqlite_path:
+                assert_no_sqlite_journal_sidecars(
+                    self._sqlite_path,
+                    label=self._label,
+                    symlink_checker=_check_sqlite_no_symlinks,
+                )
+            ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            suffix = f"{ts}.{os.getpid()}.{secrets.token_hex(6)}"
+            for src_path, lbl in (
+                (self._sqlite_path, self._label),
+                (self._sqlite_sig_path, f"{self._label} Signature"),
+            ):
+                if not src_path or not os.path.lexists(src_path):
+                    continue
+                parent_dir = Path(src_path).parent
+                _check_sqlite_no_symlinks(parent_dir, label=f"{lbl} Parent Directory")
+                _check_sqlite_no_symlinks(src_path, label=lbl)
+                assert_sqlite_regular_non_symlink(src_path, label=lbl)
+                dst_path = f"{src_path}.tampered.{suffix}"
+                _check_sqlite_no_symlinks(dst_path, label=f"{lbl} Quarantine Destination")
+                if os.path.lexists(dst_path):
+                    assert_sqlite_regular_non_symlink(dst_path, label=f"{lbl} Quarantine Destination")
+                try:
+                    os.replace(src_path, dst_path)
+                except FileNotFoundError:
+                    pass
+                except OSError as exc:
+                    raise PermissionError(f"{lbl} quarantine move failed: {exc}") from exc
+            if not self._sqlite_path:
+                return
+            with self._open_sqlite_safe(read_only=False, secure_create=True) as conn:
+                with conn:
+                    self._create_schema(conn)
+            self._harden_permissions()
+            self._write_signature()
+
+    def _quarantine_if_invalid_unlocked(self) -> None:
+        """Called outside shared lock when a read detects invalid signature on a writable cache."""
+        with self._process_lock(exclusive=True):
+            if not self._verify_signature():
+                self._quarantine_and_reset()
+
+    def _verify_existing_readonly(self, db_path: Path, sig_path: str) -> None:
+        """Verify an existing signed SQLite cache on a read-only mount without any writes or chmod."""
+        self._sqlite_read_only = True
+        with self._process_lock(exclusive=False):
+            _check_sqlite_no_symlinks(db_path, label=self._label)
+            _check_sqlite_no_symlinks(sig_path, label=f"{self._label} Signature")
+            assert_sqlite_regular_non_symlink(db_path, label=self._label)
+            assert_sqlite_regular_non_symlink(sig_path, label=f"{self._label} Signature")
+            assert_no_sqlite_journal_sidecars(
+                db_path,
+                label=self._label,
+                symlink_checker=_check_sqlite_no_symlinks,
+            )
+            if not self._verify_signature():
+                self._sqlite_enabled = False
+                self._sqlite_path = None
+                self._sqlite_sig_path = None
+                self._sqlite_lock_path = None
+                raise PermissionError(
+                    f"{self._label} signature verification failed on read-only cache; refusing unverified data."
+                )
+            try:
+                with self._open_sqlite_safe(read_only=True) as conn:
+                    row = conn.execute("PRAGMA quick_check").fetchone()
+                    if not row or str(row[0]).lower() != "ok":
+                        raise sqlite3.DatabaseError("PRAGMA quick_check failed")
+            except (OSError, sqlite3.DatabaseError) as exc:
+                self._sqlite_enabled = False
+                self._sqlite_path = None
+                self._sqlite_sig_path = None
+                self._sqlite_lock_path = None
+                raise PermissionError(f"{self._label} integrity check failed on read-only cache: {exc}") from exc
 
     def _init_db(self, db_filename: str) -> None:
         try:
@@ -314,53 +717,132 @@ class _SignedSQLiteFeedCache:
                 return
             db_path = Path(cache_dir) / db_filename
             sig_path = f"{db_path}.sig.json"
+            lock_path = f"{db_path}.lock"
+            _check_sqlite_no_symlinks(db_path, label=self._label)
+            _check_sqlite_no_symlinks(sig_path, label=f"{self._label} Signature")
+            _check_sqlite_no_symlinks(lock_path, label=f"{self._label} Lockfile")
             assert_sqlite_regular_non_symlink(db_path, label=self._label)
             assert_sqlite_regular_non_symlink(sig_path, label=f"{self._label} Signature")
+            assert_sqlite_regular_non_symlink(lock_path, label=f"{self._label} Lockfile")
             db_existed = os.path.lexists(str(db_path))
 
-            if not db_existed:
-                db_path = Path(
-                    self.ctx.pfh.ensure_writable_file(
-                        db_path,
-                        label=self._label,
-                        create_parents=True,
-                        overwrite=False,
-                    )
+            if db_existed:
+                if os.name != "nt":
+                    st_db = os.lstat(str(db_path))
+                    if stat.S_ISLNK(st_db.st_mode):
+                        raise PermissionError(f"Refusing symlink {self._label}: {db_path}")
+                    if not stat.S_ISREG(st_db.st_mode):
+                        raise PermissionError(f"Refusing non-regular {self._label}: {db_path}")
+                    if bool(st_db.st_mode & stat.S_IWOTH):
+                        raise PermissionError(f"{self._label} is world-writable; refusing to continue.")
+                    if (st_db.st_mode & 0o444) == 0:
+                        raise PermissionError(f"{self._label} is not readable: {db_path}")
+                self.ctx.pfh.ensure_readable_file(db_path, label=self._label)
+                is_ro = (
+                    self._force_read_only
+                    or (not os.access(db_path, os.W_OK))
+                    or (not os.access(db_path.parent, os.W_OK))
                 )
-            else:
-                assert_sqlite_regular_non_symlink(db_path, label=self._label)
-                if not os.access(db_path, os.W_OK):
-                    raise PermissionError(f"{self._label} is not writable: {db_path}")
+                if not is_ro and os.name == "posix":
+                    try:
+                        st_dir = os.lstat(str(db_path.parent))
+                        if (st_db.st_mode & 0o222) == 0 or (st_dir.st_mode & 0o222) == 0:
+                            is_ro = True
+                    except OSError:
+                        is_ro = True
+                self._sqlite_enabled = True
+                self._sqlite_path = str(db_path)
+                self._sqlite_sig_path = sig_path
+                self._sqlite_lock_path = lock_path
+                self._sqlite_read_only = is_ro
 
+                if is_ro:
+                    self._verify_existing_readonly(db_path, sig_path)
+                    return
+
+                try:
+                    with self._process_lock(exclusive=True):
+                        assert_no_sqlite_journal_sidecars(
+                            db_path,
+                            label=self._label,
+                            symlink_checker=_check_sqlite_no_symlinks,
+                        )
+                        self._harden_permissions()
+                        if not self._verify_signature():
+                            if getattr(self.ctx, "logger", None) is not None:
+                                self.ctx.logger.warning(f"{self._label} signature failed; quarantining and rebuilding.")
+                            self._quarantine_and_reset()
+                        else:
+                            try:
+                                with self._open_sqlite_safe(read_only=False, secure_create=False) as conn:
+                                    with conn:
+                                        self._create_schema(conn)
+                                        ic_row = conn.execute("PRAGMA integrity_check").fetchone()
+                                        if not ic_row or str(ic_row[0]).lower() != "ok":
+                                            raise sqlite3.DatabaseError("PRAGMA integrity_check failed")
+                            except sqlite3.DatabaseError as db_exc:
+                                if _is_ro_mount_error(db_exc):
+                                    raise
+                                self._sqlite_enabled = False
+                                self._sqlite_path = None
+                                self._sqlite_sig_path = None
+                                self._sqlite_lock_path = None
+                                raise PermissionError(
+                                    f"{self._label} integrity check failed despite matching signature: {db_exc}"
+                                ) from db_exc
+                            self._harden_permissions()
+                            self._write_signature()
+                except (PermissionError, OSError, sqlite3.OperationalError) as rw_exc:
+                    if _is_ro_mount_error(rw_exc):
+                        self._verify_existing_readonly(db_path, sig_path)
+                        return
+                    raise
+                return
+
+            if self._force_read_only:
+                assert_no_sqlite_journal_sidecars(
+                    db_path,
+                    label=self._label,
+                    symlink_checker=_check_sqlite_no_symlinks,
+                )
+                self._sqlite_read_only = True
+                return
+
+            db_path = Path(
+                self.ctx.pfh.ensure_writable_file(
+                    db_path,
+                    label=self._label,
+                    create_parents=True,
+                    overwrite=False,
+                )
+            )
+            _check_sqlite_no_symlinks(db_path, label=self._label)
             self._sqlite_enabled = True
+            self._sqlite_read_only = False
             self._sqlite_path = str(db_path)
             self._sqlite_sig_path = sig_path
+            self._sqlite_lock_path = lock_path
 
-            if db_existed:
-                self._harden_permissions()
-                if not self._verify_signature():
-                    if getattr(self.ctx, "logger", None) is not None:
-                        self.ctx.logger.warning(f"{self._label} signature failed; quarantining and rebuilding.")
-                    self._quarantine_and_reset()
-                else:
-                    with open_sqlite_connection(db_path, secure_create=False) as conn:
-                        with conn:
-                            self._create_schema(conn)
-                            conn.execute("PRAGMA integrity_check")
-            else:
-                with open_sqlite_connection(db_path, secure_create=True) as conn:
+            with self._process_lock(exclusive=True):
+                assert_no_sqlite_journal_sidecars(
+                    db_path,
+                    label=self._label,
+                    symlink_checker=_check_sqlite_no_symlinks,
+                )
+                with self._open_sqlite_safe(read_only=False, secure_create=True) as conn:
                     with conn:
                         self._create_schema(conn)
                         conn.execute("PRAGMA integrity_check")
-
-            self._harden_permissions()
-            self._write_signature()
+                self._harden_permissions()
+                self._write_signature()
         except PermissionError:
             raise
         except (OSError, sqlite3.DatabaseError, ValueError, TypeError, AttributeError) as exc:
             self._sqlite_enabled = False
+            self._sqlite_read_only = False
             self._sqlite_path = None
             self._sqlite_sig_path = None
+            self._sqlite_lock_path = None
             if getattr(self.ctx, "logger", None) is not None:
                 self.ctx.logger.debug(f"{self._label} disabled: {exc}")
 
@@ -406,8 +888,13 @@ class EPSSLookup(dict):
 class EPSSFeedCache(_SignedSQLiteFeedCache):
     """Signed SQLite-backed cache for EPSS v5 probabilities, percentiles, and model metadata."""
 
-    def __init__(self, ctx: Optional[RunContext]) -> None:
-        super().__init__(ctx, db_filename="epss_cache.sqlite3", label="EPSS SQLite Index")
+    def __init__(self, ctx: Optional[RunContext], *, read_only: bool = False) -> None:
+        super().__init__(
+            ctx,
+            db_filename="epss_cache.sqlite3",
+            label="EPSS SQLite Index",
+            force_read_only=read_only,
+        )
 
     @staticmethod
     def _normalize_score_date(score_date: Optional[str]) -> str:
@@ -450,33 +937,57 @@ class EPSSFeedCache(_SignedSQLiteFeedCache):
     def get_meta(self) -> Dict[str, str]:
         if not self._sqlite_enabled or not self._sqlite_path:
             return {}
-        if not self._verify_signature():
-            self._quarantine_and_reset()
+        need_quarantine = False
+        result: Dict[str, str] = {}
+        with self._process_lock(exclusive=False):
+            if not self._verify_signature():
+                if self._sqlite_read_only:
+                    raise PermissionError(
+                        f"{self._label} signature verification failed on read-only cache; refusing unverified data."
+                    )
+                need_quarantine = True
+            else:
+                try:
+                    with self._open_sqlite_safe(read_only=True) as conn:
+                        rows = conn.execute("SELECT key, value FROM epss_meta").fetchall()
+                    result = {str(k): str(v) for k, v in rows if k is not None and v is not None}
+                except PermissionError:
+                    raise
+                except (OSError, sqlite3.DatabaseError):
+                    return {}
+        if need_quarantine:
+            self._quarantine_if_invalid_unlocked()
             return {}
-        try:
-            with contextlib.closing(sqlite3.connect(self._sqlite_path)) as conn:
-                with conn:
-                    rows = conn.execute("SELECT key, value FROM epss_meta").fetchall()
-            return {str(k): str(v) for k, v in rows if k is not None and v is not None}
-        except (OSError, sqlite3.DatabaseError):
-            return {}
+        return result
 
     def is_warm_for_sha(self, expected_sha256: str) -> bool:
         if not self._sqlite_enabled or not self._sqlite_path or not expected_sha256:
             return False
-        if not self._verify_signature():
-            self._quarantine_and_reset()
+        need_quarantine = False
+        is_warm = False
+        with self._process_lock(exclusive=False):
+            if not self._verify_signature():
+                if self._sqlite_read_only:
+                    raise PermissionError(
+                        f"{self._label} signature verification failed on read-only cache; refusing unverified data."
+                    )
+                need_quarantine = True
+            else:
+                try:
+                    with self._open_sqlite_safe(read_only=True) as conn:
+                        meta_rows = conn.execute("SELECT key, value FROM epss_meta").fetchall()
+                        meta = {str(k): str(v) for k, v in meta_rows if k is not None and v is not None}
+                        if meta.get("source_sha256") == expected_sha256:
+                            cnt = conn.execute("SELECT COUNT(*) FROM epss_records").fetchone()[0]
+                            is_warm = cnt > 0
+                except PermissionError:
+                    raise
+                except (OSError, sqlite3.DatabaseError):
+                    return False
+        if need_quarantine:
+            self._quarantine_if_invalid_unlocked()
             return False
-        meta = self.get_meta()
-        if meta.get("source_sha256") != expected_sha256:
-            return False
-        try:
-            with contextlib.closing(sqlite3.connect(self._sqlite_path)) as conn:
-                with conn:
-                    cnt = conn.execute("SELECT COUNT(*) FROM epss_records").fetchone()[0]
-            return cnt > 0
-        except (OSError, sqlite3.DatabaseError):
-            return False
+        return is_warm
 
     def _record_history_tx(
         self,
@@ -515,18 +1026,23 @@ class EPSSFeedCache(_SignedSQLiteFeedCache):
         """Append or update an EPSS history snapshot for `score_date` and re-sign SQLite cache."""
         if not self._sqlite_enabled or not self._sqlite_path:
             return
-        if not self._verify_signature():
-            self._quarantine_and_reset()
-        try:
-            with contextlib.closing(sqlite3.connect(self._sqlite_path)) as conn:
-                with conn:
-                    self._create_schema(conn)
-                    self._record_history_tx(conn, rows, score_date=score_date, max_days=max_days)
-            self._harden_permissions()
-            self._write_signature()
-        except (OSError, sqlite3.DatabaseError) as exc:
-            if getattr(self.ctx, "logger", None) is not None:
-                self.ctx.logger.warning(f"EPSS history snapshot write failed: {exc}")
+        if self._sqlite_read_only:
+            raise PermissionError(f"{self._label} is read-only; refusing snapshot write.")
+        with self._process_lock(exclusive=True):
+            if not self._verify_signature():
+                self._quarantine_and_reset()
+            try:
+                with self._open_sqlite_safe(read_only=False, secure_create=False) as conn:
+                    with conn:
+                        self._create_schema(conn)
+                        self._record_history_tx(conn, rows, score_date=score_date, max_days=max_days)
+                self._harden_permissions()
+                self._write_signature()
+            except PermissionError:
+                raise
+            except (OSError, sqlite3.DatabaseError) as exc:
+                if getattr(self.ctx, "logger", None) is not None:
+                    self.ctx.logger.warning(f"EPSS history snapshot write failed: {exc}")
 
     def query_history(
         self,
@@ -535,38 +1051,48 @@ class EPSSFeedCache(_SignedSQLiteFeedCache):
         """Return chronological (score_date, epss_score, epss_percentile) history per CVE."""
         if not self._sqlite_enabled or not self._sqlite_path:
             return {}
-        if not self._verify_signature():
-            self._quarantine_and_reset()
-            return {}
+        need_quarantine = False
         history: Dict[str, List[Tuple[str, float, Optional[float]]]] = {}
-        try:
-            with contextlib.closing(sqlite3.connect(self._sqlite_path)) as conn:
-                with conn:
-                    if target_cves is None:
-                        fetched = conn.execute(
-                            "SELECT cve_id, score_date, epss_score, epss_percentile FROM epss_history ORDER BY cve_id ASC, score_date ASC"
-                        ).fetchall()
-                    else:
-                        valid_targets = sorted(_filter_valid_cves(target_cves) or set())
-                        fetched = []
-                        for i in range(0, len(valid_targets), _SQLITE_CHUNK_SIZE):
-                            chunk = valid_targets[i:i + _SQLITE_CHUNK_SIZE]
-                            placeholders = ",".join("?" for _ in chunk)
-                            fetched.extend(
-                                conn.execute(
-                                    f"SELECT cve_id, score_date, epss_score, epss_percentile FROM epss_history WHERE cve_id IN ({placeholders}) ORDER BY score_date ASC",
-                                    tuple(chunk),
-                                ).fetchall()
-                            )
-            for cve_id, score_date, epss_score, epss_percentile in fetched:
-                score_val = _parse_bounded_prob(epss_score, allow_percent=False)
-                if score_val is None or not score_date:
-                    continue
-                pct_val = _parse_bounded_prob(epss_percentile, allow_percent=True)
-                history.setdefault(str(cve_id).upper(), []).append((str(score_date), score_val, pct_val))
-        except (OSError, sqlite3.DatabaseError) as exc:
-            if getattr(self.ctx, "logger", None) is not None:
-                self.ctx.logger.warning(f"EPSS history query failed: {exc}")
+        with self._process_lock(exclusive=False):
+            if not self._verify_signature():
+                if self._sqlite_read_only:
+                    raise PermissionError(
+                        f"{self._label} signature verification failed on read-only cache; refusing unverified data."
+                    )
+                need_quarantine = True
+            else:
+                try:
+                    with self._open_sqlite_safe(read_only=True) as conn:
+                        if target_cves is None:
+                            fetched = conn.execute(
+                                "SELECT cve_id, score_date, epss_score, epss_percentile FROM epss_history ORDER BY cve_id ASC, score_date ASC"
+                            ).fetchall()
+                        else:
+                            valid_targets = sorted(_filter_valid_cves(target_cves) or set())
+                            fetched = []
+                            for i in range(0, len(valid_targets), _SQLITE_CHUNK_SIZE):
+                                chunk = valid_targets[i:i + _SQLITE_CHUNK_SIZE]
+                                placeholders = ",".join("?" for _ in chunk)
+                                fetched.extend(
+                                    conn.execute(
+                                        f"SELECT cve_id, score_date, epss_score, epss_percentile FROM epss_history WHERE cve_id IN ({placeholders}) ORDER BY score_date ASC",
+                                        tuple(chunk),
+                                    ).fetchall()
+                                )
+                    for cve_id, score_date, epss_score, epss_percentile in fetched:
+                        score_val = _parse_bounded_prob(epss_score, allow_percent=False)
+                        if score_val is None or not score_date:
+                            continue
+                        pct_val = _parse_bounded_prob(epss_percentile, allow_percent=True)
+                        history.setdefault(str(cve_id).upper(), []).append((str(score_date), score_val, pct_val))
+                except PermissionError:
+                    raise
+                except (OSError, sqlite3.DatabaseError) as exc:
+                    if getattr(self.ctx, "logger", None) is not None:
+                        self.ctx.logger.warning(f"EPSS history query failed: {exc}")
+        if need_quarantine:
+            self._quarantine_if_invalid_unlocked()
+            return {}
         return history
 
     def rebuild_from_rows(
@@ -579,88 +1105,106 @@ class EPSSFeedCache(_SignedSQLiteFeedCache):
     ) -> None:
         if not self._sqlite_enabled or not self._sqlite_path:
             return
-        if not self._verify_signature():
-            self._quarantine_and_reset()
-        now_utc = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-        meta_rows = [
-            ("model_version", model_version or ""),
-            ("score_date", score_date or ""),
-            ("source_sha256", source_sha256 or ""),
-            ("updated_at", now_utc),
-        ]
-        try:
-            with contextlib.closing(sqlite3.connect(self._sqlite_path)) as conn:
-                with conn:
-                    conn.execute("DELETE FROM epss_records")
-                    conn.execute("DELETE FROM epss_meta")
-                    if rows:
+        if self._sqlite_read_only:
+            raise PermissionError(f"{self._label} is read-only; refusing rebuild.")
+        with self._process_lock(exclusive=True):
+            if not self._verify_signature():
+                self._quarantine_and_reset()
+            now_utc = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+            meta_rows = [
+                ("model_version", model_version or ""),
+                ("score_date", score_date or ""),
+                ("source_sha256", source_sha256 or ""),
+                ("updated_at", now_utc),
+            ]
+            try:
+                with self._open_sqlite_safe(read_only=False, secure_create=False) as conn:
+                    with conn:
+                        conn.execute("DELETE FROM epss_records")
+                        conn.execute("DELETE FROM epss_meta")
+                        if rows:
+                            conn.executemany(
+                                "INSERT OR REPLACE INTO epss_records (cve_id, epss_score, epss_percentile) VALUES (?, ?, ?)",
+                                rows,
+                            )
+                            self._record_history_tx(conn, rows, score_date=score_date)
                         conn.executemany(
-                            "INSERT OR REPLACE INTO epss_records (cve_id, epss_score, epss_percentile) VALUES (?, ?, ?)",
-                            rows,
+                            "INSERT OR REPLACE INTO epss_meta (key, value) VALUES (?, ?)",
+                            meta_rows,
                         )
-                        self._record_history_tx(conn, rows, score_date=score_date)
-                    conn.executemany(
-                        "INSERT OR REPLACE INTO epss_meta (key, value) VALUES (?, ?)",
-                        meta_rows,
-                    )
-            self._harden_permissions()
-            self._write_signature()
-        except (OSError, sqlite3.DatabaseError) as exc:
-            if getattr(self.ctx, "logger", None) is not None:
-                self.ctx.logger.warning(f"EPSS SQLite index write failed: {exc}")
+                self._harden_permissions()
+                self._write_signature()
+            except PermissionError:
+                raise
+            except (OSError, sqlite3.DatabaseError) as exc:
+                if getattr(self.ctx, "logger", None) is not None:
+                    self.ctx.logger.warning(f"EPSS SQLite index write failed: {exc}")
 
     def query_cves(self, target_cves: Optional[Set[str]] = None) -> EPSSLookup:
         if not self._sqlite_enabled or not self._sqlite_path:
             return EPSSLookup()
-        if not self._verify_signature():
-            self._quarantine_and_reset()
-            return EPSSLookup()
-
-        meta = self.get_meta()
-        model_version = meta.get("model_version") or None
-        score_date = meta.get("score_date") or None
-        source_sha256 = meta.get("source_sha256") or None
-
+        need_quarantine = False
+        model_version: Optional[str] = None
+        score_date: Optional[str] = None
+        source_sha256: Optional[str] = None
         scores: Dict[str, float] = {}
         percentiles: Dict[str, Optional[float]] = {}
         records: Dict[str, Dict[str, Any]] = {}
 
-        try:
-            with contextlib.closing(sqlite3.connect(self._sqlite_path)) as conn:
-                with conn:
-                    if target_cves is None:
-                        fetched = conn.execute(
-                            "SELECT cve_id, epss_score, epss_percentile FROM epss_records"
-                        ).fetchall()
-                    else:
-                        valid_targets = sorted(_filter_valid_cves(target_cves) or set())
-                        fetched = []
-                        for i in range(0, len(valid_targets), _SQLITE_CHUNK_SIZE):
-                            chunk = valid_targets[i:i + _SQLITE_CHUNK_SIZE]
-                            placeholders = ",".join("?" for _ in chunk)
-                            sql = (
-                                "SELECT cve_id, epss_score, epss_percentile "
-                                f"FROM epss_records WHERE cve_id IN ({placeholders})"
-                            )
-                            fetched.extend(conn.execute(sql, tuple(chunk)).fetchall())
+        with self._process_lock(exclusive=False):
+            if not self._verify_signature():
+                if self._sqlite_read_only:
+                    raise PermissionError(
+                        f"{self._label} signature verification failed on read-only cache; refusing unverified data."
+                    )
+                need_quarantine = True
+            else:
+                try:
+                    with self._open_sqlite_safe(read_only=True) as conn:
+                        meta_rows = conn.execute("SELECT key, value FROM epss_meta").fetchall()
+                        meta = {str(k): str(v) for k, v in meta_rows if k is not None and v is not None}
+                        model_version = meta.get("model_version") or None
+                        score_date = meta.get("score_date") or None
+                        source_sha256 = meta.get("source_sha256") or None
+                        if target_cves is None:
+                            fetched = conn.execute(
+                                "SELECT cve_id, epss_score, epss_percentile FROM epss_records"
+                            ).fetchall()
+                        else:
+                            valid_targets = sorted(_filter_valid_cves(target_cves) or set())
+                            fetched = []
+                            for i in range(0, len(valid_targets), _SQLITE_CHUNK_SIZE):
+                                chunk = valid_targets[i:i + _SQLITE_CHUNK_SIZE]
+                                placeholders = ",".join("?" for _ in chunk)
+                                sql = (
+                                    "SELECT cve_id, epss_score, epss_percentile "
+                                    f"FROM epss_records WHERE cve_id IN ({placeholders})"
+                                )
+                                fetched.extend(conn.execute(sql, tuple(chunk)).fetchall())
 
-            for cve_id, epss_score, epss_percentile in fetched:
-                score_val = _parse_bounded_prob(epss_score, allow_percent=False)
-                if score_val is None:
-                    continue
-                pct_val = _parse_bounded_prob(epss_percentile, allow_percent=True)
-                scores[cve_id] = score_val
-                percentiles[cve_id] = pct_val
-                records[cve_id] = {
-                    "cve_id": cve_id,
-                    "epss_score": score_val,
-                    "epss_percentile": pct_val,
-                    "model_version": model_version,
-                    "score_date": score_date,
-                }
-        except (OSError, sqlite3.DatabaseError) as exc:
-            if getattr(self.ctx, "logger", None) is not None:
-                self.ctx.logger.warning(f"EPSS SQLite query failed: {exc}")
+                    for cve_id, epss_score, epss_percentile in fetched:
+                        score_val = _parse_bounded_prob(epss_score, allow_percent=False)
+                        if score_val is None:
+                            continue
+                        pct_val = _parse_bounded_prob(epss_percentile, allow_percent=True)
+                        scores[cve_id] = score_val
+                        percentiles[cve_id] = pct_val
+                        records[cve_id] = {
+                            "cve_id": cve_id,
+                            "epss_score": score_val,
+                            "epss_percentile": pct_val,
+                            "model_version": model_version,
+                            "score_date": score_date,
+                        }
+                except PermissionError:
+                    raise
+                except (OSError, sqlite3.DatabaseError) as exc:
+                    if getattr(self.ctx, "logger", None) is not None:
+                        self.ctx.logger.warning(f"EPSS SQLite query failed: {exc}")
+
+        if need_quarantine:
+            self._quarantine_if_invalid_unlocked()
+            return EPSSLookup()
 
         return EPSSLookup(
             scores,
@@ -1057,33 +1601,57 @@ class KEVFeedCache(_SignedSQLiteFeedCache):
     def get_meta(self) -> Dict[str, str]:
         if not self._sqlite_enabled or not self._sqlite_path:
             return {}
-        if not self._verify_signature():
-            self._quarantine_and_reset()
+        need_quarantine = False
+        result: Dict[str, str] = {}
+        with self._process_lock(exclusive=False):
+            if not self._verify_signature():
+                if self._sqlite_read_only:
+                    raise PermissionError(
+                        f"{self._label} signature verification failed on read-only cache; refusing unverified data."
+                    )
+                need_quarantine = True
+            else:
+                try:
+                    with self._open_sqlite_safe(read_only=True) as conn:
+                        rows = conn.execute("SELECT key, value FROM kev_meta").fetchall()
+                    result = {str(k): str(v) for k, v in rows if k is not None and v is not None}
+                except PermissionError:
+                    raise
+                except (OSError, sqlite3.DatabaseError):
+                    return {}
+        if need_quarantine:
+            self._quarantine_if_invalid_unlocked()
             return {}
-        try:
-            with contextlib.closing(sqlite3.connect(self._sqlite_path)) as conn:
-                with conn:
-                    rows = conn.execute("SELECT key, value FROM kev_meta").fetchall()
-            return {str(k): str(v) for k, v in rows if k is not None and v is not None}
-        except (OSError, sqlite3.DatabaseError):
-            return {}
+        return result
 
     def is_warm_for_sha(self, expected_sha256: str) -> bool:
         if not self._sqlite_enabled or not self._sqlite_path or not expected_sha256:
             return False
-        if not self._verify_signature():
-            self._quarantine_and_reset()
+        need_quarantine = False
+        is_warm = False
+        with self._process_lock(exclusive=False):
+            if not self._verify_signature():
+                if self._sqlite_read_only:
+                    raise PermissionError(
+                        f"{self._label} signature verification failed on read-only cache; refusing unverified data."
+                    )
+                need_quarantine = True
+            else:
+                try:
+                    with self._open_sqlite_safe(read_only=True) as conn:
+                        meta_rows = conn.execute("SELECT key, value FROM kev_meta").fetchall()
+                        meta = {str(k): str(v) for k, v in meta_rows if k is not None and v is not None}
+                        if meta.get("source_sha256") == expected_sha256:
+                            cnt = conn.execute("SELECT COUNT(*) FROM kev_records").fetchone()[0]
+                            is_warm = cnt > 0
+                except PermissionError:
+                    raise
+                except (OSError, sqlite3.DatabaseError):
+                    return False
+        if need_quarantine:
+            self._quarantine_if_invalid_unlocked()
             return False
-        meta = self.get_meta()
-        if meta.get("source_sha256") != expected_sha256:
-            return False
-        try:
-            with contextlib.closing(sqlite3.connect(self._sqlite_path)) as conn:
-                with conn:
-                    cnt = conn.execute("SELECT COUNT(*) FROM kev_records").fetchone()[0]
-            return cnt > 0
-        except (OSError, sqlite3.DatabaseError):
-            return False
+        return is_warm
 
     def rebuild_from_records(
         self,
@@ -1095,97 +1663,116 @@ class KEVFeedCache(_SignedSQLiteFeedCache):
     ) -> None:
         if not self._sqlite_enabled or not self._sqlite_path:
             return
-        if not self._verify_signature():
-            self._quarantine_and_reset()
-        now_utc = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-        payload = [
-            (
-                rec["cve_id"],
-                rec.get("date_added"),
-                rec.get("due_date"),
-                1 if rec.get("known_ransomware") else 0,
-                rec.get("required_action"),
-                rec.get("vulnerability_name"),
-            )
-            for rec in records_list
-            if rec.get("cve_id")
-        ]
-        meta_rows = [
-            ("catalog_version", catalog_version or ""),
-            ("date_released", date_released or ""),
-            ("source_sha256", source_sha256 or ""),
-            ("updated_at", now_utc),
-        ]
-        try:
-            with contextlib.closing(sqlite3.connect(self._sqlite_path)) as conn:
-                with conn:
-                    conn.execute("DELETE FROM kev_records")
-                    conn.execute("DELETE FROM kev_meta")
-                    if payload:
+        if self._sqlite_read_only:
+            raise PermissionError(f"{self._label} is read-only; refusing rebuild.")
+        with self._process_lock(exclusive=True):
+            if not self._verify_signature():
+                self._quarantine_and_reset()
+            now_utc = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+            payload = [
+                (
+                    rec["cve_id"],
+                    rec.get("date_added"),
+                    rec.get("due_date"),
+                    1 if normalize_ransomware_flag(rec.get("known_ransomware")) else 0,
+                    rec.get("required_action"),
+                    rec.get("vulnerability_name"),
+                )
+                for rec in records_list
+                if rec.get("cve_id")
+            ]
+            meta_rows = [
+                ("catalog_version", catalog_version or ""),
+                ("date_released", date_released or ""),
+                ("source_sha256", source_sha256 or ""),
+                ("updated_at", now_utc),
+            ]
+            try:
+                with self._open_sqlite_safe(read_only=False, secure_create=False) as conn:
+                    with conn:
+                        conn.execute("DELETE FROM kev_records")
+                        conn.execute("DELETE FROM kev_meta")
+                        if payload:
+                            conn.executemany(
+                                """
+                                INSERT OR REPLACE INTO kev_records (
+                                    cve_id, date_added, due_date, known_ransomware, required_action, vulnerability_name
+                                ) VALUES (?, ?, ?, ?, ?, ?)
+                                """,
+                                payload,
+                            )
                         conn.executemany(
-                            """
-                            INSERT OR REPLACE INTO kev_records (
-                                cve_id, date_added, due_date, known_ransomware, required_action, vulnerability_name
-                            ) VALUES (?, ?, ?, ?, ?, ?)
-                            """,
-                            payload,
+                            "INSERT OR REPLACE INTO kev_meta (key, value) VALUES (?, ?)",
+                            meta_rows,
                         )
-                    conn.executemany(
-                        "INSERT OR REPLACE INTO kev_meta (key, value) VALUES (?, ?)",
-                        meta_rows,
-                    )
-            self._harden_permissions()
-            self._write_signature()
-        except (OSError, sqlite3.DatabaseError) as exc:
-            if getattr(self.ctx, "logger", None) is not None:
-                self.ctx.logger.warning(f"KEV SQLite index write failed: {exc}")
+                self._harden_permissions()
+                self._write_signature()
+            except PermissionError:
+                raise
+            except (OSError, sqlite3.DatabaseError) as exc:
+                if getattr(self.ctx, "logger", None) is not None:
+                    self.ctx.logger.warning(f"KEV SQLite index write failed: {exc}")
 
     def query_cves(self, target_cves: Optional[Set[str]] = None) -> KEVLookup:
         if not self._sqlite_enabled or not self._sqlite_path:
             return KEVLookup()
-        if not self._verify_signature():
-            self._quarantine_and_reset()
-            return KEVLookup()
-
-        meta = self.get_meta()
-        catalog_version = meta.get("catalog_version") or None
-        date_released = meta.get("date_released") or None
-        source_sha256 = meta.get("source_sha256") or None
-
+        need_quarantine = False
+        catalog_version: Optional[str] = None
+        date_released: Optional[str] = None
+        source_sha256: Optional[str] = None
         flags: Dict[str, bool] = {}
         records: Dict[str, Dict[str, Any]] = {}
-        try:
-            with contextlib.closing(sqlite3.connect(self._sqlite_path)) as conn:
-                with conn:
-                    if target_cves is None:
-                        fetched = conn.execute(
-                            "SELECT cve_id, date_added, due_date, known_ransomware, required_action, vulnerability_name FROM kev_records"
-                        ).fetchall()
-                    else:
-                        valid_targets = sorted(_filter_valid_cves(target_cves) or set())
-                        fetched = []
-                        for i in range(0, len(valid_targets), _SQLITE_CHUNK_SIZE):
-                            chunk = valid_targets[i:i + _SQLITE_CHUNK_SIZE]
-                            placeholders = ",".join("?" for _ in chunk)
-                            sql = (
-                                "SELECT cve_id, date_added, due_date, known_ransomware, required_action, vulnerability_name "
-                                f"FROM kev_records WHERE cve_id IN ({placeholders})"
-                            )
-                            fetched.extend(conn.execute(sql, tuple(chunk)).fetchall())
 
-            for cve_id, date_added, due_date, known_ransomware, required_action, vuln_name in fetched:
-                flags[cve_id] = True
-                records[cve_id] = {
-                    "cve_id": cve_id,
-                    "date_added": date_added,
-                    "due_date": due_date,
-                    "known_ransomware": bool(known_ransomware),
-                    "required_action": required_action,
-                    "vulnerability_name": vuln_name,
-                }
-        except (OSError, sqlite3.DatabaseError) as exc:
-            if getattr(self.ctx, "logger", None) is not None:
-                self.ctx.logger.warning(f"KEV SQLite query failed: {exc}")
+        with self._process_lock(exclusive=False):
+            if not self._verify_signature():
+                if self._sqlite_read_only:
+                    raise PermissionError(
+                        f"{self._label} signature verification failed on read-only cache; refusing unverified data."
+                    )
+                need_quarantine = True
+            else:
+                try:
+                    with self._open_sqlite_safe(read_only=True) as conn:
+                        meta_rows = conn.execute("SELECT key, value FROM kev_meta").fetchall()
+                        meta = {str(k): str(v) for k, v in meta_rows if k is not None and v is not None}
+                        catalog_version = meta.get("catalog_version") or None
+                        date_released = meta.get("date_released") or None
+                        source_sha256 = meta.get("source_sha256") or None
+                        if target_cves is None:
+                            fetched = conn.execute(
+                                "SELECT cve_id, date_added, due_date, known_ransomware, required_action, vulnerability_name FROM kev_records"
+                            ).fetchall()
+                        else:
+                            valid_targets = sorted(_filter_valid_cves(target_cves) or set())
+                            fetched = []
+                            for i in range(0, len(valid_targets), _SQLITE_CHUNK_SIZE):
+                                chunk = valid_targets[i:i + _SQLITE_CHUNK_SIZE]
+                                placeholders = ",".join("?" for _ in chunk)
+                                sql = (
+                                    "SELECT cve_id, date_added, due_date, known_ransomware, required_action, vulnerability_name "
+                                    f"FROM kev_records WHERE cve_id IN ({placeholders})"
+                                )
+                                fetched.extend(conn.execute(sql, tuple(chunk)).fetchall())
+
+                    for cve_id, date_added, due_date, known_ransomware, required_action, vuln_name in fetched:
+                        flags[cve_id] = True
+                        records[cve_id] = {
+                            "cve_id": cve_id,
+                            "date_added": date_added,
+                            "due_date": due_date,
+                            "known_ransomware": normalize_ransomware_flag(known_ransomware),
+                            "required_action": required_action,
+                            "vulnerability_name": vuln_name,
+                        }
+                except PermissionError:
+                    raise
+                except (OSError, sqlite3.DatabaseError) as exc:
+                    if getattr(self.ctx, "logger", None) is not None:
+                        self.ctx.logger.warning(f"KEV SQLite query failed: {exc}")
+
+        if need_quarantine:
+            self._quarantine_if_invalid_unlocked()
+            return KEVLookup()
 
         return KEVLookup(
             flags,
@@ -1194,14 +1781,6 @@ class KEVFeedCache(_SignedSQLiteFeedCache):
             date_released=date_released,
             source_sha256=source_sha256,
         )
-
-
-def _normalize_ransomware_flag(raw: Any) -> bool:
-    if isinstance(raw, bool):
-        return raw
-    if raw is None:
-        return False
-    return str(raw).strip().lower() in {"known", "true", "yes", "1"}
 
 
 def _parse_kev_payload(
@@ -1284,8 +1863,13 @@ def load_kev(
                     )
                     with _io.TextIOWrapper(bounded, encoding="utf-8") as f:
                         return json.load(f)
-        with ctx.pfh.open_for_read(feed_path, mode="r", label="KEV Feed (.json)") as f:
-            return json.load(f)
+        with ctx.pfh.open_for_read(feed_path, mode="rb", label="KEV Feed (.json)") as rb:
+            raw_json = _read_bounded_local_bytes(
+                rb,
+                max_bytes=min(MAX_REMOTE_FEED_BYTES, MAX_DECOMPRESSED_FEED_BYTES),
+                label="KEV Feed (.json)",
+            )
+        return json.loads(raw_json.decode("utf-8"))
 
     def _parse_and_index(feed_path: Path, source_sha: Optional[str] = None) -> KEVLookup:
         if source_sha is None:
@@ -1389,7 +1973,11 @@ def load_kev(
             )
 
         with ctx.pfh.open_for_read(feed_path, "rb", label="Local KEV Cache") as r:
-            raw = r.read()
+            raw = _read_bounded_local_bytes(
+                r,
+                max_bytes=min(MAX_REMOTE_FEED_BYTES, MAX_DECOMPRESSED_FEED_BYTES),
+                label="Local KEV Cache",
+            )
 
         try:
             parsed = json.loads(raw.decode("utf-8"))
@@ -1835,6 +2423,81 @@ def _extract_advisory_cvss(advisories: Optional[List[Dict[str, Any]]]) -> Tuple[
     return best
 
 
+def _extract_advisory_cve_ids(advisory: Any) -> Set[str]:
+    """Extract all normalized valid CVE-* identifiers referenced by a GHSA/OSV advisory."""
+    if not isinstance(advisory, Mapping):
+        return set()
+    out: Set[str] = set()
+    candidates: List[Any] = []
+    for key in ("cve", "cve_id", "id", "cves", "aliases", "related", "upstream"):
+        vals = advisory.get(key)
+        if isinstance(vals, str):
+            candidates.append(vals)
+        elif isinstance(vals, (list, tuple, set)):
+            candidates.extend(vals)
+    for item in candidates:
+        if isinstance(item, str):
+            norm = item.strip().upper()
+            if norm.startswith("CVE-") and _is_valid_cve_id(norm):
+                out.add(norm)
+    return out
+
+
+def _extract_advisory_ecosystems(advisory: Any, *, target_pkg: Optional[str] = None) -> Set[str]:
+    """
+    Extract normalized ecosystems declared by a GHSA/OSV advisory.
+    When `target_pkg` is supplied and `affected` lists package-specific ecosystems,
+    prefer ecosystems matching `target_pkg` (falling back to all declared ecosystems if none match).
+    """
+    if not isinstance(advisory, Mapping):
+        return set()
+    pkg_target = str(target_pkg or "").strip().lower()
+    matched_ecos: Set[str] = set()
+    all_ecos: Set[str] = set()
+
+    top_eco = _normalize_ecosystem(advisory.get("ecosystem"))
+    top_pkg = str(advisory.get("package_name") or "").strip().lower()
+    if top_eco:
+        all_ecos.add(top_eco)
+        if not pkg_target or not top_pkg or top_pkg == pkg_target:
+            matched_ecos.add(top_eco)
+
+    affected = advisory.get("affected")
+    if isinstance(affected, list):
+        for item in affected:
+            if not isinstance(item, dict):
+                continue
+            package = item.get("package")
+            if not isinstance(package, dict):
+                continue
+            eco = _normalize_ecosystem(package.get("ecosystem"))
+            name = str(package.get("name") or "").strip().lower()
+            purl = package.get("purl")
+            p_eco: Optional[str] = None
+            p_name: Optional[str] = None
+            if isinstance(purl, str) and purl.strip():
+                p_eco, p_name = parse_purl(purl)
+            eff_eco = p_eco or eco
+            if eff_eco:
+                all_ecos.add(eff_eco)
+                if not pkg_target or name == pkg_target or p_name == pkg_target:
+                    matched_ecos.add(eff_eco)
+
+    return matched_ecos if matched_ecos else all_ecos
+
+
+def _advisory_matches_ecosystem(advisory: Any, *, ecosystem: str, target_pkg: Optional[str] = None) -> bool:
+    """
+    Return True if `advisory` is compatible with the requested non-empty `ecosystem`.
+    Rejects any advisory declaring a different ecosystem; permits legacy ecosystem-less
+    advisory dicts that declare no ecosystem metadata at all.
+    """
+    declared = _extract_advisory_ecosystems(advisory, target_pkg=target_pkg)
+    if not declared:
+        return True
+    return ecosystem in declared
+
+
 def _extract_advisory_ids(advisories: Optional[List[Dict[str, Any]]]) -> List[str]:
     out: List[str] = []
     for adv in advisories or []:
@@ -2112,10 +2775,28 @@ def enrich_scan_results(
             ghsa_lookup[key] = advisories
 
     ghsa_pkg_lookup: Dict[str, List[Dict[str, Any]]] = {}
-    for package_name, advisories in (ghsa_package_data or {}).items():
-        key = str(package_name).strip().lower()
-        if key and isinstance(advisories, list):
-            ghsa_pkg_lookup[key] = advisories
+    ghsa_eco_pkg_lookup: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+    ghsa_all_pkg_lookup: Dict[str, List[Dict[str, Any]]] = {}
+    for package_key, advisories in (ghsa_package_data or {}).items():
+        if not isinstance(advisories, list):
+            continue
+        valid_advs = [a for a in advisories if isinstance(a, dict)]
+        if not valid_advs:
+            continue
+        if isinstance(package_key, tuple) and len(package_key) == 2:
+            eco_k = _normalize_ecosystem(package_key[0])
+            pkg_k = str(package_key[1]).strip().lower()
+            if eco_k and pkg_k:
+                ghsa_eco_pkg_lookup.setdefault((eco_k, pkg_k), []).extend(valid_advs)
+                ghsa_all_pkg_lookup.setdefault(pkg_k, []).extend(valid_advs)
+            elif pkg_k:
+                ghsa_pkg_lookup.setdefault(pkg_k, []).extend(valid_advs)
+                ghsa_all_pkg_lookup.setdefault(pkg_k, []).extend(valid_advs)
+        else:
+            key = str(package_key).strip().lower()
+            if key:
+                ghsa_pkg_lookup.setdefault(key, []).extend(valid_advs)
+                ghsa_all_pkg_lookup.setdefault(key, []).extend(valid_advs)
 
     osv_lookup: Dict[str, List[Dict[str, Any]]] = {}
     for cve, advisories in (osv_data or {}).items():
@@ -2124,10 +2805,28 @@ def enrich_scan_results(
             osv_lookup[key] = advisories
 
     osv_pkg_lookup: Dict[str, List[Dict[str, Any]]] = {}
-    for package_name, advisories in (osv_package_data or {}).items():
-        key = str(package_name).strip().lower()
-        if key and isinstance(advisories, list):
-            osv_pkg_lookup[key] = advisories
+    osv_eco_pkg_lookup: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+    osv_all_pkg_lookup: Dict[str, List[Dict[str, Any]]] = {}
+    for package_key, advisories in (osv_package_data or {}).items():
+        if not isinstance(advisories, list):
+            continue
+        valid_advs = [a for a in advisories if isinstance(a, dict)]
+        if not valid_advs:
+            continue
+        if isinstance(package_key, tuple) and len(package_key) == 2:
+            eco_k = _normalize_ecosystem(package_key[0])
+            pkg_k = str(package_key[1]).strip().lower()
+            if eco_k and pkg_k:
+                osv_eco_pkg_lookup.setdefault((eco_k, pkg_k), []).extend(valid_advs)
+                osv_all_pkg_lookup.setdefault(pkg_k, []).extend(valid_advs)
+            elif pkg_k:
+                osv_pkg_lookup.setdefault(pkg_k, []).extend(valid_advs)
+                osv_all_pkg_lookup.setdefault(pkg_k, []).extend(valid_advs)
+        else:
+            key = str(package_key).strip().lower()
+            if key:
+                osv_pkg_lookup.setdefault(key, []).extend(valid_advs)
+                osv_all_pkg_lookup.setdefault(key, []).extend(valid_advs)
 
     nvd_record_cache: Dict[str, Any] = {}
     no_record = object()
@@ -2143,6 +2842,19 @@ def enrich_scan_results(
             preexisting_verified = bool(getattr(finding, "verified_exploit", False)) or (
                 bool(getattr(finding, "exploit_available", False)) and not heuristic_mention
             )
+            all_exploit_refs = getattr(finding, "exploit_references", None) or []
+            raw_verified_cves = getattr(finding, "verified_exploit_cves", None)
+            verified_exploit_cves: Set[str] = {
+                str(c).upper().strip()
+                for c in (raw_verified_cves or ())
+                if isinstance(c, str) and c.strip()
+            }
+            ref_cves: Set[str] = {
+                str(ref.get("cve", "")).upper().strip()
+                for ref in all_exploit_refs
+                if isinstance(ref, dict) and str(ref.get("cve", "")).strip()
+            }
+            has_cve_scoped_exploit_evidence = bool(verified_exploit_cves) or bool(ref_cves)
 
             enrichment_attempted = False
             any_kev_hit = False
@@ -2164,14 +2876,20 @@ def enrich_scan_results(
             if cves:
                 enrichment_attempted = True
                 run_stats.total_cves += len(cves)
+                unique_cve_count = len(set(cves))
 
                 for cve in cves:
                     exploit_refs = [
                         ref
-                        for ref in (getattr(finding, "exploit_references", []) or [])
+                        for ref in all_exploit_refs
                         if isinstance(ref, dict) and str(ref.get("cve", "")).upper().strip() == cve
                     ]
-                    cve_verified_exploit = bool(exploit_refs) or preexisting_verified
+                    if exploit_refs or cve in verified_exploit_cves:
+                        cve_verified_exploit = True
+                    elif preexisting_verified and (unique_cve_count == 1 or not has_cve_scoped_exploit_evidence):
+                        cve_verified_exploit = True
+                    else:
+                        cve_verified_exploit = False
 
                     kev_hit = kev_lookup.get(cve, False)
                     kev_rec = kev_records.get(cve, {}) if kev_hit else {}
@@ -2252,7 +2970,7 @@ def enrich_scan_results(
                         "cisa_kev": kev_hit,
                         "kev_date_added": kev_rec.get("date_added") if kev_hit else None,
                         "kev_due_date": kev_rec.get("due_date") if kev_hit else None,
-                        "kev_ransomware": bool(kev_rec.get("known_ransomware", False)) if kev_hit else False,
+                        "kev_ransomware": normalize_ransomware_flag(kev_rec.get("known_ransomware")) if kev_hit else False,
                         "kev_required_action": kev_rec.get("required_action") if kev_hit else None,
                         "kev_vulnerability_name": kev_rec.get("vulnerability_name") if kev_hit else None,
                         "exploit_available": cve_verified_exploit,
@@ -2340,18 +3058,72 @@ def enrich_scan_results(
                 finding.verified_exploit = preexisting_verified
                 finding.exploit_available = preexisting_verified
 
-            if (not any_ghsa_hit) and ghsa_pkg_lookup:
-                matched: List[Dict[str, Any]] = []
-                seen_ids: set[str] = set()
-                for token in _extract_package_tokens_for_finding(finding):
-                    for advisory in ghsa_pkg_lookup.get(token, []):
-                        aid = str(advisory.get("id") or advisory.get("ghsa_id") or "")
-                        if aid and aid in seen_ids:
-                            continue
-                        if aid:
-                            seen_ids.add(aid)
-                        matched.append(advisory)
+            finding_cve_set: Set[str] = set(cves)
+            purl_raw = getattr(finding, "package_purl", None)
+            purl_eco, purl_pkg = parse_purl(purl_raw) if isinstance(purl_raw, str) and purl_raw.strip() else (None, None)
+            explicit_eco = _normalize_ecosystem(
+                getattr(finding, "ecosystem", None) or getattr(finding, "package_ecosystem", None)
+            )
+            effective_eco = purl_eco or explicit_eco
 
+            def _match_package_advisories(
+                pkg_lookup: Dict[str, List[Dict[str, Any]]],
+                eco_pkg_lookup: Dict[Tuple[str, str], List[Dict[str, Any]]],
+                all_pkg_lookup: Dict[str, List[Dict[str, Any]]],
+                *,
+                id_keys: Tuple[str, ...],
+            ) -> List[Dict[str, Any]]:
+                out_matched: List[Dict[str, Any]] = []
+                seen: Set[str] = set()
+
+                def _consider(advisory: Dict[str, Any], *, target_pkg: Optional[str], enforce_eco: bool) -> None:
+                    if enforce_eco and effective_eco:
+                        if not _advisory_matches_ecosystem(advisory, ecosystem=effective_eco, target_pkg=target_pkg):
+                            return
+                    if finding_cve_set and not (_extract_advisory_cve_ids(advisory) & finding_cve_set):
+                        return
+                    aid = ""
+                    for k_id in id_keys:
+                        val = advisory.get(k_id)
+                        if val:
+                            aid = str(val)
+                            break
+                    if aid and aid in seen:
+                        return
+                    if aid:
+                        seen.add(aid)
+                    out_matched.append(advisory)
+
+                if purl_eco:
+                    if not purl_pkg:
+                        return out_matched
+                    for advisory in eco_pkg_lookup.get((purl_eco, purl_pkg), []):
+                        _consider(advisory, target_pkg=purl_pkg, enforce_eco=False)
+                    for advisory in pkg_lookup.get(purl_pkg, []):
+                        _consider(advisory, target_pkg=purl_pkg, enforce_eco=True)
+                    return out_matched
+
+                tokens = sorted(_extract_package_tokens_for_finding(finding))
+                if effective_eco:
+                    for token in tokens:
+                        for advisory in eco_pkg_lookup.get((effective_eco, token), []):
+                            _consider(advisory, target_pkg=token, enforce_eco=False)
+                        for advisory in pkg_lookup.get(token, []):
+                            _consider(advisory, target_pkg=token, enforce_eco=True)
+                    return out_matched
+
+                for token in tokens:
+                    for advisory in all_pkg_lookup.get(token, []):
+                        _consider(advisory, target_pkg=token, enforce_eco=False)
+                return out_matched
+
+            if (not any_ghsa_hit) and (ghsa_pkg_lookup or ghsa_eco_pkg_lookup):
+                matched = _match_package_advisories(
+                    ghsa_pkg_lookup,
+                    ghsa_eco_pkg_lookup,
+                    ghsa_all_pkg_lookup,
+                    id_keys=("id", "ghsa_id"),
+                )
                 if matched:
                     enrichment_attempted = True
                     any_ghsa_hit = True
@@ -2364,17 +3136,13 @@ def enrich_scan_results(
                     ):
                         finding.exploit_available = True
 
-            if (not any_osv_hit) and osv_pkg_lookup:
-                osv_matched: List[Dict[str, Any]] = []
-                seen_osv_ids: set[str] = set()
-                for token in _extract_package_tokens_for_finding(finding):
-                    for advisory in osv_pkg_lookup.get(token, []):
-                        aid = str(advisory.get("id") or "")
-                        if aid and aid in seen_osv_ids:
-                            continue
-                        if aid:
-                            seen_osv_ids.add(aid)
-                        osv_matched.append(advisory)
+            if (not any_osv_hit) and (osv_pkg_lookup or osv_eco_pkg_lookup):
+                osv_matched = _match_package_advisories(
+                    osv_pkg_lookup,
+                    osv_eco_pkg_lookup,
+                    osv_all_pkg_lookup,
+                    id_keys=("id", "osv_id"),
+                )
                 if osv_matched:
                     enrichment_attempted = True
                     any_osv_hit = True

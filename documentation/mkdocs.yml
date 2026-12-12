@@ -24,6 +24,7 @@ nav:
     - Installation: Installation.md
     - Usage: Usage.md
     - Workflow Examples: Workflow Examples.md
+    - Remediation Handoff and GitOps: Remediation Handoff and GitOps Workflows.md
     - Deployment Options: Deployment Options.md
     - Testing Guide: Testing Guide.md
     - Output Interpretation: Output Interpretation.md
@@ -46,6 +47,8 @@ nav:
     - ADR-0002: adr/ADR-0002-enrichment-seam.md
     - ADR-0003: adr/ADR-0003-mcp-agentic-seam.md
     - ADR-0004: adr/ADR-0004-explainable-offline-ml.md
+    - ADR-0005: adr/ADR-0005-remediation-handoff-and-gitops.md
+    - ADR-0006: adr/ADR-0006-ocsf-and-vex-governance.md
     - Architecture Review Checklist: Architecture Review Checklist.md
     - Deprecation and Versioning Policy: Deprecation and Versioning Policy.md
     - Security: Security Features.md
@@ -64,6 +67,7 @@ nav:
     - ML Calibration and Benchmarks: ML Calibration and Benchmarks.md
     - Presentation Overlays: Presentation Overlays.md
   - Performance:
+    - Accuracy and Validation Benchmarks: Accuracy and Validation Benchmarks.md
     - Benchmarks: Benchmarks.md
     - Performance Optimizations: Performance Optimizations.md
 theme:

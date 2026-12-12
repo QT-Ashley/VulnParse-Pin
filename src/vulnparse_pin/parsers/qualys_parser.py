@@ -313,6 +313,7 @@ class QualysXMLParser(BaseParser):
         asset_os: Optional[str] = None
         asset_cred = False
         asset_vuln_count = 0
+        host_overflow_streamed = False
         pending_vulns: List[Dict[str, Any]] = []
 
         try:
@@ -334,7 +335,7 @@ class QualysXMLParser(BaseParser):
                             in_glossary = True
                         elif lname == "HOST_LIST" and not in_asset:
                             if (
-                                root_tag_name == "ASSET_DATA_REPORT"
+                                root_tag_name in {"ASSET_DATA_REPORT", "HOST_LIST_VM_DETECTION_OUTPUT"}
                                 and not glossary_seen
                                 and not glossary_preloaded
                             ):
@@ -350,6 +351,7 @@ class QualysXMLParser(BaseParser):
                                 asset_os = None
                                 asset_cred = False
                                 asset_vuln_count = 0
+                                host_overflow_streamed = False
                                 pending_vulns = []
                         elif lname in _VULN_TAGS and in_asset:
                             vuln_depth += 1
@@ -406,17 +408,6 @@ class QualysXMLParser(BaseParser):
                                 asset_fqdn = txt
                                 asset_fqdn_rank = 1
 
-                        if (asset_ip or asset_fqdn) and pending_vulns:
-                            host_ctx = self._make_host_ctx(asset_ip, asset_fqdn, asset_os, asset_cred)
-                            for raw_vuln in pending_vulns:
-                                rec = self._finalize_record(raw_vuln, host_ctx)
-                                batch.append(rec)
-                                asset_vuln_count += 1
-                                if len(batch) >= batch_size:
-                                    yield batch
-                                    batch = []
-                            pending_vulns.clear()
-
                         if lname in _ASSET_TAGS:
                             asset_depth = max(0, asset_depth - 1)
                             if asset_depth == 0:
@@ -428,6 +419,15 @@ class QualysXMLParser(BaseParser):
                                     pending_vulns.clear()
                                 else:
                                     host_ctx = self._make_host_ctx(asset_ip, asset_fqdn, asset_os, asset_cred)
+                                    if pending_vulns:
+                                        for raw_vuln in pending_vulns:
+                                            rec = self._finalize_record(raw_vuln, host_ctx)
+                                            batch.append(rec)
+                                            asset_vuln_count += 1
+                                            if len(batch) >= batch_size:
+                                                yield batch
+                                                batch = []
+                                        pending_vulns.clear()
                                     if self._collecting_for_parse and asset_vuln_count == 0:
                                         canon_id = make_asset_id(
                                             ip=host_ctx["ip_address"] or host_ctx["fallback_host"],
@@ -443,6 +443,7 @@ class QualysXMLParser(BaseParser):
                                             }
                                         )
                                 in_asset = False
+                                host_overflow_streamed = False
                                 prune_element(elem)
                     else:
                         if lname in _VULN_TAGS:
@@ -453,7 +454,7 @@ class QualysXMLParser(BaseParser):
                                 )
                                 in_vuln = False
                                 prune_element(elem)
-                                if asset_ip or asset_fqdn:
+                                if host_overflow_streamed and (asset_ip or asset_fqdn):
                                     host_ctx = self._make_host_ctx(asset_ip, asset_fqdn, asset_os, asset_cred)
                                     rec = self._finalize_record(raw_vuln, host_ctx)
                                     batch.append(rec)
@@ -461,18 +462,47 @@ class QualysXMLParser(BaseParser):
                                     if len(batch) >= batch_size:
                                         yield batch
                                         batch = []
-                                else:
-                                    if len(pending_vulns) >= _MAX_HOST_ITEM_BUFFER:
+                                elif len(pending_vulns) >= _MAX_HOST_ITEM_BUFFER:
+                                    if not (asset_ip or asset_fqdn):
                                         raise ValueError(
                                             f"Qualys XML host pending vulnerabilities exceed safety limit "
                                             f"({_MAX_HOST_ITEM_BUFFER}) before host identity (IP/FQDN) was observed."
                                         )
+                                    host_ctx = self._make_host_ctx(asset_ip, asset_fqdn, asset_os, asset_cred)
+                                    for buffered_vuln in pending_vulns:
+                                        rec = self._finalize_record(buffered_vuln, host_ctx)
+                                        batch.append(rec)
+                                        asset_vuln_count += 1
+                                        if len(batch) >= batch_size:
+                                            yield batch
+                                            batch = []
+                                    pending_vulns.clear()
+                                    host_overflow_streamed = True
+                                    rec = self._finalize_record(raw_vuln, host_ctx)
+                                    batch.append(rec)
+                                    asset_vuln_count += 1
+                                    if len(batch) >= batch_size:
+                                        yield batch
+                                        batch = []
+                                else:
                                     pending_vulns.append(raw_vuln)
         except (OSError, etree.XMLSyntaxError) as exc:
             raise ValueError(f"Failed to parse XML: {exc}") from exc
 
         if not root_checked:
             raise ValueError("Failed to parse XML: empty document.")
+
+        if pending_vulns:
+            if asset_ip or asset_fqdn:
+                host_ctx = self._make_host_ctx(asset_ip, asset_fqdn, asset_os, asset_cred)
+                for raw_vuln in pending_vulns:
+                    rec = self._finalize_record(raw_vuln, host_ctx)
+                    batch.append(rec)
+                    asset_vuln_count += 1
+                    if len(batch) >= batch_size:
+                        yield batch
+                        batch = []
+            pending_vulns.clear()
 
         if dropped > 0:
             self.ctx.logger.warning(f"Dropped {dropped} malformed ASSET entries during parsing.")

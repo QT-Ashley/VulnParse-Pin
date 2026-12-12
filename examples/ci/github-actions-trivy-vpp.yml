@@ -1,8 +1,8 @@
-# Copy-pasteable 3-minute CI Security Gate: Trivy SARIF + VulnParse-Pin (vpp)
+# Copy-pasteable 3-minute CI Security Gate: Trivy SARIF + VulnParse-Pin (vpp v2.2.0)
 # Place in .github/workflows/vpp-security-gate.yml
-# Reference configs to copy/customize at repo root:
-#   - examples/configs/assets.example.yaml -> assets.yaml
-#   - examples/configs/decisions.example.yaml -> decisions.yaml
+# Reference configs to copy/customize at repo root (or use GitOps directories assets.d/ & decisions.d/):
+#   - examples/configs/assets.example.yaml -> assets.yaml (or assets.d/)
+#   - examples/configs/decisions.example.yaml -> decisions.yaml (or decisions.d/)
 name: VulnParse-Pin Security Gate
 
 on:
@@ -11,90 +11,230 @@ on:
       - main
       - master
   pull_request:
-  workflow_dispatch:
+  workflow_dispatch: {}
 
-permissions:
-  contents: read
-  pull-requests: write
+permissions: {}
 
 jobs:
   trivy-vpp-gate:
     name: Trivy SARIF + vpp Priority & Stale-Assumption Gate
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Prepare clean output workspace
+        run: |
+          set -euo pipefail
+          rm -rf out && mkdir -p out
 
       - name: Setup Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
         with:
           python-version: "3.12"
 
-      - name: Install Trivy and VulnParse-Pin
+      - name: Install VulnParse-Pin
         run: |
           set -euo pipefail
-          curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sudo sh -s -- -b /usr/local/bin
-          python -m pip install --upgrade pip
-          pip install "vulnparse-pin>=2.0.0"
+          # For stricter supply-chain enforcement, install hash-locked dependencies from
+          # examples/deploy/requirements-runtime.txt (plus a pinned vulnparse-pin wheel hash):
+          #   python -m pip install --no-cache-dir --require-hashes --only-binary=:all: -r requirements-vpp.txt
+          # Or run the hardened read-only container image directly:
+          #   ghcr.io/qt-ashley/vulnparse-pin:2.2.0
+          python -m pip install --no-cache-dir "vulnparse-pin==2.2.0"
 
       - name: Scan repository to Trivy SARIF
-        # For container images, replace `trivy fs .` with:
-        #   trivy image --format sarif --output trivy.sarif ghcr.io/org/app:${{ github.sha }}
+        # For container images, replace `fs /src` with:
+        #   image --format sarif --output /out/trivy.sarif ghcr.io/org/app:<commit-sha>
         run: |
-          trivy fs . \
+          set -euo pipefail
+          mkdir -p out "${RUNNER_TEMP}/trivy-cache"
+          docker run --rm \
+            --read-only \
+            --cap-drop=ALL \
+            --security-opt=no-new-privileges:true \
+            --tmpfs /tmp:rw,noexec,nosuid \
+            -v "$PWD:/src:ro" \
+            -v "$PWD/out:/out" \
+            -v "${RUNNER_TEMP}/trivy-cache:/root/.cache" \
+            aquasec/trivy:0.69.3@sha256:bcc376de8d77cfe086a917230e818dc9f8528e3c852f7b1aff648949b6258d1c \
+            fs /src \
             --scanners vuln,misconfig \
             --format sarif \
-            --output trivy.sarif
+            --output /out/trivy.sarif
 
       - name: Restore .vpp.db workspace cache for diffing
-        uses: actions/cache@v4
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
           path: .vpp.db
           key: vpp-db-${{ github.ref_name }}-${{ github.sha }}
           restore-keys: |
             vpp-db-${{ github.base_ref || github.ref_name }}-
-            vpp-db-
 
-      - name: Run vpp scan (BOD 26-04 SSVC + Decision Defense Dossier + RunManifest)
-        # Copy examples/configs/assets.example.yaml -> assets.yaml and
-        # examples/configs/decisions.example.yaml -> decisions.yaml (or adjust paths below).
+      - name: Run vpp scan (BOD 26-04 SSVC + RunManifest)
+        # Auto-detects GitOps overlay directories (assets.d/ & decisions.d/) when present,
+        # defaulting cleanly to assets.yaml & decisions.yaml.
         run: |
+          set -euo pipefail
           mkdir -p out
-          vpp scan trivy.sarif \
-            --assets assets.yaml \
-            --decisions decisions.yaml \
+          assets_path="assets.yaml"
+          if [ -d "assets.d" ]; then
+            assets_path="assets.d"
+          fi
+          decisions_path="decisions.yaml"
+          if [ -d "decisions.d" ]; then
+            decisions_path="decisions.d"
+          fi
+          vpp scan out/trivy.sarif \
+            --assets "$assets_path" \
+            --decisions "$decisions_path" \
             --profile bod-26-04 \
             --db .vpp.db \
-            --output-dossier out/dossier \
             --output-runmanifest out/runmanifest.json
 
       - name: Verify RunManifest integrity (read-only)
         run: |
+          set -euo pipefail
           vpp verify out/runmanifest.json
 
-      - name: Run vpp diff stale-assumption & priority gate
+      - name: Export sealed Decision Defense Dossier
+        # Exporting after vpp scan embeds the sealed sha256:... RunManifest digest inside
+        # out/dossier.html and out/dossier.md without invalidating out/runmanifest.json.
         run: |
           set -euo pipefail
+          decisions_path="decisions.yaml"
+          if [ -d "decisions.d" ]; then
+            decisions_path="decisions.d"
+          fi
+          vpp export \
+            --db .vpp.db \
+            --decisions "$decisions_path" \
+            --format dossier-html \
+            --output out/dossier.html
+          vpp export \
+            --db .vpp.db \
+            --decisions "$decisions_path" \
+            --format dossier-md \
+            --output out/dossier.md
+
+      - name: Run vpp diff stale-assumption & priority gate
+        id: vpp_diff
+        run: |
+          set -euo pipefail
+          decisions_path="decisions.yaml"
+          if [ -d "decisions.d" ]; then
+            decisions_path="decisions.d"
+          fi
           run_count=$(python -c 'import duckdb; conn = duckdb.connect(".vpp.db", read_only=True); print(conn.execute("SELECT COUNT(*) FROM runs").fetchone()[0])')
-          diff_args=(--db .vpp.db --decisions decisions.yaml --fail-on stale-assumption --output-pr-comment out/pr_comment.md)
+          diff_args=(--db .vpp.db --decisions "$decisions_path" --fail-on stale-assumption --output-pr-comment out/pr_comment.md)
           if [ "$run_count" -lt 2 ]; then
             diff_args+=(--re-enrich)
           fi
           vpp diff "${diff_args[@]}"
 
+      - name: Publish report to GitHub Step Summary
+        # Provides full bounded diff visibility on fork PRs without requiring write permissions.
+        if: always() && steps.vpp_diff.outcome != 'skipped' && hashFiles('out/pr_comment.md') != ''
+        env:
+          VPP_DIFF_OUTCOME: ${{ steps.vpp_diff.outcome }}
+        run: |
+          set -euo pipefail
+          if [ -z "${GITHUB_STEP_SUMMARY:-}" ] || [ "${VPP_DIFF_OUTCOME:-skipped}" = "skipped" ]; then
+            exit 0
+          fi
+          python - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import os
+          import stat
+          from pathlib import Path
+
+          def _read_regular_file(rel: str) -> str:
+              out_st = os.lstat("out")
+              if stat.S_ISLNK(out_st.st_mode) or not stat.S_ISDIR(out_st.st_mode):
+                  return ""
+              st = os.lstat(rel)
+              if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                  return ""
+              return Path(rel).read_text(encoding="utf-8")
+
+          try:
+              text = _read_regular_file("out/pr_comment.md")
+          except OSError:
+              raise SystemExit(0)
+          if not text:
+              raise SystemExit(0)
+          max_chars = 65000
+          if len(text) > max_chars:
+              text = (
+                  text[:max_chars]
+                  + "\n\n_Report truncated to fit GitHub Step Summary limits. "
+                  "Download the workflow artifact for the full dossier and report._\n"
+              )
+          print(text)
+          PY
+
       - name: Post PR diff & stale-assumption comment
-        if: always() && github.event_name == 'pull_request' && hashFiles('out/pr_comment.md') != ''
-        uses: actions/github-script@v7
+        if: >-
+          always() &&
+          steps.vpp_diff.outcome != 'skipped' &&
+          github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo != null && github.event.pull_request.head.repo.fork == false &&
+          hashFiles('out/pr_comment.md') != ''
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
         with:
           script: |
             const fs = require('fs');
+            const reportDir = 'out';
+            const reportPath = 'out/pr_comment.md';
+            let dirStat;
+            let fileStat;
+            try {
+              dirStat = fs.lstatSync(reportDir);
+              fileStat = fs.lstatSync(reportPath);
+            } catch {
+              return;
+            }
+            if (
+              dirStat.isSymbolicLink() ||
+              !dirStat.isDirectory() ||
+              fileStat.isSymbolicLink() ||
+              !fileStat.isFile()
+            ) {
+              if (typeof core !== 'undefined' && core.warning) {
+                core.warning(`Refusing to read non-regular or symlinked report path: ${reportPath}`);
+              }
+              return;
+            }
             const marker = '<!-- vpp-diff-report -->';
-            const body = `${marker}\n${fs.readFileSync('out/pr_comment.md', 'utf8')}`;
+            const maxTotalChars = 65536;
+            const maxBodyChars = 65000;
+            const truncationNotice = '\n\n_Report truncated to fit GitHub comment limits. Download the workflow artifact for the full dossier and report._';
+            const rawReport = fs.readFileSync(reportPath, 'utf8');
+            let body = `${marker}\n${rawReport}`;
+            if (body.length > maxTotalChars) {
+              const sliceLimit = Math.min(maxBodyChars, maxTotalChars - truncationNotice.length);
+              body = `${body.slice(0, sliceLimit)}${truncationNotice}`;
+            }
             const { owner, repo } = context.repo;
             const issue_number = context.issue.number;
-            const comments = await github.rest.issues.listComments({ owner, repo, issue_number });
-            const existing = comments.data.find((c) => c.body && c.body.includes(marker));
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner,
+              repo,
+              issue_number,
+              per_page: 100,
+            });
+            const existing = comments.find(
+              (c) =>
+                c.user &&
+                c.user.login === 'github-actions[bot]' &&
+                c.body &&
+                c.body.includes(marker)
+            );
             if (existing) {
               await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
             } else {
@@ -103,10 +243,8 @@ jobs:
 
       - name: Upload HTML Decision Defense Dossier, RunManifest & diff artifacts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: vpp-decision-defense-dossier
-          path: |
-            out/
-            trivy.sarif
+          path: out/
           retention-days: 30

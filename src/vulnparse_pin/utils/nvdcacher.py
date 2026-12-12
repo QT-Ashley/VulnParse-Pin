@@ -3,22 +3,31 @@
 
 from __future__ import annotations
 import contextlib
+import errno
 import gzip
 import json
 from datetime import datetime, timezone, timedelta
 import math
+from pathlib import Path
 import re
 import io
+import secrets
 import threading
 import concurrent.futures, os
 import sqlite3
 import hashlib
 import hmac
 import stat
-from typing import Any, Dict, List, TYPE_CHECKING, Optional, Set, Tuple
+from typing import Any, Dict, Iterator, List, TYPE_CHECKING, Optional, Set, Tuple
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+from vulnparse_pin.io.pfhandler import _UMASK_LOCK, _is_trusted_darwin_root_symlink
 from vulnparse_pin.utils.cvss_utils import compute_cvss_base_score, detect_cvss_exact_version
 from vulnparse_pin.utils.feed_cache import BoundedDecompressStream, MAX_DECOMPRESSED_FEED_BYTES
 from vulnparse_pin.utils.sqlite_hardening import (
+    assert_no_sqlite_journal_sidecars,
     assert_sqlite_regular_non_symlink,
     harden_sqlite_permissions,
     inspect_sqlite_sig_safe,
@@ -49,6 +58,56 @@ _NVD_RECORD_MIGRATIONS: Tuple[Tuple[str, str], ...] = (
     ("source_identifier", "TEXT"),
 )
 
+def _check_nvd_sqlite_no_symlinks(path: Any, *, label: str) -> None:
+    """Fail closed with PermissionError if any segment or target of `path` is a symlink or loop."""
+    raw_str = str(path)
+    if "\x00" in raw_str:
+        raise PermissionError(f"Refusing path containing NUL byte for {label}.")
+    target = Path(raw_str).expanduser()
+    if not target.is_absolute():
+        target = Path(os.getcwd()) / target
+
+    anchor = Path(target.anchor) if target.anchor else Path("/")
+    parts = target.parts[1:] if target.anchor else target.parts
+    cur = anchor
+    for part in parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            cur = cur.parent
+            continue
+        cur = cur / part
+        try:
+            st = os.lstat(cur)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise PermissionError(f"Refusing symlink loop in {label}: {cur}") from exc
+            raise PermissionError(f"Could not inspect {label} for symlinks: {cur}") from exc
+        if stat.S_ISLNK(st.st_mode):
+            darwin_target = _is_trusted_darwin_root_symlink(cur, st)
+            if darwin_target is not None:
+                cur = darwin_target
+                continue
+            raise PermissionError(f"Refusing symlink {label}: {cur}")
+
+
+def _is_nvd_ro_mount_error(exc: BaseException) -> bool:
+    """Return True strictly for read-only filesystem/permission errors (never symlink/world-writable/sidecar)."""
+    msg = str(exc).lower()
+    if any(k in msg for k in ("symlink", "non-regular", "world-writable", "not readable", "sidecar")):
+        return False
+    if isinstance(exc, OSError) and getattr(exc, "errno", None) in (errno.EROFS, errno.EACCES, errno.EPERM):
+        return True
+    cause = getattr(exc, "__cause__", None)
+    if isinstance(cause, OSError) and getattr(cause, "errno", None) in (errno.EROFS, errno.EACCES, errno.EPERM):
+        return True
+    if isinstance(exc, sqlite3.OperationalError) and "readonly" in msg:
+        return True
+    return False
+
+
 class NVDFeedCache:
     '''
     Feed-based NVD Cache.
@@ -64,9 +123,217 @@ class NVDFeedCache:
         # re-entrant lock to protect lookup and SQLite/signature operations when parsing in parallel
         self._lock = threading.RLock()
         self._sqlite_enabled = False
+        self._sqlite_read_only = False
         self._sqlite_path: Optional[str] = None
         self._sqlite_sig_path: Optional[str] = None
+        self._sqlite_lock_path: Optional[str] = None
+        self._proc_lock_depth = 0
+        self._proc_lock_exclusive = False
+        self._proc_lock_fd: Optional[int] = None
         self._init_sqlite_index()
+
+    def _sqlite_open_lock_fd(self, *, exclusive: bool) -> Optional[int]:
+        if not self._sqlite_lock_path:
+            return None
+        lock_path = Path(self._sqlite_lock_path)
+        _check_nvd_sqlite_no_symlinks(lock_path, label="NVD SQLite Lockfile")
+
+        nofollow_flag = getattr(os, "O_NOFOLLOW", 0)
+        nonblock_flag = getattr(os, "O_NONBLOCK", 0)
+        rw_flags = os.O_CREAT | os.O_RDWR | nofollow_flag | nonblock_flag
+        ro_flags = os.O_RDONLY | nofollow_flag | nonblock_flag
+
+        def _open_rw_0600() -> int:
+            if os.name == "posix":
+                with _UMASK_LOCK:
+                    prev_umask = os.umask(0o177)
+                    try:
+                        return os.open(str(lock_path), rw_flags, 0o600)
+                    finally:
+                        os.umask(prev_umask)
+            return os.open(str(lock_path), rw_flags, 0o600)
+
+        def _validate_open_fd(fd_num: int, *, tighten_mode: bool) -> int:
+            try:
+                fst = os.fstat(fd_num)
+                if not stat.S_ISREG(fst.st_mode):
+                    raise PermissionError(f"Refusing non-regular NVD SQLite Lockfile: {lock_path}")
+                if tighten_mode and os.name == "posix" and hasattr(os, "fchmod"):
+                    if (fst.st_mode & 0o077) != 0:
+                        os.fchmod(fd_num, 0o600)
+            except Exception:
+                try:
+                    os.close(fd_num)
+                except OSError:
+                    pass
+                raise
+            return fd_num
+
+        if exclusive:
+            if self._sqlite_read_only:
+                raise PermissionError("NVD SQLite Index is read-only; refusing exclusive write lock.")
+            try:
+                fd = _open_rw_0600()
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    raise PermissionError(f"Refusing symlink NVD SQLite Lockfile: {lock_path}") from exc
+                if exc.errno == errno.EISDIR:
+                    raise PermissionError(f"Refusing non-regular NVD SQLite Lockfile: {lock_path}") from exc
+                raise PermissionError(f"Unable to open NVD SQLite Lockfile: {exc}") from exc
+            return _validate_open_fd(fd, tighten_mode=True)
+
+        # Shared lock path: open existing lockfile read-only first
+        try:
+            fd = os.open(str(lock_path), ro_flags)
+            return _validate_open_fd(fd, tighten_mode=False)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise PermissionError(f"Refusing symlink NVD SQLite Lockfile: {lock_path}") from exc
+            if exc.errno == errno.EISDIR:
+                raise PermissionError(f"Refusing non-regular NVD SQLite Lockfile: {lock_path}") from exc
+            raise PermissionError(f"Unable to open NVD SQLite Lockfile: {exc}") from exc
+
+        if self._sqlite_read_only:
+            return None
+        parent_dir = lock_path.parent
+        if os.path.lexists(str(parent_dir)) and not os.access(str(parent_dir), os.W_OK):
+            return None
+
+        try:
+            fd = _open_rw_0600()
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise PermissionError(f"Refusing symlink NVD SQLite Lockfile: {lock_path}") from exc
+            if exc.errno == errno.EISDIR:
+                raise PermissionError(f"Refusing non-regular NVD SQLite Lockfile: {lock_path}") from exc
+            if exc.errno in (errno.EACCES, errno.EROFS, errno.EPERM):
+                try:
+                    fd = os.open(str(lock_path), ro_flags)
+                    return _validate_open_fd(fd, tighten_mode=False)
+                except FileNotFoundError:
+                    return None
+                except OSError as ro_exc:
+                    if ro_exc.errno == errno.ELOOP:
+                        raise PermissionError(f"Refusing symlink NVD SQLite Lockfile: {lock_path}") from ro_exc
+                    if ro_exc.errno == errno.EISDIR:
+                        raise PermissionError(f"Refusing non-regular NVD SQLite Lockfile: {lock_path}") from ro_exc
+                    if ro_exc.errno in (errno.EACCES, errno.EROFS, errno.EPERM):
+                        return None
+                    raise PermissionError(f"Unable to open NVD SQLite Lockfile: {ro_exc}") from ro_exc
+            raise PermissionError(f"Unable to open NVD SQLite Lockfile: {exc}") from exc
+        return _validate_open_fd(fd, tighten_mode=True)
+
+    @contextlib.contextmanager
+    def _sqlite_process_lock(self, *, exclusive: bool) -> Iterator[None]:
+        """Reentrant per-instance and cross-process `fcntl.flock` lock on `nvd_cache.sqlite3.lock`."""
+        with self._lock:
+            if self._proc_lock_depth > 0:
+                if exclusive and not self._proc_lock_exclusive:
+                    raise RuntimeError("Cannot upgrade shared NVD SQLite lock to exclusive reentrantly.")
+                self._proc_lock_depth += 1
+                try:
+                    yield
+                finally:
+                    self._proc_lock_depth -= 1
+                return
+
+            if self._sqlite_path:
+                _check_nvd_sqlite_no_symlinks(self._sqlite_path, label="NVD SQLite Index")
+            if self._sqlite_sig_path:
+                _check_nvd_sqlite_no_symlinks(self._sqlite_sig_path, label="NVD SQLite Signature")
+            if self._sqlite_lock_path:
+                _check_nvd_sqlite_no_symlinks(self._sqlite_lock_path, label="NVD SQLite Lockfile")
+
+            if fcntl is None or not self._sqlite_lock_path:
+                if self._sqlite_lock_path and os.path.lexists(self._sqlite_lock_path):
+                    assert_sqlite_regular_non_symlink(self._sqlite_lock_path, label="NVD SQLite Lockfile")
+                self._proc_lock_depth = 1
+                self._proc_lock_exclusive = bool(exclusive)
+                self._proc_lock_fd = None
+                try:
+                    yield
+                finally:
+                    self._proc_lock_depth = 0
+                    self._proc_lock_exclusive = False
+                    self._proc_lock_fd = None
+                return
+
+            fd = self._sqlite_open_lock_fd(exclusive=exclusive)
+            try:
+                if fd is not None:
+                    lock_op = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+                    fcntl.flock(fd, lock_op)
+            except Exception:
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                raise
+
+            self._proc_lock_depth = 1
+            self._proc_lock_exclusive = bool(exclusive)
+            self._proc_lock_fd = fd
+            try:
+                yield
+            finally:
+                unlock_err: Optional[OSError] = None
+                try:
+                    if fd is not None:
+                        try:
+                            fcntl.flock(fd, fcntl.LOCK_UN)
+                        except OSError as exc:
+                            unlock_err = exc
+                finally:
+                    self._proc_lock_depth = 0
+                    self._proc_lock_exclusive = False
+                    self._proc_lock_fd = None
+                    if fd is not None:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+                if unlock_err is not None:
+                    raise unlock_err
+
+    @contextlib.contextmanager
+    def _open_sqlite_safe(self, *, read_only: bool, secure_create: bool = False) -> Iterator[sqlite3.Connection]:
+        """Open NVD SQLite via symlink-checked helper, using `?mode=ro` (`uri=True`) for reads."""
+        if not self._sqlite_path:
+            raise PermissionError("NVD SQLite Index path is not initialized.")
+        _check_nvd_sqlite_no_symlinks(self._sqlite_path, label="NVD SQLite Index")
+        assert_sqlite_regular_non_symlink(self._sqlite_path, label="NVD SQLite Index")
+        assert_no_sqlite_journal_sidecars(
+            self._sqlite_path,
+            label="NVD SQLite Index",
+            symlink_checker=_check_nvd_sqlite_no_symlinks,
+        )
+        pol = self._sqlite_security_policy()
+        if os.name != "nt" and os.path.lexists(self._sqlite_path):
+            st = os.lstat(self._sqlite_path)
+            if pol["enforce_permissions"] and bool(st.st_mode & stat.S_IWOTH):
+                raise PermissionError("NVD SQLite Index is world-writable; refusing to continue.")
+            if (st.st_mode & 0o444) == 0:
+                raise PermissionError(f"NVD SQLite Index is not readable: {self._sqlite_path}")
+
+        if read_only:
+            ro_uri = f"{Path(os.path.abspath(self._sqlite_path)).as_uri()}?mode=ro"
+            conn = sqlite3.connect(ro_uri, uri=True)
+            try:
+                conn.execute("PRAGMA query_only = ON")
+                yield conn
+            finally:
+                conn.close()
+            return
+
+        if self._sqlite_read_only:
+            raise PermissionError("NVD SQLite Index is read-only; refusing write connection.")
+        with open_sqlite_connection(self._sqlite_path, secure_create=secure_create) as conn:
+            yield conn
 
     def _sqlite_secret(self) -> Optional[bytes]:
         """Optional secret for HMAC signing (recommended in production)."""
@@ -91,7 +358,15 @@ class NVDFeedCache:
     def _sqlite_harden_permissions(self) -> None:
         if not self._sqlite_path:
             return
+        if self._sqlite_read_only:
+            raise PermissionError("NVD SQLite Index is read-only; refusing chmod.")
+        _check_nvd_sqlite_no_symlinks(self._sqlite_path, label="NVD SQLite Index")
         assert_sqlite_regular_non_symlink(self._sqlite_path, label="NVD SQLite Index")
+        assert_no_sqlite_journal_sidecars(
+            self._sqlite_path,
+            label="NVD SQLite Index",
+            symlink_checker=_check_nvd_sqlite_no_symlinks,
+        )
         pol = self._sqlite_security_policy()
         if not pol["enforce_permissions"]:
             return
@@ -106,45 +381,52 @@ class NVDFeedCache:
     def _sqlite_prune(self) -> None:
         if not self._sqlite_enabled or not self._sqlite_path:
             return
+        if self._sqlite_read_only:
+            raise PermissionError("NVD SQLite Index is read-only; refusing prune.")
         pol = self._sqlite_security_policy()
         max_age_hours = max(int(pol["max_age_hours"]), 0)
         max_rows = max(int(pol["max_rows"]), 0)
 
-        try:
-            with contextlib.closing(sqlite3.connect(self._sqlite_path)) as conn:
-                with conn:
-                    if max_age_hours > 0:
-                        cutoff = (datetime.now(timezone.utc) - timedelta(hours=max_age_hours)).isoformat().replace("+00:00", "Z")
-                        conn.execute(
-                            "DELETE FROM nvd_records WHERE updated_at < ?",
-                            (cutoff,),
-                        )
-
-                    if max_rows > 0:
-                        row_count = conn.execute("SELECT COUNT(*) FROM nvd_records").fetchone()[0]
-                        if row_count > max_rows:
-                            trim = row_count - max_rows
+        with self._sqlite_process_lock(exclusive=True):
+            try:
+                with self._open_sqlite_safe(read_only=False, secure_create=False) as conn:
+                    with conn:
+                        if max_age_hours > 0:
+                            cutoff = (datetime.now(timezone.utc) - timedelta(hours=max_age_hours)).isoformat().replace("+00:00", "Z")
                             conn.execute(
-                                """
-                                DELETE FROM nvd_records
-                                WHERE cve_id IN (
-                                    SELECT cve_id FROM nvd_records
-                                    ORDER BY COALESCE(updated_at, '') ASC
-                                    LIMIT ?
-                                )
-                                """,
-                                (trim,),
+                                "DELETE FROM nvd_records WHERE updated_at < ?",
+                                (cutoff,),
                             )
-        except (OSError, sqlite3.DatabaseError, ValueError, TypeError) as exc:
-            self.ctx.logger.warning(
-                "NVD SQLite prune failed; continuing without prune: %s",
-                exc,
-                extra={"vp_label": "NVD Optimization"},
-            )
+
+                        if max_rows > 0:
+                            row_count = conn.execute("SELECT COUNT(*) FROM nvd_records").fetchone()[0]
+                            if row_count > max_rows:
+                                trim = row_count - max_rows
+                                conn.execute(
+                                    """
+                                    DELETE FROM nvd_records
+                                    WHERE cve_id IN (
+                                        SELECT cve_id FROM nvd_records
+                                        ORDER BY COALESCE(updated_at, '') ASC
+                                        LIMIT ?
+                                    )
+                                    """,
+                                    (trim,),
+                                )
+            except PermissionError:
+                raise
+            except (OSError, sqlite3.DatabaseError, ValueError, TypeError) as exc:
+                self.ctx.logger.warning(
+                    "NVD SQLite prune failed; continuing without prune: %s",
+                    exc,
+                    extra={"vp_label": "NVD Optimization"},
+                )
 
     def _sqlite_compute_digest(self) -> Optional[str]:
         if not self._sqlite_path:
             return None
+        _check_nvd_sqlite_no_symlinks(self._sqlite_path, label="NVD SQLite Index")
+        assert_sqlite_regular_non_symlink(self._sqlite_path, label="NVD SQLite Index")
         digest = hashlib.sha256()
         with self.ctx.pfh.open_for_read(self._sqlite_path, mode="rb", label="NVD SQLite Index", log=False) as f:
             for chunk in iter(lambda: f.read(1024 * 1024), b""):
@@ -154,7 +436,14 @@ class NVDFeedCache:
     def _sqlite_write_signature(self) -> None:
         if not self._sqlite_enabled or not self._sqlite_path or not self._sqlite_sig_path:
             return
+        if self._sqlite_read_only:
+            raise PermissionError("NVD SQLite Index is read-only; refusing signature write.")
 
+        assert_no_sqlite_journal_sidecars(
+            self._sqlite_path,
+            label="NVD SQLite Index",
+            symlink_checker=_check_nvd_sqlite_no_symlinks,
+        )
         digest = self._sqlite_compute_digest()
         if not digest:
             return
@@ -174,25 +463,73 @@ class NVDFeedCache:
             "schema": 1,
         }
 
-        sig_path = self.ctx.pfh.ensure_writable_file(
-            self._sqlite_sig_path,
-            label="NVD SQLite Signature",
-            create_parents=True,
-            overwrite=True,
+        _check_nvd_sqlite_no_symlinks(self._sqlite_sig_path, label="NVD SQLite Signature")
+        assert_sqlite_regular_non_symlink(self._sqlite_sig_path, label="NVD SQLite Signature")
+        sig_path = Path(
+            self.ctx.pfh.ensure_writable_file(
+                self._sqlite_sig_path,
+                label="NVD SQLite Signature",
+                create_parents=True,
+                overwrite=True,
+            )
         )
-        with self.ctx.pfh.open_for_write(sig_path, mode="w", encoding="utf-8", label="NVD SQLite Signature") as f:
-            json.dump(payload, f, indent=2)
-        if os.name != "nt":
+        _check_nvd_sqlite_no_symlinks(sig_path, label="NVD SQLite Signature")
+        assert_sqlite_regular_non_symlink(sig_path, label="NVD SQLite Signature")
+        serialized = json.dumps(payload, indent=2, allow_nan=False)
+        if os.name == "posix":
+            tmp_path = sig_path.with_name(f".{sig_path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp")
+            _check_nvd_sqlite_no_symlinks(tmp_path, label="NVD SQLite Signature Temp")
+            open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+            if hasattr(os, "O_NOFOLLOW"):
+                open_flags |= os.O_NOFOLLOW
+            fd = os.open(str(tmp_path), open_flags, 0o600)
             try:
-                os.chmod(sig_path, 0o600)
-            except OSError:
-                pass
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    raise PermissionError(f"Refusing non-regular NVD SQLite Signature temp file: {tmp_path}")
+                if hasattr(os, "fchmod"):
+                    os.fchmod(fd, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    fd = -1
+                    f.write(serialized)
+                    f.flush()
+                os.replace(str(tmp_path), str(sig_path))
+            except Exception:
+                if fd >= 0:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                try:
+                    os.unlink(str(tmp_path))
+                except OSError:
+                    pass
+                raise
+        else:
+            with self.ctx.pfh.open_for_write(sig_path, mode="w", encoding="utf-8", label="NVD SQLite Signature") as f:
+                f.write(serialized)
 
     def _sqlite_verify_signature(self) -> bool:
         """Verify index signature integrity; returns False when missing, downgraded, or tampered."""
         if not self._sqlite_enabled or not self._sqlite_path:
             return False
 
+        _check_nvd_sqlite_no_symlinks(self._sqlite_path, label="NVD SQLite Index")
+        assert_sqlite_regular_non_symlink(self._sqlite_path, label="NVD SQLite Index")
+        assert_no_sqlite_journal_sidecars(
+            self._sqlite_path,
+            label="NVD SQLite Index",
+            symlink_checker=_check_nvd_sqlite_no_symlinks,
+        )
+        pol = self._sqlite_security_policy()
+        if os.name != "nt" and os.path.lexists(self._sqlite_path):
+            st_db = os.lstat(self._sqlite_path)
+            if pol["enforce_permissions"] and bool(st_db.st_mode & stat.S_IWOTH):
+                raise PermissionError("NVD SQLite Index is world-writable; refusing to continue.")
+            if (st_db.st_mode & 0o444) == 0:
+                raise PermissionError(f"NVD SQLite Index is not readable: {self._sqlite_path}")
+        if self._sqlite_sig_path:
+            _check_nvd_sqlite_no_symlinks(self._sqlite_sig_path, label="NVD SQLite Signature")
         if not inspect_sqlite_sig_safe(self._sqlite_sig_path, label="NVD SQLite Signature"):
             return False
 
@@ -227,7 +564,8 @@ class NVDFeedCache:
 
             return hmac.compare_digest(expected_sig, current_sig)
         except PermissionError as exc:
-            if "symlink" in str(exc).lower() or "non-regular" in str(exc).lower():
+            msg = str(exc).lower()
+            if any(k in msg for k in ("symlink", "non-regular", "world-writable", "not readable", "sidecar")):
                 raise
             return False
         except (OSError, ValueError, TypeError, json.JSONDecodeError):
@@ -266,25 +604,89 @@ class NVDFeedCache:
         return changed
 
     def _sqlite_quarantine_and_reset(self) -> None:
-        """Quarantine tampered files and reinitialize a clean SQLite index."""
-        ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        try:
-            if self._sqlite_path and os.path.lexists(self._sqlite_path):
-                os.replace(self._sqlite_path, f"{self._sqlite_path}.tampered.{ts}")
-            if self._sqlite_sig_path and os.path.lexists(self._sqlite_sig_path):
-                os.replace(self._sqlite_sig_path, f"{self._sqlite_sig_path}.tampered.{ts}")
-        except OSError:
-            pass
+        """Quarantine tampered files safely (rejecting symlinked parent/dest) and reinitialize a clean SQLite index."""
+        if self._sqlite_read_only:
+            raise PermissionError("NVD SQLite Index is read-only; refusing quarantine or reset.")
+        with self._sqlite_process_lock(exclusive=True):
+            if self._sqlite_path:
+                assert_no_sqlite_journal_sidecars(
+                    self._sqlite_path,
+                    label="NVD SQLite Index",
+                    symlink_checker=_check_nvd_sqlite_no_symlinks,
+                )
+            ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            suffix = f"{ts}.{os.getpid()}.{secrets.token_hex(6)}"
+            for src_path, lbl in (
+                (self._sqlite_path, "NVD SQLite Index"),
+                (self._sqlite_sig_path, "NVD SQLite Signature"),
+            ):
+                if not src_path or not os.path.lexists(src_path):
+                    continue
+                parent_dir = Path(src_path).parent
+                _check_nvd_sqlite_no_symlinks(parent_dir, label=f"{lbl} Parent Directory")
+                _check_nvd_sqlite_no_symlinks(src_path, label=lbl)
+                assert_sqlite_regular_non_symlink(src_path, label=lbl)
+                dst_path = f"{src_path}.tampered.{suffix}"
+                _check_nvd_sqlite_no_symlinks(dst_path, label=f"{lbl} Quarantine Destination")
+                if os.path.lexists(dst_path):
+                    assert_sqlite_regular_non_symlink(dst_path, label=f"{lbl} Quarantine Destination")
+                try:
+                    os.replace(src_path, dst_path)
+                except FileNotFoundError:
+                    pass
+                except OSError as exc:
+                    raise PermissionError(f"{lbl} quarantine move failed: {exc}") from exc
 
-        if not self._sqlite_path:
-            return
+            if not self._sqlite_path:
+                return
 
-        with open_sqlite_connection(self._sqlite_path, secure_create=True) as conn:
-            with conn:
-                self._ensure_nvd_schema(conn)
+            with self._open_sqlite_safe(read_only=False, secure_create=True) as conn:
+                with conn:
+                    self._ensure_nvd_schema(conn)
 
-        self._sqlite_harden_permissions()
-        self._sqlite_write_signature()
+            self._sqlite_harden_permissions()
+            self._sqlite_write_signature()
+
+    def _sqlite_quarantine_if_invalid_unlocked(self) -> None:
+        """Called outside shared lock when a read detects invalid signature on a writable cache."""
+        with self._sqlite_process_lock(exclusive=True):
+            if not self._sqlite_verify_signature():
+                self._sqlite_quarantine_and_reset()
+
+    def _verify_existing_sqlite_readonly(self, db_path: Path, sig_path: str) -> None:
+        """Verify an existing signed NVD SQLite cache on a read-only mount without any writes, chmod, or prune."""
+        self._sqlite_read_only = True
+        with self._sqlite_process_lock(exclusive=False):
+            _check_nvd_sqlite_no_symlinks(db_path, label="NVD SQLite Index")
+            _check_nvd_sqlite_no_symlinks(sig_path, label="NVD SQLite Signature")
+            assert_sqlite_regular_non_symlink(db_path, label="NVD SQLite Index")
+            assert_sqlite_regular_non_symlink(sig_path, label="NVD SQLite Signature")
+            assert_no_sqlite_journal_sidecars(
+                db_path,
+                label="NVD SQLite Index",
+                symlink_checker=_check_nvd_sqlite_no_symlinks,
+            )
+            if not self._sqlite_verify_signature():
+                self._sqlite_enabled = False
+                self._sqlite_path = None
+                self._sqlite_sig_path = None
+                self._sqlite_lock_path = None
+                raise PermissionError(
+                    "NVD SQLite Index signature verification failed on read-only cache; refusing unverified data."
+                )
+            try:
+                with self._open_sqlite_safe(read_only=True) as conn:
+                    row = conn.execute("PRAGMA quick_check").fetchone()
+                    if not row or str(row[0]).lower() != "ok":
+                        raise sqlite3.DatabaseError("PRAGMA quick_check failed")
+            except (OSError, sqlite3.DatabaseError) as exc:
+                self._sqlite_enabled = False
+                self._sqlite_path = None
+                self._sqlite_sig_path = None
+                self._sqlite_lock_path = None
+                raise PermissionError(
+                    f"NVD SQLite Index integrity check failed on read-only cache: {exc}"
+                ) from exc
 
     def _is_valid_cve_id(self, cve_id: str) -> bool:
         if not isinstance(cve_id, str):
@@ -304,62 +706,141 @@ class NVDFeedCache:
         return out
 
     def _init_sqlite_index(self) -> None:
-        """Initialize optional SQLite index for warm-run acceleration."""
+        """Initialize optional SQLite index for warm-run acceleration (with verified RO mount support)."""
         try:
             paths = getattr(self.ctx, "paths", None)
             cache_dir = getattr(paths, "cache_dir", None) if paths else None
             if not cache_dir or not isinstance(cache_dir, (str, os.PathLike)):
                 return
 
-            from pathlib import Path
             db_path = Path(cache_dir) / "nvd_cache.sqlite3"
             sig_path = f"{db_path}.sig.json"
+            lock_path = f"{db_path}.lock"
+            _check_nvd_sqlite_no_symlinks(db_path, label="NVD SQLite Index")
+            _check_nvd_sqlite_no_symlinks(sig_path, label="NVD SQLite Signature")
+            _check_nvd_sqlite_no_symlinks(lock_path, label="NVD SQLite Lockfile")
             assert_sqlite_regular_non_symlink(db_path, label="NVD SQLite Index")
             assert_sqlite_regular_non_symlink(sig_path, label="NVD SQLite Signature")
+            assert_sqlite_regular_non_symlink(lock_path, label="NVD SQLite Lockfile")
             db_existed = os.path.lexists(str(db_path))
 
-            if not db_existed:
-                db_path = Path(
-                    self.ctx.pfh.ensure_writable_file(
-                        db_path,
-                        label="NVD SQLite Index",
-                        create_parents=True,
-                        overwrite=False,
-                    )
-                )
-            else:
-                assert_sqlite_regular_non_symlink(db_path, label="NVD SQLite Index")
-                if not os.access(db_path, os.W_OK):
-                    raise PermissionError(
-                        f"NVD SQLite index is not writable: {self.ctx.pfh.format_for_log(db_path)}"
-                    )
-
-            self._sqlite_enabled = True
-            self._sqlite_path = str(db_path)
-            self._sqlite_sig_path = sig_path
-
             if db_existed:
-                self._sqlite_harden_permissions()
-                if not self._sqlite_verify_signature():
-                    self.ctx.logger.warning(
-                        "NVD SQLite signature verification failed; quarantining and rebuilding index.",
+                pol = self._sqlite_security_policy()
+                if os.name != "nt":
+                    st_db = os.lstat(str(db_path))
+                    if stat.S_ISLNK(st_db.st_mode):
+                        raise PermissionError(f"Refusing symlink NVD SQLite Index: {db_path}")
+                    if not stat.S_ISREG(st_db.st_mode):
+                        raise PermissionError(f"Refusing non-regular NVD SQLite Index: {db_path}")
+                    if pol["enforce_permissions"] and bool(st_db.st_mode & stat.S_IWOTH):
+                        raise PermissionError("NVD SQLite Index is world-writable; refusing to continue.")
+                    if (st_db.st_mode & 0o444) == 0:
+                        raise PermissionError(f"NVD SQLite Index is not readable: {db_path}")
+                self.ctx.pfh.ensure_readable_file(db_path, label="NVD SQLite Index")
+                is_ro = (not os.access(db_path, os.W_OK)) or (not os.access(db_path.parent, os.W_OK))
+                if not is_ro and os.name == "posix":
+                    try:
+                        st_dir = os.lstat(str(db_path.parent))
+                        if (st_db.st_mode & 0o222) == 0 or (st_dir.st_mode & 0o222) == 0:
+                            is_ro = True
+                    except OSError:
+                        is_ro = True
+                self._sqlite_enabled = True
+                self._sqlite_path = str(db_path)
+                self._sqlite_sig_path = sig_path
+                self._sqlite_lock_path = lock_path
+                self._sqlite_read_only = is_ro
+
+                if is_ro:
+                    self._verify_existing_sqlite_readonly(db_path, sig_path)
+                    self.ctx.logger.debug(
+                        "NVD SQLite index enabled (read-only) at %s",
+                        self.ctx.pfh.format_for_log(db_path),
                         extra={"vp_label": "NVD Optimization"},
                     )
-                    self._sqlite_quarantine_and_reset()
-                else:
-                    with open_sqlite_connection(db_path, secure_create=False) as conn:
-                        with conn:
-                            self._ensure_nvd_schema(conn)
-                            conn.execute("PRAGMA integrity_check")
-            else:
-                with open_sqlite_connection(db_path, secure_create=True) as conn:
+                    return
+
+                try:
+                    with self._sqlite_process_lock(exclusive=True):
+                        assert_no_sqlite_journal_sidecars(
+                            db_path,
+                            label="NVD SQLite Index",
+                            symlink_checker=_check_nvd_sqlite_no_symlinks,
+                        )
+                        self._sqlite_harden_permissions()
+                        if not self._sqlite_verify_signature():
+                            self.ctx.logger.warning(
+                                "NVD SQLite signature verification failed; quarantining and rebuilding index.",
+                                extra={"vp_label": "NVD Optimization"},
+                            )
+                            self._sqlite_quarantine_and_reset()
+                        else:
+                            try:
+                                with self._open_sqlite_safe(read_only=False, secure_create=False) as conn:
+                                    with conn:
+                                        self._ensure_nvd_schema(conn)
+                                        ic_row = conn.execute("PRAGMA integrity_check").fetchone()
+                                        if not ic_row or str(ic_row[0]).lower() != "ok":
+                                            raise sqlite3.DatabaseError("PRAGMA integrity_check failed")
+                            except sqlite3.DatabaseError as db_exc:
+                                if _is_nvd_ro_mount_error(db_exc):
+                                    raise
+                                self._sqlite_enabled = False
+                                self._sqlite_path = None
+                                self._sqlite_sig_path = None
+                                self._sqlite_lock_path = None
+                                raise PermissionError(
+                                    f"NVD SQLite Index integrity check failed despite matching signature: {db_exc}"
+                                ) from db_exc
+                        self._sqlite_harden_permissions()
+                        self._sqlite_prune()
+                        self._sqlite_write_signature()
+                except (PermissionError, OSError, sqlite3.OperationalError) as rw_exc:
+                    if _is_nvd_ro_mount_error(rw_exc):
+                        self._verify_existing_sqlite_readonly(db_path, sig_path)
+                        self.ctx.logger.debug(
+                            "NVD SQLite index enabled (read-only fallback) at %s",
+                            self.ctx.pfh.format_for_log(db_path),
+                            extra={"vp_label": "NVD Optimization"},
+                        )
+                        return
+                    raise
+
+                self.ctx.logger.debug(
+                    "NVD SQLite index enabled at %s",
+                    self.ctx.pfh.format_for_log(db_path),
+                    extra={"vp_label": "NVD Optimization"},
+                )
+                return
+
+            db_path = Path(
+                self.ctx.pfh.ensure_writable_file(
+                    db_path,
+                    label="NVD SQLite Index",
+                    create_parents=True,
+                    overwrite=False,
+                )
+            )
+            _check_nvd_sqlite_no_symlinks(db_path, label="NVD SQLite Index")
+            self._sqlite_enabled = True
+            self._sqlite_read_only = False
+            self._sqlite_path = str(db_path)
+            self._sqlite_sig_path = sig_path
+            self._sqlite_lock_path = lock_path
+
+            with self._sqlite_process_lock(exclusive=True):
+                assert_no_sqlite_journal_sidecars(
+                    db_path,
+                    label="NVD SQLite Index",
+                    symlink_checker=_check_nvd_sqlite_no_symlinks,
+                )
+                with self._open_sqlite_safe(read_only=False, secure_create=True) as conn:
                     with conn:
                         self._ensure_nvd_schema(conn)
                         conn.execute("PRAGMA integrity_check")
-
-            self._sqlite_harden_permissions()
-            self._sqlite_prune()
-            self._sqlite_write_signature()
+                self._sqlite_harden_permissions()
+                self._sqlite_prune()
+                self._sqlite_write_signature()
 
             self.ctx.logger.debug(
                 "NVD SQLite index enabled at %s",
@@ -370,8 +851,10 @@ class NVDFeedCache:
             raise
         except (OSError, sqlite3.DatabaseError, ValueError, TypeError, AttributeError) as exc:
             self._sqlite_enabled = False
+            self._sqlite_read_only = False
             self._sqlite_path = None
             self._sqlite_sig_path = None
+            self._sqlite_lock_path = None
             self.ctx.logger.warning(
                 "NVD SQLite index disabled (init failed): %s",
                 exc,
@@ -384,24 +867,27 @@ class NVDFeedCache:
         if not valid_targets:
             return set()
 
-        with self._lock:
+        need_quarantine = False
+        unresolved = set(valid_targets)
+        with self._sqlite_process_lock(exclusive=False):
             if not self._sqlite_enabled or not self._sqlite_path:
                 return set(valid_targets)
 
             if not self._sqlite_verify_signature():
+                if self._sqlite_read_only:
+                    raise PermissionError(
+                        "NVD SQLite Index signature verification failed on read-only cache; refusing unverified data."
+                    )
                 self.ctx.logger.warning(
                     "NVD SQLite signature verification failed during hydrate; rebuilding local index.",
                     extra={"vp_label": "NVD Optimization"},
                 )
-                self._sqlite_quarantine_and_reset()
-                return set(valid_targets)
-
-            unresolved = set(valid_targets)
-            try:
-                all_rows: List[Tuple[Any, ...]] = []
-                batch = sorted(valid_targets)
-                with contextlib.closing(sqlite3.connect(self._sqlite_path)) as conn:
-                    with conn:
+                need_quarantine = True
+            else:
+                try:
+                    all_rows: List[Tuple[Any, ...]] = []
+                    batch = sorted(valid_targets)
+                    with self._open_sqlite_safe(read_only=True) as conn:
                         for i in range(0, len(batch), _SQLITE_CHUNK_SIZE):
                             chunk = batch[i:i + _SQLITE_CHUNK_SIZE]
                             placeholders = ",".join("?" for _ in chunk)
@@ -412,52 +898,59 @@ class NVDFeedCache:
                             )
                             all_rows.extend(conn.execute(sql, tuple(chunk)).fetchall())
 
-                for row in all_rows:
-                    (
-                        cve_id,
-                        description,
-                        cvss_score,
-                        cvss_vector,
-                        cvss_version,
-                        cvss_provenance,
-                        source_identifier,
-                        published,
-                        last_modified,
-                    ) = row
-                    self.lookup[cve_id] = {
-                        "id": cve_id,
-                        "description": description or "",
-                        "cvss_score": cvss_score,
-                        "cvss_vector": cvss_vector,
-                        "cvss_version": cvss_version,
-                        "cvss_provenance": cvss_provenance,
-                        "source_identifier": source_identifier,
-                        "published": published,
-                        "last_modified": last_modified,
-                    }
-                    unresolved.discard(cve_id)
+                    for row in all_rows:
+                        (
+                            cve_id,
+                            description,
+                            cvss_score,
+                            cvss_vector,
+                            cvss_version,
+                            cvss_provenance,
+                            source_identifier,
+                            published,
+                            last_modified,
+                        ) = row
+                        self.lookup[cve_id] = {
+                            "id": cve_id,
+                            "description": description or "",
+                            "cvss_score": cvss_score,
+                            "cvss_vector": cvss_vector,
+                            "cvss_version": cvss_version,
+                            "cvss_provenance": cvss_provenance,
+                            "source_identifier": source_identifier,
+                            "published": published,
+                            "last_modified": last_modified,
+                        }
+                        unresolved.discard(cve_id)
 
-                if all_rows:
-                    self.ctx.logger.debug(
-                        "NVD SQLite warm-hit: hydrated=%d unresolved=%d",
-                        len(all_rows),
-                        len(unresolved),
+                    if all_rows:
+                        self.ctx.logger.debug(
+                            "NVD SQLite warm-hit: hydrated=%d unresolved=%d",
+                            len(all_rows),
+                            len(unresolved),
+                            extra={"vp_label": "NVD Optimization"},
+                        )
+                except PermissionError:
+                    raise
+                except (OSError, sqlite3.DatabaseError, ValueError, TypeError) as exc:
+                    self.ctx.logger.warning(
+                        "NVD SQLite hydrate failed; continuing with feed parse: %s",
+                        exc,
                         extra={"vp_label": "NVD Optimization"},
                     )
-            except (OSError, sqlite3.DatabaseError, ValueError, TypeError) as exc:
-                self.ctx.logger.warning(
-                    "NVD SQLite hydrate failed; continuing with feed parse: %s",
-                    exc,
-                    extra={"vp_label": "NVD Optimization"},
-                )
-            return unresolved
+        if need_quarantine:
+            self._sqlite_quarantine_if_invalid_unlocked()
+            return set(valid_targets)
+        return unresolved
 
     def _sqlite_upsert(self, records: List[Dict[str, Any]]) -> None:
         """Persist parsed records to SQLite index in batch."""
         if not records:
             return
+        if self._sqlite_read_only:
+            raise PermissionError("NVD SQLite Index is read-only; refusing write.")
 
-        with self._lock:
+        with self._sqlite_process_lock(exclusive=True):
             if not self._sqlite_enabled or not self._sqlite_path:
                 return
 
@@ -490,7 +983,7 @@ class NVDFeedCache:
                 return
 
             try:
-                with contextlib.closing(sqlite3.connect(self._sqlite_path)) as conn:
+                with self._open_sqlite_safe(read_only=False, secure_create=False) as conn:
                     with conn:
                         conn.executemany(
                             """
@@ -514,6 +1007,8 @@ class NVDFeedCache:
                         )
                 self._sqlite_prune()
                 self._sqlite_write_signature()
+            except PermissionError:
+                raise
             except (OSError, sqlite3.DatabaseError, ValueError, TypeError) as exc:
                 self.ctx.logger.warning(
                     "NVD SQLite upsert failed; in-memory index remains available: %s",
@@ -525,19 +1020,24 @@ class NVDFeedCache:
         if not self._is_valid_cve_id(cve_id):
             return None
         normalized = cve_id.strip().upper()
-        with self._lock:
+        need_quarantine = False
+        result: Optional[Dict[str, Any]] = None
+        with self._sqlite_process_lock(exclusive=False):
             if not self._sqlite_enabled or not self._sqlite_path:
                 return None
             if not self._sqlite_verify_signature():
+                if self._sqlite_read_only:
+                    raise PermissionError(
+                        "NVD SQLite Index signature verification failed on read-only cache; refusing unverified data."
+                    )
                 self.ctx.logger.warning(
                     "NVD SQLite signature verification failed during lookup; rebuilding local index.",
                     extra={"vp_label": "NVD Optimization"},
                 )
-                self._sqlite_quarantine_and_reset()
-                return None
-            try:
-                with contextlib.closing(sqlite3.connect(self._sqlite_path)) as conn:
-                    with conn:
+                need_quarantine = True
+            else:
+                try:
+                    with self._open_sqlite_safe(read_only=True) as conn:
                         row = conn.execute(
                             "SELECT cve_id, description, cvss_score, cvss_vector, "
                             "cvss_version, cvss_provenance, source_identifier, published, last_modified "
@@ -545,22 +1045,27 @@ class NVDFeedCache:
                             (normalized,),
                         ).fetchone()
 
-                if not row:
+                    if row:
+                        cve, desc, cvss, vector, ver, prov, src_id, pub, mod = row
+                        result = {
+                            "id": cve,
+                            "description": desc or "",
+                            "cvss_score": cvss,
+                            "cvss_vector": vector,
+                            "cvss_version": ver,
+                            "cvss_provenance": prov,
+                            "source_identifier": src_id,
+                            "published": pub,
+                            "last_modified": mod,
+                        }
+                except PermissionError:
+                    raise
+                except (OSError, sqlite3.DatabaseError, ValueError, TypeError):
                     return None
-                cve, desc, cvss, vector, ver, prov, src_id, pub, mod = row
-                return {
-                    "id": cve,
-                    "description": desc or "",
-                    "cvss_score": cvss,
-                    "cvss_vector": vector,
-                    "cvss_version": ver,
-                    "cvss_provenance": prov,
-                    "source_identifier": src_id,
-                    "published": pub,
-                    "last_modified": mod,
-                }
-            except (OSError, sqlite3.DatabaseError, ValueError, TypeError):
-                return None
+        if need_quarantine:
+            self._sqlite_quarantine_if_invalid_unlocked()
+            return None
+        return result
 
     def refresh(self, *, config: dict, feed_cache, refresh_cache: bool, offline: bool, years: Optional[Set[int]] = None, include_modified: bool = True, target_cves: Optional[Set[str]] = None) -> None:
         feeds = nvd_feed_plan(config)

@@ -1,0 +1,166 @@
+[
+  {
+    "class_uid": 2003,
+    "category_uid": 2,
+    "activity_id": 1,
+    "severity_id": 4,
+    "status_id": 1,
+    "time_dt": "2026-11-18T12:15:00Z",
+    "metadata": {
+      "version": "1.4.0",
+      "product": {
+        "name": "Google Cloud Security Command Center",
+        "vendor_name": "Google Cloud"
+      }
+    },
+    "cloud": {
+      "provider": "GCP",
+      "region": "us-central1",
+      "account": {
+        "uid": "acme-prod-01"
+      }
+    },
+    "finding_info": {
+      "uid": "scc-cis-gcp-4-1-001",
+      "title": "Compute Engine VM uses default service account with full cloud-platform scope",
+      "desc": "VM instance is configured with the default Compute Engine service account and overly permissive OAuth scopes.",
+      "types": [
+        "Compliance/CIS GCP Benchmark"
+      ]
+    },
+    "compliance": {
+      "control": "CIS-GCP-4.1",
+      "standards": [
+        "CIS Google Cloud Platform Foundation Benchmark 2.0",
+        "NIST SP 800-53 Rev. 5"
+      ],
+      "requirements": [
+        "Ensure that instances are not configured to use the default service account"
+      ],
+      "status": "Fail",
+      "status_id": 3
+    },
+    "resources": [
+      {
+        "uid": "//compute.googleapis.com/projects/acme-prod-01/zones/us-central1-a/instances/gce-app-01",
+        "uid_alt": "8429104821904812",
+        "name": "gce-app-01",
+        "type": "gcp.compute.instance",
+        "region": "us-central1-a",
+        "tags": [
+          {
+            "name": "env",
+            "value": "prod"
+          }
+        ]
+      }
+    ],
+    "remediation": {
+      "desc": "Attach a dedicated least-privilege IAM service account to the Compute Engine instance."
+    }
+  },
+  {
+    "class_uid": 2003,
+    "category_uid": 2,
+    "activity_id": 1,
+    "severity_id": 4,
+    "status_id": 1,
+    "time_dt": "2026-11-18T12:20:00Z",
+    "metadata": {
+      "version": "1.4.0",
+      "product": {
+        "name": "Microsoft Defender for Cloud",
+        "vendor_name": "Microsoft"
+      }
+    },
+    "cloud": {
+      "provider": "Azure",
+      "region": "eastus",
+      "account": {
+        "uid": "11111111-2222-3333-4444-555555555555"
+      }
+    },
+    "finding_info": {
+      "uid": "mdc-asb-ns-2-002",
+      "title": "Management ports should be closed on Azure virtual machines",
+      "desc": "NSG rule permits inbound SSH/RDP traffic from any source address to virtual machine.",
+      "types": [
+        "Compliance/Azure Security Benchmark"
+      ]
+    },
+    "compliance": {
+      "control": "ASB-NS-2",
+      "standards": [
+        "Microsoft Cloud Security Benchmark",
+        "CIS Microsoft Azure Foundations Benchmark 2.0"
+      ],
+      "requirements": [
+        "Restrict management port access using Just-in-Time VM access"
+      ],
+      "status": "Fail",
+      "status_id": 3
+    },
+    "resources": [
+      {
+        "uid": "/subscriptions/11111111-2222-3333-4444-555555555555/resourceGroups/Prod-Core-RG/providers/Microsoft.Compute/virtualMachines/az-db-01",
+        "uid_alt": "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
+        "name": "az-db-01",
+        "type": "Microsoft.Compute/virtualMachines",
+        "region": "eastus"
+      }
+    ],
+    "remediation": {
+      "desc": "Enable Just-in-Time VM access and restrict NSG inbound rules to bastion CIDR ranges."
+    }
+  },
+  {
+    "class_uid": 2003,
+    "category_uid": 2,
+    "activity_id": 1,
+    "severity_id": 5,
+    "status_id": 1,
+    "time_dt": "2026-11-18T12:25:00Z",
+    "metadata": {
+      "version": "1.3.0",
+      "product": {
+        "name": "AWS Security Hub",
+        "vendor_name": "AWS"
+      }
+    },
+    "cloud": {
+      "provider": "AWS",
+      "region": "us-east-1",
+      "account": {
+        "uid": "123456789012"
+      }
+    },
+    "finding_info": {
+      "uid": "sh-s3-8-public-read-003",
+      "title": "S3 Block Public Access setting should be enabled",
+      "desc": "S3 bucket permits public read ACL access exposing sensitive audit logs.",
+      "types": [
+        "Compliance/AWS Foundational Security Best Practices"
+      ]
+    },
+    "compliance": {
+      "control": "S3.8",
+      "standards": [
+        "AWS Foundational Security Best Practices v1.0.0",
+        "CIS AWS Foundations Benchmark v3.0.0"
+      ],
+      "status": "Fail",
+      "status_id": 3
+    },
+    "resources": [
+      {
+        "uid": "arn:aws:s3:::acme-prod-audit-logs",
+        "name": "acme-prod-audit-logs",
+        "type": "AWS::S3::Bucket",
+        "region": "us-east-1"
+      }
+    ],
+    "remediation": {
+      "desc": "Enable S3 Block Public Access at both bucket and account levels."
+    }
+  }
+]

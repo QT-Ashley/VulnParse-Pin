@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<!-- Copyright 2025-2026 Quashawn Ashley -->
+<nmaprun scanner="nmap" args="nmap -sV --script vuln -p 8443,9090" start="1763201400" startstr="Sun Nov 15 10:10:00 2026" version="7.95">
+  <host starttime="1763201401" endtime="1763201405">
+    <status state="up" reason="syn-ack"/>
+    <address addr="203.0.113.20" addrtype="ipv4"/>
+    <hostnames>
+      <hostname name="edge-gw.bench.test" type="PTR"/>
+    </hostnames>
+    <ports>
+      <port protocol="tcp" portid="8443">
+        <state state="open" reason="syn-ack"/>
+        <service name="https-alt" product="Apache Tomcat" version="9.0.85"/>
+        <script id="http-vuln-cve2021-44228" output="State: VULNERABLE - Apache Log4j2 JNDI RCE (CVE-2021-44228) observed on port 8443.">
+          <elem key="cvss3">10.0</elem>
+          <elem key="cvss3_vector">CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:H</elem>
+        </script>
+      </port>
+    </ports>
+  </host>
+  <host starttime="1763201406" endtime="1763201410">
+    <status state="up" reason="syn-ack"/>
+    <address addr="10.40.1.10" addrtype="ipv4"/>
+    <hostnames>
+      <hostname name="app-01.internal.bench.test" type="PTR"/>
+    </hostnames>
+    <ports>
+      <port protocol="tcp" portid="9090">
+        <state state="open" reason="syn-ack"/>
+        <service name="http-admin" product="Jetty" version="12.0.12"/>
+      </port>
+    </ports>
+  </host>
+</nmaprun>

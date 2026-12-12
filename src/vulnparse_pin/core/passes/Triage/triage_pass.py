@@ -3,8 +3,10 @@
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import asdict
 from datetime import datetime, timezone
+import hashlib
 import json
 import math
 import re
@@ -19,6 +21,11 @@ from vulnparse_pin.core.config_projector import (
     _build_triage_policy_v2,
 )
 from vulnparse_pin.core.config_validator import normalize_triage_profile
+from vulnparse_pin.core.vex import (
+    VEX_CONFLICT_OVERRIDE_REASON_CODE,
+    VexEvaluation,
+    load_vex_registry_from_db,
+)
 from vulnparse_pin.utils.cvss_utils import extract_cvss_metrics
 
 if TYPE_CHECKING:
@@ -514,6 +521,155 @@ def _reconcile_decision_registry(
     return status, ev.decision_id, state, notes
 
 
+_VALID_HUMAN_WAIVER_STATUSES: FrozenSet[str] = frozenset(
+    {"deferred_valid", "accepted_valid", "mitigated", "deferred", "accepted"}
+)
+
+_VEX_EVAL_CONSERVATIVE_RANK: Dict[str, int] = {
+    "conflict_override": 6,
+    "affected": 5,
+    "under_investigation": 4,
+    "advisory_incomplete": 3,
+    "not_affected": 2,
+    "fixed": 1,
+    "none": 0,
+}
+
+
+def _resolve_vex_sha256(vex_registry: Any) -> Optional[str]:
+    """Return canonical 'sha256:<hex>' aggregate digest for a VexRegistry, or None if empty."""
+    if vex_registry is None:
+        return None
+    raw_agg = getattr(vex_registry, "aggregate_sha256", None)
+    if isinstance(raw_agg, str) and raw_agg.strip():
+        cleaned = raw_agg.strip()
+        return cleaned if cleaned.startswith("sha256:") else f"sha256:{cleaned}"
+    stmts = getattr(vex_registry, "statements", None)
+    if stmts:
+        pairs = sorted(
+            (str(getattr(s, "document_sha256", "")), str(getattr(s, "statement_id", "")))
+            for s in stmts
+        )
+        canon = json.dumps(pairs, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+        return f"sha256:{hashlib.sha256(canon.encode('utf-8')).hexdigest()}"
+    return None
+
+
+def _persist_vex_registry_to_db(
+    db: Any,
+    run_id: str,
+    vex_registry: Any,
+    *,
+    only_if_missing: bool = False,
+) -> Optional[str]:
+    """Persist VEX statements and aggregate `runs.vex_sha256` into DuckDB."""
+    from vulnparse_pin.storage.repositories import (
+        _table_columns,
+        _table_exists,
+        ensure_run,
+        ensure_v21_schema,
+        upsert_vex_statements,
+    )
+
+    conn = _resolve_duckdb_conn(db)
+    vex_sha = _resolve_vex_sha256(vex_registry)
+    if conn is None or bool(getattr(db, "read_only", False)):
+        return vex_sha
+    rid = str(run_id)
+    if only_if_missing:
+        has_vex_tbl = _table_exists(conn, "vex_statements")
+        has_vex_col = "vex_sha256" in _table_columns(conn, "runs")
+        if has_vex_tbl and has_vex_col:
+            existing_cnt = int(
+                (conn.execute("SELECT COUNT(*) FROM vex_statements WHERE run_id = ?", [rid]).fetchone() or (0,))[0]
+                or 0
+            )
+            run_row = conn.execute("SELECT vex_sha256 FROM runs WHERE run_id = ?", [rid]).fetchone()
+            existing_sha = run_row[0] if run_row else None
+            expected_cnt = len(vex_registry) if hasattr(vex_registry, "__len__") else 0
+            if existing_cnt == expected_cnt and existing_sha == vex_sha:
+                return vex_sha
+    ensure_v21_schema(conn)
+    ensure_run(conn, rid)
+    if hasattr(vex_registry, "to_db_rows"):
+        rows = vex_registry.to_db_rows(rid)
+        upsert_vex_statements(db, rid, rows, replace_existing=True)
+    conn.execute("UPDATE runs SET vex_sha256 = ? WHERE run_id = ?", [vex_sha, rid])
+    return vex_sha
+
+
+def _resolve_vex_vuln_ids(vex_registry: Any) -> Optional[FrozenSet[str]]:
+    """Return upper-cased vuln_id index for fast-skipping VEX lookups, or None if unindexed."""
+    raw_vids = getattr(vex_registry, "vuln_ids", None)
+    if raw_vids is not None:
+        return frozenset(str(v).strip().upper() for v in raw_vids if isinstance(v, str) and v.strip())
+    stmts = getattr(vex_registry, "statements", None)
+    if stmts is not None:
+        return frozenset(
+            str(getattr(s, "vuln_id", "")).strip().upper()
+            for s in stmts
+            if isinstance(getattr(s, "vuln_id", None), str) and str(getattr(s, "vuln_id", "")).strip()
+        )
+    return None
+
+
+def _evaluate_vex_across_asset_candidates(
+    vex_registry: Any,
+    *,
+    cve_ids: Sequence[str],
+    package_purl: Optional[str],
+    image_or_repo: Optional[str],
+    asset_candidates: Sequence[Optional[str]],
+    in_kev: bool,
+    profile: str,
+    would_be_bod_p1: bool,
+    detection_mode: Optional[str],
+    exploit_evidence: bool,
+) -> Optional[VexEvaluation]:
+    """
+    Evaluate VEX statements across all canonical aliases of an asset (hostname, IP,
+    target URI, canonical key, asset ID) under fail-closed conservative precedence.
+    """
+    clean_candidates: List[Optional[str]] = []
+    seen_cands: Set[str] = set()
+    for raw_c in asset_candidates:
+        if isinstance(raw_c, str):
+            c_str = raw_c.strip()
+            if c_str and c_str not in seen_cands:
+                seen_cands.add(c_str)
+                clean_candidates.append(c_str)
+    if not clean_candidates:
+        clean_candidates = [None]
+
+    matched_evals: List[VexEvaluation] = []
+    for cand_key in clean_candidates:
+        ev = vex_registry.evaluate_finding(
+            cve_ids=cve_ids,
+            package_purl=package_purl,
+            image_or_repo=image_or_repo,
+            asset_key=cand_key,
+            in_kev=in_kev,
+            profile=profile,
+            would_be_bod_p1=would_be_bod_p1,
+            detection_mode=detection_mode,
+            exploit_evidence=exploit_evidence,
+        )
+        if ev is not None and getattr(ev, "matched", False):
+            matched_evals.append(ev)
+
+    if not matched_evals:
+        return None
+    return max(
+        matched_evals,
+        key=lambda ev: (
+            1 if ev.conflict_override else 0,
+            _VEX_EVAL_CONSERVATIVE_RANK.get(str(ev.effective_status or "none"), 0),
+            0 if ev.suppress else 1,
+            str(ev.statement_id or ""),
+        ),
+    )
+
+
 class TriageDecisionPass(Pass):
     """First-class Triage@2.0 pass supporting default and BOD 26-04 SSVC profiles."""
 
@@ -527,11 +683,13 @@ class TriageDecisionPass(Pass):
         *,
         profile: Optional[str] = None,
         decisions_registry: Optional["DecisionsRegistry"] = None,
+        vex_registry: Optional[Any] = None,
         now_utc: Optional[Any] = None,
     ) -> None:
         self.policy = _coerce_triage_policy(policy)
         self._explicit_profile = profile
         self._explicit_decisions_registry = decisions_registry
+        self._explicit_vex_registry = vex_registry
         self._now_utc = now_utc
 
     def _resolve_profile(self, ctx: "RunContext", conn: Any, run_id: Optional[str]) -> str:
@@ -553,6 +711,12 @@ class TriageDecisionPass(Pass):
         services = getattr(ctx, "services", None)
         return getattr(ctx, "decisions_registry", None) or getattr(services, "decisions_registry", None)
 
+    def _resolve_vex_registry(self, ctx: "RunContext") -> Optional[Any]:
+        if self._explicit_vex_registry is not None:
+            return self._explicit_vex_registry
+        services = getattr(ctx, "services", None)
+        return getattr(ctx, "vex_registry", None) or getattr(services, "vex_registry", None)
+
     def run(self, ctx: "RunContext", scan: Optional["ScanResult"] = None) -> DerivedPassResult:
         services = getattr(ctx, "services", None)
         db = getattr(ctx, "db", None) or getattr(services, "db", None)
@@ -560,16 +724,34 @@ class TriageDecisionPass(Pass):
         conn = _resolve_duckdb_conn(db) if (db is not None and run_id is not None) else None
 
         if conn is not None and run_id is not None:
-            return self._run_duckdb(ctx, conn, str(run_id))
+            return self._run_duckdb(ctx, db, str(run_id))
 
         if scan is None:
             raise ValueError("TriageDecisionPass requires either DuckDB (ctx.db + ctx.run_id) or ScanResult.")
         return self._run_scan_result(ctx, scan)
 
-    def _run_duckdb(self, ctx: "RunContext", conn: Any, run_id: str) -> DerivedPassResult:
+    def _run_duckdb(self, ctx: "RunContext", db: Any, run_id: str) -> DerivedPassResult:
+        from vulnparse_pin.storage.repositories import _db_transaction, _table_exists, ensure_v21_schema
+
+        conn = _resolve_duckdb_conn(db)
+        if conn is None:
+            raise TypeError(f"Expected VppDatabase or DuckDBPyConnection, got {type(db).__name__}")
+        ensure_v21_schema(conn)
         profile = self._resolve_profile(ctx, conn, run_id)
         registry = self._resolve_decisions_registry(ctx)
         has_registry = bool(registry is not None and getattr(registry, "entries", None))
+        vex_registry = self._resolve_vex_registry(ctx)
+        loaded_vex_from_db = False
+        if vex_registry is None:
+            vex_registry = load_vex_registry_from_db(conn, run_id)
+            loaded_vex_from_db = vex_registry is not None
+        if vex_registry is not None and not loaded_vex_from_db:
+            _persist_vex_registry_to_db(db, run_id, vex_registry, only_if_missing=True)
+        has_vex = bool(
+            vex_registry is not None
+            and (len(vex_registry) > 0 if hasattr(vex_registry, "__len__") else True)
+        )
+        vex_vuln_ids: Optional[FrozenSet[str]] = _resolve_vex_vuln_ids(vex_registry) if has_vex else frozenset()
 
         # Load CVSS vectors by CVE from enrichment_snapshots once (needed for SSVC CVSS metric rules)
         cvss_vec_by_cve: Dict[str, Tuple[Optional[str], Optional[str]]] = {}
@@ -582,6 +764,7 @@ class TriageDecisionPass(Pass):
 
         aliases_by_asset: Dict[str, Tuple[str, ...]] = {}
         sigs_by_finding: Dict[str, Tuple[str, ...]] = {}
+        vex_fc_by_finding: Dict[str, Tuple[str, ...]] = {}
         exact_dec_ids: FrozenSet[str] = getattr(registry, "exact_finding_ids", frozenset()) if has_registry else frozenset()
         wildcard_dec = bool(getattr(registry, "has_wildcard_finding_ids", True)) if has_registry else False
 
@@ -617,7 +800,7 @@ class TriageDecisionPass(Pass):
                 if sigs:
                     sigs_by_finding[str(fid)] = sigs
 
-        if has_registry:
+        if has_registry or has_vex:
             tmp_aliases: Dict[str, List[str]] = {}
             for aid, aval in conn.execute(
                 "SELECT asset_id, alias_value FROM asset_aliases WHERE run_id = ?",
@@ -626,6 +809,20 @@ class TriageDecisionPass(Pass):
                 if aid and aval:
                     tmp_aliases.setdefault(aid, []).append(str(aval))
             aliases_by_asset = {k: tuple(v) for k, v in tmp_aliases.items()}
+
+        if has_vex and vex_vuln_ids and _table_exists(conn, "finding_cves"):
+            vex_id_list = sorted(vex_vuln_ids)
+            tmp_fc: Dict[str, List[str]] = {}
+            for off in range(0, len(vex_id_list), 500):
+                sub = vex_id_list[off : off + 500]
+                placeholders = ", ".join("?" for _ in sub)
+                for fc_fid, fc_cve in conn.execute(
+                    f"SELECT finding_id, UPPER(cve_id) FROM finding_cves WHERE run_id = ? AND UPPER(cve_id) IN ({placeholders})",
+                    [run_id, *sub],
+                ).fetchall():
+                    if fc_fid and fc_cve:
+                        tmp_fc.setdefault(str(fc_fid), []).append(str(fc_cve))
+            vex_fc_by_finding = {k: tuple(dict.fromkeys(v)) for k, v in tmp_fc.items()}
 
         cursor = conn.cursor()
         cursor.execute(
@@ -640,6 +837,9 @@ class TriageDecisionPass(Pass):
                 f.primary_cve,
                 f.cves_json,
                 f.cwes_json,
+                f.ghsa_ids_json,
+                f.package_purl,
+                f.exploit_evidence,
                 f.scanner_severity,
                 f.scanner_cvss_vector,
                 f.detection_mode,
@@ -672,6 +872,9 @@ class TriageDecisionPass(Pass):
         sla_counts: Dict[str, int] = {}
         status_counts: Dict[str, int] = {}
         sast_capped_count = 0
+        vex_suppressed_count = 0
+        vex_conflict_overrides = 0
+        pending_vex_ledger_events: List[Tuple[str, str, Dict[str, Any]]] = []
         decisions_sample: Dict[str, Dict[str, Any]] = {}
         trace_cache: Dict[str, Dict[str, Any]] = {}
         json_list_cache: Dict[str, Tuple[str, ...]] = {}
@@ -710,10 +913,37 @@ class TriageDecisionPass(Pass):
             <= 10_000
         )
 
-        conn.execute("BEGIN TRANSACTION")
-        try:
+        def _cleanup_triage_resources() -> None:
+            trace_cache.clear()
+            triage_memo.clear()
+            json_list_cache.clear()
+            cwe_tuple_cache.clear()
+            try:
+                conn.execute("DROP TABLE IF EXISTS _stg_td_pass")
+            except Exception:
+                pass
+            try:
+                cursor.close()
+            except Exception:
+                pass
+
+        with contextlib.ExitStack() as _tx_stack:
+            _tx_stack.callback(_cleanup_triage_resources)
+            conn = _tx_stack.enter_context(_db_transaction(db))
             conn.execute("DELETE FROM triage_decisions WHERE run_id = ?", [run_id])
-            with conn.appender("triage_decisions") as appender:
+            conn.execute(
+                """
+                CREATE TEMP TABLE _stg_td_pass (
+                    run_id VARCHAR, finding_id VARCHAR, asset_id VARCHAR,
+                    profile VARCHAR, priority_tier VARCHAR, oal_compat VARCHAR,
+                    ssvc_action VARCHAR, sla_bucket VARCHAR, sla_days INTEGER,
+                    decision_status VARCHAR, decision_id VARCHAR, assumed_state_json VARCHAR,
+                    rationale_summary VARCHAR,
+                    vex_status VARCHAR, vex_statement_id VARCHAR, vex_rationale VARCHAR
+                )
+                """
+            )
+            with conn.appender("_stg_td_pass") as appender:
                 batch_rows: List[Tuple[Any, ...]] = []
                 while True:
                     chunk = cursor.fetchmany(25_000)
@@ -729,6 +959,9 @@ class TriageDecisionPass(Pass):
                         primary_cve,
                         cves_json,
                         cwes_json,
+                        ghsa_ids_json,
+                        f_package_purl,
+                        f_exploit_evidence,
                         scanner_sev,
                         scanner_cvss_vec,
                         detection_mode,
@@ -938,7 +1171,12 @@ class TriageDecisionPass(Pass):
                                 if capped:
                                     assumed_payload["sast_p1_capped"] = True
                                 assumed_payload["decision_status"] = "active"
-                                assumed_json = json.dumps(assumed_payload, ensure_ascii=True, separators=(",", ":"))
+                                assumed_json = json.dumps(
+                                    assumed_payload,
+                                    ensure_ascii=True,
+                                    separators=(",", ":"),
+                                    allow_nan=False,
+                                )
                                 rationale_str = "; ".join(rationale_parts)
                                 ssvc_path_val = ssvc_info["ssvc_path"] if ssvc_info is not None else None
                                 tm_hit = (tier, oal, ssvc_act, sla_bucket, sla_days, capped, ssvc_path_val, assumed_json, rationale_str)
@@ -1059,9 +1297,114 @@ class TriageDecisionPass(Pass):
                             if capped:
                                 assumed_payload["sast_p1_capped"] = True
                             assumed_payload["decision_status"] = dec_status
-                            assumed_json = json.dumps(assumed_payload, ensure_ascii=True, separators=(",", ":"))
+                            assumed_json = json.dumps(
+                                assumed_payload,
+                                ensure_ascii=True,
+                                separators=(",", ":"),
+                                allow_nan=False,
+                            )
                             rationale_str = "; ".join(rationale_parts)
                             ssvc_path_val = ssvc_info["ssvc_path"] if ssvc_info is not None else None
+
+                        vex_status: Optional[str] = None
+                        vex_statement_id: Optional[str] = None
+                        vex_rationale: Optional[str] = None
+                        if has_vex and dec_status not in _VALID_HUMAN_WAIVER_STATUSES:
+                            cand_vuln_ids: List[str] = []
+                            seen_vids: Set[str] = set()
+                            for raw_vid in (trace_cve, primary_cve):
+                                if isinstance(raw_vid, str) and raw_vid.strip():
+                                    u_vid = raw_vid.strip().upper()
+                                    if u_vid not in seen_vids:
+                                        seen_vids.add(u_vid)
+                                        cand_vuln_ids.append(u_vid)
+                            if cves_json and cves_json != "[]":
+                                for raw_vid in _cached_list(cves_json):
+                                    u_vid = raw_vid.strip().upper()
+                                    if u_vid and u_vid not in seen_vids:
+                                        seen_vids.add(u_vid)
+                                        cand_vuln_ids.append(u_vid)
+                            if ghsa_ids_json and ghsa_ids_json != "[]":
+                                for raw_vid in _cached_list(ghsa_ids_json):
+                                    u_vid = raw_vid.strip().upper()
+                                    if u_vid and u_vid not in seen_vids:
+                                        seen_vids.add(u_vid)
+                                        cand_vuln_ids.append(u_vid)
+                            for fc_vid in vex_fc_by_finding.get(finding_id, ()):
+                                if fc_vid and fc_vid not in seen_vids:
+                                    seen_vids.add(fc_vid)
+                                    cand_vuln_ids.append(fc_vid)
+
+                            if cand_vuln_ids and (
+                                vex_vuln_ids is None or any(v in vex_vuln_ids for v in cand_vuln_ids)
+                            ):
+                                would_be_bod_p1 = (profile == "bod-26-04" and tier in ("P1", "P1B"))
+                                asset_cands: Tuple[Optional[str], ...] = (
+                                    hostname,
+                                    ip_address,
+                                    target_uri,
+                                    canonical_key,
+                                    asset_id,
+                                ) + aliases_by_asset.get(asset_id, ())
+                                vex_eval = _evaluate_vex_across_asset_candidates(
+                                    vex_registry,
+                                    cve_ids=cand_vuln_ids,
+                                    package_purl=f_package_purl,
+                                    image_or_repo=image_or_repo,
+                                    asset_candidates=asset_cands,
+                                    in_kev=in_kev,
+                                    profile=profile,
+                                    would_be_bod_p1=would_be_bod_p1,
+                                    detection_mode=det_mode,
+                                    exploit_evidence=bool(f_exploit_evidence),
+                                )
+                                if vex_eval is not None and vex_eval.matched:
+                                    vex_status = vex_eval.effective_status
+                                    vex_statement_id = vex_eval.statement_id
+                                    vex_rationale = vex_eval.rationale
+                                    vex_assumed = _parse_json_obj(assumed_json)
+                                    vex_assumed["vex"] = vex_eval.to_dict()
+                                    if vex_eval.conflict_override:
+                                        vex_conflict_overrides += 1
+                                        rationale_str = (
+                                            f"{rationale_str}; {vex_eval.rationale}"
+                                            if rationale_str
+                                            else vex_eval.rationale
+                                        )
+                                        pending_vex_ledger_events.append(
+                                            (
+                                                str(finding_id),
+                                                str(vex_eval.statement_id or ""),
+                                                {
+                                                    "finding_id": str(finding_id),
+                                                    "asset_id": str(asset_id),
+                                                    "statement_id": vex_eval.statement_id,
+                                                    "document_sha256": vex_eval.document_sha256,
+                                                    "override_reasons": list(vex_eval.override_reasons),
+                                                    "rationale": vex_eval.rationale,
+                                                    "profile": profile,
+                                                    "priority_tier": tier,
+                                                    "in_kev": in_kev,
+                                                    "detection_mode": det_mode,
+                                                    "exploit_evidence": bool(f_exploit_evidence),
+                                                },
+                                            )
+                                        )
+                                    elif vex_eval.suppress:
+                                        dec_status = "vex_not_affected"
+                                        vex_suppressed_count += 1
+                                        vex_assumed["decision_status"] = dec_status
+                                        rationale_str = (
+                                            f"{rationale_str}; {vex_eval.rationale}"
+                                            if rationale_str
+                                            else vex_eval.rationale
+                                        )
+                                    assumed_json = json.dumps(
+                                        vex_assumed,
+                                        ensure_ascii=True,
+                                        separators=(",", ":"),
+                                        allow_nan=False,
+                                    )
 
                         batch_rows.append(
                             (
@@ -1078,6 +1421,9 @@ class TriageDecisionPass(Pass):
                                 dec_id,
                                 assumed_json,
                                 rationale_str,
+                                vex_status,
+                                vex_statement_id,
+                                vex_rationale,
                             )
                         )
                         if len(batch_rows) >= 25_000:
@@ -1102,34 +1448,54 @@ class TriageDecisionPass(Pass):
                                 "decision_id": dec_id,
                                 "ssvc_path": ssvc_path_val,
                                 "rationale_summary": rationale_str,
+                                "vex_status": vex_status,
+                                "vex_statement_id": vex_statement_id,
+                                "vex_rationale": vex_rationale,
                             }
 
                 if batch_rows:
                     appender.append_rows(batch_rows)
                     batch_rows.clear()
-            conn.execute("COMMIT")
-        except Exception:
-            try:
-                conn.execute("ROLLBACK")
-            except Exception:
-                pass
-            raise
-        finally:
-            trace_cache.clear()
-            triage_memo.clear()
-            json_list_cache.clear()
-            cwe_tuple_cache.clear()
-            try:
-                cursor.close()
-            except Exception:
-                pass
+            conn.execute(
+                """
+                INSERT INTO triage_decisions (
+                    run_id, finding_id, asset_id, profile, priority_tier, oal_compat,
+                    ssvc_action, sla_bucket, sla_days, decision_status, decision_id,
+                    assumed_state_json, rationale_summary,
+                    vex_status, vex_statement_id, vex_rationale
+                )
+                SELECT
+                    run_id, finding_id, asset_id, profile, priority_tier, oal_compat,
+                    ssvc_action, sla_bucket, sla_days, decision_status, decision_id,
+                    assumed_state_json, rationale_summary,
+                    vex_status, vex_statement_id, vex_rationale
+                FROM _stg_td_pass
+                """
+            )
+            conn.execute("DROP TABLE IF EXISTS _stg_td_pass")
+
+        ledger = getattr(getattr(ctx, "services", None), "ledger", None)
+        if ledger is not None and pending_vex_ledger_events:
+            pending_vex_ledger_events.sort(key=lambda item: (item[0], item[1]))
+            for fid_ev, _stmt_ev, ev_payload in pending_vex_ledger_events:
+                ledger.append_event(
+                    component="Triage",
+                    event_type="VEX_CONFLICT_OVERRIDE",
+                    subject_ref=f"finding:{fid_ev}",
+                    reason_code=VEX_CONFLICT_OVERRIDE_REASON_CODE,
+                    reason_text=str(ev_payload["rationale"]),
+                    factor_refs=list(ev_payload["override_reasons"]),
+                    evidence=ev_payload,
+                )
 
         ctx.logger.info(
-            "[pass:triage@2.0] profile=%s | triaged=%d | tiers=%s | sast_capped=%d",
+            "[pass:triage@2.0] profile=%s | triaged=%d | tiers=%s | sast_capped=%d | vex_suppressed=%d | vex_overrides=%d",
             profile,
             total_triaged,
             tier_counts,
             sast_capped_count,
+            vex_suppressed_count,
+            vex_conflict_overrides,
             extra={"vp_label": "TriageDecisionPass"},
         )
         meta = PassMeta(
@@ -1147,6 +1513,8 @@ class TriageDecisionPass(Pass):
                 "by_sla_bucket": sla_counts,
                 "by_decision_status": status_counts,
                 "sast_p1_capped": sast_capped_count,
+                "vex_suppressed": vex_suppressed_count,
+                "vex_conflict_overrides": vex_conflict_overrides,
                 "decisions": decisions_sample,
             },
         )
@@ -1155,6 +1523,12 @@ class TriageDecisionPass(Pass):
         """In-memory ScanResult fallback when DuckDB is not attached."""
         profile = self._resolve_profile(ctx, None, None)
         registry = self._resolve_decisions_registry(ctx)
+        vex_registry = self._resolve_vex_registry(ctx)
+        has_vex = bool(
+            vex_registry is not None
+            and (len(vex_registry) > 0 if hasattr(vex_registry, "__len__") else True)
+        )
+        vex_vuln_ids: Optional[FrozenSet[str]] = _resolve_vex_vuln_ids(vex_registry) if has_vex else frozenset()
         scoring_res = scan.derived.get("Scoring@3.0") or scan.derived.get("Scoring@2.0")
         aci_res = (
             scan.derived.get("ACI@3.0")
@@ -1170,6 +1544,9 @@ class TriageDecisionPass(Pass):
         decisions_out: Dict[str, Dict[str, Any]] = {}
         total_triaged = 0
         sast_capped = 0
+        vex_suppressed = 0
+        vex_conflict_overrides = 0
+        ledger = getattr(getattr(ctx, "services", None), "ledger", None)
 
         for asset in scan.assets:
             aid = str(getattr(asset, "asset_id", None) or getattr(asset, "ip_address", "") or "")
@@ -1293,6 +1670,67 @@ class TriageDecisionPass(Pass):
                     now_utc=self._now_utc,
                 )
                 rparts.extend(dec_notes)
+                vex_status_sr: Optional[str] = None
+                vex_stmt_id_sr: Optional[str] = None
+                vex_rationale_sr: Optional[str] = None
+                if has_vex and dec_status not in _VALID_HUMAN_WAIVER_STATUSES:
+                    sr_cves = [
+                        str(c).strip().upper()
+                        for c in list(getattr(f, "cves", None) or ()) + list(getattr(f, "ghsa_ids", None) or ())
+                        if isinstance(c, str) and c.strip()
+                    ]
+                    if sr_cves and (vex_vuln_ids is None or any(c in vex_vuln_ids for c in sr_cves)):
+                        would_be_bod_p1 = (profile == "bod-26-04" and tier in ("P1", "P1B"))
+                        vex_eval = _evaluate_vex_across_asset_candidates(
+                            vex_registry,
+                            cve_ids=sr_cves,
+                            package_purl=getattr(f, "package_purl", None),
+                            image_or_repo=getattr(asset, "image_or_repo", None),
+                            asset_candidates=(
+                                getattr(asset, "hostname", None),
+                                getattr(asset, "ip_address", None),
+                                getattr(asset, "target_uri", None),
+                                aid,
+                            ),
+                            in_kev=in_kev,
+                            profile=profile,
+                            would_be_bod_p1=would_be_bod_p1,
+                            detection_mode=det_mode,
+                            exploit_evidence=bool(getattr(f, "exploit_evidence", False)),
+                        )
+                        if vex_eval is not None and vex_eval.matched:
+                            vex_status_sr = vex_eval.effective_status
+                            vex_stmt_id_sr = vex_eval.statement_id
+                            vex_rationale_sr = vex_eval.rationale
+                            if vex_eval.conflict_override:
+                                vex_conflict_overrides += 1
+                                rparts.append(vex_eval.rationale)
+                                if ledger is not None:
+                                    ledger.append_event(
+                                        component="Triage",
+                                        event_type="VEX_CONFLICT_OVERRIDE",
+                                        subject_ref=f"finding:{fid}",
+                                        reason_code=VEX_CONFLICT_OVERRIDE_REASON_CODE,
+                                        reason_text=vex_eval.rationale,
+                                        factor_refs=list(vex_eval.override_reasons),
+                                        evidence={
+                                            "finding_id": fid,
+                                            "asset_id": aid,
+                                            "statement_id": vex_eval.statement_id,
+                                            "document_sha256": vex_eval.document_sha256,
+                                            "override_reasons": list(vex_eval.override_reasons),
+                                            "profile": profile,
+                                            "priority_tier": tier,
+                                            "in_kev": in_kev,
+                                            "detection_mode": det_mode,
+                                            "exploit_evidence": bool(getattr(f, "exploit_evidence", False)),
+                                        },
+                                    )
+                            elif vex_eval.suppress:
+                                dec_status = "vex_not_affected"
+                                vex_suppressed += 1
+                                rparts.append(vex_eval.rationale)
+
                 tier_counts[tier] = tier_counts.get(tier, 0) + 1
                 sla_counts[sla_bucket] = sla_counts.get(sla_bucket, 0) + 1
                 status_counts[dec_status] = status_counts.get(dec_status, 0) + 1
@@ -1309,6 +1747,9 @@ class TriageDecisionPass(Pass):
                     "decision_id": dec_id,
                     "ssvc_path": ssvc_info["ssvc_path"] if ssvc_info is not None else None,
                     "rationale_summary": "; ".join(rparts),
+                    "vex_status": vex_status_sr,
+                    "vex_statement_id": vex_stmt_id_sr,
+                    "vex_rationale": vex_rationale_sr,
                 }
 
         meta = PassMeta(
@@ -1326,6 +1767,8 @@ class TriageDecisionPass(Pass):
                 "by_sla_bucket": sla_counts,
                 "by_decision_status": status_counts,
                 "sast_p1_capped": sast_capped,
+                "vex_suppressed": vex_suppressed,
+                "vex_conflict_overrides": vex_conflict_overrides,
                 "decisions": decisions_out,
             },
         )

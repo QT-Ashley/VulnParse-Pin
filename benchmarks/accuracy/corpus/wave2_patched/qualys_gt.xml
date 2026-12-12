@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<!-- Copyright 2025-2026 Quashawn Ashley -->
+<SCAN id="accuracy_gt_qualys_wave2" title="Accuracy Ground Truth Qualys XML Wave 2 (Post-Patch)">
+  <SCAN_DATETIME>2026-11-18T10:10:00Z</SCAN_DATETIME>
+  <SCANNER_NAME>Qualys VMDR 3.x</SCANNER_NAME>
+  <ASSET>
+    <IP>10.40.1.10</IP>
+    <FQDN>app-01.internal.bench.test</FQDN>
+    <OS>Ubuntu 22.04 LTS</OS>
+    <VULN>
+      <QID>379402</QID>
+      <TITLE>Internal Session Broker Concurrent Replay Race Condition</TITLE>
+      <DESCRIPTION>Concurrent request race condition in session broker permits elevated replay; scanner under-scored CVSS 5.3 vs CNA 8.1.</DESCRIPTION>
+      <PORT>8080/tcp</PORT>
+      <SEVERITY>3</SEVERITY>
+      <CVSS3_1_BASE>5.3</CVSS3_1_BASE>
+      <CVSS3_1_VECTOR>CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N</CVSS3_1_VECTOR>
+      <CVE_ID>CVE-2024-90002</CVE_ID>
+      <CWE_ID>CWE-362</CWE_ID>
+      <SOLUTION>Apply session broker locking patch in version 4.2.1.</SOLUTION>
+      <RESULTS>Detected session-broker 4.2.0 on 10.40.1.10:8080.</RESULTS>
+    </VULN>
+  </ASSET>
+</SCAN>

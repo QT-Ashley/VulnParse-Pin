@@ -1,6 +1,6 @@
 # Getting Started In 5 Minutes
 
-This guide gets you from zero to a persisted `.vpp.db` workspace, an audit-ready Decision Defense Dossier, an Executive Client Roadmap, an interactive Remediation Simulator, a browser or terminal workbench, and a verified `RunManifest` in VulnParse-Pin **v2.1.2** (`Apache-2.0`).
+This guide gets you from zero to a persisted `.vpp.db` workspace, an audit-ready Decision Defense Dossier, an Executive Client Roadmap, an interactive Remediation Simulator, a browser or terminal workbench, and a verified `RunManifest` in VulnParse-Pin **v2.2.0** (`Apache-2.0`).
 
 ## 1) Install
 
@@ -35,7 +35,7 @@ See [Installation](Installation.md) for environment variables, virtual environme
 
 ## 2) Run the 2-Second Offline Demo (`vpp demo`)
 
-Experience the full v2.1.2 pipeline 100% offline using the bundled multi-scanner demo pack (Nessus XML + Trivy SARIF + Nuclei JSONL + Semgrep SARIF + Nmap XML + `assets.yaml` + `decisions.yaml` + miniature threat-intel snapshot):
+Experience the full v2.2.0 pipeline 100% offline using the bundled multi-scanner demo pack (Nessus XML + Trivy SARIF + Nuclei JSONL + Semgrep SARIF + Nmap XML + `assets.yaml` + `decisions.yaml` + miniature threat-intel snapshot):
 
 ```bash
 # Opens the Textual terminal UI (if [ui] is installed)
@@ -68,13 +68,14 @@ vpp demo --no-ui
 
 ## 3) Run Your First Scan (`vpp scan`)
 
-Point `vpp scan` at one or more scanner reports (Nessus `.nessus`/`.xml`/`.csv`, OpenVAS `.xml`, Qualys `.xml`/`.csv`, SARIF 2.1.0 `.sarif`/`.json`, Nuclei `.jsonl`) plus optional Nmap context, asset inventory (`assets.yaml`), and triage decisions (`decisions.yaml`):
+Point `vpp scan` at one or more scanner reports (Nessus `.nessus`/`.xml`/`.csv`, OpenVAS `.xml`, Qualys `.xml`/`.csv`, SARIF 2.1.0 `.sarif`/`.json`, Nuclei `.jsonl`, or OCSF Security/Compliance Findings `.json`/`.jsonl`/`.gz`) plus optional Nmap context, asset inventory (`assets.yaml` or a GitOps `assets.d/` directory), triage decisions (`decisions.yaml` or `decisions.d/`), and offline VEX statements (`--vex`):
 
 ```bash
 vpp scan scan.nessus trivy.sarif \
   --nmap nmap.xml \
   --assets assets.yaml \
   --decisions decisions.yaml \
+  --vex app.openvex.json \
   --profile bod-26-04 \
   --output-dossier out/dossier \
   --output-md out/executive_roadmap.md \
@@ -128,12 +129,17 @@ Key TUI shortcuts (`vpp ui`):
 | `?` | Open keybinding help modal (`Esc`, `?`, or `Enter` closes) |
 | `q` | Quit |
 
-## 5) Diff Runs and Verify Evidence (`vpp diff` & `vpp verify`)
+## 5) Diff Runs, Verify Remediation Handoffs, and Verify Evidence (`vpp diff` & `vpp verify`)
 
-Compare two runs in `.vpp.db` (or two scan files directly) and fail CI (exit code `2`) when stale deferral assumptions or new P1/KEV findings appear:
+Export a cryptographically sealed remediation handoff bundle for your engineering team or coding agent (`--format handoff-json` or `--format agent-pr-bundle`), and later verify on re-scan with `vpp diff` whether those exact findings closed cleanly (or failed the CI gate):
 
 ```bash
+# Export an Agent-PR handoff bundle for clearing all KEV findings
+vpp export --db .vpp.db --format agent-pr-bundle --goal clear-kev -o out/handoff_bundle
+
+# Compare two runs and fail CI (exit 2) on stale assumptions or unverified handoffs
 vpp diff --db .vpp.db --decisions decisions.yaml --fail-on stale-assumption
+vpp diff baseline-run retest-run --db .vpp.db --verify-handoff out/handoff_bundle/handoff.json --fail-on handoff-unverified
 ```
 
 Verify a `RunManifest` and its listed output artifact SHA-256 digests in read-only mode:
@@ -144,11 +150,11 @@ vpp verify out/runmanifest.json
 
 ## 6) Understand What Just Happened
 
-The v2.1.2 DuckDB pipeline runs end-to-end:
+The v2.2.0 DuckDB pipeline runs end-to-end:
 
-1. **Validate & Sniff**: Enforce path/symlink policy (`PermFileHandler`) and classify input formats via bounded 64 KB sniffing (`SchemaDetector`).
+1. **Validate & Sniff**: Enforce path/symlink policy (`PermFileHandler`) and classify input formats (including OCSF `.json`/`.jsonl`/`.gz`) via bounded 64 KB sniffing (`SchemaDetector`).
 2. **Stream & Normalize**: Stream findings in 10,000-row batches (`iter_batches`) into `.vpp.db` with canonical `aid_v2_` / `fid_v2_` identity and cross-scanner deduplication.
-3. **Hydrate Threat Intel & Pre-KEV**: Populate `enrichment_snapshots` for scan-matched CVEs and PURLs from NVD (CVSS v4.0/v3.x/v2.0), EPSS v5 (plus 90-day velocity slopes), CISA KEV, Exploit-DB, optional GHSA/OSV, and offline Pre-KEV breakout scoring.
+3. **Hydrate Threat Intel, VEX & Pre-KEV**: Populate `enrichment_snapshots` and `vex_statements` for scan-matched CVEs and PURLs from NVD (CVSS v4.0/v3.x/v2.0), EPSS v5 (plus 90-day velocity slopes), CISA KEV, Exploit-DB, optional GHSA/OSV/VulnCheck KEV++/ENISA EUVD, offline OpenVEX/CycloneDX VEX (`--vex`), and offline Pre-KEV breakout scoring.
 4. **Execute Pass DAG**: Run `NmapAdapter@1.0` (if `--nmap` supplied) → `ACI@2.0` + explainable offline `ACI@3.0` ML (`ml.mode: shadow` by default, recording signed attributions in `score_trace["ml_aci"]` without altering v2.0 baseline scores) → `Scoring@3.0` (dual-track `cve_threat` + `exposure_weakness`) → `Triage@2.0` (`default` or `bod-26-04` SSVC) → `Remediation@1.0` (minimum-patch-set set-cover optimizer) → `TopN@2.0` → `Summary@2.0`.
 5. **Persist, Diff & Export**: Store results in `.vpp.db`, compute scan-over-scan diffs (`--baseline-run-id`), and export Decision Defense Dossiers, Executive Roadmaps, Remediation Plans, Interactive What-If Simulators, JSON (`derived["Scoring@3.0"]`, `derived["ACI@2.0"]`, `derived["Triage@2.0"]`), CSV, and `RunManifest`.
 

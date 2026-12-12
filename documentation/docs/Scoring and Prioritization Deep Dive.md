@@ -1,11 +1,13 @@
 # Scoring and Prioritization Deep Dive
 
-This page details how VulnParse-Pin v2.1.0 (`Apache-2.0`) computes dual-track risk scores, evaluates CISA BOD 26-04 / SSVC triage decisions, computes `Remediation@1.0` minimum patch sets, ranks assets and findings in DuckDB, and detects cross-run priority drift.
+This page details how VulnParse-Pin **v2.2.0** (`Apache-2.0`) computes dual-track risk scores (including bounded VulnCheck KEV++ / ENISA EUVD supplemental overlays), evaluates CISA BOD 26-04 / SSVC triage decisions and fail-closed VEX governance, computes `Remediation@1.0` minimum patch sets, ranks assets and findings in DuckDB, and detects cross-run priority drift and closed-loop handoff verification.
 
 ## Scope and Primary Implementation Files
 
 - `src/vulnparse_pin/core/passes/__init__.py` (`run_v2_duckdb_pipeline`)
-- `src/vulnparse_pin/app/enrichment.py` (`populate_enrichment_snapshots`, EPSS velocity & `PreKEVModel` hydration)
+- `src/vulnparse_pin/app/enrichment.py` (`populate_enrichment_snapshots`, EPSS velocity, `PreKEVModel`, and VulnCheck/EUVD hydration)
+- `src/vulnparse_pin/utils/vulncheck_euvd.py` (`compute_extended_intel_bonus`)
+- `src/vulnparse_pin/core/vex.py` (`VexRegistry`, fail-closed `not_affected` evaluation, `VEX_CONFLICT_OVERRIDE`)
 - `src/vulnparse_pin/core/passes/Scoring/scoringPass.py` (`ScoringV3Pass` / `Scoring@3.0`, plus legacy `ScoringPass` / `Scoring@2.0`)
 - `src/vulnparse_pin/utils/cvss_utils.py` (clean-room Apache-2.0 CVSS v2.0 / v3.0 / v3.1 / v4.0 calculator & `resolve_effective_cvss_fields`)
 - `src/vulnparse_pin/core/passes/Triage/triage_pass.py` (`TriageDecisionPass` / `Triage@2.0`)
@@ -25,20 +27,20 @@ VulnParse-Pin applies a real-world exploitation and exposure-first triage model:
 - Weight Track B risk and triage eligibility by scanner `detection_mode` (`signal_reliability`) and enforce fail-closed guardrails on uncorroborated static SAST findings.
 - Support both the `default` operational triage profile and the federal `bod-26-04` SSVC decision profile.
 
-## v2.1.0 DuckDB Pass Pipeline
+## v2.2.0 DuckDB Pass Pipeline
 
 `run_v2_duckdb_pipeline()` executes the canonical DuckDB-first pass DAG via `PassRunner`:
 
 1. `NmapAdapter@1.0` *(optional, when `--nmap` / `--nmap-ctx` is provided)*
 2. `ACI@2.0` (`ACIV2Pass`) → persists `aci_signals` (including `ACIModel` ML predictions when `ml.mode != "off"`)
 3. `Scoring@3.0` (`ScoringV3Pass`) → persists `scores`, updates `findings.signal_reliability` and `assets.derived_criticality`
-4. `Triage@2.0` (`TriageDecisionPass`) → persists `triage_decisions`
+4. `Triage@2.0` (`TriageDecisionPass`) → persists `triage_decisions` (incorporating `decisions.yaml`/`decisions.d/` waivers and `--vex` governance)
 5. `Remediation@1.0` (`RemediationPass`) → persists `remediation_actions` and `remediation_action_findings` via greedy weighted set-cover
 6. `TopN@2.0` (`TopNV2Pass`) → unified SQL CTE asset & finding ranking
 7. `Summary@2.0` (`SummaryV2Pass`) → unified SQL summary aggregation
 
 > [!NOTE]
-> Legacy in-memory `ScanResult` passes (`Scoring@2.0`, `ACI@1.0`, `TopN@1.0`, `Summary@1.0`) remain available only for backward-compatible Python API callers; the v2.1.0 CLI exposes 13 subcommands (`scan`, `demo`, `diff`, `ui`, `gui`, `export`, `verify`, `defer`, `intel`, `ml`, `mcp`, `assets`, `simulate`) operating over `.vpp.db` and `run_v2_duckdb_pipeline()` rather than the legacy in-memory pipeline.
+> Legacy in-memory `ScanResult` passes (`Scoring@2.0`, `ACI@1.0`, `TopN@1.0`, `Summary@1.0`) remain available only for backward-compatible Python API callers; the v2.2.0 CLI exposes 13 subcommands (`scan`, `demo`, `diff`, `ui`, `gui`, `export`, `verify`, `defer`, `intel`, `ml`, `mcp`, `assets`, `simulate`) operating over `.vpp.db` and `run_v2_duckdb_pipeline()` rather than the legacy in-memory pipeline.
 
 ### Pre-KEV & EPSS Velocity Hydration (`populate_enrichment_snapshots`)
 
@@ -83,11 +85,12 @@ For each associated CVE on the finding:
    - `heuristic_exploit_mention == True`: `+0.0` (`heuristic_exploit_points`; preserved as trace metadata only so unverified advisory mentions do not inflate scores)
 4. **Multi-CVE Stacked Decay:**
    Per-CVE raw scores (`cve_raw = cvss + epss_points + kev_points + exp_points`) are sorted descending by `(cve_raw, cve_id)` and summed with exponential decay `decay ** idx` (`finding_cve_decay = 0.35`, `finding_cve_max_contributors = 8`).
-5. **Asset Context Modifiers, `ml_uplift`, & Normalization:**
+5. **Asset Context Modifiers, Extended Intel Bonus, `ml_uplift`, & Normalization:**
    - `exposure_bonus`: `+1.25` when `internet_facing` is `true`
    - `criticality_bonuses`: `critical: +1.0`, `high: +0.5`, `medium: 0.0`, `low: -0.25`
+   - `extended_intel_bonus` (`compute_extended_intel_bonus()` in `src/vulnparse_pin/utils/vulncheck_euvd.py`): bounded supplemental overlay for **VulnCheck KEV++** (`+1.5`) and **ENISA EUVD exploited** (`+1.0`), capped at `<= +1.5` total when both are present, applied under `--profile default` **only** when `in_kev` (CISA KEV) is `False`. Under `--profile bod-26-04` or when CISA KEV is already active, `extended_intel_bonus` is strictly `0.0` (preserving statutory CISA-KEV-only boundaries and preventing double-counting), while `score_trace["extended_intel_reasons"]` records advisory corroboration.
    - `ml_uplift`: evaluated by `_evaluate_ml_aci_overlay()`; returns `0.0` in `off` or default `shadow` mode, and when `--ml-mode active` with `ml_capabilities` present, `negated_false_positive < 0.50`, and `max_off_prob >= 0.60`, adds `round(min(max_aci_uplift, max(0.0, ((max_off_prob - 0.50) / 0.50) * max_aci_uplift)), 4)` (default `max_aci_uplift = 1.25`).
-   - `pre_clamp_raw = stacked_cve_raw + exposure_pts + crit_pts + ml_uplift`, clamped to `max_raw_risk = 16.0` and scaled to `operational_score = (raw_score / 16.0) * 10.0` (`0.0–10.0`).
+   - `pre_clamp_raw = stacked_cve_raw + exposure_pts + crit_pts + ml_uplift + extended_intel_bonus`, clamped to `max_raw_risk = 16.0` and scaled to `operational_score = (raw_score / 16.0) * 10.0` (`0.0–10.0`).
 
 ### Track B: `exposure_weakness` (Non-CVE Findings)
 
@@ -104,7 +107,7 @@ Selected when a finding has no CVEs (e.g., Nuclei misconfigurations/default logi
 
 ### Signal Reliability (`detection_mode`)
 
-Configured in `config.yaml` and `scoring.json` under `signal_reliability`:
+Configured via `signal_reliability` with 4-layer precedence (highest to lowest): `config.yaml` root `signal_reliability` > `config.yaml` `enrichment.signal_reliability` > `scoring.json` `signal_reliability` > built-in defaults:
 
 | `detection_mode` | Default Weight | Typical Sources |
 | --- | ---: | --- |
@@ -112,6 +115,7 @@ Configured in `config.yaml` and `scoring.json` under `signal_reliability`:
 | `active_dast` | `1.00` | Active Nuclei probes |
 | `sca_container` | `0.90` | Trivy / Grype package & container SARIF |
 | `uncredentialed_banner` | `0.85` | Uncredentialed network/service banner checks |
+| `cloud_cspm` | `0.85` | OCSF cloud vulnerability and CSPM compliance findings (`2002` / `2003`) |
 | `network_probe` | `0.80` | Nmap service/script probes |
 | `static_sast` | `0.55` | Semgrep / CodeQL static analysis |
 
@@ -170,10 +174,19 @@ Uncorroborated SAST `P1` candidates are capped at `P2` (`60-day` under `bod-26-0
 
 ### Decision Registry Reconciliation & Invalidated Deferrals
 
-When `decisions.yaml` (or inline `assets.yaml` `decisions:`) matches a finding, `DecisionsRegistry.evaluate()` checks all assumption predicates (`expires_at`, `in_kev`, `max_epss`, `max_epss_percentile`, `internet_facing`, `max_cvss`):
+When `decisions.yaml` (or `decisions.d/` overlays / inline `assets.yaml` `decisions:`) matches a finding, `DecisionsRegistry.evaluate()` checks all assumption predicates (`expires_at`, `in_kev`, `max_epss`, `max_epss_percentile`, `internet_facing`, `max_cvss`):
 
 - Valid match → `deferred_valid`, `accepted_valid`, or `mitigated` (suppressed from active remediation queues).
 - Any violated predicate → `deferred_invalidated` or `accepted_invalidated` (immediately re-elevated into Decision Defense Dossiers and `DiffEngine` stale-assumption alerts).
+
+### Native VEX Governance (`--vex`, OpenVEX v0.2.0 & CycloneDX 1.5/1.6)
+
+Implemented in `src/vulnparse_pin/core/vex.py` and evaluated during `Triage@2.0`:
+
+- **Ingestion & sealing:** `--vex <file>` parses OpenVEX v0.2.0 and CycloneDX 1.5/1.6 statements fail-closed (`vex_statements` table) and seals `runs.vex_sha256` into `RunManifest`.
+- **Fail-closed suppression requirement:** A `not_affected` statement suppresses a finding (`decision_status = "vex_not_affected"`) **only** when it matches the finding's CVE/PURL/OCI-image/asset scope **and** supplies both a valid canonical `justification` (`VALID_VEX_JUSTIFICATIONS`) and a non-empty `impact_statement`. Incomplete `not_affected` claims are treated as non-suppressing advisories (`effective_status = "advisory_incomplete"`).
+- **Conservative multi-statement precedence:** `affected` (4) > `under_investigation` (3) > `not_affected` (2) > `fixed` (1).
+- **Conflict Override (`VEX_CONFLICT_OVERRIDE`):** Whenever active CISA KEV (`in_kev`), statutory `BOD 26-04` P1 (`would_be_bod_p1`), `active_dast`, or `exploit_evidence` contradicts a `not_affected` suppression claim, `Triage@2.0` rejects suppression (`effective_status = "conflict_override"`, finding remains active) and emits a hash-chained `VEX_CONFLICT_OVERRIDE` event into `ledger_events`.
 
 ## TopN@2.0 & Summary@2.0
 
@@ -192,13 +205,14 @@ When `decisions.yaml` (or inline `assets.yaml` `decisions:`) matches a finding, 
    - **Implicit baseline drift (`_detect_implicit_baseline_drift`):** A persisting finding that was previously in a baseline/deferred posture (`P3`, `P4`, `Fix on Upgrade`, or `60-day`) and escalated to `P1`/`P2` (`14-day` or `3-day + Forensic Triage`) driven by KEV flip, EPSS increase, CVSS increase, exposure flip, or verified exploit addition.
 5. `shadow_assets_delta`: newly observed, resolved, or became-shadow unmatched assets.
 
-`evaluate_fail_gate(report, fail_on)` (`VALID_FAIL_ON_VALUES = {"none", "p1", "p2", "kev", "stale-assumption", "pre-kev"}`) returns exit code `2` on policy breach:
+`evaluate_fail_gate(report, fail_on)` (`VALID_FAIL_ON_VALUES = {"none", "p1", "p2", "kev", "stale-assumption", "pre-kev", "handoff-unverified"}`) returns exit code `2` on policy breach:
 
 - `--fail-on stale-assumption`: fails closed (`exit 2`) whenever `invalidated_assumptions > 0` (covering both explicit `decisions.yaml` invalidations and `60-day -> 14-day/3-day` implicit baseline drift).
 - `--fail-on p1`: fails on active new `P1`, escalation to `P1`, or invalidated assumption escalating to `P1`.
 - `--fail-on p2`: fails on active new `P1`/`P2`, escalation into `P1`/`P2`, or invalidated assumption escalating into `P1`/`P2`.
 - `--fail-on kev`: fails on active new KEV findings or persisting findings newly entering KEV.
 - `--fail-on pre-kev`: fails when newly introduced or persisting active findings carry `pre_kev_flag = true`.
+- `--fail-on handoff-unverified`: fails closed (`exit 2`) when zero handoffs were verified or when any verified `RemediationHandoff@1.0` contract (`--verify-handoff`) has status other than `VERIFIED_CLOSED` (`PARTIALLY_CLOSED`, `UNRESOLVED`, `UNVERIFIED_ASSET_MISSING`, or `REGRESSED_OR_NEW_EXPOSURE`).
 
 ## Related Pages
 

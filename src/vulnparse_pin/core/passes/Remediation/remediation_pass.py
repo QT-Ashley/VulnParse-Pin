@@ -28,7 +28,7 @@ if TYPE_CHECKING:
 
 
 SUPPRESSED_DECISION_STATUSES: FrozenSet[str] = frozenset(
-    {"deferred_valid", "accepted_valid", "mitigated", "deferred", "accepted"}
+    {"deferred_valid", "accepted_valid", "mitigated", "vex_not_affected", "deferred", "accepted"}
 )
 _P1_TIERS: FrozenSet[str] = frozenset({"P1", "P1B", "OAL-1", "ACT"})
 _P2_TIERS: FrozenSet[str] = frozenset({"P2", "OAL-2", "ATTEND"})
@@ -769,7 +769,7 @@ def _fetch_active_findings_from_db(conn: Any, run_id: str) -> List[_ActiveFindin
     suppressed_filter_sql = (
         """
           AND LOWER(TRIM(COALESCE(td.decision_status, 'active'))) NOT IN (
-              'deferred_valid', 'accepted_valid', 'mitigated', 'deferred', 'accepted'
+              'deferred_valid', 'accepted_valid', 'mitigated', 'vex_not_affected', 'deferred', 'accepted'
           )
         """
         if (has_td and "decision_status" in td_cols)

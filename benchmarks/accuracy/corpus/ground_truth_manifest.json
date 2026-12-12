@@ -1,0 +1,339 @@
+{
+  "schema_version": 1,
+  "license": "Apache-2.0",
+  "copyright": "2025-2026 Quashawn Ashley",
+  "description": "Labeled multi-scanner ground-truth accuracy corpus covering all 8 shipped scanner formats, cross-scanner dedup & identity traps, authoritative CVSS provenance, negation/SAST P1-cap guardrails, BOD 26-04 SLAs, deferral assumptions, and closed-loop RemediationHandoff@1.0 verification.",
+  "profile": "bod-26-04",
+  "ml_mode": "active",
+  "evaluation_now_utc": "2026-11-18T12:00:00Z",
+  "assets_file": "assets_gt.yaml",
+  "decisions_file": "decisions_gt.yaml",
+  "intel": {
+    "kev": "intel_gt/kev.json",
+    "epss": "intel_gt/epss.csv",
+    "nvd": "intel_gt/nvd.json",
+    "exploitdb": "intel_gt/exploitdb.csv",
+    "ghsa_dir": "intel_gt/ghsa",
+    "osv_dir": "intel_gt/osv"
+  },
+  "wave1_scans": [
+    {
+      "file": "nessus_gt.nessus",
+      "format": "nessus-xml",
+      "expected_raw_findings": 5
+    },
+    {
+      "file": "openvas_gt.xml",
+      "format": "openvas-xml",
+      "expected_raw_findings": 3
+    },
+    {
+      "file": "qualys_gt.xml",
+      "format": "qualys-xml",
+      "expected_raw_findings": 3
+    },
+    {
+      "file": "nmap_gt.xml",
+      "format": "nmap-xml",
+      "expected_raw_findings": 2
+    },
+    {
+      "file": "sarif_gt.sarif",
+      "format": "sarif-2.1.0",
+      "expected_raw_findings": 3
+    },
+    {
+      "file": "nuclei_gt.jsonl",
+      "format": "nuclei-jsonl",
+      "expected_raw_findings": 3
+    },
+    {
+      "file": "nessus_gt.csv",
+      "format": "nessus-csv",
+      "expected_raw_findings": 2
+    },
+    {
+      "file": "qualys_gt.csv",
+      "format": "qualys-csv",
+      "expected_raw_findings": 2
+    }
+  ],
+  "wave2_scans": [
+    {
+      "file": "wave2_patched/nessus_gt.nessus",
+      "format": "nessus-xml",
+      "expected_raw_findings": 3
+    },
+    {
+      "file": "wave2_patched/openvas_gt.xml",
+      "format": "openvas-xml",
+      "expected_raw_findings": 1
+    },
+    {
+      "file": "wave2_patched/qualys_gt.xml",
+      "format": "qualys-xml",
+      "expected_raw_findings": 1
+    },
+    {
+      "file": "wave2_patched/nmap_gt.xml",
+      "format": "nmap-xml",
+      "expected_raw_findings": 2
+    },
+    {
+      "file": "wave2_patched/sarif_gt.sarif",
+      "format": "sarif-2.1.0",
+      "expected_raw_findings": 1
+    },
+    {
+      "file": "wave2_patched/nuclei_gt.jsonl",
+      "format": "nuclei-jsonl",
+      "expected_raw_findings": 1
+    },
+    {
+      "file": "wave2_patched/nessus_gt.csv",
+      "format": "nessus-csv",
+      "expected_raw_findings": 2
+    },
+    {
+      "file": "wave2_patched/qualys_gt.csv",
+      "format": "qualys-csv",
+      "expected_raw_findings": 2
+    }
+  ],
+  "expected_unique_findings_wave1": 16,
+  "deduplication": {
+    "positive_merge_groups": [
+      {
+        "id": "merge_edge_gw_log4shell_multi_nic",
+        "asset_rule_id": "edge-gw",
+        "primary_cve": "CVE-2021-44228",
+        "expected_source_count": 6,
+        "expected_formats": [
+          "nessus-xml",
+          "nmap-xml",
+          "nuclei-jsonl",
+          "openvas-xml",
+          "qualys-xml",
+          "sarif-2.1.0"
+        ],
+        "notes": "Same CVE across 6 scanners including secondary NIC alias (203.0.113.21 / edge-gw-nic2.bench.test), container image, and HTTPS URI."
+      },
+      {
+        "id": "merge_internal_app_vpn_kev",
+        "asset_rule_id": "internal-app",
+        "primary_cve": "CVE-2024-21762",
+        "expected_source_count": 2,
+        "expected_formats": [
+          "openvas-xml",
+          "qualys-xml"
+        ],
+        "notes": "Same CVE on internal-app detected by OpenVAS XML and Qualys XML."
+      },
+      {
+        "id": "merge_internal_db_wire_dos",
+        "asset_rule_id": "internal-db",
+        "primary_cve": "CVE-2024-90001",
+        "expected_source_count": 2,
+        "expected_formats": [
+          "nessus-xml",
+          "qualys-csv"
+        ],
+        "notes": "Same CVE on internal-db detected by Nessus XML and Qualys CSV."
+      }
+    ],
+    "negative_non_merge_traps": [
+      {
+        "id": "trap_nat_shared_ip_distinct_fqdn",
+        "kind": "same_cve_distinct_shadow_hosts",
+        "primary_cve": "CVE-2023-29017",
+        "shared_ip": "198.51.100.40",
+        "expected_hostnames": [
+          "tenant-a.nat.bench.test",
+          "tenant-b.nat.bench.test"
+        ],
+        "expected_distinct_findings": 2,
+        "expected_distinct_assets": 2
+      },
+      {
+        "id": "trap_same_host_port_distinct_cves",
+        "kind": "same_asset_distinct_cves",
+        "asset_rule_id": "internal-app",
+        "cves": [
+          "CVE-2023-38545",
+          "CVE-2024-90002",
+          "CVE-2024-90005"
+        ],
+        "expected_distinct_findings": 3
+      },
+      {
+        "id": "trap_same_host_distinct_track_b",
+        "kind": "same_asset_distinct_exposures",
+        "asset_rule_id": "edge-gw",
+        "source_formats": [
+          "sarif-2.1.0",
+          "nuclei-jsonl"
+        ],
+        "expected_distinct_findings": 2
+      }
+    ]
+  },
+  "cvss_provenance_cases": [
+    {
+      "asset_rule_id": "internal-db",
+      "primary_cve": "CVE-2024-90001",
+      "scanner_cvss_conflict": 9.8,
+      "expected_provenance": "NVD",
+      "expected_cvss": 7.5
+    },
+    {
+      "asset_rule_id": "internal-app",
+      "primary_cve": "CVE-2024-90002",
+      "scanner_cvss_conflict": 5.3,
+      "expected_provenance": "CNA",
+      "expected_cvss": 8.1
+    },
+    {
+      "asset_rule_id": "edge-gw",
+      "primary_cve": "CVE-2023-26136",
+      "scanner_cvss_conflict": 4.3,
+      "expected_provenance": "GHSA",
+      "expected_cvss": 7.5
+    },
+    {
+      "asset_rule_id": "internal-db",
+      "primary_cve": "CVE-2024-90003",
+      "scanner_cvss_conflict": 4.3,
+      "expected_provenance": "OSV",
+      "expected_cvss": 7.8
+    },
+    {
+      "asset_rule_id": "internal-db",
+      "primary_cve": "CVE-2024-90004",
+      "scanner_cvss_conflict": 5.3,
+      "expected_provenance": "Scanner-Supplied",
+      "expected_cvss": 5.3
+    }
+  ],
+  "negation_and_sast_guardrails": {
+    "negated_advisory": {
+      "asset_rule_id": "internal-db",
+      "primary_cve": "CVE-2024-90004",
+      "min_negated_prob": 0.5,
+      "expect_negated_guarded": true,
+      "expect_applied_uplift": 0.0,
+      "expect_heuristic_exploit": false,
+      "forbidden_priority_tiers": [
+        "P1"
+      ]
+    },
+    "static_sast_p1_cap": {
+      "asset_rule_id": "edge-gw",
+      "source_format": "sarif-2.1.0",
+      "detection_mode": "static_sast",
+      "expected_signal_reliability": 0.55,
+      "expected_priority_tier": "P2",
+      "expected_sla_bucket": "60-day",
+      "expected_rationale_substring": "SAST P1-cap guardrail applied",
+      "forbidden_priority_tiers": [
+        "P1"
+      ]
+    }
+  },
+  "bod_26_04_sla_cases": [
+    {
+      "asset_rule_id": "edge-gw",
+      "primary_cve": "CVE-2021-44228",
+      "expected_priority_tier": "P1",
+      "expected_sla_bucket": "3-day + Forensic Triage",
+      "expected_sla_days": 3,
+      "expected_in_kev": true
+    },
+    {
+      "asset_rule_id": "edge-gw",
+      "primary_cve": "CVE-2024-3094",
+      "expected_priority_tier": "P1",
+      "expected_sla_bucket": "3-day + Forensic Triage",
+      "expected_sla_days": 3,
+      "expected_in_kev": true
+    },
+    {
+      "asset_rule_id": "internal-app",
+      "primary_cve": "CVE-2024-21762",
+      "expected_priority_tier": "P1",
+      "expected_sla_bucket": "14-day",
+      "expected_sla_days": 14,
+      "expected_in_kev": true
+    },
+    {
+      "asset_rule_id": "edge-gw",
+      "primary_cve": "CVE-2023-26136",
+      "expected_priority_tier": "P2",
+      "expected_sla_bucket": "60-day",
+      "expected_sla_days": 60,
+      "expected_in_kev": false
+    },
+    {
+      "asset_rule_id": "internal-db",
+      "primary_cve": "CVE-2024-90001",
+      "expected_priority_tier": "P2",
+      "expected_sla_bucket": "60-day",
+      "expected_sla_days": 60,
+      "expected_in_kev": false
+    },
+    {
+      "asset_rule_id": "internal-app",
+      "primary_cve": "CVE-2024-90002",
+      "expected_priority_tier": "P2",
+      "expected_sla_bucket": "60-day",
+      "expected_sla_days": 60,
+      "expected_in_kev": false
+    },
+    {
+      "asset_rule_id": "internal-db",
+      "primary_cve": "CVE-2024-90003",
+      "expected_priority_tier": "P2",
+      "expected_sla_bucket": "60-day",
+      "expected_sla_days": 60,
+      "expected_in_kev": false
+    }
+  ],
+  "deferral_cases": [
+    {
+      "decision_id": "dec-internal-curl-valid",
+      "asset_rule_id": "internal-app",
+      "primary_cve": "CVE-2023-38545",
+      "expected_decision_status": "deferred_valid"
+    },
+    {
+      "decision_id": "dec-edge-xz-stale",
+      "asset_rule_id": "edge-gw",
+      "primary_cve": "CVE-2024-3094",
+      "expected_decision_status": "deferred_invalidated"
+    }
+  ],
+  "closed_loop_handoff": {
+    "goal": "clear-kev",
+    "expected_status": "VERIFIED_CLOSED",
+    "expected_closed_findings_count": 5,
+    "expected_closed_cves": [
+      "CVE-2021-44228",
+      "CVE-2023-26136",
+      "CVE-2024-21762",
+      "CVE-2024-3094"
+    ],
+    "expected_remaining_count": 0,
+    "expected_new_p1_or_kev_count": 0
+  },
+  "extensions": {
+    "ocsf": {
+      "enabled": false,
+      "dir": "ocsf",
+      "fixtures": []
+    },
+    "vex": {
+      "enabled": false,
+      "dir": "vex",
+      "fixtures": []
+    }
+  }
+}

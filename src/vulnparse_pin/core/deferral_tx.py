@@ -7,7 +7,8 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from hashlib import sha256
+import hmac
+import inspect
 import os
 from pathlib import Path
 import re
@@ -18,10 +19,15 @@ from vulnparse_pin.app.output import _append_rechained_ledger_events_to_db
 from vulnparse_pin.core.apppaths import AppPaths
 from vulnparse_pin.core.assets_context import (
     DecisionsRegistry,
+    _prepare_decision_entry,
+    _resolve_directory_decision_target,
     atomic_write_yaml_bytes,
-    locked_yaml_file,
+    compute_yaml_target_sha256,
+    locked_yaml_target,
     merge_decisions_registries,
+    read_regular_yaml_bytes_safe,
     upsert_decision,
+    upsert_decision_in_directory,
 )
 from vulnparse_pin.core.classes.dataclass import RunContext, Services
 from vulnparse_pin.core.classes.decision_reasons import DecisionReasonCodes
@@ -31,13 +37,14 @@ from vulnparse_pin.core.passes.Remediation.remediation_pass import RemediationPa
 from vulnparse_pin.core.passes.Triage.triage_pass import TriageDecisionPass
 from vulnparse_pin.io.pfhandler import FilePathError, PermFileHandler
 from vulnparse_pin.storage.db import _check_no_symlinks_or_loops
-from vulnparse_pin.storage.repositories import _table_exists, list_runs
+from vulnparse_pin.storage.repositories import _table_columns, _table_exists, list_runs
 
 DEFERRAL_SNAPSHOT_TABLES: Tuple[str, ...] = (
     "triage_decisions",
     "remediation_actions",
     "remediation_action_findings",
     "ledger_events",
+    "vex_statements",
 )
 
 _ALLOWED_SNAPSHOT_TABLES = frozenset(
@@ -48,10 +55,46 @@ _ALLOWED_SNAPSHOT_TABLES = frozenset(
         "remediation_actions",
         "remediation_action_findings",
         "ledger_events",
+        "vex_statements",
     }
 )
-_ALLOWED_RUN_COLUMNS = frozenset({"decisions_sha256", "assets_sha256", "manifest_digest"})
+_ALLOWED_RUN_COLUMNS = frozenset(
+    {"decisions_sha256", "assets_sha256", "manifest_digest", "vex_sha256"}
+)
 _SAFE_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_SHA256_HEX_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+
+
+class DeferralOccConflictError(ValueError):
+    """Raised when an optimistic concurrency check (`expected_decisions_sha256`) fails."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        expected_sha256: Optional[str] = None,
+        current_sha256: Optional[str] = None,
+    ) -> None:
+        super().__init__(message)
+        self.expected_sha256 = expected_sha256
+        self.current_sha256 = current_sha256
+
+
+def _normalize_occ_sha256_hex(raw: Any, *, field_name: str = "expected_decisions_sha256") -> str:
+    """Validate and normalize an optional `sha256:`-prefixed SHA-256 digest to 64 lowercase hex chars."""
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(f"'{field_name}' must be a non-empty SHA-256 string when provided.")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+        raise ValueError(f"'{field_name}' contains forbidden control characters.")
+    cleaned = raw.strip()
+    if cleaned.lower().startswith("sha256:"):
+        cleaned = cleaned[7:]
+    cleaned_low = cleaned.lower()
+    if not _SHA256_HEX_RE.fullmatch(cleaned_low):
+        raise ValueError(
+            f"'{field_name}' must be a 64-character hex SHA-256 digest (optional 'sha256:' prefix)."
+        )
+    return cleaned_low
 
 
 @dataclass(frozen=True)
@@ -101,6 +144,7 @@ class DeferralTxRequest:
     triage_pass_cls: Optional[Any] = None
     remediation_pass_cls: Optional[Any] = None
     skip_passes_if_no_findings: bool = True
+    expected_decisions_sha256: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -115,6 +159,18 @@ class DeferralTxResult:
     ledger_events_appended: int = 0
     matched_findings_count: int = 0
     effective_statuses: Dict[str, int] = field(default_factory=dict)
+    written_fragment_path: Optional[Path] = None
+
+
+def _lock_fn_accepts_is_dir(fn: Callable[..., Any]) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == "is_dir":
+            return True
+    return False
 
 
 @contextmanager
@@ -124,8 +180,9 @@ def acquire_decisions_lock(
     label: str = "Decisions Config",
     pfh: Optional[PermFileHandler] = None,
     lock_fn: Optional[Callable[..., ContextManager[Path]]] = None,
+    is_dir: Optional[bool] = None,
 ) -> Iterator[Path]:
-    """Acquire an exclusive, fail-closed file lock for `decisions.yaml` routed through PFH."""
+    """Acquire an exclusive, fail-closed file/directory lock for `decisions.yaml` or `decisions.d/` routed through PFH."""
     if path is None:
         raise ValueError(f"{label} path must not be None.")
     raw_str = str(path)
@@ -133,9 +190,27 @@ def acquire_decisions_lock(
         raise ValueError(f"{label} path must be a non-empty string without NUL bytes.")
     raw_path = Path(raw_str).expanduser()
     _check_no_symlinks_or_loops(raw_path, label=label)
-    active_lock = lock_fn if lock_fn is not None else locked_yaml_file
-    with active_lock(path, label=label, pfh=pfh) as locked_path:
-        yield Path(locked_path)
+    if is_dir is None:
+        resolved_is_dir = False
+        if os.path.lexists(str(raw_path)):
+            st_raw = os.lstat(raw_path)
+            if stat.S_ISLNK(st_raw.st_mode):
+                raise FilePathError(f"Refusing symlink {label}: {raw_path}")
+            if stat.S_ISDIR(st_raw.st_mode):
+                resolved_is_dir = True
+            elif not stat.S_ISREG(st_raw.st_mode):
+                raise FilePathError(f"Refusing non-regular file for {label}: {raw_path}")
+        elif raw_path.name.endswith(".d"):
+            resolved_is_dir = True
+    else:
+        resolved_is_dir = bool(is_dir)
+    active_lock = lock_fn if lock_fn is not None else locked_yaml_target
+    if lock_fn is None or _lock_fn_accepts_is_dir(active_lock):
+        with active_lock(path, label=label, pfh=pfh, is_dir=resolved_is_dir) as locked_path:
+            yield Path(locked_path)
+    else:
+        with active_lock(path, label=label, pfh=pfh) as locked_path:
+            yield Path(locked_path)
 
 
 def compute_file_sha256_pfh(
@@ -144,12 +219,8 @@ def compute_file_sha256_pfh(
     *,
     label: str = "Decisions Config",
 ) -> str:
-    """Compute `sha256:<hex>` of a file via `PermFileHandler.open_for_read`."""
-    digest = sha256()
-    with pfh.open_for_read(path, mode="rb", label=label, log=False) as fh:
-        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return f"sha256:{digest.hexdigest()}"
+    """Compute `sha256:<hex>` of a single file (exact bytes) or overlay directory (canonical fragment manifest)."""
+    return compute_yaml_target_sha256(path, label=label, pfh=pfh, prefixed=True)
 
 
 def _validate_sql_ident(name: str, *, allowed: Optional[frozenset[str]] = None) -> str:
@@ -247,20 +318,23 @@ def snapshot_db_run_state(
     db: Any,
     target_run_id: str,
     *,
-    run_columns: Sequence[str] = ("decisions_sha256", "manifest_digest"),
+    run_columns: Sequence[str] = ("decisions_sha256", "manifest_digest", "vex_sha256"),
     tables: Sequence[str] = DEFERRAL_SNAPSHOT_TABLES,
 ) -> DbRunSnapshot:
     """Capture an in-memory snapshot of `runs` metadata and per-run DuckDB tables."""
     valid_run_cols = tuple(_validate_sql_ident(col, allowed=_ALLOWED_RUN_COLUMNS) for col in run_columns)
     run_col_updates: Optional[Tuple[Tuple[str, ...], Tuple[Any, ...]]] = None
     if valid_run_cols:
-        col_sql = ", ".join(valid_run_cols)
-        snap_row = db.execute(
-            f"SELECT {col_sql} FROM runs WHERE run_id = ?",
-            [target_run_id],
-        ).fetchone()
-        if snap_row is not None:
-            run_col_updates = (valid_run_cols, tuple(snap_row))
+        existing_run_cols = _table_columns(db.conn, "runs") if _table_exists(db.conn, "runs") else set()
+        select_cols = tuple(col for col in valid_run_cols if col in existing_run_cols)
+        if select_cols:
+            col_sql = ", ".join(select_cols)
+            snap_row = db.execute(
+                f"SELECT {col_sql} FROM runs WHERE run_id = ?",
+                [target_run_id],
+            ).fetchone()
+            if snap_row is not None:
+                run_col_updates = (select_cols, tuple(snap_row))
 
     table_snaps: List[TableSnapshot] = []
     for raw_tbl in tables:
@@ -305,11 +379,16 @@ def restore_db_run_snapshot(db: Any, snapshot: DbRunSnapshot) -> None:
             upd_cols, upd_vals = snapshot.run_col_updates
             if upd_cols:
                 valid_cols = tuple(_validate_sql_ident(c, allowed=_ALLOWED_RUN_COLUMNS) for c in upd_cols)
-                set_clause = ", ".join(f"{col} = ?" for col in valid_cols)
-                db.execute(
-                    f"UPDATE runs SET {set_clause} WHERE run_id = ?",
-                    [*upd_vals, snapshot.run_id],
-                )
+                existing_run_cols = _table_columns(db.conn, "runs") if _table_exists(db.conn, "runs") else set()
+                filtered_pairs = [
+                    (col, val) for col, val in zip(valid_cols, upd_vals) if col in existing_run_cols
+                ]
+                if filtered_pairs:
+                    set_clause = ", ".join(f"{col} = ?" for col, _ in filtered_pairs)
+                    db.execute(
+                        f"UPDATE runs SET {set_clause} WHERE run_id = ?",
+                        [*[val for _, val in filtered_pairs], snapshot.run_id],
+                    )
 
 
 def _resolve_run_id_in_tx(
@@ -338,21 +417,32 @@ def _resolve_inline_decisions(request: DeferralTxRequest) -> Optional[DecisionsR
 
 def execute_transactional_deferral(request: DeferralTxRequest) -> DeferralTxResult:
     """
-    Execute an atomic, lock-protected deferral update across `decisions.yaml` and DuckDB.
+    Execute an atomic, lock-protected deferral update across `decisions.yaml` (or `decisions.d/`) and DuckDB.
 
     Invariants:
     - Acquires exclusive lock (`acquire_decisions_lock`) and confines all file I/O through `PermFileHandler`.
-    - Captures pre-mutation YAML bytes and DuckDB run snapshots BEFORE calling `upsert_decision`.
-    - Executes `upsert_decision`, inline `assets.yaml` merge, `TriageDecisionPass`, `RemediationPass`,
-      `runs` metadata update, and hash-chained ledger append INSIDE the rollback `try` scope.
-    - On any failure, atomically restores DuckDB and `decisions.yaml` (or safely unlinks newly created
-      files only after PFH + `os.lstat` regular non-symlink verification).
+    - Enforces optimistic concurrency (`expected_decisions_sha256`) inside the exclusive lock BEFORE any write.
+    - Captures pre-mutation YAML bytes (for single file or the exact target fragment in `decisions.d/`) and
+      DuckDB run snapshots BEFORE calling the upserter.
+    - Executes upsert, full merged `DecisionsRegistry.from_file` validation, inline `assets.yaml`/`assets.d/`
+      merge, `TriageDecisionPass`, `RemediationPass`, `runs` metadata update, and hash-chained ledger append
+      INSIDE the rollback `try` scope.
+    - On any failure, atomically restores DuckDB and the mutated YAML file/fragment (or safely unlinks newly
+      created files only after PFH + `os.lstat` regular non-symlink verification).
     - Never swallows rollback failures: raises `RuntimeError` chaining both original and rollback errors.
     """
+    expected_hex: Optional[str] = None
+    expected_prefixed: Optional[str] = None
+    if request.expected_decisions_sha256 is not None:
+        expected_hex = _normalize_occ_sha256_hex(
+            request.expected_decisions_sha256,
+            field_name="expected_decisions_sha256",
+        )
+        expected_prefixed = f"sha256:{expected_hex}"
+
     decisions_pfh = request.decisions_pfh
     ctx_pfh = request.ctx_pfh if request.ctx_pfh is not None else decisions_pfh
     label = request.label or "Decisions Config"
-    upsert_fn = request.upsert_fn if request.upsert_fn is not None else upsert_decision
     triage_pass_cls = request.triage_pass_cls if request.triage_pass_cls is not None else TriageDecisionPass
     remediation_pass_cls = (
         request.remediation_pass_cls if request.remediation_pass_cls is not None else RemediationPass
@@ -370,23 +460,84 @@ def execute_transactional_deferral(request: DeferralTxRequest) -> DeferralTxResu
         pfh=decisions_pfh,
         lock_fn=request.lock_fn,
     ) as locked_decisions:
-        existed_before = os.path.lexists(str(locked_decisions))
+        target_is_dir = False
+        if os.path.lexists(str(locked_decisions)):
+            st_target = os.lstat(locked_decisions)
+            if stat.S_ISLNK(st_target.st_mode):
+                raise FilePathError(f"Refusing symlink {label}: {locked_decisions}")
+            if stat.S_ISDIR(st_target.st_mode):
+                target_is_dir = True
+            elif not stat.S_ISREG(st_target.st_mode):
+                raise FilePathError(f"Refusing non-regular file for {label}: {locked_decisions}")
+
+        if expected_hex is not None:
+            current_prefixed: Optional[str] = None
+            if target_is_dir or os.path.lexists(str(locked_decisions)):
+                current_prefixed = compute_file_sha256_pfh(decisions_pfh, locked_decisions, label=label)
+            current_hex = current_prefixed[7:].lower() if current_prefixed else None
+            if current_hex is None or not hmac.compare_digest(expected_hex, current_hex):
+                raise DeferralOccConflictError(
+                    f"Optimistic concurrency conflict on {label}: expected {expected_prefixed}, "
+                    f"current on-disk digest is {current_prefixed or 'absent'}.",
+                    expected_sha256=expected_prefixed,
+                    current_sha256=current_prefixed,
+                )
+
+        if target_is_dir:
+            prepared_entry = _prepare_decision_entry(request.entry, generate_id_if_omitted=True)
+            rollback_target, _ = _resolve_directory_decision_target(
+                locked_decisions,
+                prepared_entry["id"],
+                pfh=decisions_pfh,
+            )
+        else:
+            rollback_target = locked_decisions
+
+        existed_before = os.path.lexists(str(rollback_target))
         orig_bytes: Optional[bytes] = None
         if existed_before:
-            with decisions_pfh.open_for_read(locked_decisions, mode="rb", label=label, log=False) as fh:
-                orig_bytes = fh.read()
+            orig_bytes = read_regular_yaml_bytes_safe(
+                rollback_target,
+                label=label,
+                pfh=decisions_pfh,
+            )
+
+        def _perform_upsert() -> Tuple[Dict[str, Any], Optional[Path]]:
+            if target_is_dir:
+                if request.upsert_fn is None or request.upsert_fn is upsert_decision:
+                    frag_path, saved_entry = upsert_decision_in_directory(
+                        locked_decisions,
+                        request.entry,
+                        pfh=decisions_pfh,
+                        hold_lock=False,
+                    )
+                    return saved_entry, frag_path
+                custom_res = request.upsert_fn(
+                    rollback_target,
+                    request.entry,
+                    pfh=decisions_pfh,
+                    hold_lock=False,
+                )
+                if isinstance(custom_res, tuple) and len(custom_res) == 2 and isinstance(custom_res[1], dict):
+                    return custom_res[1], Path(custom_res[0])
+                return custom_res, rollback_target
+            active_upsert = request.upsert_fn if request.upsert_fn is not None else upsert_decision
+            return active_upsert(locked_decisions, request.entry, pfh=decisions_pfh, hold_lock=False), None
 
         inline_decisions = _resolve_inline_decisions(request)
 
         if request.db_opener is None:
             try:
-                saved = upsert_fn(locked_decisions, request.entry, pfh=decisions_pfh, hold_lock=False)
-                DecisionsRegistry.from_file(locked_decisions, pfh=decisions_pfh)
-                decisions_sha256 = compute_file_sha256_pfh(decisions_pfh, locked_decisions, label=label)
+                saved, written_fragment_path = _perform_upsert()
+                _, decisions_sha256 = DecisionsRegistry.from_file_with_sha256(
+                    locked_decisions,
+                    pfh=decisions_pfh,
+                    prefixed=True,
+                )
             except Exception as orig_exc:
                 try:
                     rollback_yaml_file_safely(
-                        locked_decisions,
+                        rollback_target,
                         existed_before=existed_before,
                         orig_bytes=orig_bytes,
                         pfh=decisions_pfh,
@@ -395,7 +546,7 @@ def execute_transactional_deferral(request: DeferralTxRequest) -> DeferralTxResu
                 except Exception as yaml_rb_exc:
                     raise RuntimeError(
                         f"Deferral failed ({orig_exc}) and rollback encountered error(s): "
-                        f"decisions.yaml rollback failed: {yaml_rb_exc}"
+                        f"{rollback_target.name} rollback failed: {yaml_rb_exc}"
                     ) from orig_exc
                 raise
 
@@ -408,6 +559,7 @@ def execute_transactional_deferral(request: DeferralTxRequest) -> DeferralTxResu
                 ledger_events_appended=0,
                 matched_findings_count=0,
                 effective_statuses={},
+                written_fragment_path=written_fragment_path,
             )
 
         with request.db_opener() as db:
@@ -426,12 +578,16 @@ def execute_transactional_deferral(request: DeferralTxRequest) -> DeferralTxResu
             ledger_appended = 0
             matched_findings_count = 0
             effective_statuses: Dict[str, int] = {}
+            written_fragment_path: Optional[Path] = None
 
             try:
-                saved = upsert_fn(locked_decisions, request.entry, pfh=decisions_pfh, hold_lock=False)
-                file_reg = DecisionsRegistry.from_file(locked_decisions, pfh=decisions_pfh)
+                saved, written_fragment_path = _perform_upsert()
+                file_reg, decisions_sha256 = DecisionsRegistry.from_file_with_sha256(
+                    locked_decisions,
+                    pfh=decisions_pfh,
+                    prefixed=True,
+                )
                 eff_reg = merge_decisions_registries(file_reg, inline_decisions) or file_reg
-                decisions_sha256 = compute_file_sha256_pfh(decisions_pfh, locked_decisions, label=label)
 
                 if runs and target_run_id is not None:
                     if request.bundle is None or request.paths is None:
@@ -491,9 +647,10 @@ def execute_transactional_deferral(request: DeferralTxRequest) -> DeferralTxResu
                         elif isinstance(request.ledger_reason_text, str) and request.ledger_reason_text:
                             reason_text = request.ledger_reason_text
                         else:
+                            asset_label = saved.get("asset_pattern") or saved.get("asset_id") or ""
                             reason_text = (
                                 f"{request.ledger_component} recorded {saved['status']} decision '{saved['id']}' for "
-                                f"{saved['cve_or_rule_id']} on '{saved['asset_pattern']}' "
+                                f"{saved['cve_or_rule_id']} on '{asset_label}' "
                                 f"(owner={saved.get('owner')})."
                             )
 
@@ -504,7 +661,7 @@ def execute_transactional_deferral(request: DeferralTxRequest) -> DeferralTxResu
                                 "decision_id": saved["id"],
                                 "status": saved["status"],
                                 "cve_or_rule_id": saved["cve_or_rule_id"],
-                                "asset_pattern": saved["asset_pattern"],
+                                "asset_pattern": saved.get("asset_pattern"),
                                 "owner": saved.get("owner"),
                                 "expires_at": saved.get("expires_at"),
                                 "assumptions": saved.get("assumptions"),
@@ -544,14 +701,14 @@ def execute_transactional_deferral(request: DeferralTxRequest) -> DeferralTxResu
                         rollback_errors.append(f"DuckDB rollback failed: {db_rb_exc}")
                 try:
                     rollback_yaml_file_safely(
-                        locked_decisions,
+                        rollback_target,
                         existed_before=existed_before,
                         orig_bytes=orig_bytes,
                         pfh=decisions_pfh,
                         label=label,
                     )
                 except Exception as yaml_rb_exc:
-                    rollback_errors.append(f"decisions.yaml rollback failed: {yaml_rb_exc}")
+                    rollback_errors.append(f"{rollback_target.name} rollback failed: {yaml_rb_exc}")
                 if rollback_errors:
                     raise RuntimeError(
                         f"Deferral failed ({orig_exc}) and rollback encountered error(s): "
@@ -568,12 +725,14 @@ def execute_transactional_deferral(request: DeferralTxRequest) -> DeferralTxResu
             ledger_events_appended=ledger_appended,
             matched_findings_count=matched_findings_count,
             effective_statuses=effective_statuses,
+            written_fragment_path=written_fragment_path,
         )
 
 
 __all__ = [
     "DEFERRAL_SNAPSHOT_TABLES",
     "DbRunSnapshot",
+    "DeferralOccConflictError",
     "DeferralTxRequest",
     "DeferralTxResult",
     "TableSnapshot",

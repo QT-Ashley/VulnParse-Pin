@@ -1,11 +1,11 @@
 # ML Calibration and Benchmarks
 
-VulnParse-Pin `v2.1.2` provides **Explainable Offline ML** across two signed, sub-200 KB distilled core models under `src/vulnparse_pin/resources/models/`:
+VulnParse-Pin **v2.2.0** provides **Explainable Offline ML** across two signed, sub-200 KB distilled core models under `src/vulnparse_pin/resources/models/`:
 
 - **`aci_v3_core` (`ACI@3.0`):** Calibrated 9-label linear text + structured-tag + numeric-primitive classifier predicting attack capabilities and false-positive negation cues, emitting signed top-K per-feature attributions inside `score_trace["ml_aci"]`.
 - **`pre_kev_v1_core` (`Pre-KEV@1.0`):** Calibrated logistic + Platt-scaled breakout predictor consuming 7-day / 30-day EPSS deltas, trailing log-odds OLS velocity slope (`epss_slope`), CVSS normalization, and exploit-momentum signals.
 
-For governance rules and cryptographic invariants (`off` / `shadow` / `active`, `VP_MODEL_HMAC_KEY`, `RunManifest` `ml_governance`), see [ADR-0004: Explainable Offline ML Seam](adr/ADR-0004-explainable-offline-ml.md).
+For governance rules and cryptographic invariants (`off` / `shadow` / `active`, `VP_MODEL_HMAC_KEY`, `RunManifest` `ml_governance`), see [ADR-0004: Explainable Offline ML Seam](adr/ADR-0004-explainable-offline-ml.md). For the full `v2.2.0` 4-layer accuracy scorecard—including strict no-lookahead temporal backtesting (`cutoff_year=2025`, **`46.03%` alert-volume reduction at 80% recall** vs. `CVSS >= 7.0`, `roc_auc: 1.0`, `pr_auc: 1.0`, `ECE 0.037274`/`0.040083`) and the `1,000,000`-finding lifecycle benchmark—see [Accuracy and Validation Benchmarks](Accuracy%20and%20Validation%20Benchmarks.md).
 
 ---
 

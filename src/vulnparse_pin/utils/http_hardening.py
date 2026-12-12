@@ -64,14 +64,91 @@ def safe_finite_nonneg(value: Any, default: float = 0.0) -> float:
 
 
 def normalize_host_literal(host: str) -> str:
-    """Normalize a host string, stripping surrounding IPv6 brackets and lowercasing."""
+    """Normalize a host string, stripping surrounding IPv6 brackets, canonicalizing IPv6, and lowercasing."""
     raw = str(host or "").strip()
     if raw.startswith("[") and raw.endswith("]"):
         raw = raw[1:-1]
+    if ":" in raw and "%" not in raw:
+        try:
+            return str(ipaddress.IPv6Address(raw)).lower()
+        except ValueError:
+            pass
     return raw.lower()
 
 
 _normalize_host_literal = normalize_host_literal
+
+
+def _is_unspecified_bind_host(norm_host: str) -> bool:
+    """Return True if host is an unspecified IPv4/IPv6 bind literal (e.g. 0.0.0.0, ::, ::ffff:0.0.0.0)."""
+    norm = normalize_host_literal(norm_host)
+    if not norm or "%" in norm:
+        return False
+    try:
+        addr = ipaddress.ip_address(norm)
+    except ValueError:
+        return False
+    if addr.is_unspecified:
+        return True
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None and addr.ipv4_mapped.is_unspecified:
+        return True
+    return False
+
+
+def _validate_allowed_hosts(allowed_hosts: Sequence[str]) -> Set[str]:
+    """Validate and canonicalize an explicit HTTP Host/Origin allowlist."""
+    if isinstance(allowed_hosts, (str, bytes)):
+        raise ValueError("allowed_hosts must be a sequence of hostnames or IP literals, not a string.")
+    validated: Set[str] = set()
+    for raw_item in allowed_hosts:
+        if not isinstance(raw_item, str):
+            raise ValueError(f"Invalid --allowed-host entry {raw_item!r}: expected a hostname or IP string.")
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_item):
+            raise ValueError(f"Invalid --allowed-host entry {raw_item!r}: control characters are not permitted.")
+        item = raw_item.strip()
+        if not item:
+            raise ValueError("Invalid --allowed-host entry: must not be empty.")
+        if any(ch.isspace() for ch in item):
+            raise ValueError(f"Invalid --allowed-host entry {raw_item!r}: whitespace is not permitted.")
+        if "\x2a" in item:
+            raise ValueError(f"Invalid --allowed-host entry {raw_item!r}: wildcards are not permitted.")
+        if any(ch in item for ch in ("/", "\\", "@", "?", "#", "%")):
+            raise ValueError(f"Invalid --allowed-host entry {raw_item!r}: must be a bare hostname or IP literal.")
+        if item.startswith("[") or item.endswith("]"):
+            if not (item.startswith("[") and item.endswith("]")):
+                raise ValueError(f"Invalid --allowed-host entry {raw_item!r}: malformed IPv6 brackets.")
+            inner = item[1:-1]
+            if not inner or "[" in inner or "]" in inner:
+                raise ValueError(f"Invalid --allowed-host entry {raw_item!r}: malformed IPv6 literal.")
+            try:
+                addr = ipaddress.IPv6Address(inner)
+            except ValueError as exc:
+                raise ValueError(
+                    f"Invalid --allowed-host entry {raw_item!r}: bracketed host must be a valid IPv6 literal."
+                ) from exc
+            canonical = str(addr).lower()
+        elif "[" in item or "]" in item:
+            raise ValueError(f"Invalid --allowed-host entry {raw_item!r}: unexpected bracket character.")
+        elif ":" in item:
+            try:
+                addr = ipaddress.IPv6Address(item)
+            except ValueError as exc:
+                raise ValueError(
+                    f"Invalid --allowed-host entry {raw_item!r}: port suffixes are not allowed and non-IPv6 hosts cannot contain ':'."
+                ) from exc
+            canonical = str(addr).lower()
+        else:
+            canonical = item.lower()
+
+        if _is_unspecified_bind_host(canonical):
+            raise ValueError(
+                f"Invalid --allowed-host entry {raw_item!r}: unspecified wildcard IP is not permitted."
+            )
+        validated.add(canonical)
+
+    if not validated:
+        raise ValueError("Explicit --allowed-host allowlist must contain at least one valid host.")
+    return validated
 
 
 def is_loopback_host(host: str) -> bool:
@@ -154,7 +231,14 @@ def parse_host_header(raw_host: str) -> Tuple[Optional[str], Optional[int]]:
         end_idx = val.find("]")
         if end_idx == -1:
             return None, None
-        hostname = val[1:end_idx].lower()
+        inner = val[1:end_idx]
+        if not inner or "%" in inner:
+            return None, None
+        try:
+            addr = ipaddress.IPv6Address(inner)
+        except ValueError:
+            return None, None
+        hostname = str(addr).lower()
         rest = val[end_idx + 1 :]
         if not rest:
             return hostname, None
@@ -164,6 +248,8 @@ def parse_host_header(raw_host: str) -> Tuple[Optional[str], Optional[int]]:
         if port_val is None or port_val < 1 or port_val > 65535:
             return None, None
         return hostname, port_val
+    if "[" in val or "]" in val:
+        return None, None
     if val.count(":") > 1:
         # Unbracketed IPv6 literal is invalid in HTTP Host header (RFC 9110)
         return None, None
@@ -228,6 +314,10 @@ class HttpSecurityPolicy:
             or self.max_body_bytes <= 0
         ):
             raise ValueError(f"Invalid max_body_bytes {self.max_body_bytes!r}; expected integer >= 1.")
+        if not self.allowed_hosts or any(_is_unspecified_bind_host(h) for h in self.allowed_hosts):
+            raise ValueError(
+                "HttpSecurityPolicy.allowed_hosts must be non-empty and must not contain unspecified wildcard IPs."
+            )
 
     def with_listen_port(self, listen_port: int) -> "HttpSecurityPolicy":
         """Return a copy of this policy updated with a resolved ephemeral listen port."""
@@ -276,7 +366,17 @@ class HttpSecurityPolicy:
             return False
         if not parsed.hostname:
             return False
-        if parsed.hostname.lower() not in self.allowed_hosts:
+        raw_hostname = parsed.hostname
+        if "%" in raw_hostname:
+            return False
+        if ":" in raw_hostname:
+            try:
+                origin_host = str(ipaddress.IPv6Address(raw_hostname)).lower()
+            except ValueError:
+                return False
+        else:
+            origin_host = raw_hostname.lower()
+        if origin_host not in self.allowed_hosts:
             return False
         try:
             parsed_port = parsed.port
@@ -286,6 +386,22 @@ class HttpSecurityPolicy:
         if effective_port != self.listen_port:
             return False
         return True
+
+    def check_sec_fetch_site(self, raw_sfs: Optional[str], *, mutating: bool = False) -> bool:
+        if raw_sfs is None:
+            return True
+        if not isinstance(raw_sfs, str):
+            raw_text = str(raw_sfs)
+        else:
+            raw_text = raw_sfs
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_text if ch != "\t"):
+            return False
+        val = raw_text.strip().lower()
+        if not val or val == "cross-site":
+            return False
+        if mutating:
+            return val in ("same-origin", "none")
+        return val in ("same-origin", "same-site", "none")
 
     def check_bearer(self, auth_header: Optional[str]) -> bool:
         if self.expected_token is None:
@@ -310,20 +426,44 @@ def build_http_security_policy(
     port: int,
     auth_token_env: Optional[str],
     max_body_bytes: int = MAX_MESSAGE_BYTES,
+    allowed_hosts: Optional[Sequence[str]] = None,
 ) -> Tuple[str, HttpSecurityPolicy]:
     """Validate bind security fail-closed and build `(normalized_host, HttpSecurityPolicy)`."""
     if isinstance(max_body_bytes, bool) or not isinstance(max_body_bytes, int) or max_body_bytes <= 0:
         raise ValueError(f"Invalid max_body_bytes {max_body_bytes!r}; expected integer >= 1.")
     expected_token = validate_http_security(host=host, port=port, auth_token_env=auth_token_env)
     norm_host = normalize_host_literal(host)
-    if is_loopback_host(norm_host):
-        allowed_hosts = set(LOOPBACK_HOSTS) | {norm_host}
+    unspecified_bind = _is_unspecified_bind_host(norm_host)
+
+    if allowed_hosts is not None:
+        if isinstance(allowed_hosts, (str, bytes)):
+            raise ValueError("allowed_hosts must be a sequence of hostnames or IP literals, not a string.")
+        raw_allowed = list(allowed_hosts)
+        if not raw_allowed:
+            if unspecified_bind:
+                raise ValueError(
+                    f"Refusing unspecified wildcard HTTP bind '{host}' without explicit --allowed-host allowlist."
+                )
+            raise ValueError("Explicit --allowed-host allowlist must contain at least one valid host.")
+        validated_hosts = _validate_allowed_hosts(raw_allowed)
+        if is_loopback_host(norm_host):
+            effective_allowed_hosts = set(LOOPBACK_HOSTS) | {norm_host} | validated_hosts
+        else:
+            effective_allowed_hosts = validated_hosts
     else:
-        allowed_hosts = {norm_host}
+        if unspecified_bind:
+            raise ValueError(
+                f"Refusing unspecified wildcard HTTP bind '{host}' without explicit --allowed-host allowlist."
+            )
+        if is_loopback_host(norm_host):
+            effective_allowed_hosts = set(LOOPBACK_HOSTS) | {norm_host}
+        else:
+            effective_allowed_hosts = {norm_host}
+
     policy = HttpSecurityPolicy(
         bind_host=norm_host,
         listen_port=port,
-        allowed_hosts=allowed_hosts,
+        allowed_hosts=effective_allowed_hosts,
         expected_token=expected_token,
         max_body_bytes=max_body_bytes,
     )
@@ -457,6 +597,7 @@ class HardenedLocalHttpHandlerBase(BaseHTTPRequestHandler):
     allowed_methods: Tuple[str, ...] = ("GET", "POST")
     extra_security_headers: Tuple[Tuple[str, str], ...] = ()
     extra_single_headers: Tuple[str, ...] = ()
+    require_origin_on_mutating: bool = False
 
     def setup(self) -> None:
         srv_timeout = getattr(self.server, "request_timeout", None)
@@ -583,12 +724,28 @@ class HardenedLocalHttpHandlerBase(BaseHTTPRequestHandler):
             self._send_http_error(HTTPStatus.FORBIDDEN, "Forbidden: invalid or mismatched Host header.")
             return False
 
+        mutating = str(getattr(self, "command", "") or "").upper() in ("POST", "PUT", "PATCH", "DELETE")
+
         ok_origin, origin_val = self._check_single_header("Origin")
         if not ok_origin:
             self._send_http_error(HTTPStatus.BAD_REQUEST, "Bad Request: duplicate Origin header.")
             return False
+        if self.require_origin_on_mutating and mutating and origin_val is None:
+            self._send_http_error(
+                HTTPStatus.FORBIDDEN,
+                "Forbidden: missing Origin header on mutating browser request.",
+            )
+            return False
         if not policy.check_origin(origin_val):
             self._send_http_error(HTTPStatus.FORBIDDEN, "Forbidden: untrusted Origin header.")
+            return False
+
+        ok_sfs, sfs_val = self._check_single_header("Sec-Fetch-Site")
+        if not ok_sfs:
+            self._send_http_error(HTTPStatus.BAD_REQUEST, "Bad Request: duplicate Sec-Fetch-Site header.")
+            return False
+        if not policy.check_sec_fetch_site(sfs_val, mutating=mutating):
+            self._send_http_error(HTTPStatus.FORBIDDEN, "Forbidden: untrusted Sec-Fetch-Site header.")
             return False
 
         ok_auth, auth_val = self._check_single_header("Authorization")
@@ -612,6 +769,23 @@ class HardenedLocalHttpHandlerBase(BaseHTTPRequestHandler):
         if not ok_ct:
             self._send_http_error(HTTPStatus.BAD_REQUEST, "Bad Request: duplicate Content-Type header.")
             return False
+
+        ok_expect, expect_val = self._check_single_header("Expect")
+        if not ok_expect:
+            self._send_http_error(HTTPStatus.BAD_REQUEST, "Bad Request: duplicate Expect header.")
+            return False
+        if expect_val is not None:
+            if expect_val.strip().lower() != "100-continue":
+                self._send_http_error(
+                    HTTPStatus.EXPECTATION_FAILED,
+                    "Expectation Failed: unsupported Expect header.",
+                )
+                return False
+            if (
+                self.protocol_version >= "HTTP/1.1"
+                and str(getattr(self, "request_version", "")) >= "HTTP/1.1"
+            ):
+                self._expect_100_pending = True
 
         for hdr_name in self.extra_single_headers:
             ok_extra, _ = self._check_single_header(hdr_name)
@@ -671,6 +845,12 @@ class HardenedLocalHttpHandlerBase(BaseHTTPRequestHandler):
             )
             return None
 
+        if getattr(self, "_expect_100_pending", False):
+            self._expect_100_pending = False
+            self.send_response_only(HTTPStatus.CONTINUE)
+            BaseHTTPRequestHandler.end_headers(self)
+            self.wfile.flush()
+
         try:
             body = self.rfile.read(content_length)
         except (socket.timeout, TimeoutError, OSError):
@@ -681,6 +861,10 @@ class HardenedLocalHttpHandlerBase(BaseHTTPRequestHandler):
             return None
         return body
 
+    def handle_expect_100(self) -> bool:
+        self._expect_100_pending = True
+        return True
+
     def end_headers(self) -> None:
         self._response_started = True
         super().end_headers()
@@ -688,6 +872,7 @@ class HardenedLocalHttpHandlerBase(BaseHTTPRequestHandler):
     def handle_one_request(self) -> None:
         self._security_checked = False
         self._response_started = False
+        self._expect_100_pending = False
         try:
             self.raw_requestline = self.rfile.readline(_MAX_REQUEST_LINE_BYTES + 1)
             if len(self.raw_requestline) > _MAX_REQUEST_LINE_BYTES:

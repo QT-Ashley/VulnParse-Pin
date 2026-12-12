@@ -623,13 +623,21 @@ def load_corpus_file(
     max_bytes: int = MAX_EXTERNAL_CORPUS_BYTES,
 ) -> List[Dict[str, Any]]:
     """Load an external JSON or JSONL ML corpus file via PFH (if provided) or fail-closed file reader."""
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 0:
+        raise ValueError(f"ML corpus max_bytes must be a non-negative integer, got {max_bytes!r}.")
     path_obj = Path(corpus_path)
     if pfh is not None:
         readable = Path(pfh.ensure_readable_file(path_obj, label="ML Corpus"))
-        with pfh.open_for_read(readable, mode="r", encoding="utf-8", label="ML Corpus") as fh:
-            raw = fh.read(max_bytes + 1)
-        if len(raw.encode("utf-8")) > max_bytes:
+        with pfh.open_for_read(readable, mode="rb", label="ML Corpus") as fh:
+            raw_bytes = fh.read(max_bytes + 1)
+        if not isinstance(raw_bytes, (bytes, bytearray)):
+            raw_bytes = str(raw_bytes).encode("utf-8")
+        if len(raw_bytes) > max_bytes:
             raise ValueError(f"ML corpus '{readable}' exceeds maximum size cap ({max_bytes} bytes).")
+        try:
+            raw = bytes(raw_bytes).decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"ML corpus '{readable}' is not valid UTF-8: {exc}") from exc
     else:
         raw_bytes = _read_verified_regular_bytes(path_obj, max_bytes=max_bytes, label="ML Corpus")
         try:
@@ -654,9 +662,20 @@ def load_corpus_file(
 
     parsed = json.loads(stripped, parse_constant=_reject_nan_constant)
     if isinstance(parsed, list):
-        return [r for r in parsed if isinstance(r, dict)]
+        for idx, item in enumerate(parsed):
+            if not isinstance(item, dict):
+                raise ValueError(
+                    f"ML corpus JSON array element at index {idx} must be a JSON object, got {type(item).__name__}."
+                )
+        return parsed
     if isinstance(parsed, dict) and isinstance(parsed.get("records"), list):
-        return [r for r in parsed["records"] if isinstance(r, dict)]
+        recs = parsed["records"]
+        for idx, item in enumerate(recs):
+            if not isinstance(item, dict):
+                raise ValueError(
+                    f"ML corpus JSON 'records' element at index {idx} must be a JSON object, got {type(item).__name__}."
+                )
+        return recs
     raise ValueError("ML corpus JSON must be a list of objects or {'records': [...]}.")
 
 
