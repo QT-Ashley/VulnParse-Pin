@@ -28,7 +28,7 @@
 #     vulnparse-pin:2.1.2 demo --no-ui --output-dir /work/vpp_demo_output --db /work/.vpp-demo.db
 
 # --- Stage 1: Build virtual environment and install hash-verified binary wheels ---
-FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS builder
+FROM python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7 AS builder
 
 ARG VPP_PYPI_VERSION="2.1.2"
 ARG VPP_PYPI_SHA256=""
@@ -229,7 +229,7 @@ print(f"Stage-1 OCI zero-copyleft audit passed ({len(metadata_files)} distributi
 PY
 
 # --- Stage 2: Minimal non-root runtime compatible with --read-only rootfs ---
-FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS runtime
+FROM python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7 AS runtime
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
