@@ -43,11 +43,22 @@ from vulnparse_pin.mcp.handlers.common import (
     _ExactTargetPermFileHandler,
     _build_silent_mcp_logger,
     _normalize_assumptions,
+    _normalize_forensic_evidence_input,
     _parse_future_iso_expiry,
     _resolve_run_id,
     _tool_result,
 )
 from vulnparse_pin.storage.db import _check_no_symlinks_or_loops
+
+
+def _reject_hardlinked_regular_stat(st: os.stat_result, *, label: str, name: str) -> None:
+    if os.name == "posix" and stat.S_ISREG(st.st_mode) and int(getattr(st, "st_nlink", 1)) > 1:
+        raise FilePathError(f"Refusing hardlinked regular {label} (st_nlink={st.st_nlink}): {name}")
+
+
+def _assert_not_hardlinked_regular_path(path: Path, *, label: str) -> None:
+    if os.path.lexists(str(path)):
+        _reject_hardlinked_regular_stat(os.lstat(str(path)), label=label, name=path.name)
 
 
 class McpDeferExportHandlersMixin:
@@ -71,6 +82,7 @@ class McpDeferExportHandlersMixin:
             self.pfh._assert_within_roots(norm_target, label)
             self.pfh._assert_parent_within_roots(norm_target, label)
         self._assert_export_target_not_protected(norm_target)
+        _assert_not_hardlinked_regular_path(norm_target, label=label)
         authorized = self.pfh.ensure_writable_file(
             norm_target,
             label=label,
@@ -83,6 +95,7 @@ class McpDeferExportHandlersMixin:
             st_existing = os.lstat(str(authorized))
             if stat.S_ISLNK(st_existing.st_mode) or not stat.S_ISREG(st_existing.st_mode):
                 raise FilePathError(f"Refusing non-regular or symlink {label}: {authorized.name}")
+            _reject_hardlinked_regular_stat(st_existing, label=label, name=authorized.name)
 
         encoded = content.encode("utf-8")
         fmode = int(self.pfh.file_mode) if self.pfh.file_mode is not None else 0o600
@@ -103,6 +116,7 @@ class McpDeferExportHandlersMixin:
             st_tmp = os.fstat(fd)
             if not stat.S_ISREG(st_tmp.st_mode):
                 raise FilePathError(f"Refusing non-regular staging file for {label}: {tmp_path.name}")
+            _reject_hardlinked_regular_stat(st_tmp, label=label, name=tmp_path.name)
             if os.name == "posix" and hasattr(os, "fchmod"):
                 os.fchmod(fd, fmode)
             with os.fdopen(fd, "wb") as fh:
@@ -110,6 +124,11 @@ class McpDeferExportHandlersMixin:
                 fh.write(encoded)
                 fh.flush()
             _check_no_symlinks_or_loops(authorized, label=label)
+            if os.path.lexists(str(authorized)):
+                st_pre = os.lstat(str(authorized))
+                if stat.S_ISLNK(st_pre.st_mode) or not stat.S_ISREG(st_pre.st_mode):
+                    raise FilePathError(f"Refusing non-regular or symlink {label}: {authorized.name}")
+                _reject_hardlinked_regular_stat(st_pre, label=label, name=authorized.name)
             os.replace(str(tmp_path), str(authorized))
             tmp_path_unlink = False
         finally:
@@ -209,6 +228,7 @@ class McpDeferExportHandlersMixin:
         raw_fragment_dir = args.get("fragment_dir")
         raw_exp_dec_sha = args.get("expected_decisions_sha256")
         raw_exp_sha = args.get("expected_sha256")
+        forensic_evidence = _normalize_forensic_evidence_input(args.get("forensic_evidence"))
 
         for field_name, val in (
             ("asset_pattern", asset_pattern),
@@ -284,12 +304,15 @@ class McpDeferExportHandlersMixin:
             "expires_at": expires_str,
             "assumptions": assumptions,
         }
+        if forensic_evidence is not None:
+            entry["forensic_evidence"] = forensic_evidence
 
         if is_fragment_only:
             write_frag_fn = _tools_attr("write_decision_fragment", write_decision_fragment)
             if output_fragment is not None:
                 anchored_frag = self._anchor_mcp_path(output_fragment)
                 _check_no_symlinks_or_loops(anchored_frag, label="Decision Fragment")
+                _assert_not_hardlinked_regular_path(anchored_frag, label="Decision Fragment")
                 self._assert_fragment_target_not_protected(
                     anchored_frag, label="Decision Fragment", allow_dir_target=False
                 )
@@ -309,8 +332,10 @@ class McpDeferExportHandlersMixin:
                 self._assert_fragment_target_not_protected(
                     anchored_dir, label="Decision Fragment Directory", allow_dir_target=True
                 )
+                planned_frag = anchored_dir / f"{entry['id']}.yaml"
+                _assert_not_hardlinked_regular_path(planned_frag, label="Decision Fragment")
                 self._assert_fragment_target_not_protected(
-                    anchored_dir / f"{entry['id']}.yaml", label="Decision Fragment", allow_dir_target=False
+                    planned_frag, label="Decision Fragment", allow_dir_target=False
                 )
                 frag_pfh = self._pfh_for_decisions(anchored_dir)
                 written_path, saved, frag_hex = write_frag_fn(
@@ -338,6 +363,11 @@ class McpDeferExportHandlersMixin:
         dec_pfh = self._pfh_for_decisions(decisions_raw)
         if os.path.lexists(str(decisions_raw)) and stat.S_ISDIR(os.lstat(decisions_raw).st_mode):
             decisions_target = dec_pfh.ensure_readable_dir(decisions_raw, label="Decisions Config", log=False)
+            _assert_not_hardlinked_regular_path(decisions_target / ".vpp.lock", label="Decisions Config lock file")
+            _assert_not_hardlinked_regular_path(decisions_target / f"{entry['id']}.yaml", label="Decisions Config")
+            for child_name in sorted(os.listdir(decisions_target)):
+                if child_name.lower().endswith((".yaml", ".yml")):
+                    _assert_not_hardlinked_regular_path(decisions_target / child_name, label="Decisions Config")
             dec_pfh.ensure_writable_file(
                 decisions_target / ".vpp.lock",
                 label="Decisions Config lock file",
@@ -353,12 +383,14 @@ class McpDeferExportHandlersMixin:
             elif dec_pfh.enforce_roots_on_write:
                 dec_pfh._assert_within_roots(decisions_target, "Decisions Config")
         else:
+            _assert_not_hardlinked_regular_path(decisions_raw, label="Decisions Config")
             decisions_target = dec_pfh.ensure_writable_file(
                 decisions_raw,
                 label="Decisions Config",
                 create_parents=True,
                 overwrite=True,
             )
+            _assert_not_hardlinked_regular_path(decisions_target, label="Decisions Config")
 
         # Pre-resolve active config + writable DuckDB workspace BEFORE mutating decisions
         bundle, paths = self._resolve_active_config_bundle_and_paths()
@@ -370,8 +402,11 @@ class McpDeferExportHandlersMixin:
         def _load_inline_decisions() -> Optional[DecisionsRegistry]:
             raw_assets = self._resolve_existing_assets_path()
             if raw_assets is not None and os.path.lexists(str(raw_assets)):
+                _assert_not_hardlinked_regular_path(raw_assets, label="Assets Config")
                 assets_pfh = self._pfh_for_assets(raw_assets)
-                discover_fn(raw_assets, label="Assets Config", pfh=assets_pfh)
+                _, overlay_paths = discover_fn(raw_assets, label="Assets Config", pfh=assets_pfh)
+                for overlay_p in overlay_paths:
+                    _assert_not_hardlinked_regular_path(Path(overlay_p), label="Assets Config")
                 matcher = asset_matcher_cls.from_file(raw_assets, pfh=assets_pfh)
                 if matcher.inline_decisions:
                     return matcher.inline_decisions_registry()
@@ -526,6 +561,7 @@ class McpDeferExportHandlersMixin:
             self.pfh._assert_within_roots(norm_out, export_label)
             self.pfh._assert_parent_within_roots(norm_out, export_label)
         self._assert_export_target_not_protected(norm_out)
+        _assert_not_hardlinked_regular_path(norm_out, label=export_label)
         target = self.pfh.ensure_writable_file(
             norm_out,
             label=export_label,
@@ -534,6 +570,7 @@ class McpDeferExportHandlersMixin:
         )
         _check_no_symlinks_or_loops(target, label=export_label)
         self._assert_export_target_not_protected(target)
+        _assert_not_hardlinked_regular_path(target, label=export_label)
 
         diff_engine_cls = _tools_attr("DiffEngine", DiffEngine)
         build_handoff_fn = _tools_attr("build_remediation_handoff", build_remediation_handoff)
@@ -561,8 +598,7 @@ class McpDeferExportHandlersMixin:
                     content = _renderer.render_executive_roadmap_markdown(db, run_id, diff_report=diff_report)
                 else:
                     content = _renderer.render_executive_roadmap_html(db, run_id, diff_report=diff_report)
-                with self.pfh.open_for_write(target, mode="w", encoding="utf-8", label=f"MCP Export ({fmt})") as fh:
-                    fh.write(content)
+                self._atomic_write_text_pfh(target, content, label=export_label)
             elif fmt in ("remediation-json", "remediation-md"):
                 from vulnparse_pin.reporting.renderer import render_remediation_json, render_remediation_markdown
 
@@ -571,22 +607,22 @@ class McpDeferExportHandlersMixin:
                     if fmt == "remediation-json"
                     else render_remediation_markdown(db, run_id)
                 )
-                with self.pfh.open_for_write(target, mode="w", encoding="utf-8", label=f"MCP Export ({fmt})") as fh:
-                    fh.write(content)
+                self._atomic_write_text_pfh(target, content, label=export_label)
             elif fmt == "handoff-json":
                 handoff = build_handoff_fn(db, run_id=run_id)
                 handoff_text = (
                     json.dumps(handoff, indent=2, sort_keys=True, ensure_ascii=True, allow_nan=False) + "\n"
                 )
-                with self.pfh.open_for_write(target, mode="w", encoding="utf-8", label=f"MCP Export ({fmt})") as fh:
-                    fh.write(handoff_text)
+                self._atomic_write_text_pfh(target, handoff_text, label=export_label)
             elif fmt == "csv":
                 from vulnparse_pin.utils import csv_exporter as _csv_exp
 
+                _assert_not_hardlinked_regular_path(target, label=export_label)
                 _csv_exp.export_duckdb_csv(db, run_id, target, profile="full", pfh=self.pfh, csv_sanitization=True)
             else:
                 from vulnparse_pin.utils import reportgen as _reportgen
 
+                _assert_not_hardlinked_regular_path(target, label=export_label)
                 _reportgen.export_duckdb_json(db, run_id, target, presentation="namespace", pfh=self.pfh, pretty_print=True)
 
         size_bytes = target.stat().st_size if target.exists() else 0

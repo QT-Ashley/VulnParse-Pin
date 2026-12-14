@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2025-2026 Quashawn Ashley
 
-"""Unified 3-mode zero-CDN 7-tab HTML workbench renderer for VulnParse-Pin.
+"""Unified 3-mode zero-CDN 8-tab HTML workbench renderer for VulnParse-Pin.
 
 Supports:
   - ``mode="mcp"``: SEP-1865 MCP App iframe workbench (``connect-src 'none'``).
@@ -13,6 +13,7 @@ Supports:
 from __future__ import annotations
 
 import html
+import re
 from typing import Optional
 
 from vulnparse_pin import __version__
@@ -485,7 +486,7 @@ html[data-theme="light"] .vpp-emb-sh    { fill: #8f101a; }
   white-space: pre-wrap;
   word-break: break-word;
 }
-.vpp-table-wrap { overflow-x: auto; }
+.vpp-table-wrap { overflow-x: auto; flex-shrink: 0; }
 .vpp-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
 .vpp-table th, .vpp-table td {
   text-align: left;
@@ -504,6 +505,19 @@ html[data-theme="light"] .vpp-emb-sh    { fill: #8f101a; }
 .vpp-input-sm, .vpp-select-sm { padding: 3px 6px; font-size: 11.5px; max-width: 118px; }
 .vpp-handoff-box { border: 1px solid var(--vpp-border); border-radius: 7px; padding: 10px 12px; background: var(--vpp-bg-elevated); display: flex; flex-direction: column; gap: 8px; }
 .vpp-empty { color: var(--vpp-fg-muted); font-size: 12.5px; padding: 6px 0; }
+.vpp-md { display: block; font-size: 12.5px; line-height: 1.55; max-height: 760px; overflow-y: auto; padding: 10px 12px; background: var(--vpp-bg); border: 1px solid var(--vpp-border); border-radius: 6px; }
+.vpp-md > * + * { margin-top: 8px; }
+.vpp-md h2, .vpp-md h3, .vpp-md h4 { margin: 6px 0 2px; color: var(--vpp-fg); }
+.vpp-md h2 { font-size: 14.5px; border-bottom: 1px solid var(--vpp-border); padding-bottom: 3px; }
+.vpp-md h3 { font-size: 13.5px; }
+.vpp-md h4 { font-size: 12.5px; color: var(--vpp-fg-secondary); }
+.vpp-md p { margin: 2px 0; color: var(--vpp-fg-secondary); }
+.vpp-md ul { margin: 2px 0 4px 18px; padding: 0; }
+.vpp-md li { margin: 2px 0; color: var(--vpp-fg-secondary); }
+.vpp-md blockquote { margin: 2px 0; padding: 4px 8px; border-left: 3px solid var(--vpp-accent); background: var(--vpp-bg-elevated); color: var(--vpp-fg-secondary); }
+.vpp-md code { background: var(--vpp-chip-bg); padding: 1px 4px; border-radius: 4px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11.5px; }
+.vpp-md hr { border: 0; border-top: 1px solid var(--vpp-border); margin: 4px 0; }
+.vpp-viewer-pre { max-height: 760px; margin: 0; }
 .vpp-hidden { display: none !important; }
 """
 
@@ -569,6 +583,15 @@ _WORKBENCH_JS = """
     decisionFragment: null,
     decisionFragmentMsg: "",
     diffReport: null,
+    triageRuns: null,
+    triageFiles: [],
+    triageActiveFile: null,
+    triageInspectRef: null,
+    triageRawMode: false,
+    triageBanner: null,
+    triageCliMode: "plan",
+    triageHandoffs: [],
+    triageWaiverEvidence: null,
     manifestVerify: null,
     exportMsg: "",
     formMsg: "",
@@ -946,6 +969,22 @@ _WORKBENCH_JS = """
       state.manifestVerify = data;
       return;
     }
+    if (hintName === "vpp_list_triage_runs") {
+      state.triageRuns = data;
+      return;
+    }
+    if (hintName === "gui_list_handoffs" && Array.isArray(data.handoffs)) {
+      state.triageHandoffs = data.handoffs;
+      return;
+    }
+    if (hintName === "vpp_create_triage_plan") {
+      state.triageBanner = {
+        kind: "ok",
+        title: "MCP Triage Plan " + String(data.triage_id || ""),
+        detail: "Status: " + String(data.status || "PLANNED") + " | Targets: " + String((data.summary && data.summary.target_count) || 0)
+      };
+      return;
+    }
     var incomingRunId = data.run_id ? String(data.run_id) : null;
     if (incomingRunId && hintName !== "vpp_diff_and_drift") {
       if (state.runId && state.runId !== incomingRunId) {
@@ -970,6 +1009,13 @@ _WORKBENCH_JS = """
         state.decisionFragmentMsg = "";
         state.preKevFindings = [];
         state.preKevRunId = null;
+        state.triageRuns = null;
+        state.triageFiles = [];
+        state.triageActiveFile = null;
+        state.triageInspectRef = null;
+        state.triageBanner = null;
+        state.triageHandoffs = [];
+        state.triageWaiverEvidence = null;
       }
       state.runId = incomingRunId;
     }
@@ -1409,6 +1455,16 @@ _WORKBENCH_JS = """
       if (tabId === "diff" && !state.diffReport && state.runs.length >= 2) {
         callServerTool("vpp_diff_and_drift", { target_run_id: state.runId || undefined });
       }
+      if (tabId === "triage") {
+        if (!state.triageRuns) {
+          callServerTool("vpp_list_triage_runs", { run_id: state.runId || undefined, limit: 50 });
+        }
+        if (state.triageHandoffs.length === 0) {
+          callServerTool("gui_list_handoffs", { run_id: state.runId || undefined, limit: 25 });
+        }
+      }
+    } else if (state.mode === "mcp" && tabId === "triage" && !state.triageRuns) {
+      callServerTool("vpp_list_triage_runs", { run_id: state.runId || undefined, limit: 50 });
     } else if (state.mode === "mcp" && tabId === "deferrals" && !state.deferralsOverview) {
       sendRpcRequest("tools/call", {
         name: "vpp_query_findings",
@@ -1548,7 +1604,9 @@ _WORKBENCH_JS = """
   function loadLoopbackRunData(runId) {
     state.loadSeq += 1;
     var seq = state.loadSeq;
-    state.runId = runId || state.runId;
+    var targetRunId = runId || state.runId;
+    var isRunSwitch = Boolean(state.runId && targetRunId && state.runId !== targetRunId);
+    state.runId = targetRunId;
     state.actions = [];
     state.actionsRunId = null;
     state.findings = [];
@@ -1575,8 +1633,16 @@ _WORKBENCH_JS = """
     state.decisionFragment = null;
     state.decisionFragmentMsg = "";
     state.diffReport = null;
-    state.manifestVerify = null;
-    var targetRunId = state.runId;
+    state.triageRuns = null;
+    state.triageHandoffs = [];
+    if (isRunSwitch) {
+      state.triageFiles = [];
+      state.triageActiveFile = null;
+      state.triageInspectRef = null;
+      state.triageBanner = null;
+      state.triageWaiverEvidence = null;
+      state.manifestVerify = null;
+    }
     var rArg = targetRunId ? { run_id: targetRunId } : {};
     return callServerTool("vpp_run_overview", rArg, seq).then(function () {
       if (seq !== state.loadSeq) { return null; }
@@ -1593,6 +1659,10 @@ _WORKBENCH_JS = """
       if (seq !== state.loadSeq) { return null; }
       var rid = state.runId || targetRunId || undefined;
       return callServerTool("gui_deferrals_overview", { run_id: rid }, seq);
+    }).then(function () {
+      if (seq !== state.loadSeq) { return null; }
+      var rid = state.runId || targetRunId || undefined;
+      return callServerTool("vpp_list_triage_runs", { run_id: rid, limit: 50 }, seq);
     });
   }
 
@@ -1753,6 +1823,598 @@ _WORKBENCH_JS = """
         burnBox.appendChild(bRow);
       }
     }
+  }
+
+  function renderTriageReadiness() {
+    var box = document.getElementById("vpp-triage-readiness");
+    if (!box) { return; }
+    clearNode(box);
+    var trData = state.triageRuns;
+    if (!trData || typeof trData !== "object") {
+      box.appendChild(el("div", "vpp-empty", "No BOD 26-04 3-day forensic triage runs loaded."));
+      return;
+    }
+    var total3d = safeNum(trData.three_day_total, 0);
+    var covered3d = safeNum(trData.covered_3day_findings, 0);
+    var clean3d = safeNum(trData.verified_clean_3day_findings, 0);
+    var susp3d = safeNum(trData.suspicious_3day_findings, 0);
+    var strip = el("div", "vpp-meta-strip");
+    var kvs = [
+      ["3-Day Findings", String(total3d), total3d > 0 ? "vpp-kv-val-warn" : ""],
+      ["Covered", String(covered3d) + "/" + String(total3d), ""],
+      ["Verified Clean", String(clean3d), clean3d > 0 ? "vpp-kv-val-ok" : ""],
+      ["Escalated IR", String(susp3d), susp3d > 0 ? "vpp-kv-val-danger" : ""]
+    ];
+    for (var k = 0; k < kvs.length; k += 1) {
+      var pair = el("span", "vpp-kv-inline");
+      pair.appendChild(el("span", "vpp-kv-key", kvs[k][0] + ":"));
+      pair.appendChild(el("span", "vpp-kv-val" + (kvs[k][2] ? (" " + kvs[k][2]) : ""), kvs[k][1]));
+      strip.appendChild(pair);
+    }
+    box.appendChild(strip);
+
+    var runs = Array.isArray(trData.triage_runs) ? trData.triage_runs : [];
+    if (runs.length === 0) {
+      box.appendChild(el("div", "vpp-empty", "No forensic triage runs recorded yet. Run vpp triage plan to generate offline collection kits."));
+      return;
+    }
+    var tbl = el("table", "vpp-table");
+    var thead = document.createElement("thead");
+    var hRow = document.createElement("tr");
+    var cols = ["Triage ID", "Playbooks", "Status", "Verdict", "Assets/Findings", "IOC Hits", "Manifest SHA-256"];
+    for (var c = 0; c < cols.length; c += 1) {
+      hRow.appendChild(el("th", "", cols[c]));
+    }
+    thead.appendChild(hRow);
+    tbl.appendChild(thead);
+    var tbody = document.createElement("tbody");
+    for (var i = 0; i < Math.min(25, runs.length); i += 1) {
+      var r = runs[i] || {};
+      var row = document.createElement("tr");
+      row.appendChild(el("td", "vpp-mono", String(r.triage_id || "")));
+      var pbs = Array.isArray(r.playbook_ids) ? r.playbook_ids.join(", ") : "";
+      row.appendChild(el("td", "", pbs || "N/A"));
+      row.appendChild(el("td", "", String(r.status || "PLANNED")));
+      var vTd = document.createElement("td");
+      var verdict = String(r.verdict || "PENDING");
+      var vCls = "vpp-badge";
+      if (verdict === "CLEAN_NO_IOC_DETECTED") { vCls += " vpp-badge-ok"; }
+      else if (verdict === "SUSPICIOUS_ESCALATE_IR") { vCls += " vpp-badge-danger"; }
+      else if (verdict !== "PENDING") { vCls += " vpp-badge-warn"; }
+      vTd.appendChild(el("span", vCls, verdict));
+      row.appendChild(vTd);
+      row.appendChild(el("td", "vpp-mono", String(safeNum(r.target_asset_count, 0)) + "/" + String(safeNum(r.target_finding_count, 0))));
+      row.appendChild(el("td", "vpp-mono", String(safeNum(r.ioc_hit_count, 0))));
+      var shaText = r.manifest_sha256 ? String(r.manifest_sha256).slice(0, 16) : "pending";
+      row.appendChild(el("td", "vpp-mono", shaText));
+      tbody.appendChild(row);
+    }
+    tbl.appendChild(tbody);
+    box.appendChild(tbl);
+    var shownRuns = Math.min(25, runs.length);
+    var totalRuns = Math.max(runs.length, safeNum(trData.triage_run_count, runs.length));
+    if (trData.truncated || totalRuns > shownRuns) {
+      var truncNote = document.createElement("p");
+      truncNote.className = "vpp-empty";
+      truncNote.textContent = "Showing " + String(shownRuns) + " of " + String(totalRuns) + " recorded triage runs.";
+      box.appendChild(truncNote);
+    }
+  }
+
+  function shQuote(v) {
+    var s = String(v || "");
+    if (/^[A-Za-z0-9_./:@+-]+$/.test(s)) { return s; }
+    return "'" + s.replace(/'/g, "'\\\\''") + "'";
+  }
+
+  function elVal(id) {
+    var n = document.getElementById(id);
+    return n ? String(n.value || "").trim() : "";
+  }
+
+  function elChk(id, dflt) {
+    var n = document.getElementById(id);
+    return n ? Boolean(n.checked) : Boolean(dflt);
+  }
+
+  function buildTriageCliText() {
+    var mode = state.triageCliMode || "plan";
+    var dbHint = ".vpp.db";
+    var parts = ["vpp", "triage", mode];
+    if (mode === "plan") {
+      parts.push("--db", dbHint);
+      if (state.runId) { parts.push("--run-id", shQuote(state.runId)); }
+      if (elChk("vpp-trg-strict", true)) { parts.push("--strict-4factor"); }
+      if (elChk("vpp-trg-inc14", false)) { parts.push("--include-14day"); }
+      var hof = elVal("vpp-trg-handoff");
+      if (hof) { parts.push("--handoff", shQuote(hof)); }
+      var cves = elVal("vpp-trg-cves");
+      if (cves) {
+        cves.split(",").forEach(function (c) {
+          var tc = c.trim();
+          if (tc) { parts.push("--cve", shQuote(tc)); }
+        });
+      }
+      var assets = elVal("vpp-trg-assets");
+      if (assets) {
+        assets.split(",").forEach(function (a) {
+          var ta = a.trim();
+          if (ta) { parts.push("--asset", shQuote(ta)); }
+        });
+      }
+      var ws = elVal("vpp-trg-ws");
+      if (ws) { parts.push("--collection-workspace", shQuote(ws)); }
+      var ml = elVal("vpp-trg-ml");
+      if (ml && ml !== "active") { parts.push("--ml-mode", shQuote(ml)); }
+      parts.push("--output-dir", shQuote(elVal("vpp-trg-outdir") || "triage_kits/latest"));
+      return parts.join(" ");
+    }
+    if (mode === "pack") {
+      parts.push("--db", dbHint);
+      parts.push("--plan", shQuote(elVal("vpp-trg-pack-plan") || "<triage_id_or_plan.json>"));
+      parts.push("--artifacts-dir", shQuote(elVal("vpp-trg-pack-artifacts") || "<collected_artifacts_dir>"));
+      var pout = elVal("vpp-trg-pack-out");
+      if (pout) { parts.push("--output-dir", shQuote(pout)); }
+      var parch = elVal("vpp-trg-pack-archive");
+      if (parch) { parts.push("--archive", shQuote(parch)); }
+      if (elChk("vpp-trg-pack-hashonly", false)) { parts.push("--hash-only-artifacts"); }
+      if (!elChk("vpp-trg-pack-prepatch", true)) { parts.push("--collected-after-patch"); }
+      var pfrag = elVal("vpp-trg-pack-frag");
+      if (pfrag) {
+        parts.push("--emit-decision-fragment", shQuote(pfrag));
+        var pown = elVal("vpp-trg-pack-owner");
+        if (pown) { parts.push("--decision-owner", shQuote(pown)); }
+        var pexp = elVal("vpp-trg-pack-exp");
+        if (pexp) { parts.push("--decision-expires-at", shQuote(pexp)); }
+      }
+      return parts.join(" ");
+    }
+    parts.push("--db", dbHint);
+    parts.push(shQuote(elVal("vpp-trg-ver-target") || "<evidence_dir_or_tar.gz>"));
+    if (elChk("vpp-trg-ver-hmac", false)) { parts.push("--require-hmac"); }
+    var fo = elVal("vpp-trg-ver-failon");
+    if (fo && fo !== "tamper") { parts.push("--fail-on", shQuote(fo)); }
+    return parts.join(" ");
+  }
+
+  function renderTriageCliBar() {
+    var out = document.getElementById("vpp-trg-cli-out");
+    if (out) { out.textContent = buildTriageCliText(); }
+    var sel = document.getElementById("vpp-trg-cli-mode");
+    if (sel && sel.value !== state.triageCliMode) { sel.value = state.triageCliMode; }
+  }
+
+  function unescMd(s) {
+    return String(s || "").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
+  }
+
+  function selectTriageInspectorFile(rel) {
+    if (!rel) { return; }
+    for (var fi = 0; fi < state.triageFiles.length; fi += 1) {
+      if (state.triageFiles[fi].rel_path === rel) {
+        if (state.triageFiles[fi].content !== null && state.triageFiles[fi].content !== undefined) {
+          state.triageActiveFile = state.triageFiles[fi];
+          renderTriageInspector();
+          return;
+        }
+        break;
+      }
+    }
+    if (state.triageInspectRef) { inspectBundleArtifact(state.triageInspectRef, rel); }
+  }
+
+  function appendInlineMd(parent, text) {
+    var src = String(text || "");
+    var idx = 0;
+    var inlineSpans = 0;
+    while (idx < src.length) {
+      if (inlineSpans >= 200) {
+        parent.appendChild(document.createTextNode(unescMd(src.slice(idx))));
+        break;
+      }
+      var bt = src.indexOf("`", idx);
+      var bd = src.indexOf("**", idx);
+      var next = -1;
+      var kind = "";
+      if (bt >= 0 && (bd < 0 || bt < bd)) { next = bt; kind = "code"; }
+      else if (bd >= 0) { next = bd; kind = "bold"; }
+      if (next < 0) {
+        parent.appendChild(document.createTextNode(unescMd(src.slice(idx))));
+        break;
+      }
+      if (next > idx) {
+        parent.appendChild(document.createTextNode(unescMd(src.slice(idx, next))));
+      }
+      if (kind === "code") {
+        var endBt = src.indexOf("`", next + 1);
+        if (endBt > next) {
+          var tok = unescMd(src.slice(next + 1, endBt));
+          var codeEl = el("code", "", tok);
+          var isFileRef = false;
+          for (var tf = 0; tf < state.triageFiles.length; tf += 1) {
+            if (state.triageFiles[tf] && state.triageFiles[tf].rel_path === tok) { isFileRef = true; break; }
+          }
+          if (isFileRef) {
+            codeEl.style.cursor = "pointer";
+            codeEl.style.textDecoration = "underline";
+            codeEl.title = "Open " + tok + " in Inspector";
+            (function (targetRel) {
+              codeEl.addEventListener("click", function () { selectTriageInspectorFile(targetRel); });
+            })(tok);
+          }
+          parent.appendChild(codeEl);
+          inlineSpans += 1;
+          idx = endBt + 1;
+        } else {
+          parent.appendChild(document.createTextNode("`"));
+          idx = next + 1;
+        }
+      } else {
+        var endBd = src.indexOf("**", next + 2);
+        if (endBd > next + 1) {
+          parent.appendChild(el("strong", "", unescMd(src.slice(next + 2, endBd))));
+          inlineSpans += 1;
+          idx = endBd + 2;
+        } else {
+          parent.appendChild(document.createTextNode("**"));
+          idx = next + 2;
+        }
+      }
+    }
+  }
+
+  function renderSafeMarkdown(container, rawText) {
+    var mdBox = el("div", "vpp-md");
+    var srcText = String(rawText || "");
+    if (srcText.length > 262144) {
+      mdBox.appendChild(el("div", "vpp-sub", "Showing plain text because this Markdown document exceeds the interactive rendering budget (" + String(srcText.length) + " chars)."));
+      mdBox.appendChild(el("pre", "vpp-code-view vpp-pre vpp-mono vpp-viewer-pre", srcText));
+      container.appendChild(mdBox);
+      return;
+    }
+    var lines = srcText.replace(/\\r\\n/g, "\\n").split("\\n");
+    if (lines.length > 2000) {
+      mdBox.appendChild(el("div", "vpp-sub", "Showing plain text because this Markdown document exceeds the interactive rendering budget (" + String(lines.length) + " lines)."));
+      mdBox.appendChild(el("pre", "vpp-code-view vpp-pre vpp-mono vpp-viewer-pre", srcText));
+      container.appendChild(mdBox);
+      return;
+    }
+    var i = 0;
+    while (i < lines.length) {
+      var ln = lines[i];
+      if (/^```/.test(ln.trim())) {
+        var codeBuf = [];
+        i += 1;
+        while (i < lines.length && !/^```/.test(lines[i].trim())) {
+          codeBuf.push(lines[i]);
+          i += 1;
+        }
+        if (i < lines.length) { i += 1; }
+        mdBox.appendChild(el("pre", "vpp-pre vpp-mono", codeBuf.join("\\n")));
+        continue;
+      }
+      var trimmed = ln.trim();
+      if (!trimmed) { i += 1; continue; }
+      if (/^---+$/.test(trimmed)) {
+        mdBox.appendChild(document.createElement("hr"));
+        i += 1;
+        continue;
+      }
+      var hMatch = /^(#{1,4})\\s+(.*)$/.exec(trimmed);
+      if (hMatch) {
+        var lvl = Math.min(4, Math.max(2, hMatch[1].length + 1));
+        var hEl = document.createElement("h" + String(lvl));
+        appendInlineMd(hEl, hMatch[2]);
+        mdBox.appendChild(hEl);
+        i += 1;
+        continue;
+      }
+      if (trimmed.indexOf("|") === 0 && i + 1 < lines.length && /^\\|?[\\s:-]+\\|/.test(lines[i + 1].trim())) {
+        var pipeSep = String.fromCharCode(1);
+        var parseRow = function (rStr) {
+          var s = rStr.trim().replace(/^\\|/, "").replace(/\\|$/, "").replace(/\\\\\\|/g, pipeSep);
+          return s.split("|").map(function (c) { return c.split(pipeSep).join("|").trim(); });
+        };
+        var tbl = el("table", "vpp-table");
+        var th = document.createElement("thead");
+        var htr = document.createElement("tr");
+        var hCells = parseRow(trimmed);
+        for (var hc = 0; hc < hCells.length; hc += 1) {
+          var thEl = document.createElement("th");
+          appendInlineMd(thEl, hCells[hc]);
+          htr.appendChild(thEl);
+        }
+        th.appendChild(htr);
+        tbl.appendChild(th);
+        var tb = document.createElement("tbody");
+        i += 2;
+        while (i < lines.length && lines[i].trim().indexOf("|") === 0) {
+          var btr = document.createElement("tr");
+          var bCells = parseRow(lines[i]);
+          for (var bc = 0; bc < bCells.length; bc += 1) {
+            var tdEl = document.createElement("td");
+            appendInlineMd(tdEl, bCells[bc]);
+            btr.appendChild(tdEl);
+          }
+          tb.appendChild(btr);
+          i += 1;
+        }
+        tbl.appendChild(tb);
+        var wrap = el("div", "vpp-table-wrap");
+        wrap.appendChild(tbl);
+        mdBox.appendChild(wrap);
+        continue;
+      }
+      if (/^>\\s?/.test(trimmed)) {
+        var bq = document.createElement("blockquote");
+        var qLines = [];
+        while (i < lines.length && /^>\\s?/.test(lines[i].trim())) {
+          qLines.push(lines[i].trim().replace(/^>\\s?/, ""));
+          i += 1;
+        }
+        appendInlineMd(bq, qLines.join(" "));
+        mdBox.appendChild(bq);
+        continue;
+      }
+      if (/^([-*]|\\d+\\.)\\s+/.test(trimmed)) {
+        var ul = document.createElement("ul");
+        while (i < lines.length && /^([-*]|\\d+\\.)\\s+/.test(lines[i].trim())) {
+          var li = document.createElement("li");
+          appendInlineMd(li, lines[i].trim().replace(/^([-*]|\\d+\\.)\\s+/, ""));
+          ul.appendChild(li);
+          i += 1;
+        }
+        mdBox.appendChild(ul);
+        continue;
+      }
+      var pEl = document.createElement("p");
+      appendInlineMd(pEl, trimmed);
+      mdBox.appendChild(pEl);
+      i += 1;
+    }
+    container.appendChild(mdBox);
+  }
+
+  function setTriagePreviewFiles(filesArr, inspectRef, preferredRel) {
+    state.triageFiles = Array.isArray(filesArr) ? filesArr : [];
+    state.triageInspectRef = inspectRef || null;
+    var pick = null;
+    if (preferredRel) {
+      for (var i = 0; i < state.triageFiles.length; i += 1) {
+        if (state.triageFiles[i].rel_path === preferredRel) { pick = state.triageFiles[i]; break; }
+      }
+    }
+    if (!pick && state.triageFiles.length > 0) {
+      var prefs = ["TRIAGE_REPORT.md", "PLAYBOOK.md", "triage_evidence_manifest.json", "triage_plan.json"];
+      for (var p = 0; p < prefs.length && !pick; p += 1) {
+        for (var j = 0; j < state.triageFiles.length; j += 1) {
+          if (state.triageFiles[j].rel_path === prefs[p]) { pick = state.triageFiles[j]; break; }
+        }
+      }
+      if (!pick) { pick = state.triageFiles[0]; }
+    }
+    state.triageActiveFile = pick;
+  }
+
+  function inspectBundleArtifact(refObj, relPath) {
+    if (state.mode !== "loopback") { return; }
+    var req = cleanParams({
+      triage_id: refObj && refObj.triage_id ? refObj.triage_id : undefined,
+      bundle_dir: refObj && refObj.bundle_dir ? refObj.bundle_dir : undefined,
+      run_id: state.runId || undefined,
+      rel_path: relPath || undefined
+    });
+    callLoopbackRpc("gui_inspect_triage_artifact", req).then(function (res) {
+      var avail = Array.isArray(res.available_files) ? res.available_files : [];
+      var list = [];
+      for (var i = 0; i < avail.length; i += 1) {
+        var rp = String(avail[i]);
+        if (rp === res.rel_path) {
+          list.push({ rel_path: rp, kind: res.kind, size_bytes: res.size_bytes, content: res.content });
+        } else {
+          list.push({ rel_path: rp, kind: rp.endsWith(".md") ? "markdown" : (rp.endsWith(".json") ? "json" : "code"), size_bytes: null, content: null });
+        }
+      }
+      if (list.length === 0 && res.rel_path) {
+        list.push({ rel_path: res.rel_path, kind: res.kind, size_bytes: res.size_bytes, content: res.content });
+      }
+      state.triageInspectRef = refObj;
+      setTriagePreviewFiles(list, refObj, res.rel_path);
+      renderTriageTab();
+    }).catch(function (err) {
+      state.triageBanner = { kind: "danger", title: "Inspect Failed", detail: String(err.message || err) };
+      renderTriageTab();
+    });
+  }
+
+  function renderTriageInspector() {
+    var banner = document.getElementById("vpp-trg-res-banner");
+    var sel = document.getElementById("vpp-trg-file-sel");
+    var rawBtn = document.getElementById("vpp-trg-raw-btn");
+    var viewer = document.getElementById("vpp-trg-viewer");
+    if (!viewer) { return; }
+    if (banner) {
+      clearNode(banner);
+      if (state.triageBanner) {
+        var b = state.triageBanner;
+        var box = el("div", "vpp-handoff-box");
+        var top = el("div", "vpp-row-top");
+        var badgeCls = "vpp-badge" + (b.kind === "ok" ? " vpp-badge-ok" : (b.kind === "danger" ? " vpp-badge-danger" : (b.kind === "warn" ? " vpp-badge-warn" : " vpp-badge-accent")));
+        top.appendChild(el("span", badgeCls, String(b.title || "Result")));
+        if (b.meta) { top.appendChild(el("span", "vpp-sub vpp-mono", String(b.meta))); }
+        box.appendChild(top);
+        if (b.detail) { box.appendChild(el("div", "vpp-sub", String(b.detail))); }
+        if (Array.isArray(b.hits) && b.hits.length > 0) {
+          var ul = document.createElement("ul");
+          for (var h = 0; h < Math.min(12, b.hits.length); h += 1) {
+            var hit = b.hits[h] || {};
+            var hitPath = String(hit.rel_path || hit.artifact || hit.artifact_id || "");
+            var hitExcerpt = String(hit.evidence_excerpt || hit.description || hit.rationale || hit.title || "");
+            ul.appendChild(el("li", "vpp-mono", "[" + String(hit.severity || "high") + "] " + String(hit.rule_id || "ioc") + " @ " + hitPath + ": " + hitExcerpt));
+          }
+          box.appendChild(ul);
+        }
+        if (Array.isArray(b.errors) && b.errors.length > 0) {
+          var eul = document.createElement("ul");
+          for (var e = 0; e < Math.min(10, b.errors.length); e += 1) {
+            eul.appendChild(el("li", "vpp-sub", String(b.errors[e])));
+          }
+          box.appendChild(eul);
+        }
+        banner.appendChild(box);
+      }
+    }
+    if (sel) {
+      clearNode(sel);
+      if (state.triageFiles.length === 0) {
+        var emp = el("option", null, "(no artifact loaded)");
+        emp.value = "";
+        sel.appendChild(emp);
+      } else {
+        for (var i = 0; i < state.triageFiles.length; i += 1) {
+          var f = state.triageFiles[i];
+          var opt = el("option", null, String(f.rel_path));
+          opt.value = String(f.rel_path);
+          if (state.triageActiveFile && state.triageActiveFile.rel_path === f.rel_path) { opt.selected = true; }
+          sel.appendChild(opt);
+        }
+      }
+    }
+    if (rawBtn) {
+      rawBtn.textContent = state.triageRawMode ? "Rendered View" : "Raw Source";
+    }
+    clearNode(viewer);
+    var cur = state.triageActiveFile;
+    if (!cur || cur.content === null || cur.content === undefined) {
+      viewer.appendChild(el("div", "vpp-empty", "Preview a triage plan, click Inspect on a recorded triage run, or Pack/Verify an evidence bundle to inspect Markdown playbooks, collector scripts, and reports here."));
+      return;
+    }
+    if (cur.kind === "markdown" && !state.triageRawMode) {
+      renderSafeMarkdown(viewer, cur.content);
+    } else {
+      viewer.appendChild(el("pre", "vpp-pre vpp-mono vpp-viewer-pre", String(cur.content)));
+    }
+  }
+
+  function renderTriageTab() {
+    renderTriageCliBar();
+    var kpiNode = document.getElementById("vpp-triage-tab-kpis");
+    var dl = document.getElementById("vpp-trg-handoff-list");
+    if (dl) {
+      clearNode(dl);
+      for (var hi = 0; hi < state.triageHandoffs.length; hi += 1) {
+        var ho = document.createElement("option");
+        ho.value = String((state.triageHandoffs[hi] && state.triageHandoffs[hi].handoff_id) || "");
+        if (ho.value) { dl.appendChild(ho); }
+      }
+    }
+    var trData = state.triageRuns || {};
+    if (kpiNode) {
+      clearNode(kpiNode);
+      var kpis = [
+        ["3-Day Findings", String(safeNum(trData.three_day_total, 0)), "BOD 26-04 scope"],
+        ["Covered by Plan", String(safeNum(trData.covered_3day_findings, 0)), "Assigned playbooks"],
+        ["Verified Clean", String(safeNum(trData.verified_clean_3day_findings, 0)), "Waiver-eligible"],
+        ["Escalated IR", String(safeNum(trData.suspicious_3day_findings, 0)), "IOC hits flagged"],
+        ["Unverified", String(safeNum(trData.unverified_3day_findings, 0)), "Pending triage"],
+        ["Recorded Runs", String(safeNum(trData.triage_run_count, 0)), state.allowWrite ? "Write-enabled" : "Read-only mode"]
+      ];
+      for (var k = 0; k < kpis.length; k += 1) {
+        var card = el("div", "vpp-kpi");
+        card.appendChild(el("div", "vpp-kpi-label", kpis[k][0]));
+        card.appendChild(el("div", "vpp-kpi-val", kpis[k][1]));
+        card.appendChild(el("div", "vpp-kpi-sub", kpis[k][2]));
+        kpiNode.appendChild(card);
+      }
+    }
+    var runsBox = document.getElementById("vpp-trg-runs-box");
+    if (runsBox) {
+      clearNode(runsBox);
+      var runs = Array.isArray(trData.triage_runs) ? trData.triage_runs : [];
+      if (runs.length === 0) {
+        runsBox.appendChild(el("div", "vpp-empty", "No forensic triage runs recorded for this scan yet. Use Step 1 above to preview or compile a collection kit."));
+      } else {
+        var tbl = el("table", "vpp-table");
+        var th = document.createElement("thead");
+        var hr = document.createElement("tr");
+        ["Triage ID", "Status", "Verdict", "Targets", "Actions"].forEach(function (c) { hr.appendChild(el("th", "", c)); });
+        th.appendChild(hr);
+        tbl.appendChild(th);
+        var tb = document.createElement("tbody");
+        for (var i = 0; i < Math.min(25, runs.length); i += 1) {
+          (function (r) {
+            var tr = document.createElement("tr");
+            tr.appendChild(el("td", "vpp-mono", String(r.triage_id || "")));
+            tr.appendChild(el("td", "", String(r.status || "PLANNED")));
+            var vTd = document.createElement("td");
+            var verd = String(r.verdict || "PENDING");
+            var vc = "vpp-badge" + (verd === "CLEAN_NO_IOC_DETECTED" ? " vpp-badge-ok" : (verd === "SUSPICIOUS_ESCALATE_IR" ? " vpp-badge-danger" : (verd !== "PENDING" ? " vpp-badge-warn" : "")));
+            vTd.appendChild(el("span", vc, verd));
+            tr.appendChild(vTd);
+            tr.appendChild(el("td", "vpp-mono", String(safeNum(r.target_asset_count, 0)) + "/" + String(safeNum(r.target_finding_count, 0))));
+            var actTd = document.createElement("td");
+            var bar = el("div", "vpp-toolbar");
+            if (state.mode === "loopback" && r.bundle_path) {
+              var iBtn = el("button", "vpp-btn", "Inspect");
+              iBtn.type = "button";
+              iBtn.addEventListener("click", function () {
+                inspectBundleArtifact({ triage_id: r.triage_id }, null);
+              });
+              bar.appendChild(iBtn);
+            }
+            var pBtn = el("button", "vpp-btn", "Pack");
+            pBtn.type = "button";
+            pBtn.addEventListener("click", function () {
+              var pi = document.getElementById("vpp-trg-pack-plan");
+              if (pi) { pi.value = String(r.triage_id || ""); }
+              state.triageCliMode = "pack";
+              renderTriageCliBar();
+            });
+            bar.appendChild(pBtn);
+            if (r.bundle_path && (String(r.status || "") === "PACKED" || String(r.status || "") === "VERIFIED")) {
+              var vBtn = el("button", "vpp-btn", "Verify");
+              vBtn.type = "button";
+              vBtn.addEventListener("click", function () {
+                var vi = document.getElementById("vpp-trg-ver-target");
+                if (vi) { vi.value = String(r.bundle_path || ""); }
+                state.triageCliMode = "verify";
+                renderTriageCliBar();
+              });
+              bar.appendChild(vBtn);
+            }
+            if (verd === "CLEAN_NO_IOC_DETECTED" && r.manifest_sha256) {
+              var wBtn = el("button", "vpp-btn vpp-btn-primary", "Waiver");
+              wBtn.type = "button";
+              wBtn.addEventListener("click", function () {
+                state.triageWaiverEvidence = {
+                  triage_id: String(r.triage_id || ""),
+                  manifest_sha256: String(r.manifest_sha256 || ""),
+                  verdict: verd,
+                  verified_at_utc: String(r.updated_at_utc || new Date().toISOString()),
+                  bundle_ref: String(r.bundle_path || r.triage_id || "")
+                };
+                var box = document.getElementById("vpp-deferral-box");
+                if (box) { box.classList.remove("vpp-hidden"); }
+                var ap = document.getElementById("vpp-def-asset");
+                if (ap && Array.isArray(r.target_asset_ids) && r.target_asset_ids.length > 0 && !ap.value.trim()) {
+                  ap.value = String(r.target_asset_ids[0]);
+                }
+                var kh = document.getElementById("vpp-def-kev-hint");
+                if (kh) { kh.textContent = "Attached CLEAN forensic evidence: " + String(r.triage_id) + " (" + String(r.manifest_sha256).slice(0, 16) + "...)."; }
+                switchTab("findings");
+              });
+              bar.appendChild(wBtn);
+            }
+            actTd.appendChild(bar);
+            tr.appendChild(actTd);
+            tb.appendChild(tr);
+          })(runs[i] || {});
+        }
+        tbl.appendChild(tb);
+        runsBox.appendChild(tbl);
+      }
+    }
+    renderTriageInspector();
   }
 
   function renderPreKev() {
@@ -2983,6 +3645,7 @@ _WORKBENCH_JS = """
     renderStatus();
     renderRunSwitcher();
     renderOverview();
+    renderTriageReadiness();
     renderPreKev();
     renderRemediation();
     renderFindings();
@@ -2991,6 +3654,7 @@ _WORKBENCH_JS = """
     renderDeferrals();
     renderDiff();
     renderExports();
+    renderTriageTab();
     postRpcNotification("ui/notifications/size-changed", {
       height: document.documentElement.scrollHeight || 640
     });
@@ -3041,6 +3705,10 @@ _WORKBENCH_JS = """
     var openSimBtn = document.getElementById("vpp-open-sim-btn");
     if (openSimBtn) {
       openSimBtn.addEventListener("click", function () { switchTab("simulator"); });
+    }
+    var openTrgBtn = document.getElementById("vpp-open-triage-btn");
+    if (openTrgBtn) {
+      openTrgBtn.addEventListener("click", function () { switchTab("triage"); });
     }
     var presetBtns = document.querySelectorAll("[data-preset]");
     for (var p = 0; p < presetBtns.length; p += 1) {
@@ -3190,7 +3858,7 @@ _WORKBENCH_JS = """
         }
         return null;
       }
-      return {
+      var defObj = {
         run_id: state.runId || undefined,
         asset_pattern: document.getElementById("vpp-def-asset").value.trim(),
         cve_or_rule_id: document.getElementById("vpp-def-cve").value.trim(),
@@ -3200,6 +3868,10 @@ _WORKBENCH_JS = """
         rationale: document.getElementById("vpp-def-rationale").value.trim(),
         assumptions: assumptions
       };
+      if (state.triageWaiverEvidence) {
+        defObj.forensic_evidence = state.triageWaiverEvidence;
+      }
+      return defObj;
     };
     var defSubmit = document.getElementById("vpp-def-submit");
     if (defSubmit) {
@@ -3479,6 +4151,233 @@ _WORKBENCH_JS = """
         });
       });
     }
+    var trgCliMode = document.getElementById("vpp-trg-cli-mode");
+    if (trgCliMode) {
+      trgCliMode.addEventListener("change", function () {
+        state.triageCliMode = trgCliMode.value || "plan";
+        renderTriageCliBar();
+      });
+    }
+    var trgCliCopy = document.getElementById("vpp-trg-cli-copy");
+    if (trgCliCopy) {
+      trgCliCopy.addEventListener("click", function () {
+        var txt = buildTriageCliText();
+        if (navigator && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+          navigator.clipboard.writeText(txt).then(function () {
+            trgCliCopy.textContent = "Copied CLI";
+            window.setTimeout(function () { trgCliCopy.textContent = "Copy CLI"; }, 1400);
+          }).catch(function () {});
+        }
+      });
+    }
+    var bindCliInputs = function (ids, modeName) {
+      for (var bi = 0; bi < ids.length; bi += 1) {
+        var inp = document.getElementById(ids[bi]);
+        if (inp) {
+          inp.addEventListener("input", function () { state.triageCliMode = modeName; renderTriageCliBar(); });
+          inp.addEventListener("change", function () { state.triageCliMode = modeName; renderTriageCliBar(); });
+        }
+      }
+    };
+    bindCliInputs(["vpp-trg-strict", "vpp-trg-inc14", "vpp-trg-handoff", "vpp-trg-cves", "vpp-trg-assets", "vpp-trg-ws", "vpp-trg-outdir", "vpp-trg-ml"], "plan");
+    bindCliInputs(["vpp-trg-pack-plan", "vpp-trg-pack-artifacts", "vpp-trg-pack-out", "vpp-trg-pack-archive", "vpp-trg-pack-frag", "vpp-trg-pack-owner", "vpp-trg-pack-exp", "vpp-trg-pack-hashonly", "vpp-trg-pack-prepatch"], "pack");
+    bindCliInputs(["vpp-trg-ver-target", "vpp-trg-ver-failon", "vpp-trg-ver-hmac"], "verify");
+    var buildPlanParams = function (includeOut) {
+      return cleanParams({
+        run_id: state.runId || undefined,
+        strict_4factor: elChk("vpp-trg-strict", true),
+        include_14day: elChk("vpp-trg-inc14", false),
+        handoff_id: elVal("vpp-trg-handoff") || undefined,
+        cves: elVal("vpp-trg-cves") || undefined,
+        asset_ids: elVal("vpp-trg-assets") || undefined,
+        collection_workspace: elVal("vpp-trg-ws") || undefined,
+        ml_mode: elVal("vpp-trg-ml") || "active",
+        output_dir: includeOut ? (elVal("vpp-trg-outdir") || "triage_kits/latest") : undefined
+      });
+    };
+    var trgPreviewBtn = document.getElementById("vpp-trg-preview-btn");
+    if (trgPreviewBtn) {
+      trgPreviewBtn.addEventListener("click", function () {
+        if (state.mode !== "loopback") { return; }
+        var msg = document.getElementById("vpp-trg-plan-msg");
+        if (msg) { msg.textContent = "Previewing triage plan (read-only)..."; }
+        callLoopbackRpc("gui_preview_triage_plan", buildPlanParams(false)).then(function (res) {
+          var sm = res.summary || {};
+          state.triageBanner = {
+            kind: "accent",
+            title: "Preview " + String(res.triage_id || ""),
+            meta: "Read-only (0 disk/DB writes)",
+            detail: "Targets: " + String(safeNum(sm.target_count, 0)) + " | Findings: " + String(safeNum(sm.finding_count, 0)) + " | Playbooks: " + (Array.isArray(res.playbook_ids) ? res.playbook_ids.join(", ") : "none")
+          };
+          setTriagePreviewFiles(res.files || [], null, "PLAYBOOK.md");
+          if (msg) { msg.textContent = "Preview ready: " + String(res.triage_id || "") + " (" + String((res.files || []).length) + " file(s))."; }
+          renderTriageTab();
+        }).catch(function (err) {
+          if (msg) { msg.textContent = "Preview error: " + String(err.message || err); }
+        });
+      });
+    }
+    var trgCreateBtn = document.getElementById("vpp-trg-create-btn");
+    if (trgCreateBtn) {
+      trgCreateBtn.addEventListener("click", function () {
+        if (state.mode !== "loopback" || !state.allowWrite) { return; }
+        var msg = document.getElementById("vpp-trg-plan-msg");
+        if (msg) { msg.textContent = "Compiling & recording triage kit..."; }
+        callLoopbackRpc("gui_create_triage_plan", buildPlanParams(true)).then(function (res) {
+          var sm = res.summary || {};
+          state.triageBanner = {
+            kind: "ok",
+            title: "Compiled " + String(res.triage_id || ""),
+            meta: "Recorded in DB + ledger",
+            detail: "Targets: " + String(safeNum(sm.target_count, 0)) + " | Findings: " + String(safeNum(sm.finding_count, 0)) + " | Written: " + String(Object.keys(res.written_paths || {}).length) + " file(s)"
+          };
+          var pi = document.getElementById("vpp-trg-pack-plan");
+          if (pi && res.triage_id) { pi.value = String(res.triage_id); }
+          setTriagePreviewFiles(res.files || [], { triage_id: res.triage_id }, "PLAYBOOK.md");
+          if (msg) { msg.textContent = "Saved kit " + String(res.triage_id || "") + " (ledger chained)."; }
+          loadLoopbackRunData(state.runId);
+        }).catch(function (err) {
+          if (msg) { msg.textContent = "Compile error: " + String(err.message || err); }
+        });
+      });
+    }
+    var trgMcpBtn = document.getElementById("vpp-trg-mcp-create-btn");
+    if (trgMcpBtn) {
+      trgMcpBtn.addEventListener("click", function () {
+        if (state.mode !== "mcp") { return; }
+        var msg = document.getElementById("vpp-trg-plan-msg");
+        if (msg) { msg.textContent = "Invoking MCP vpp_create_triage_plan..."; }
+        var p = buildPlanParams(true);
+        if (typeof p.cves === "string") { p.cves = p.cves.split(",").map(function (x) { return x.trim(); }).filter(Boolean); }
+        if (typeof p.asset_ids === "string") { p.asset_ids = p.asset_ids.split(",").map(function (x) { return x.trim(); }).filter(Boolean); }
+        callServerTool("vpp_create_triage_plan", p).then(function () {
+          if (msg) { msg.textContent = "MCP triage plan request completed."; }
+          return callServerTool("vpp_list_triage_runs", { run_id: state.runId || undefined, limit: 50 });
+        });
+      });
+    }
+    var trgPackBtn = document.getElementById("vpp-trg-pack-btn");
+    if (trgPackBtn) {
+      trgPackBtn.addEventListener("click", function () {
+        if (state.mode !== "loopback" || !state.allowWrite) { return; }
+        var msg = document.getElementById("vpp-trg-pack-msg");
+        if (msg) { msg.textContent = "Packing & analyzing collected artifacts..."; }
+        var req = cleanParams({
+          run_id: state.runId || undefined,
+          plan: elVal("vpp-trg-pack-plan"),
+          artifacts_dir: elVal("vpp-trg-pack-artifacts"),
+          output_dir: elVal("vpp-trg-pack-out") || undefined,
+          archive_path: elVal("vpp-trg-pack-archive") || undefined,
+          hash_only_artifacts: elChk("vpp-trg-pack-hashonly", false),
+          collected_before_patch: elChk("vpp-trg-pack-prepatch", true),
+          emit_decision_fragment: elVal("vpp-trg-pack-frag") || undefined,
+          decision_owner: elVal("vpp-trg-pack-owner") || undefined,
+          decision_expires: elVal("vpp-trg-pack-exp") || undefined
+        });
+        callLoopbackRpc("gui_pack_triage_evidence", req).then(function (res) {
+          var verd = String(res.verdict || "UNKNOWN");
+          state.triageBanner = {
+            kind: verd === "CLEAN_NO_IOC_DETECTED" ? "ok" : (verd === "SUSPICIOUS_ESCALATE_IR" ? "danger" : "warn"),
+            title: "Packed: " + verd,
+            meta: String(res.signature_alg || "sha256-only") + " | " + String(res.manifest_sha256 || "").slice(0, 16),
+            detail: "Bundle: " + String(res.bundle_path || "") + (Array.isArray(res.emitted_fragments) && res.emitted_fragments.length ? (" | Emitted fragments: " + res.emitted_fragments.join(", ")) : ""),
+            hits: res.hits || []
+          };
+          var vi = document.getElementById("vpp-trg-ver-target");
+          if (vi && res.bundle_path) { vi.value = String(res.bundle_path); }
+          if (res.report_markdown) {
+            var fl = (res.available_files || ["TRIAGE_REPORT.md"]).map(function (rp) {
+              return rp === "TRIAGE_REPORT.md"
+                ? { rel_path: rp, kind: "markdown", size_bytes: res.report_markdown.length, content: res.report_markdown }
+                : { rel_path: rp, kind: rp.endsWith(".md") ? "markdown" : (rp.endsWith(".json") ? "json" : "code"), size_bytes: null, content: null };
+            });
+            setTriagePreviewFiles(fl, { bundle_dir: res.output_dir || res.bundle_path }, "TRIAGE_REPORT.md");
+          }
+          if (msg) { msg.textContent = "Packed " + String(res.triage_id || "") + " (" + verd + ")."; }
+          loadLoopbackRunData(state.runId);
+        }).catch(function (err) {
+          state.triageBanner = { kind: "danger", title: "Pack Failed / Blocked", detail: String(err.message || err) };
+          if (msg) { msg.textContent = "Pack error: " + String(err.message || err); }
+          renderTriageTab();
+        });
+      });
+    }
+    var runVerifyBundle = function (recordDb) {
+      if (state.mode !== "loopback") { return; }
+      if (recordDb && !state.allowWrite) { return; }
+      var msg = document.getElementById("vpp-trg-ver-msg");
+      if (msg) { msg.textContent = recordDb ? "Verifying & attesting in DuckDB..." : "Verifying bundle (read-only)..."; }
+      var req = cleanParams({
+        run_id: state.runId || undefined,
+        target: elVal("vpp-trg-ver-target"),
+        require_hmac: elChk("vpp-trg-ver-hmac", false),
+        fail_on: elVal("vpp-trg-ver-failon") || "tamper",
+        record_in_db: Boolean(recordDb)
+      });
+      callLoopbackRpc("gui_verify_triage_bundle", req).then(function (res) {
+        var ok = Boolean(res.verified);
+        state.triageBanner = {
+          kind: ok ? "ok" : "danger",
+          title: (ok ? "VERIFIED: " : "VERIFY FAILED: ") + String(res.verdict || res.failure_reason || "ERROR"),
+          meta: "integrity=" + String(Boolean(res.integrity_ok)) + " hmac=" + String(Boolean(res.hmac_verified)) + (res.recorded_in_db ? " [DB ATTESTED]" : " [READ-ONLY]"),
+          detail: "Files verified: " + String(safeNum(res.files_verified, 0)) + " | SHA-256: " + String(res.manifest_sha256 || "n/a").slice(0, 16),
+          hits: res.hits || [],
+          errors: res.errors || []
+        };
+        if (res.report_markdown) {
+          var fl = (res.available_files || ["TRIAGE_REPORT.md"]).map(function (rp) {
+            return rp === "TRIAGE_REPORT.md"
+              ? { rel_path: rp, kind: "markdown", size_bytes: res.report_markdown.length, content: res.report_markdown }
+              : { rel_path: rp, kind: rp.endsWith(".md") ? "markdown" : (rp.endsWith(".json") ? "json" : "code"), size_bytes: null, content: null };
+          });
+          setTriagePreviewFiles(fl, { bundle_dir: res.bundle_path }, "TRIAGE_REPORT.md");
+        }
+        if (msg) { msg.textContent = ok ? ("Verified (" + String(res.verdict || "OK") + ").") : ("Failed: " + (res.errors || []).join("; ")); }
+        if (recordDb) { loadLoopbackRunData(state.runId); } else { renderTriageTab(); }
+      }).catch(function (err) {
+        state.triageBanner = { kind: "danger", title: "Verify Error", detail: String(err.message || err) };
+        if (msg) { msg.textContent = "Verify error: " + String(err.message || err); }
+        renderTriageTab();
+      });
+    };
+    var trgVerRo = document.getElementById("vpp-trg-ver-ro-btn");
+    if (trgVerRo) { trgVerRo.addEventListener("click", function () { runVerifyBundle(false); }); }
+    var trgVerRw = document.getElementById("vpp-trg-ver-rw-btn");
+    if (trgVerRw) { trgVerRw.addEventListener("click", function () { runVerifyBundle(true); }); }
+    var trgFileSel = document.getElementById("vpp-trg-file-sel");
+    if (trgFileSel) {
+      trgFileSel.addEventListener("change", function () {
+        selectTriageInspectorFile(trgFileSel.value);
+      });
+    }
+    var trgRawBtn = document.getElementById("vpp-trg-raw-btn");
+    if (trgRawBtn) {
+      trgRawBtn.addEventListener("click", function () {
+        state.triageRawMode = !state.triageRawMode;
+        renderTriageInspector();
+      });
+    }
+    var trgCopyBtn = document.getElementById("vpp-trg-copy-btn");
+    if (trgCopyBtn) {
+      trgCopyBtn.addEventListener("click", function () {
+        if (!state.triageActiveFile || !state.triageActiveFile.content) { return; }
+        if (navigator && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+          navigator.clipboard.writeText(String(state.triageActiveFile.content)).then(function () {
+            trgCopyBtn.textContent = "Copied";
+            window.setTimeout(function () { trgCopyBtn.textContent = "Copy"; }, 1200);
+          }).catch(function () {});
+        }
+      });
+    }
+    var trgDlBtn = document.getElementById("vpp-trg-dl-btn");
+    if (trgDlBtn) {
+      trgDlBtn.addEventListener("click", function () {
+        if (!state.triageActiveFile || !state.triageActiveFile.content) { return; }
+        var rp = String(state.triageActiveFile.rel_path || "triage_artifact.txt");
+        var fname = rp.split("/").pop() || "triage_artifact.txt";
+        triggerClientDownload(fname, "text/plain; charset=utf-8", String(state.triageActiveFile.content));
+      });
+    }
   }
 
   document.addEventListener("DOMContentLoaded", function () {
@@ -3538,7 +4437,7 @@ def render_workbench_html(
     allow_write: bool = False,
     initial_run_id: Optional[str] = None,
 ) -> str:
-    """Return self-contained zero-CDN 7-tab HTML workbench document (< 200 KB in default MCP mode)."""
+    """Return self-contained zero-CDN 8-tab HTML workbench document (< 200 KB in default MCP mode)."""
     norm_mode = str(mode or "mcp").strip().lower()
     if norm_mode not in _ALLOWED_MODES:
         raise ValueError(f"Unsupported workbench mode {mode!r}; expected one of: {', '.join(sorted(_ALLOWED_MODES))}.")
@@ -3573,7 +4472,12 @@ def render_workbench_html(
         safe_snap = _escape_json_for_script_tag(raw_snap)
         snapshot_block = f'<script id="vpp-sim-snapshot" type="application/json">{safe_snap}</script>\n'
 
-    script_body = _WORKBENCH_JS.replace("__VPP_VERSION__", safe_ver)
+    css_body = re.sub(r"\s+", " ", _WORKBENCH_CSS).strip()
+    script_body = "\n".join(
+        ln.lstrip(" ")
+        for ln in _WORKBENCH_JS.replace("__VPP_VERSION__", safe_ver).splitlines()
+        if ln.strip()
+    )
     meta_html = "\n".join(meta_lines)
     is_static_mode = norm_mode == "static-simulator"
     static_hidden_cls = " vpp-hidden" if is_static_mode else ""
@@ -3582,18 +4486,14 @@ def render_workbench_html(
     non_loopback_disabled_attr = " disabled" if norm_mode != "loopback" else ""
     handoff_save_hidden_cls = "" if (norm_mode == "loopback" and allow_write) else " vpp-hidden"
     handoff_save_disabled_attr = "" if (norm_mode == "loopback" and allow_write) else " disabled"
+    mcp_only_hidden_cls = "" if norm_mode == "mcp" else " vpp-hidden"
+    mcp_only_disabled_attr = "" if norm_mode == "mcp" else " disabled"
 
-    return (
-        "<!DOCTYPE html>\n"
-        '<html lang="en">\n'
-        "<head>\n"
-        f"{meta_html}\n"
-        f"<title>VulnParse-Pin v{safe_ver} Workbench</title>\n"
-        f"<style>{_WORKBENCH_CSS}</style>\n"
-        "</head>\n"
-        "<body>\n"
-        '<main class="vpp-shell">\n'
-        '  <header class="vpp-header">\n'
+    body_html = "\n".join(
+        ln.lstrip(" ")
+        for ln in (
+            '<main class="vpp-shell">\n'
+            '  <header class="vpp-header">\n'
         '    <div class="vpp-brand">\n'
         f"      {WORKBENCH_BRAND_SVG}\n"
         "      <div>\n"
@@ -3616,6 +4516,7 @@ def render_workbench_html(
         '    <button id="vpp-tab-deferrals" class="vpp-tab" role="tab" type="button" data-tab="deferrals" aria-selected="false">5. Deferrals &amp; Waivers</button>\n'
         '    <button class="vpp-tab" role="tab" type="button" data-tab="diff" aria-selected="false">6. Diff &amp; Drift</button>\n'
         '    <button class="vpp-tab" role="tab" type="button" data-tab="exports" aria-selected="false">7. Exports &amp; Proof</button>\n'
+        '    <button id="vpp-tab-triage" class="vpp-tab" role="tab" type="button" data-tab="triage" aria-selected="false">8. Forensic Triage</button>\n'
         "  </nav>\n"
         '  <section class="vpp-panel is-active" data-panel="overview">\n'
         '    <div id="vpp-kpis" class="vpp-kpis"></div>\n'
@@ -3628,6 +4529,10 @@ def render_workbench_html(
         '        <div class="vpp-card-head"><span>Top Risk Burn-Down Preview</span><button id="vpp-open-sim-btn" class="vpp-btn vpp-btn-primary" type="button">Open Simulator</button></div>\n'
         '        <div id="vpp-overview-burndown" class="vpp-list"></div>\n'
         "      </div>\n"
+        "    </div>\n"
+        '    <div class="vpp-card">\n'
+        '      <div class="vpp-card-head"><span>3-Day Forensic Triage Readiness (BOD 26-04)</span><button id="vpp-open-triage-btn" class="vpp-btn vpp-btn-primary" type="button">Open Forensic Triage</button></div>\n'
+        '      <div id="vpp-triage-readiness" class="vpp-list"></div>\n'
         "    </div>\n"
         '    <div class="vpp-card">\n'
         '      <div class="vpp-card-head"><span>Pre-KEV Emerging Threat Breakouts</span></div>\n'
@@ -3849,7 +4754,106 @@ def render_workbench_html(
         "      </div>\n"
         "    </div>\n"
         "  </section>\n"
-        "</main>\n"
+        '  <section class="vpp-panel" data-panel="triage">\n'
+        '    <div class="vpp-callout"><span><strong>Assistive Guide Disclaimer — Independent Validation Required:</strong> VulnParse-Pin scores, ML routing, collector scripts, and forensic verdicts (including <code>CLEAN_NO_IOC_DETECTED</code>) are assistive operational guides—not guarantees of non-compromise or compliance. Always validate findings independently and tune playbooks, asset rules, and scoring configs to your organization&#39;s priorities.</span></div>\n'
+        '    <div id="vpp-triage-tab-kpis" class="vpp-kpis"></div>\n'
+        '    <div class="vpp-card">\n'
+        '      <div class="vpp-card-head">\n'
+        "        <span>Live Reproducible CLI Command</span>\n"
+        '        <div class="vpp-toolbar">\n'
+        '          <select id="vpp-trg-cli-mode" class="vpp-select" aria-label="CLI command mode"><option value="plan">vpp triage plan</option><option value="pack">vpp triage pack</option><option value="verify">vpp triage verify</option></select>\n'
+        '          <button id="vpp-trg-cli-copy" class="vpp-btn" type="button">Copy CLI</button>\n'
+        "        </div>\n"
+        "      </div>\n"
+        '      <pre id="vpp-trg-cli-out" class="vpp-pre vpp-mono"></pre>\n'
+        "    </div>\n"
+        '    <div class="vpp-split">\n'
+        '      <div class="vpp-list">\n'
+        '        <div class="vpp-card">\n'
+        '          <div class="vpp-card-head"><span>1. Plan &amp; Collection Kit Builder</span></div>\n'
+        '          <div class="vpp-toolbar">\n'
+        '            <label class="vpp-row-label"><input id="vpp-trg-strict" type="checkbox" checked><span>Strict 4-Factor 3-Day Gate</span></label>\n'
+        '            <label class="vpp-row-label"><input id="vpp-trg-inc14" type="checkbox"><span>Include 14-Day Tier</span></label>\n'
+        "          </div>\n"
+        '          <div class="vpp-form-grid">\n'
+        '            <label class="vpp-field">Handoff ID (optional)<input id="vpp-trg-handoff" class="vpp-input" type="text" list="vpp-trg-handoff-list" placeholder="hof_v1_..."><datalist id="vpp-trg-handoff-list"></datalist></label>\n'
+        '            <label class="vpp-field">CVE Filter (comma-sep)<input id="vpp-trg-cves" class="vpp-input" type="text" placeholder="CVE-2024-21626"></label>\n'
+        '            <label class="vpp-field">Asset IDs (comma-sep)<input id="vpp-trg-assets" class="vpp-input" type="text" placeholder="ast_..."></label>\n'
+        '            <label class="vpp-field">Host Collection Workspace<input id="vpp-trg-ws" class="vpp-input" type="text" placeholder="custom_triage_workspace"></label>\n'
+        '            <label class="vpp-field">Kit Output Dir<input id="vpp-trg-outdir" class="vpp-input" type="text" placeholder="triage_kits/latest"></label>\n'
+        '            <label class="vpp-field">ML Routing Mode<select id="vpp-trg-ml" class="vpp-select"><option value="active">active</option><option value="shadow">shadow</option><option value="off">off</option></select></label>\n'
+        "          </div>\n"
+        '          <div class="vpp-toolbar">\n'
+        f'            <button id="vpp-trg-preview-btn" class="vpp-btn{non_loopback_hidden_cls}" type="button"{non_loopback_disabled_attr}>Preview Plan &amp; Playbooks (Read-Only)</button>\n'
+        f'            <button id="vpp-trg-create-btn" class="vpp-btn vpp-btn-primary{handoff_save_hidden_cls}" type="button"{handoff_save_disabled_attr}>Compile &amp; Record Triage Kit</button>\n'
+        f'            <button id="vpp-trg-mcp-create-btn" class="vpp-btn vpp-btn-primary{mcp_only_hidden_cls}" type="button"{mcp_only_disabled_attr}>Compile Triage Plan (MCP)</button>\n'
+        '            <span id="vpp-trg-plan-msg" class="vpp-sub"></span>\n'
+        "          </div>\n"
+        "        </div>\n"
+        f'        <div class="vpp-card{non_loopback_hidden_cls}">\n'
+        '          <div class="vpp-card-head"><span>2. Pack &amp; Analyze Collected Artifacts</span></div>\n'
+        '          <div class="vpp-form-grid">\n'
+        '            <label class="vpp-field">Plan Triage ID or Path<input id="vpp-trg-pack-plan" class="vpp-input" type="text" placeholder="trg_v1_... or triage_plan.json"></label>\n'
+        '            <label class="vpp-field">Collected Artifacts Dir<input id="vpp-trg-pack-artifacts" class="vpp-input" type="text" placeholder="collected_artifacts"></label>\n'
+        '            <label class="vpp-field">Evidence Output Dir<input id="vpp-trg-pack-out" class="vpp-input" type="text" placeholder="triage_evidence/run1"></label>\n'
+        '            <label class="vpp-field">.tar.gz Archive (optional)<input id="vpp-trg-pack-archive" class="vpp-input" type="text" placeholder="triage_evidence/bundle.tar.gz"></label>\n'
+        '            <label class="vpp-field">Emit decisions.d/ (CLEAN only)<input id="vpp-trg-pack-frag" class="vpp-input" type="text" placeholder="decisions.d"></label>\n'
+        '            <label class="vpp-field">Waiver Owner<input id="vpp-trg-pack-owner" class="vpp-input" type="text" placeholder="secops@local"></label>\n'
+        '            <label class="vpp-field">Waiver Expires (YYYY-MM-DD)<input id="vpp-trg-pack-exp" class="vpp-input" type="text" placeholder="2027-01-15"></label>\n'
+        "          </div>\n"
+        '          <div class="vpp-toolbar">\n'
+        '            <label class="vpp-row-label"><input id="vpp-trg-pack-hashonly" type="checkbox"><span>Hash-Only Artifacts</span></label>\n'
+        '            <label class="vpp-row-label"><input id="vpp-trg-pack-prepatch" type="checkbox" checked><span>Collected Before Patch</span></label>\n'
+        f'            <button id="vpp-trg-pack-btn" class="vpp-btn vpp-btn-primary{handoff_save_hidden_cls}" type="button"{handoff_save_disabled_attr}>Pack &amp; Analyze Evidence</button>\n'
+        '            <span id="vpp-trg-pack-msg" class="vpp-sub"></span>\n'
+        "          </div>\n"
+        "        </div>\n"
+        f'        <div class="vpp-card{non_loopback_hidden_cls}">\n'
+        '          <div class="vpp-card-head"><span>3. Verify Sealed Evidence Bundle</span></div>\n'
+        '          <div class="vpp-form-grid">\n'
+        '            <label class="vpp-field">Bundle Dir, Manifest, or .tar.gz<input id="vpp-trg-ver-target" class="vpp-input" type="text" placeholder="triage_evidence/bundle.tar.gz"></label>\n'
+        '            <label class="vpp-field">Policy Gate<select id="vpp-trg-ver-failon" class="vpp-select"><option value="tamper">tamper</option><option value="suspicious">suspicious</option><option value="inconclusive">inconclusive</option></select></label>\n'
+        "          </div>\n"
+        '          <div class="vpp-toolbar">\n'
+        '            <label class="vpp-row-label"><input id="vpp-trg-ver-hmac" type="checkbox"><span>Require HMAC (VP_TRIAGE_HMAC_KEY)</span></label>\n'
+        f'            <button id="vpp-trg-ver-ro-btn" class="vpp-btn{non_loopback_hidden_cls}" type="button"{non_loopback_disabled_attr}>Verify Bundle (Read-Only)</button>\n'
+        f'            <button id="vpp-trg-ver-rw-btn" class="vpp-btn vpp-btn-primary{handoff_save_hidden_cls}" type="button"{handoff_save_disabled_attr}>Verify &amp; Attest in DB</button>\n'
+        '            <span id="vpp-trg-ver-msg" class="vpp-sub"></span>\n'
+        "          </div>\n"
+        "        </div>\n"
+        '        <div class="vpp-card">\n'
+        '          <div class="vpp-card-head"><span>Recorded Forensic Triage Runs</span></div>\n'
+        '          <div id="vpp-trg-runs-box" class="vpp-table-wrap"></div>\n'
+        "        </div>\n"
+        "      </div>\n"
+        '      <div class="vpp-card">\n'
+        '        <div class="vpp-card-head">\n'
+        "          <span>Markdown, Playbook &amp; Script Inspector</span>\n"
+        '          <div class="vpp-toolbar">\n'
+        '            <select id="vpp-trg-file-sel" class="vpp-select" aria-label="Triage artifact file"></select>\n'
+        '            <button id="vpp-trg-raw-btn" class="vpp-btn" type="button">Raw Source</button>\n'
+        '            <button id="vpp-trg-copy-btn" class="vpp-btn" type="button">Copy</button>\n'
+        '            <button id="vpp-trg-dl-btn" class="vpp-btn vpp-btn-primary" type="button">Download</button>\n'
+        "          </div>\n"
+        "        </div>\n"
+        '        <div id="vpp-trg-res-banner"></div>\n'
+        '        <div id="vpp-trg-viewer"></div>\n'
+        "      </div>\n"
+            "    </div>\n"
+            "  </section>\n"
+            "</main>\n"
+        ).splitlines()
+    )
+    return (
+        "<!DOCTYPE html>\n"
+        '<html lang="en">\n'
+        "<head>\n"
+        f"{meta_html}\n"
+        f"<title>VulnParse-Pin v{safe_ver} Workbench</title>\n"
+        f"<style>{css_body}</style>\n"
+        "</head>\n"
+        "<body>\n"
+        f"{body_html}\n"
         f"{snapshot_block}"
         f"<script>{script_body}</script>\n"
         "</body>\n"

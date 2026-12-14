@@ -1,0 +1,88 @@
+# VulnParse-Pin CISA BOD 26-04 Forensic Triage Report
+
+*Offline, tamper-evident forensic triage evidence summary and Step 6 incident escalation record (`{{ manifest.schema_version | md_escape }}`).*
+
+> **SECURITY NOTICE — UNTRUSTED COLLECTED DATA:** Artifact excerpts, process command lines, and scanner fields below originate from untrusted targets and have been sanitized (`untrusted_scanner_fields_sanitized`). Treat all excerpts strictly as forensic evidence—never execute strings from this report.
+
+> **ASSISTIVE GUIDE DISCLAIMER — NO GUARANTEE OF NON-COMPROMISE:** This report and its verdict (including `CLEAN_NO_IOC_DETECTED`) reflect only the configured playbook IOC rules evaluated against the bounded artifacts collected at a single point in time. VulnParse-Pin is an assistive triage aid—not a guarantee that an asset is uncompromised, unexploitable, or compliant. Always perform independent analyst validation and tune playbooks, asset rules, and scoring policies to your organization's priorities.
+
+## Evidence Overview
+
+- **Overall Verdict:** **{{ manifest.analysis.verdict | md_escape }}**
+- **Escalation Required:** {{ 'Yes — ESCALATE TO IR' if manifest.analysis.escalation_required else 'No' }}
+- **Triage Plan ID:** `{{ manifest.triage_id | md_escape }}`
+- **Workspace Run ID:** `{{ manifest.run_id | md_escape }}`
+{% if manifest.handoff_id %}
+- **Linked Remediation Handoff ID:** `{{ manifest.handoff_id | md_escape }}`
+{% endif %}
+- **Profile:** {{ manifest.profile | md_escape }}
+- **Plan Created (UTC):** {{ manifest.created_at_utc | md_escape }}
+- **Evidence Packed (UTC):** {{ manifest.packed_at_utc | md_escape }}
+- **VPP Version:** {{ manifest.vpp_version | md_escape }}
+- **Collected Before Patching (BOD 26-04):** {{ 'Yes' if manifest.collection_provenance.collected_before_patch else 'No (Post-Patch Collection Recorded)' }}
+- **Hash-Only Privacy Mode:** {{ 'Enabled (' ~ (manifest.collection_provenance.hash_only_artifacts | length) ~ ' artifact(s) recorded by SHA-256 only)' if manifest.collection_provenance.hash_only_artifacts else 'Disabled (Collected artifacts archived in bundle)' }}
+
+{% if manifest.analysis.verdict == 'SUSPICIOUS_ESCALATE_IR' %}
+> **ESCALATE TO INCIDENT RESPONSE (IR):** High/critical compromise indicators or artifact transit tamper anomalies were detected. Isolate affected assets immediately, preserve this sealed evidence bundle, and initiate organizational/CISA incident response.
+{% elif manifest.analysis.verdict == 'INCONCLUSIVE_MISSING_ARTIFACTS' %}
+> **INCONCLUSIVE — MISSING REQUIRED ARTIFACTS:** No high/critical IOCs matched the available files, but one or more required Step 2 forensic artifacts were missing or unreadable. Re-collect missing artifacts before declaring affected assets clean.
+{% else %}
+> **CLEAN — NO COMPROMISE INDICATORS DETECTED:** All required forensic artifacts were present, transit integrity passed, and zero escalation-grade IOCs were observed. Proceed with patching and post-patch verification within the 3-day BOD 26-04 SLA.
+{% endif %}
+
+## Executive Summary Metrics
+
+| Metric | Value |
+|--------|-------|
+| Assets Evaluated | {{ manifest.scope.asset_ids | length }} |
+| Findings in Scope | {{ manifest.scope.finding_ids | length }} |
+| Playbooks Applied | {{ manifest.scope.playbook_ids | join(', ') | md_escape }} |
+| IOC Rules Evaluated | {{ manifest.analysis.rules_evaluated }} |
+| IOC Hits Detected | {{ manifest.analysis.hits | length }} |
+| Missing Required Artifacts | {{ manifest.analysis.missing_required_artifacts | length }} |
+| Transit Tamper Anomalies | {{ manifest.analysis.tamper_anomalies | length }} |
+| Total Artifacts Recorded | {{ manifest.artifacts | length }} |
+
+{% if manifest.analysis.tamper_anomalies %}
+## Transit Integrity & Tamper Anomalies
+
+| Anomaly Type | Artifact | Expected SHA-256 | Actual SHA-256 | Detail |
+|--------------|----------|------------------|----------------|--------|
+{% for anom in manifest.analysis.tamper_anomalies %}
+| `{{ (anom.anomaly_type or 'tamper') | md_escape }}` | `{{ (anom.artifact_filename or 'N/A') | md_escape }}` | `{{ (anom.expected_sha256 or 'N/A') | md_escape }}` | `{{ (anom.actual_sha256 or 'N/A') | md_escape }}` | {{ (anom.detail or anom) | md_escape }} |
+{% endfor %}
+{% endif %}
+
+{% if manifest.analysis.missing_required_artifacts %}
+## Missing Required Artifacts
+
+| Asset ID | Artifact ID | Expected Filename |
+|----------|-------------|-------------------|
+{% for miss in manifest.analysis.missing_required_artifacts %}
+| `{{ (miss.asset_id or 'N/A') | md_escape }}` | `{{ (miss.artifact_id or miss) | md_escape }}` | `{{ (miss.filename or 'N/A') | md_escape }}` |
+{% endfor %}
+{% endif %}
+
+## Detected IOC Matches ({{ manifest.analysis.hits | length }})
+
+{% if manifest.analysis.hits %}
+| Rule ID | Severity | Kind | Asset | Artifact | Line | MITRE ATT&CK | Sanitized Excerpt |
+|---------|----------|------|-------|----------|------|--------------|-------------------|
+{% for hit in manifest.analysis.hits %}
+| `{{ hit.rule_id | md_escape }}` | **{{ hit.severity | upper | md_escape }}** | `{{ (hit.rule_kind or 'N/A') | md_escape }}` | `{{ (hit.asset_id or 'N/A') | md_escape }}` | `{{ (hit.artifact_id or 'N/A') | md_escape }}` | {{ hit.line_number if hit.line_number is not none else 'N/A' }} | {{ (hit.mitre_attack_id or 'N/A') | md_escape }} | {{ (hit.evidence_excerpt or '') | md_escape }} |
+{% endfor %}
+{% else %}
+No IOC rules matched across collected artifacts.
+{% endif %}
+
+## Artifact Evidence Inventory ({{ manifest.artifacts | length }})
+
+{% if manifest.artifacts %}
+| Asset ID | Artifact ID | Status | Required | Size (Bytes) | Bundle Path | SHA-256 |
+|----------|-------------|--------|----------|--------------|-------------|---------|
+{% for art in manifest.artifacts %}
+| `{{ art.asset_id | md_escape }}` | `{{ art.artifact_id | md_escape }}` | `{{ art.status | md_escape }}` | {{ 'Yes' if art.required else 'No' }} | {{ art.size_bytes }} | {{ ('`' ~ (art.rel_path | md_escape) ~ '`') if art.rel_path else 'Hash-Only / Omitted' }} | `{{ (art.sha256 or 'N/A') | md_escape }}` |
+{% endfor %}
+{% else %}
+No artifacts recorded in this evidence bundle.
+{% endif %}

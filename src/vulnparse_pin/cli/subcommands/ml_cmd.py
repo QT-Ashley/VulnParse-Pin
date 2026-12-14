@@ -23,7 +23,18 @@ from vulnparse_pin.storage.repositories import get_run_summary_counts, list_runs
 
 _ML_BUILTIN_ACI_ALIASES = frozenset({"aci", "aci_v3", "aci_v3_core", "aci@3.0"})
 _ML_BUILTIN_PRE_KEV_ALIASES = frozenset({"pre_kev", "pre-kev", "pre_kev_v1", "pre_kev_v1_core", "pre_kev@1.0"})
-_ML_BUILTIN_ALIASES = _ML_BUILTIN_ACI_ALIASES | _ML_BUILTIN_PRE_KEV_ALIASES
+_ML_BUILTIN_TRIAGE_ALIASES = frozenset(
+    {
+        "triage_archetype",
+        "triage-archetype",
+        "triage_archetype_v1",
+        "triage_archetype_v1_core",
+        "triage_archetype@1.0",
+    }
+)
+_ML_BUILTIN_ALIASES = (
+    _ML_BUILTIN_ACI_ALIASES | _ML_BUILTIN_PRE_KEV_ALIASES | _ML_BUILTIN_TRIAGE_ALIASES
+)
 
 
 def _invoke_ml_fn(fn: Any, **candidates: Any) -> Any:
@@ -67,6 +78,18 @@ def _load_ml_corpus_records(pfh: PermFileHandler, corpus_path: Optional[Path]) -
     raise ValueError("ML corpus JSON must be a list of objects or {'records': [...]}.")
 
 
+def _validate_cli_path(raw: Any, flag_name: str, *, required: bool = True) -> Optional[str]:
+    """Validate a raw CLI path value before Path(...) conversion; reject None/empty/whitespace/NUL."""
+    if raw is None:
+        if required:
+            raise VppError(f"{flag_name} must be a non-empty path without NUL bytes.", exit_code=2)
+        return None
+    raw_str = os.fspath(raw) if isinstance(raw, os.PathLike) else str(raw)
+    if not isinstance(raw_str, str) or not raw_str.strip() or "\x00" in raw_str:
+        raise VppError(f"{flag_name} must be a non-empty path without NUL bytes.", exit_code=2)
+    return raw_str.strip()
+
+
 def _inspect_ml_workspace_summary(
     pfh: PermFileHandler,
     raw_db: Any,
@@ -80,7 +103,9 @@ def _inspect_ml_workspace_summary(
     list_runs_fn = _cmd_attr("list_runs", list_runs)
     get_counts_fn = _cmd_attr("get_run_summary_counts", get_run_summary_counts)
 
-    db_path = auth_db_fn(pfh, raw_db, read_only=True)
+    db_str = _validate_cli_path(raw_db, "--db", required=True)
+    assert db_str is not None
+    db_path = auth_db_fn(pfh, db_str, read_only=True)
     try:
         with db_cls(db_path, read_only=True) as db:
             runs = list_runs_fn(db)
@@ -201,18 +226,24 @@ def run_ml_command(args: Any) -> int:
 
     action = str(getattr(args, "action", "status") or "status").strip().lower()
     pfh = runtime.pfh
-    corpus_arg_raw = getattr(args, "corpus", None)
-    corpus_arg = str(corpus_arg_raw).strip() if corpus_arg_raw is not None else ""
+    corpus_opt = _validate_cli_path(getattr(args, "corpus", None), "--corpus", required=False)
+    corpus_arg = corpus_opt or ""
     is_shipped_corpus = corpus_arg.lower() == "shipped"
     corpus_path = (
         pfh.ensure_readable_file(corpus_arg, label="ML Corpus")
         if (corpus_arg and not is_shipped_corpus)
         else None
     )
-    out_arg = getattr(args, "output", None)
-    out_path = auth_out_fn(pfh, out_arg, label="ML Output") if out_arg else None
-    model_dir_arg = getattr(args, "model_dir", None)
-    model_arg = str(getattr(args, "model", "aci") or "aci").strip()
+    out_arg = _validate_cli_path(getattr(args, "output", None), "--output", required=False)
+    out_path = auth_out_fn(pfh, out_arg, label="ML Output") if out_arg is not None else None
+    model_dir_arg = _validate_cli_path(getattr(args, "model_dir", None), "--model-dir", required=False)
+    raw_model_arg = getattr(args, "model", None)
+    model_arg = (
+        _validate_cli_path(raw_model_arg, "--model", required=True)
+        if raw_model_arg is not None
+        else "aci"
+    )
+    assert model_arg is not None
     model_arg_lower = model_arg.lower()
     provider_arg = str(getattr(args, "provider", "auto") or "auto").strip()
     task_arg = str(getattr(args, "task", "pre_kev_breakout") or "pre_kev_breakout").strip()
@@ -225,7 +256,15 @@ def run_ml_command(args: Any) -> int:
             from vulnparse_pin.ml.corpus import resolve_corpus_records as _corpus_resolve
 
             return _corpus_resolve("shipped", task=task_hint, pfh=pfh)
-        return load_corpus_fn(pfh, corpus_path)
+        raw_records = load_corpus_fn(pfh, corpus_path)
+        if str(task_hint).strip().lower() == "triage_archetype":
+            from vulnparse_pin.ml.corpus import validate_corpus_record as _validate_rec
+
+            return [
+                _validate_rec(rec, task="triage_archetype", index=idx, strict_prose=False)
+                for idx, rec in enumerate(raw_records)
+            ]
+        return raw_records
 
     def _resolve_custom_model(raw_model: str, model_dir_path: Optional[Path]) -> tuple[Path, Any, str]:
         candidate = Path(raw_model).expanduser()
@@ -241,6 +280,8 @@ def run_ml_command(args: Any) -> int:
             inferred_model = "aci"
         elif art_task == "pre_kev_breakout":
             inferred_model = "pre_kev"
+        elif art_task == "triage_archetype":
+            inferred_model = "triage_archetype"
         else:
             raise VppError(
                 f"Unsupported ML model task '{art_task}' in artifact '{readable}'.",
@@ -258,6 +299,35 @@ def run_ml_command(args: Any) -> int:
             )
             if isinstance(result, dict):
                 result = dict(result)
+                models_dict = result.get("models")
+                if isinstance(models_dict, dict) and "triage_archetype" not in models_dict:
+                    models_copy = dict(models_dict)
+                    loader = _get_load_signed_model()
+                    try:
+                        loaded_ta = loader(
+                            "triage_archetype_v1_core",
+                            provider=provider_arg,
+                            expected_task="triage_archetype",
+                        )
+                        models_copy["triage_archetype"] = {
+                            "model_id": loaded_ta.model_id,
+                            "version": loaded_ta.version,
+                            "task": loaded_ta.task,
+                            "path": str(loaded_ta.path),
+                            "sha256": loaded_ta.sha256,
+                            "size_bytes": loaded_ta.size_bytes,
+                            "signature_valid": True,
+                            "signature_mode": loaded_ta.signature_mode,
+                            "provider": loaded_ta.provider,
+                        }
+                    except Exception as exc:
+                        models_copy["triage_archetype"] = {
+                            "model_id": "triage_archetype_v1_core",
+                            "path": "triage_archetype_v1_core",
+                            "signature_valid": False,
+                            "error": str(exc),
+                        }
+                    result["models"] = models_copy
                 if model_dir_arg:
                     model_dir_path = Path(pfh.ensure_readable_dir(model_dir_arg, label="ML Model Directory"))
                     discover_fn = _get_discover_signed_models()
@@ -268,9 +338,9 @@ def run_ml_command(args: Any) -> int:
                         pfh=pfh,
                     )
 
-                raw_db_arg = getattr(args, "db", None)
+                raw_db_arg = _validate_cli_path(getattr(args, "db", None), "--db", required=False)
                 run_id_arg = getattr(args, "run_id", None)
-                db_explicit = bool(raw_db_arg is not None and str(raw_db_arg) != ".vpp.db")
+                db_explicit = bool(raw_db_arg is not None and raw_db_arg != ".vpp.db")
                 run_id_explicit = bool(run_id_arg is not None and str(run_id_arg).strip())
                 db_lexists = bool(raw_db_arg) and os.path.lexists(str(raw_db_arg))
                 if db_explicit or run_id_explicit or db_lexists:
@@ -288,24 +358,43 @@ def run_ml_command(args: Any) -> int:
                 else None
             )
             if model_arg_lower in _ML_BUILTIN_ALIASES:
-                eval_model = "aci" if model_arg_lower in _ML_BUILTIN_ACI_ALIASES else "pre_kev"
+                if model_arg_lower in _ML_BUILTIN_ACI_ALIASES:
+                    eval_model = "aci"
+                elif model_arg_lower in _ML_BUILTIN_PRE_KEV_ALIASES:
+                    eval_model = "pre_kev"
+                else:
+                    eval_model = "triage_archetype"
                 records = _load_records_for_task(eval_model)
-                result = invoke_fn(
-                    evaluate_ml_corpus,
-                    corpus=records,
-                    model=eval_model,
-                    provider=provider_arg,
-                )
+                if eval_model == "triage_archetype":
+                    from vulnparse_pin.ml.triage_archetype import evaluate_triage_archetype_corpus
+
+                    result = evaluate_triage_archetype_corpus(records, provider=provider_arg)
+                else:
+                    result = invoke_fn(
+                        evaluate_ml_corpus,
+                        corpus=records,
+                        model=eval_model,
+                        provider=provider_arg,
+                    )
             else:
                 custom_path, _, inferred_model = _resolve_custom_model(model_arg, model_dir_path)
                 records = _load_records_for_task(inferred_model)
-                result = invoke_fn(
-                    evaluate_ml_corpus,
-                    corpus=records,
-                    model=inferred_model,
-                    model_path=custom_path,
-                    provider=provider_arg,
-                )
+                if inferred_model == "triage_archetype":
+                    from vulnparse_pin.ml.triage_archetype import evaluate_triage_archetype_corpus
+
+                    result = evaluate_triage_archetype_corpus(
+                        records,
+                        model_path=custom_path,
+                        provider=provider_arg,
+                    )
+                else:
+                    result = invoke_fn(
+                        evaluate_ml_corpus,
+                        corpus=records,
+                        model=inferred_model,
+                        model_path=custom_path,
+                        provider=provider_arg,
+                    )
         elif action == "calibrate":
             if not corpus_arg:
                 raise VppError("'vpp ml calibrate' requires --corpus PATH (or --corpus shipped).", exit_code=2)
@@ -317,8 +406,15 @@ def run_ml_command(args: Any) -> int:
                     else Path(pfh.ensure_readable_dir(model_dir_arg, label="ML Model Directory"))
                 )
             if model_arg_lower in _ML_BUILTIN_ALIASES:
-                cal_task = "aci" if model_arg_lower in _ML_BUILTIN_ACI_ALIASES else "pre_kev"
-                cal_target: Any = "aci_v3_core" if cal_task == "aci" else "pre_kev_v1_core"
+                if model_arg_lower in _ML_BUILTIN_ACI_ALIASES:
+                    cal_task = "aci"
+                    cal_target: Any = "aci_v3_core"
+                elif model_arg_lower in _ML_BUILTIN_PRE_KEV_ALIASES:
+                    cal_task = "pre_kev"
+                    cal_target = "pre_kev_v1_core"
+                else:
+                    cal_task = "triage_archetype"
+                    cal_target = "triage_archetype_v1_core"
                 cal_stem = str(cal_target)
             else:
                 custom_path, loaded_art, cal_task = _resolve_custom_model(model_arg, model_dir_path)
@@ -343,22 +439,34 @@ def run_ml_command(args: Any) -> int:
             if model_dir_arg:
                 model_dir_path = auth_dir_fn(pfh, model_dir_arg, label="ML Model Directory")
                 if out_path is None:
-                    default_fname = (
-                        "aci_v3_custom.json"
-                        if task_arg == "aci_capabilities"
-                        else "pre_kev_v1_custom.json"
-                    )
+                    if task_arg == "aci_capabilities":
+                        default_fname = "aci_v3_custom.json"
+                    elif task_arg == "triage_archetype":
+                        default_fname = "triage_archetype_v1_custom.json"
+                    else:
+                        default_fname = "pre_kev_v1_custom.json"
                     out_path = auth_out_fn(
                         pfh,
                         model_dir_path / default_fname,
                         label="ML Output",
                     )
             records = _load_records_for_task(task_arg)
-            result = train_ml_model(
-                records,
-                task=task_arg,
-                output_path=out_path,
-            )
+            if task_arg == "triage_archetype":
+                from vulnparse_pin.ml.triage_archetype import TRIAGE_ARCHETYPE_LABELS
+
+                result = train_ml_model(
+                    records,
+                    task=task_arg,
+                    model_id="triage_archetype_v1_custom",
+                    labels=TRIAGE_ARCHETYPE_LABELS,
+                    output_path=out_path,
+                )
+            else:
+                result = train_ml_model(
+                    records,
+                    task=task_arg,
+                    output_path=out_path,
+                )
         else:
             raise VppError(f"Unsupported ml action: {action}", exit_code=2)
     except VppError:

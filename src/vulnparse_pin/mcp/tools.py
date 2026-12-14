@@ -135,9 +135,15 @@ from vulnparse_pin.storage.repositories import (
     get_run_summary_counts,
     get_shadow_assets,
     list_runs,
+    list_triage_runs,
     query_findings_page,
     query_remediation_actions,
     save_remediation_handoff,
+    save_triage_run,
+)
+from vulnparse_pin.triage import (
+    build_triage_plan,
+    write_triage_plan_kit,
 )
 from vulnparse_pin.utils.http_hardening import safe_finite_nonneg
 from vulnparse_pin.utils.prompt_sanitization import frame_untrusted_payload

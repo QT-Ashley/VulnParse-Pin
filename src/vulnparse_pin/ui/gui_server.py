@@ -23,7 +23,7 @@ import re
 import secrets
 import stat
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 import webbrowser
 
 from ruamel.yaml import YAML, YAMLError
@@ -78,6 +78,10 @@ from vulnparse_pin.core.passes.Remediation.remediation_pass import RemediationPa
 from vulnparse_pin.core.passes.Scoring.scoringPass import ScoringV3Pass
 from vulnparse_pin.core.passes.Triage.triage_pass import TriageDecisionPass
 from vulnparse_pin.io.pfhandler import FilePathError, FilePermissionError, PermFileHandler
+from vulnparse_pin.mcp.handlers.common import (
+    _ExactTargetPermFileHandler,
+    _normalize_forensic_evidence_input,
+)
 from vulnparse_pin.mcp.tools import (
     _ALLOWED_STATUSES,
     McpServerConfig,
@@ -89,6 +93,7 @@ from vulnparse_pin.mcp.tools import (
     _resolve_run_id,
 )
 from vulnparse_pin.mcp.ui_app import render_workbench_html
+from vulnparse_pin.ui.gui_triage_handlers import GuiTriageHandlersMixin
 from vulnparse_pin.storage.db import _check_no_symlinks_or_loops
 from vulnparse_pin.storage.repositories import (
     _table_columns,
@@ -128,6 +133,7 @@ _READONLY_MCP_METHODS = frozenset({
     "vpp_simulate_remediation",
     "vpp_diff_and_drift",
     "vpp_verify_manifest",
+    "vpp_list_triage_runs",
 })
 
 _RUN_DEFAULTED_MCP_METHODS = frozenset({
@@ -136,6 +142,7 @@ _RUN_DEFAULTED_MCP_METHODS = frozenset({
     "vpp_explain_finding",
     "vpp_remediation_plan",
     "vpp_simulate_remediation",
+    "vpp_list_triage_runs",
 })
 
 _GUI_EXPORT_FORMATS: Dict[str, Tuple[str, str]] = {
@@ -729,6 +736,78 @@ def _upsert_asset_rule_fallback(
     return clean_rule
 
 
+def _authorize_uncreated_overlay_dir_for_gui(
+    pfh: PermFileHandler,
+    raw_dir: Path,
+    *,
+    label: str,
+) -> Path:
+    """Authorize a non-existent `*.d` directory and `<dir>/.vpp.lock` without mutating disk."""
+    _check_no_symlinks_or_loops(raw_dir, label=label)
+    pfh._assert_not_forbidden_symlink(raw_dir, label, op="write")
+    target_dir = pfh.normalize(raw_dir)
+    lock_path = target_dir / ".vpp.lock"
+    pfh._assert_not_forbidden_symlink(lock_path, f"{label} lock file", op="write")
+    if isinstance(pfh, _ExactTargetPermFileHandler):
+        pfh._assert_exact_dir(target_dir, label)
+        pfh._assert_exact_write_file(lock_path, f"{label} lock file")
+    elif pfh.enforce_roots_on_write:
+        pfh._assert_within_roots(target_dir, label)
+        pfh._assert_within_roots(lock_path, f"{label} lock file")
+        pfh._assert_parent_within_roots(lock_path, f"{label} lock file")
+    anc = target_dir.parent
+    while not os.path.lexists(str(anc)):
+        if anc.parent == anc:
+            break
+        anc = anc.parent
+    if anc.parent == anc:
+        raise FilePathError(f"{label} cannot be authorized at filesystem root: {target_dir}")
+    if not os.path.lexists(str(anc)):
+        raise FilePathError(f"Parent directory does not exist for {label}: {target_dir.parent}")
+    st_anc = os.lstat(anc)
+    if pfh.forbid_symlinks_write and stat.S_ISLNK(st_anc.st_mode):
+        raise FilePathError(f"Parent directory is a forbidden symlink for {label}: {anc}")
+    if not stat.S_ISDIR(st_anc.st_mode):
+        raise FilePathError(f"Parent path for {label} is not a directory: {anc}")
+    if not os.access(anc, os.W_OK | os.X_OK):
+        raise FilePermissionError(f"Parent directory is not writable for {label}: {anc}")
+    return target_dir
+
+
+def _authorize_uncreated_yaml_file_for_gui(
+    pfh: PermFileHandler,
+    raw_file: Path,
+    *,
+    label: str,
+) -> Path:
+    """Authorize a non-existent regular YAML file without creating parent directories before OCC."""
+    _check_no_symlinks_or_loops(raw_file, label=label)
+    pfh._assert_not_forbidden_symlink(raw_file, label, op="write")
+    target_file = pfh.normalize(raw_file)
+    if isinstance(pfh, _ExactTargetPermFileHandler):
+        pfh._assert_exact_write_file(target_file, label)
+    if pfh.enforce_roots_on_write:
+        pfh._assert_within_roots(target_file, label)
+        pfh._assert_parent_within_roots(target_file, label)
+    anc = target_file.parent
+    while not os.path.lexists(str(anc)):
+        if anc.parent == anc:
+            break
+        anc = anc.parent
+    if anc.parent == anc:
+        raise FilePathError(f"{label} cannot be authorized at filesystem root: {target_file}")
+    if not os.path.lexists(str(anc)):
+        raise FilePathError(f"Parent directory does not exist for {label}: {target_file.parent}")
+    st_anc = os.lstat(anc)
+    if pfh.forbid_symlinks_write and stat.S_ISLNK(st_anc.st_mode):
+        raise FilePathError(f"Parent directory is a forbidden symlink for {label}: {anc}")
+    if not stat.S_ISDIR(st_anc.st_mode):
+        raise FilePathError(f"Parent path for {label} is not a directory: {anc}")
+    if not os.access(anc, os.W_OK | os.X_OK):
+        raise FilePermissionError(f"Parent directory is not writable for {label}: {anc}")
+    return target_file
+
+
 def _resolve_directory_asset_rule_target(
     dir_path: Path,
     rule_id: str,
@@ -1234,7 +1313,7 @@ def _render_simulator_html_fallback(db: Any, run_id: str) -> str:
     )
 
 
-class VppGuiApp:
+class VppGuiApp(GuiTriageHandlersMixin):
     """Backend dispatcher for the local VulnParse-Pin GUI workbench."""
 
     def __init__(self, config: GuiServerConfig) -> None:
@@ -1295,6 +1374,20 @@ class VppGuiApp:
             return self._handle_render_asset_fragment(args)
         if name == "gui_render_decision_fragment":
             return self._handle_render_decision_fragment(args)
+        if name == "gui_preview_triage_plan":
+            return self._handle_preview_triage_plan(args)
+        if name == "gui_inspect_triage_artifact":
+            return self._handle_inspect_triage_artifact(args)
+        if name == "gui_verify_triage_bundle":
+            return self._handle_verify_triage_bundle(args)
+        if name == "gui_create_triage_plan":
+            if not self.config.allow_write:
+                raise PermissionError("Write operation 'gui_create_triage_plan' requires --allow-write.")
+            return self._handle_create_triage_plan(args)
+        if name == "gui_pack_triage_evidence":
+            if not self.config.allow_write:
+                raise PermissionError("Write operation 'gui_pack_triage_evidence' requires --allow-write.")
+            return self._handle_pack_triage_evidence(args)
         if name == "gui_create_handoff":
             if not self.config.allow_write:
                 raise PermissionError("Write operation 'gui_create_handoff' requires --allow-write.")
@@ -2040,6 +2133,7 @@ class VppGuiApp:
             "created_at",
             "expires_at",
             "assumptions",
+            "forensic_evidence",
             "run_id",
         }
         extra = set(args.keys()) - allowed_keys
@@ -2090,6 +2184,7 @@ class VppGuiApp:
 
         expires_str, _ = _parse_future_iso_expiry(expires_at)
         assumptions = _normalize_assumptions(raw_assumptions)
+        forensic_evidence = _normalize_forensic_evidence_input(args.get("forensic_evidence"))
 
         raw_id = args.get("decision_id") if args.get("decision_id") is not None else args.get("id")
         clean_id: Optional[str] = None
@@ -2121,6 +2216,8 @@ class VppGuiApp:
             entry["asset_pattern"] = clean_asset_pattern
         if clean_asset_id is not None:
             entry["asset_id"] = clean_asset_id
+        if forensic_evidence is not None:
+            entry["forensic_evidence"] = forensic_evidence
 
         normalized, fragment_yaml = render_decision_fragment_yaml(entry)
         safe_id = validate_safe_fragment_id(normalized["id"])
@@ -2412,6 +2509,7 @@ class VppGuiApp:
             "owner",
             "expires_at",
             "assumptions",
+            "forensic_evidence",
             "run_id",
             "expected_decisions_sha256",
             "expected_sha256",
@@ -2446,28 +2544,50 @@ class VppGuiApp:
 
         expires_str, _ = _parse_future_iso_expiry(expires_at)
         assumptions = _normalize_assumptions(raw_assumptions)
+        forensic_evidence = _normalize_forensic_evidence_input(args.get("forensic_evidence"))
 
         with self._exec_lock:
             decisions_raw = self.dispatcher._resolve_default_decisions_path()
             _check_no_symlinks_or_loops(decisions_raw, label="Decisions Config")
             dec_pfh = self.dispatcher._pfh_for_decisions(decisions_raw)
-            if os.path.lexists(str(decisions_raw)) and stat.S_ISDIR(os.lstat(decisions_raw).st_mode):
-                decisions_target = dec_pfh.ensure_readable_dir(
-                    decisions_raw, label="Decisions Config", log=False
-                )
-                dec_pfh.ensure_writable_file(
-                    decisions_target / ".vpp.lock",
-                    label="Decisions Config lock file",
-                    create_parents=False,
-                    overwrite=True,
-                    log=False,
+            if os.path.lexists(str(decisions_raw)):
+                st_dec = os.lstat(decisions_raw)
+                if stat.S_ISLNK(st_dec.st_mode):
+                    raise FilePathError(f"Refusing symlink Decisions Config: {decisions_raw}")
+                if stat.S_ISDIR(st_dec.st_mode):
+                    decisions_target = dec_pfh.ensure_readable_dir(
+                        decisions_raw, label="Decisions Config", log=False
+                    )
+                    dec_pfh.ensure_writable_file(
+                        decisions_target / ".vpp.lock",
+                        label="Decisions Config lock file",
+                        create_parents=False,
+                        overwrite=True,
+                        log=False,
+                    )
+                elif stat.S_ISREG(st_dec.st_mode):
+                    decisions_target = dec_pfh.ensure_writable_file(
+                        decisions_raw,
+                        label="Decisions Config",
+                        create_parents=False,
+                        overwrite=True,
+                    )
+                else:
+                    raise FilePathError(f"Refusing non-regular file for Decisions Config: {decisions_raw}")
+            elif decisions_raw.name.endswith(".d"):
+                decisions_target = _authorize_uncreated_overlay_dir_for_gui(
+                    dec_pfh, decisions_raw, label="Decisions Config"
                 )
             else:
-                decisions_target = dec_pfh.ensure_writable_file(
-                    decisions_raw,
-                    label="Decisions Config",
-                    create_parents=True,
-                    overwrite=True,
+                decisions_target = _authorize_uncreated_yaml_file_for_gui(
+                    dec_pfh, decisions_raw, label="Decisions Config"
+                )
+
+            if expected_sha is not None and not os.path.lexists(str(decisions_target)):
+                raise OccConflictError(
+                    f"Optimistic concurrency conflict on {decisions_target.name}: expected {expected_sha}, "
+                    "current on-disk digest is absent.",
+                    current_sha256=None,
                 )
             bundle, paths = self.dispatcher._resolve_active_config_bundle_and_paths()
 
@@ -2482,6 +2602,8 @@ class VppGuiApp:
                 "expires_at": expires_str,
                 "assumptions": assumptions,
             }
+            if forensic_evidence is not None:
+                entry["forensic_evidence"] = forensic_evidence
 
             def _load_inline_decisions() -> Optional[DecisionsRegistry]:
                 raw_assets = self._resolve_existing_assets_path()
@@ -2569,22 +2691,44 @@ class VppGuiApp:
             _check_no_symlinks_or_loops(assets_raw, label="Assets Config")
             assets_pfh = self.dispatcher._pfh_for_assets(assets_raw)
             assets_is_dir = False
-            if os.path.lexists(str(assets_raw)) and stat.S_ISDIR(os.lstat(assets_raw).st_mode):
+            if os.path.lexists(str(assets_raw)):
+                st_assets = os.lstat(assets_raw)
+                if stat.S_ISLNK(st_assets.st_mode):
+                    raise FilePathError(f"Refusing symlink Assets Config: {assets_raw}")
+                if stat.S_ISDIR(st_assets.st_mode):
+                    assets_is_dir = True
+                    assets_target = assets_pfh.ensure_readable_dir(assets_raw, label="Assets Config", log=False)
+                    assets_pfh.ensure_writable_file(
+                        assets_target / ".vpp.lock",
+                        label="Assets Config lock file",
+                        create_parents=False,
+                        overwrite=True,
+                        log=False,
+                    )
+                elif stat.S_ISREG(st_assets.st_mode):
+                    assets_target = assets_pfh.ensure_writable_file(
+                        assets_raw,
+                        label="Assets Config",
+                        create_parents=False,
+                        overwrite=True,
+                    )
+                else:
+                    raise FilePathError(f"Refusing non-regular file for Assets Config: {assets_raw}")
+            elif assets_raw.name.endswith(".d"):
                 assets_is_dir = True
-                assets_target = assets_pfh.ensure_readable_dir(assets_raw, label="Assets Config", log=False)
-                assets_pfh.ensure_writable_file(
-                    assets_target / ".vpp.lock",
-                    label="Assets Config lock file",
-                    create_parents=False,
-                    overwrite=True,
-                    log=False,
+                assets_target = _authorize_uncreated_overlay_dir_for_gui(
+                    assets_pfh, assets_raw, label="Assets Config"
                 )
             else:
-                assets_target = assets_pfh.ensure_writable_file(
-                    assets_raw,
-                    label="Assets Config",
-                    create_parents=True,
-                    overwrite=True,
+                assets_target = _authorize_uncreated_yaml_file_for_gui(
+                    assets_pfh, assets_raw, label="Assets Config"
+                )
+
+            if expected_sha is not None and not os.path.lexists(str(assets_target)):
+                raise OccConflictError(
+                    f"Optimistic concurrency conflict on {assets_target.name}: expected {expected_sha}, "
+                    "current on-disk digest is absent.",
+                    current_sha256=None,
                 )
             bundle, paths = self.dispatcher._resolve_active_config_bundle_and_paths()
 
@@ -3075,6 +3219,65 @@ class _VppGuiHttpHandler(HardenedLocalHttpHandlerBase):
             )
             return
 
+        if req_path == "/api/triage-runs":
+            parsed_url = urlsplit(self.path)
+            qs = parse_qs(parsed_url.query, keep_blank_values=True)
+            unknown_qs = set(qs.keys()) - {"run_id", "limit"}
+            if unknown_qs:
+                self._send_http_error(
+                    HTTPStatus.BAD_REQUEST,
+                    f"Bad Request: unsupported query parameter(s): {', '.join(sorted(unknown_qs))}.",
+                )
+                return
+            rpc_params: Dict[str, Any] = {}
+            raw_run_vals = qs.get("run_id")
+            if raw_run_vals is not None:
+                if len(raw_run_vals) != 1:
+                    self._send_http_error(HTTPStatus.BAD_REQUEST, "Bad Request: duplicate run_id query parameter.")
+                    return
+                rid_val = str(raw_run_vals[0]).strip()
+                if not rid_val or "\x00" in rid_val or len(rid_val) > 256:
+                    self._send_http_error(HTTPStatus.BAD_REQUEST, "Bad Request: invalid run_id query parameter.")
+                    return
+                rpc_params["run_id"] = rid_val
+            raw_limit_vals = qs.get("limit")
+            if raw_limit_vals is not None:
+                if len(raw_limit_vals) != 1:
+                    self._send_http_error(HTTPStatus.BAD_REQUEST, "Bad Request: duplicate limit query parameter.")
+                    return
+                try:
+                    lim_val = int(str(raw_limit_vals[0]).strip())
+                except ValueError:
+                    self._send_http_error(HTTPStatus.BAD_REQUEST, "Bad Request: limit must be an integer.")
+                    return
+                if lim_val < 1 or lim_val > 200:
+                    self._send_http_error(HTTPStatus.BAD_REQUEST, "Bad Request: limit must be between 1 and 200.")
+                    return
+                rpc_params["limit"] = lim_val
+            try:
+                payload = gui_app.dispatch("vpp_list_triage_runs", rpc_params)
+            except (ValueError, FilePathError, FilePermissionError, FileNotFoundError, VppError) as exc:
+                self._send_json_obj(
+                    int(HTTPStatus.BAD_REQUEST),
+                    {"ok": False, "error": str(exc)},
+                    extra_headers={"Content-Security-Policy": _GUI_CSP_HEADER},
+                )
+                return
+            except Exception as exc:
+                _GUI_LOGGER.exception("GET /api/triage-runs failed: %s", exc)
+                self._send_json_obj(
+                    int(HTTPStatus.INTERNAL_SERVER_ERROR),
+                    {"ok": False, "error": "Failed to load forensic triage runs."},
+                    extra_headers={"Content-Security-Policy": _GUI_CSP_HEADER},
+                )
+                return
+            self._send_json_obj(
+                int(HTTPStatus.OK),
+                {"ok": True, **payload},
+                extra_headers={"Content-Security-Policy": _GUI_CSP_HEADER},
+            )
+            return
+
         self._send_http_error(HTTPStatus.NOT_FOUND, f"Not Found: {req_path}")
 
     def do_POST(self) -> None:
@@ -3085,6 +3288,9 @@ class _VppGuiHttpHandler(HardenedLocalHttpHandlerBase):
         rest_route_method_map = {
             "/api/handoff/create": "gui_create_handoff",
             "/api/assets/promote": "gui_promote_shadow_asset",
+            "/api/triage/plan": "gui_create_triage_plan",
+            "/api/triage/pack": "gui_pack_triage_evidence",
+            "/api/triage/verify": "gui_verify_triage_bundle",
         }
         if req_path != "/api/rpc" and req_path not in rest_route_method_map:
             self._send_http_error(HTTPStatus.NOT_FOUND, f"Unknown endpoint: {req_path}")

@@ -822,7 +822,17 @@ def populate_enrichment_snapshots(
         if isinstance(cache_meta, Mapping) and cache_meta.get("sha256"):
             vc_cache_sha256 = str(cache_meta["sha256"])
 
-    intel_metadata = {
+    pre_kev_model_entry: Optional[Dict[str, Any]] = None
+    if pre_kev_model is not None:
+        pre_kev_model_entry = {
+            "model_id": pre_kev_model.artifact.model_id,
+            "sha256": pre_kev_model.artifact.sha256,
+            "path": str(pre_kev_model.artifact.path),
+            "provider": pre_kev_model.artifact.provider,
+            "onnx_sha256": pre_kev_model.artifact.onnx_sha256,
+        }
+
+    intel_metadata: Dict[str, Any] = {
         "epss_model_version": epss_model_version or source_summary.get("epss_model_version"),
         "epss_score_date": epss_score_date or source_summary.get("epss_score_date"),
         "epss_sha256": getattr(epss_data, "source_sha256", None) or source_summary.get("epss_sha256"),
@@ -845,8 +855,12 @@ def populate_enrichment_snapshots(
         "pre_kev_model_id": pre_kev_model.artifact.model_id if pre_kev_model is not None else None,
         "pre_kev_model_sha256": pre_kev_model.artifact.sha256 if pre_kev_model is not None else None,
         "pre_kev_model_path": str(pre_kev_model.artifact.path) if pre_kev_model is not None else None,
+        "pre_kev_model_provider": pre_kev_model.artifact.provider if pre_kev_model is not None else None,
+        "pre_kev_model_onnx_sha256": pre_kev_model.artifact.onnx_sha256 if pre_kev_model is not None else None,
         "updated_at_utc": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
     }
+    if pre_kev_model_entry is not None:
+        intel_metadata["ml_models"] = {"pre_kev": dict(pre_kev_model_entry)}
 
     try:
         row_meta = conn.execute(
@@ -858,7 +872,15 @@ def populate_enrichment_snapshots(
             parsed_meta = json.loads(str(row_meta[0]))
             if isinstance(parsed_meta, dict):
                 merged_meta.update(parsed_meta)
+        existing_ml_models = merged_meta.get("ml_models")
+        merged_ml_models: Dict[str, Any] = dict(existing_ml_models) if isinstance(existing_ml_models, dict) else {}
         merged_meta.update(intel_metadata)
+        if pre_kev_model_entry is not None:
+            merged_ml_models["pre_kev"] = dict(pre_kev_model_entry)
+            merged_meta["ml_models"] = merged_ml_models
+            intel_metadata["ml_models"] = dict(merged_ml_models)
+        elif merged_ml_models:
+            merged_meta["ml_models"] = merged_ml_models
         conn.execute(
             "UPDATE runs SET intel_metadata_json = ? WHERE run_id = ?",
             [json.dumps(merged_meta, allow_nan=False), run_id],

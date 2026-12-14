@@ -5,6 +5,8 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from datetime import datetime, timezone
+import hashlib
+import hmac
 import inspect
 import json
 import math
@@ -668,9 +670,37 @@ def ensure_v21_schema(db: Any) -> None:
         )
         """
     )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS triage_runs (
+            triage_id VARCHAR NOT NULL,
+            run_id VARCHAR NOT NULL,
+            handoff_id VARCHAR,
+            created_at_utc VARCHAR NOT NULL,
+            updated_at_utc VARCHAR NOT NULL,
+            schema_version VARCHAR NOT NULL,
+            status VARCHAR NOT NULL,
+            verdict VARCHAR,
+            selector_json VARCHAR,
+            target_asset_ids_json VARCHAR NOT NULL,
+            target_finding_ids_json VARCHAR NOT NULL,
+            playbook_ids_json VARCHAR NOT NULL,
+            routing_trace_json VARCHAR DEFAULT '{}',
+            plan_sha256 VARCHAR NOT NULL,
+            manifest_sha256 VARCHAR,
+            plan_json VARCHAR NOT NULL,
+            manifest_json VARCHAR,
+            bundle_path VARCHAR,
+            ioc_hit_count INTEGER NOT NULL DEFAULT 0,
+            metadata_json VARCHAR DEFAULT '{}',
+            PRIMARY KEY (run_id, triage_id)
+        )
+        """
+    )
 
 
 _RUN_SCOPED_CHILD_TABLES: Tuple[str, ...] = (
+    "triage_runs",
     "vex_statements",
     "remediation_handoffs",
     "remediation_action_findings",
@@ -692,7 +722,13 @@ def _clear_run_children(conn: duckdb.DuckDBPyConnection, run_id: str) -> None:
     """Remove all run-scoped child rows for ``run_id`` prior to overwriting or deleting a run."""
     for table in _RUN_SCOPED_CHILD_TABLES:
         if (
-            table in ("vex_statements", "remediation_handoffs", "remediation_action_findings", "remediation_actions")
+            table in (
+                "triage_runs",
+                "vex_statements",
+                "remediation_handoffs",
+                "remediation_action_findings",
+                "remediation_actions",
+            )
             and not _table_exists(conn, table)
         ):
             continue
@@ -3381,7 +3417,7 @@ def save_remediation_handoff(
     target_fids_json = _strict_json_dumps(target_finding_ids)
     target_aids_json = _strict_json_dumps(target_asset_ids)
     handoff_json = _strict_json_dumps(handoff, sort_keys=True)
-    metadata_json = _strict_json_dumps(metadata if metadata is not None else {}, sort_keys=True)
+    metadata_json = _strict_json_dumps(metadata or {}, sort_keys=True)
     bundle_path_str = str(bundle_path) if bundle_path is not None else None
 
     ensure_v21_schema(db)
@@ -3522,6 +3558,611 @@ def list_remediation_handoffs(
         )
     cols = [d[0] for d in cursor.description]
     return [_decode_remediation_handoff_row(cols, r) for r in cursor.fetchall()]
+
+
+def _decode_triage_run_row(cols: Sequence[str], raw: Tuple[Any, ...]) -> Dict[str, Any]:
+    item = dict(zip(cols, raw))
+    tid = item.get("triage_id")
+    item["selector"] = _json_loads_safe(item.pop("selector_json", None), {})
+    item["target_asset_ids"] = _json_loads_safe(item.pop("target_asset_ids_json", None), [])
+    item["target_finding_ids"] = _json_loads_safe(item.pop("target_finding_ids_json", None), [])
+    item["playbook_ids"] = _json_loads_safe(item.pop("playbook_ids_json", None), [])
+    item["routing_trace"] = _json_loads_safe(item.pop("routing_trace_json", None), {})
+    item["metadata"] = _json_loads_safe(item.pop("metadata_json", None), {})
+
+    raw_plan = item.pop("plan_json", None)
+    if not isinstance(raw_plan, str) or not raw_plan.strip():
+        raise ValueError(f"Stored triage run '{tid}' has empty plan_json.")
+    try:
+        parsed_plan = json.loads(raw_plan, parse_constant=_reject_non_finite_json_constant)
+    except (ValueError, TypeError) as exc:
+        raise ValueError(f"Stored triage run '{tid}' has invalid plan_json: {exc}") from exc
+    if not isinstance(parsed_plan, dict):
+        raise ValueError(f"Stored triage run '{tid}' plan_json must be a JSON object.")
+    item["plan"] = parsed_plan
+
+    raw_manifest = item.pop("manifest_json", None)
+    if raw_manifest is None:
+        item["manifest"] = None
+    else:
+        if not isinstance(raw_manifest, str) or not raw_manifest.strip():
+            raise ValueError(f"Stored triage run '{tid}' has empty manifest_json.")
+        try:
+            parsed_manifest = json.loads(raw_manifest, parse_constant=_reject_non_finite_json_constant)
+        except (ValueError, TypeError) as exc:
+            raise ValueError(f"Stored triage run '{tid}' has invalid manifest_json: {exc}") from exc
+        if not isinstance(parsed_manifest, dict):
+            raise ValueError(f"Stored triage run '{tid}' manifest_json must be a JSON object.")
+        item["manifest"] = parsed_manifest
+
+    item["ioc_hit_count"] = int(item.get("ioc_hit_count") or 0)
+    return item
+
+
+def _clean_str_list(raw: Any) -> List[str]:
+    if not isinstance(raw, (list, tuple)):
+        return []
+    out: List[str] = []
+    for elem in raw:
+        s = str(elem or "").strip()
+        if s:
+            out.append(s)
+    return out
+
+
+def save_triage_run(
+    db: Any,
+    *,
+    run_id: str,
+    plan: Dict[str, Any],
+    bundle_path: Optional[str] = None,
+    metadata: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Atomically upsert a BOD 26-04 forensic triage run plan into `triage_runs`."""
+    if not isinstance(plan, dict):
+        raise ValueError(f"Expected dict plan payload, got {type(plan).__name__}.")
+    if metadata is not None and not isinstance(metadata, dict):
+        raise ValueError(f"Expected dict metadata or None, got {type(metadata).__name__}.")
+
+    rid = str(run_id or "").strip()
+    if not rid or "\x00" in rid:
+        raise ValueError("save_triage_run requires a non-empty 'run_id'.")
+    plan_run_id = _safe_optional_str(plan.get("run_id"))
+    if plan_run_id is not None and plan_run_id != rid:
+        raise ValueError(
+            f"Triage plan run_id '{plan_run_id}' does not match target run_id '{rid}'."
+        )
+
+    triage_id = str(plan.get("triage_id") or "").strip()
+    if not triage_id or "\x00" in triage_id:
+        raise ValueError("Triage plan is missing required 'triage_id'.")
+
+    handoff_id = _safe_optional_str(plan.get("handoff_id"))
+    created_at_utc = _safe_optional_str(plan.get("created_at_utc")) or _utc_now_z()
+    updated_at_utc = _safe_optional_str(plan.get("updated_at_utc")) or _utc_now_z()
+    schema_version = _safe_optional_str(plan.get("schema_version")) or "TriagePlan@1.0"
+    raw_status_val = plan.get("status")
+    if raw_status_val is not None and not isinstance(raw_status_val, str):
+        raise ValueError(
+            f"save_triage_run accepts only 'PLANNED' or 'no_matching_findings' status, "
+            f"got {raw_status_val!r}; use update_triage_run_evidence for PACKED/VERIFIED."
+        )
+    raw_status = (_safe_optional_str(raw_status_val) or "PLANNED").strip()
+    if raw_status.upper() == "PLANNED":
+        status = "PLANNED"
+    elif raw_status.lower() == "no_matching_findings":
+        status = "no_matching_findings"
+    else:
+        raise ValueError(
+            f"save_triage_run accepts only 'PLANNED' or 'no_matching_findings' status, "
+            f"got {raw_status!r}; use update_triage_run_evidence for PACKED/VERIFIED."
+        )
+
+    raw_verdict_val = plan.get("verdict")
+    if (
+        (raw_verdict_val is not None and not isinstance(raw_verdict_val, str))
+        or _safe_optional_str(raw_verdict_val) is not None
+    ):
+        raise ValueError(
+            "save_triage_run cannot set a forensic verdict; use update_triage_run_evidence."
+        )
+    verdict = None
+
+    selector = plan.get("selector") if isinstance(plan.get("selector"), dict) else {}
+    scope_obj = plan.get("scope") if isinstance(plan.get("scope"), dict) else {}
+
+    raw_assets = (
+        plan.get("target_asset_ids")
+        if plan.get("target_asset_ids") is not None
+        else scope_obj.get("asset_ids", plan.get("asset_ids", []))
+    )
+    raw_findings = (
+        plan.get("target_finding_ids")
+        if plan.get("target_finding_ids") is not None
+        else scope_obj.get("finding_ids", plan.get("finding_ids", []))
+    )
+    raw_playbooks = (
+        plan.get("playbook_ids")
+        if plan.get("playbook_ids") is not None
+        else scope_obj.get("playbook_ids", [])
+    )
+    raw_routing = (
+        plan.get("routing_trace")
+        if plan.get("routing_trace") is not None
+        else scope_obj.get("routing_trace", {})
+    )
+    if not isinstance(raw_routing, (dict, list)):
+        raw_routing = {}
+
+    target_asset_ids = _clean_str_list(raw_assets)
+    target_finding_ids = _clean_str_list(raw_findings)
+    playbook_ids = _clean_str_list(raw_playbooks)
+
+    selector_json = _strict_json_dumps(selector, sort_keys=True)
+    target_aids_json = _strict_json_dumps(target_asset_ids)
+    target_fids_json = _strict_json_dumps(target_finding_ids)
+    playbook_ids_json = _strict_json_dumps(playbook_ids)
+    routing_trace_json = _strict_json_dumps(raw_routing, sort_keys=True)
+    plan_json = _strict_json_dumps(plan, sort_keys=True)
+    eff_metadata = (
+        metadata
+        if metadata is not None
+        else (plan.get("metadata") if isinstance(plan.get("metadata"), dict) else {})
+    )
+    metadata_json = _strict_json_dumps(eff_metadata, sort_keys=True)
+
+    integrity_obj = plan.get("integrity") if isinstance(plan.get("integrity"), dict) else {}
+    plan_sha256 = (
+        _safe_optional_str(plan.get("plan_sha256"))
+        or _safe_optional_str(integrity_obj.get("payload_sha256"))
+        or hashlib.sha256(plan_json.encode("utf-8")).hexdigest()
+    )
+    bundle_path_str = str(bundle_path) if bundle_path is not None else _safe_optional_str(plan.get("bundle_path"))
+
+    ensure_v21_schema(db)
+    with _db_transaction(db) as conn:
+        existing_row = conn.execute(
+            """
+            SELECT status, manifest_sha256, verdict, target_asset_ids_json, target_finding_ids_json
+            FROM triage_runs
+            WHERE run_id = ? AND triage_id = ?
+            LIMIT 1
+            """,
+            [rid, triage_id],
+        ).fetchone()
+        if existing_row is not None:
+            ex_status, ex_manifest_sha, _ex_verdict, ex_assets_json, ex_findings_json = existing_row
+            ex_status_norm = str(ex_status or "").strip().upper()
+            has_manifest = bool(str(ex_manifest_sha or "").strip())
+            if ex_status_norm in ("PACKED", "VERIFIED") or has_manifest:
+                try:
+                    stored_assets_raw = json.loads(ex_assets_json) if ex_assets_json else []
+                    stored_findings_raw = json.loads(ex_findings_json) if ex_findings_json else []
+                except Exception as exc:
+                    raise ValueError(
+                        f"Refusing to overwrite already-packed/verified triage run '{triage_id}' "
+                        f"(status={ex_status_norm or 'PACKED'}) for run '{rid}'."
+                    ) from exc
+                if not isinstance(stored_assets_raw, list) or not isinstance(stored_findings_raw, list):
+                    raise ValueError(
+                        f"Refusing to overwrite already-packed/verified triage run '{triage_id}' "
+                        f"(status={ex_status_norm or 'PACKED'}) for run '{rid}'."
+                    )
+                stored_assets = {str(x).strip() for x in stored_assets_raw if str(x or "").strip()}
+                stored_findings = {str(x).strip() for x in stored_findings_raw if str(x or "").strip()}
+                incoming_assets = {str(x).strip() for x in target_asset_ids if str(x or "").strip()}
+                incoming_findings = {str(x).strip() for x in target_finding_ids if str(x or "").strip()}
+                if incoming_assets != stored_assets or incoming_findings != stored_findings:
+                    raise ValueError(
+                        f"Refusing to mutate scope of already-packed/verified triage run '{triage_id}' "
+                        f"for run '{rid}'."
+                    )
+                raise ValueError(
+                    f"Refusing to overwrite already-packed/verified triage run '{triage_id}' "
+                    f"(status={ex_status_norm or 'PACKED'}) for run '{rid}'."
+                )
+
+        conn.execute(
+            """
+            INSERT INTO triage_runs (
+                triage_id, run_id, handoff_id, created_at_utc, updated_at_utc,
+                schema_version, status, verdict, selector_json,
+                target_asset_ids_json, target_finding_ids_json, playbook_ids_json,
+                routing_trace_json, plan_sha256, manifest_sha256, plan_json,
+                manifest_json, bundle_path, ioc_hit_count, metadata_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, ?, 0, ?)
+            ON CONFLICT (run_id, triage_id) DO UPDATE SET
+                handoff_id = COALESCE(EXCLUDED.handoff_id, triage_runs.handoff_id),
+                updated_at_utc = EXCLUDED.updated_at_utc,
+                schema_version = EXCLUDED.schema_version,
+                status = CASE
+                    WHEN UPPER(TRIM(COALESCE(triage_runs.status, ''))) IN ('PACKED', 'VERIFIED')
+                      OR COALESCE(TRIM(triage_runs.manifest_sha256), '') != ''
+                    THEN triage_runs.status
+                    ELSE EXCLUDED.status
+                END,
+                verdict = CASE
+                    WHEN UPPER(TRIM(COALESCE(triage_runs.status, ''))) IN ('PACKED', 'VERIFIED')
+                      OR COALESCE(TRIM(triage_runs.manifest_sha256), '') != ''
+                    THEN triage_runs.verdict
+                    ELSE NULL
+                END,
+                selector_json = EXCLUDED.selector_json,
+                target_asset_ids_json = CASE
+                    WHEN UPPER(TRIM(COALESCE(triage_runs.status, ''))) IN ('PACKED', 'VERIFIED')
+                      OR COALESCE(TRIM(triage_runs.manifest_sha256), '') != ''
+                    THEN triage_runs.target_asset_ids_json
+                    ELSE EXCLUDED.target_asset_ids_json
+                END,
+                target_finding_ids_json = CASE
+                    WHEN UPPER(TRIM(COALESCE(triage_runs.status, ''))) IN ('PACKED', 'VERIFIED')
+                      OR COALESCE(TRIM(triage_runs.manifest_sha256), '') != ''
+                    THEN triage_runs.target_finding_ids_json
+                    ELSE EXCLUDED.target_finding_ids_json
+                END,
+                playbook_ids_json = EXCLUDED.playbook_ids_json,
+                routing_trace_json = EXCLUDED.routing_trace_json,
+                plan_sha256 = EXCLUDED.plan_sha256,
+                plan_json = EXCLUDED.plan_json,
+                bundle_path = COALESCE(EXCLUDED.bundle_path, triage_runs.bundle_path),
+                metadata_json = EXCLUDED.metadata_json
+            """,
+            [
+                triage_id,
+                rid,
+                handoff_id,
+                created_at_utc,
+                updated_at_utc,
+                schema_version,
+                status,
+                verdict,
+                selector_json,
+                target_aids_json,
+                target_fids_json,
+                playbook_ids_json,
+                routing_trace_json,
+                plan_sha256,
+                plan_json,
+                bundle_path_str,
+                metadata_json,
+            ],
+        )
+
+    saved = get_triage_run(db, triage_id=triage_id, run_id=rid)
+    if saved is None:
+        raise RuntimeError(f"Failed to reload persisted triage run '{triage_id}' for run '{rid}'.")
+    return saved
+
+
+def _normalize_triage_digest_hex(value: Any) -> str:
+    s = str(value or "").strip().lower()
+    if s.startswith("sha256:"):
+        s = s[7:].strip()
+    if len(s) == 64 and all(ch in "0123456789abcdef" for ch in s):
+        return s
+    return ""
+
+
+def update_triage_run_evidence(
+    db: Any,
+    *,
+    run_id: str,
+    triage_id: str,
+    manifest: Dict[str, Any],
+    status: str = "PACKED",
+    bundle_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Atomically record a packed/verified TriageEvidenceManifest@1.0 onto an existing `triage_runs` row."""
+    if not isinstance(manifest, dict):
+        raise ValueError(f"Expected dict manifest payload, got {type(manifest).__name__}.")
+
+    rid = str(run_id or "").strip()
+    tid = str(triage_id or "").strip()
+    norm_status = str(status or "").strip().upper()
+    if not rid or "\x00" in rid:
+        raise ValueError("update_triage_run_evidence requires a non-empty 'run_id'.")
+    if not tid or "\x00" in tid:
+        raise ValueError("update_triage_run_evidence requires a non-empty 'triage_id'.")
+    if not norm_status or "\x00" in norm_status:
+        raise ValueError("update_triage_run_evidence requires a non-empty 'status'.")
+    if norm_status not in ("PACKED", "VERIFIED"):
+        raise ValueError(
+            f"update_triage_run_evidence status must be 'PACKED' or 'VERIFIED', got {status!r}."
+        )
+
+    manifest_tid = _safe_optional_str(manifest.get("triage_id"))
+    if manifest_tid is not None and manifest_tid != tid:
+        raise ValueError(
+            f"Evidence manifest triage_id '{manifest_tid}' does not match target triage_id '{tid}'."
+        )
+    manifest_rid = _safe_optional_str(manifest.get("run_id"))
+    if manifest_rid is not None and manifest_rid != rid:
+        raise ValueError(
+            f"Evidence manifest run_id '{manifest_rid}' does not match target run_id '{rid}'."
+        )
+
+    analysis = manifest.get("analysis") if isinstance(manifest.get("analysis"), dict) else {}
+    verdict = _safe_optional_str(analysis.get("verdict")) or _safe_optional_str(manifest.get("verdict"))
+    hits = analysis.get("hits") if isinstance(analysis.get("hits"), list) else []
+    ioc_hit_count = len(hits)
+
+    manifest_json = _strict_json_dumps(manifest, sort_keys=True)
+    integrity_obj = manifest.get("integrity") if isinstance(manifest.get("integrity"), dict) else {}
+    manifest_sha256 = (
+        _safe_optional_str(integrity_obj.get("payload_sha256"))
+        or hashlib.sha256(manifest_json.encode("utf-8")).hexdigest()
+    )
+    updated_at_utc = _utc_now_z()
+    bundle_path_str = str(bundle_path) if bundle_path is not None else None
+
+    manifest_scope = manifest.get("scope") if isinstance(manifest.get("scope"), dict) else {}
+    manifest_assets = {
+        str(x).strip()
+        for x in (manifest_scope.get("asset_ids") or [])
+        if str(x or "").strip()
+    }
+    manifest_findings = {
+        str(x).strip()
+        for x in (manifest_scope.get("finding_ids") or [])
+        if str(x or "").strip()
+    }
+
+    ensure_v21_schema(db)
+    with _db_transaction(db) as conn:
+        exists_row = conn.execute(
+            """
+            SELECT
+                target_asset_ids_json,
+                target_finding_ids_json,
+                status,
+                verdict,
+                manifest_sha256,
+                manifest_json
+            FROM triage_runs
+            WHERE run_id = ? AND triage_id = ?
+            LIMIT 1
+            """,
+            [rid, tid],
+        ).fetchone()
+        if exists_row is None:
+            raise ValueError(f"Triage run '{tid}' for run '{rid}' does not exist.")
+        try:
+            stored_assets_raw = json.loads(exists_row[0]) if exists_row[0] else []
+            stored_findings_raw = json.loads(exists_row[1]) if exists_row[1] else []
+        except Exception as exc:
+            raise ValueError(
+                f"Stored scope metadata for triage run '{tid}' (run '{rid}') is malformed."
+            ) from exc
+        stored_assets = {
+            str(x).strip() for x in (stored_assets_raw or []) if str(x or "").strip()
+        }
+        stored_findings = {
+            str(x).strip() for x in (stored_findings_raw or []) if str(x or "").strip()
+        }
+        if manifest_assets != stored_assets or manifest_findings != stored_findings:
+            raise ValueError(
+                f"Triage evidence manifest scope for '{tid}' (run '{rid}') does not match stored triage_runs target scope."
+            )
+
+        existing_status = str(exists_row[2] or "").strip().upper()
+        existing_verdict = _safe_optional_str(exists_row[3])
+        existing_manifest_sha256 = _safe_optional_str(exists_row[4])
+        existing_manifest_json = exists_row[5]
+
+        if existing_status == "VERIFIED":
+            if norm_status != "VERIFIED":
+                raise ValueError(
+                    f"Refusing to downgrade VERIFIED triage run '{tid}' (run '{rid}') to status '{norm_status}'."
+                )
+            stored_sha_norm = _normalize_triage_digest_hex(existing_manifest_sha256)
+            incoming_sha_norm = _normalize_triage_digest_hex(manifest_sha256)
+            if (
+                not stored_sha_norm
+                or not incoming_sha_norm
+                or not hmac.compare_digest(stored_sha_norm, incoming_sha_norm)
+            ):
+                raise ValueError(
+                    f"Refusing to mutate manifest_sha256 of VERIFIED triage run '{tid}' (run '{rid}')."
+                )
+            if (existing_verdict or "") != (verdict or ""):
+                raise ValueError(
+                    f"Refusing to mutate verdict of VERIFIED triage run '{tid}' (run '{rid}') "
+                    f"from {existing_verdict!r} to {verdict!r}."
+                )
+            existing_manifest_obj: Dict[str, Any] = {}
+            if existing_manifest_json:
+                try:
+                    parsed_existing = json.loads(existing_manifest_json)
+                except Exception as exc:
+                    raise ValueError(
+                        f"Stored manifest_json for VERIFIED triage run '{tid}' (run '{rid}') is malformed."
+                    ) from exc
+                if isinstance(parsed_existing, dict):
+                    existing_manifest_obj = parsed_existing
+            if existing_manifest_obj:
+                existing_body_sha = hashlib.sha256(
+                    _strict_json_dumps(
+                        {k: v for k, v in existing_manifest_obj.items() if k != "integrity"},
+                        sort_keys=True,
+                        separators=(",", ":"),
+                    ).encode("utf-8")
+                ).hexdigest()
+                incoming_body_sha = hashlib.sha256(
+                    _strict_json_dumps(
+                        {k: v for k, v in manifest.items() if k != "integrity"},
+                        sort_keys=True,
+                        separators=(",", ":"),
+                    ).encode("utf-8")
+                ).hexdigest()
+                if not hmac.compare_digest(existing_body_sha, incoming_body_sha):
+                    raise ValueError(
+                        f"Refusing to mutate manifest body of VERIFIED triage run '{tid}' (run '{rid}')."
+                    )
+            existing_integrity = (
+                existing_manifest_obj.get("integrity")
+                if isinstance(existing_manifest_obj.get("integrity"), dict)
+                else {}
+            )
+            existing_sums_sha = _normalize_triage_digest_hex(
+                existing_integrity.get("sha256sums_sha256")
+            )
+            if existing_sums_sha:
+                incoming_sums_sha = _normalize_triage_digest_hex(
+                    integrity_obj.get("sha256sums_sha256")
+                )
+                if not incoming_sums_sha or not hmac.compare_digest(
+                    existing_sums_sha, incoming_sums_sha
+                ):
+                    raise ValueError(
+                        f"Refusing to mutate SHA256SUMS digest of VERIFIED triage run '{tid}' (run '{rid}')."
+                    )
+            existing_sig_alg = str(existing_integrity.get("signature_alg") or "").strip().lower()
+            incoming_sig_alg = str(integrity_obj.get("signature_alg") or "").strip().lower()
+            if existing_sig_alg == "hmac-sha256":
+                if incoming_sig_alg != "hmac-sha256":
+                    raise ValueError(
+                        f"Refusing to downgrade HMAC-signed VERIFIED triage run '{tid}' (run '{rid}') to an unsigned manifest."
+                    )
+                existing_mac = _normalize_triage_digest_hex(existing_integrity.get("hmac_sha256"))
+                incoming_mac = _normalize_triage_digest_hex(integrity_obj.get("hmac_sha256"))
+                if (
+                    not existing_mac
+                    or not incoming_mac
+                    or not hmac.compare_digest(existing_mac, incoming_mac)
+                ):
+                    raise ValueError(
+                        f"Refusing to mutate HMAC signature of VERIFIED triage run '{tid}' (run '{rid}')."
+                    )
+        conn.execute(
+            """
+            UPDATE triage_runs
+            SET
+                updated_at_utc = ?,
+                status = ?,
+                verdict = ?,
+                manifest_sha256 = ?,
+                manifest_json = ?,
+                bundle_path = COALESCE(?, bundle_path),
+                ioc_hit_count = ?
+            WHERE run_id = ? AND triage_id = ?
+            """,
+            [
+                updated_at_utc,
+                norm_status,
+                verdict,
+                manifest_sha256,
+                manifest_json,
+                bundle_path_str,
+                ioc_hit_count,
+                rid,
+                tid,
+            ],
+        )
+
+    updated = get_triage_run(db, triage_id=tid, run_id=rid)
+    if updated is None:
+        raise RuntimeError(f"Failed to reload updated triage run '{tid}' for run '{rid}'.")
+    return updated
+
+
+def get_triage_run(
+    db: Any,
+    *,
+    triage_id: str,
+    run_id: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Fetch a stored BOD 26-04 forensic triage run by ID (returning None on pre-v2.2 RO DBs)."""
+    conn = _get_conn(db)
+    if not _table_exists(conn, "triage_runs"):
+        return None
+    tid = str(triage_id or "").strip()
+    if not tid:
+        return None
+    if run_id is not None:
+        cursor = conn.execute(
+            """
+            SELECT
+                triage_id, run_id, handoff_id, created_at_utc, updated_at_utc,
+                schema_version, status, verdict, selector_json,
+                target_asset_ids_json, target_finding_ids_json, playbook_ids_json,
+                routing_trace_json, plan_sha256, manifest_sha256, plan_json,
+                manifest_json, bundle_path, ioc_hit_count, metadata_json
+            FROM triage_runs
+            WHERE triage_id = ? AND run_id = ?
+            ORDER BY updated_at_utc DESC, created_at_utc DESC
+            LIMIT 1
+            """,
+            [tid, str(run_id)],
+        )
+    else:
+        cursor = conn.execute(
+            """
+            SELECT
+                triage_id, run_id, handoff_id, created_at_utc, updated_at_utc,
+                schema_version, status, verdict, selector_json,
+                target_asset_ids_json, target_finding_ids_json, playbook_ids_json,
+                routing_trace_json, plan_sha256, manifest_sha256, plan_json,
+                manifest_json, bundle_path, ioc_hit_count, metadata_json
+            FROM triage_runs
+            WHERE triage_id = ?
+            ORDER BY updated_at_utc DESC, created_at_utc DESC, run_id DESC
+            LIMIT 1
+            """,
+            [tid],
+        )
+    row = cursor.fetchone()
+    if row is None:
+        return None
+    cols = [d[0] for d in cursor.description]
+    return _decode_triage_run_row(cols, row)
+
+
+def list_triage_runs(
+    db: Any,
+    *,
+    run_id: Optional[str] = None,
+    limit: int = 200,
+) -> List[Dict[str, Any]]:
+    """List recorded BOD 26-04 forensic triage runs newest-first (returning [] on pre-v2.2 RO DBs)."""
+    conn = _get_conn(db)
+    if not _table_exists(conn, "triage_runs"):
+        return []
+    if isinstance(limit, bool) or not isinstance(limit, int):
+        raise ValueError(f"limit must be an integer, got {limit!r}.")
+    bounded_limit = max(1, min(int(limit), 10_000))
+    if run_id is not None:
+        cursor = conn.execute(
+            """
+            SELECT
+                triage_id, run_id, handoff_id, created_at_utc, updated_at_utc,
+                schema_version, status, verdict, selector_json,
+                target_asset_ids_json, target_finding_ids_json, playbook_ids_json,
+                routing_trace_json, plan_sha256, manifest_sha256, plan_json,
+                manifest_json, bundle_path, ioc_hit_count, metadata_json
+            FROM triage_runs
+            WHERE run_id = ?
+            ORDER BY created_at_utc DESC, triage_id ASC
+            LIMIT ?
+            """,
+            [str(run_id), bounded_limit],
+        )
+    else:
+        cursor = conn.execute(
+            """
+            SELECT
+                triage_id, run_id, handoff_id, created_at_utc, updated_at_utc,
+                schema_version, status, verdict, selector_json,
+                target_asset_ids_json, target_finding_ids_json, playbook_ids_json,
+                routing_trace_json, plan_sha256, manifest_sha256, plan_json,
+                manifest_json, bundle_path, ioc_hit_count, metadata_json
+            FROM triage_runs
+            ORDER BY created_at_utc DESC, triage_id ASC
+            LIMIT ?
+            """,
+            [bounded_limit],
+        )
+    cols = [d[0] for d in cursor.description]
+    return [_decode_triage_run_row(cols, r) for r in cursor.fetchall()]
 
 
 def get_run_summary_counts(db: Any, run_id: str) -> Dict[str, Any]:

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -19,6 +20,18 @@ from vulnparse_pin.cli.subcommands.shared import (
 from vulnparse_pin.core.assets_context import AssetContextMatcher
 from vulnparse_pin.storage.db import VppDatabase, _check_no_symlinks_or_loops
 from vulnparse_pin.storage.repositories import list_runs
+
+
+def _validate_cli_path(raw: Any, flag_name: str, *, required: bool = True) -> Optional[str]:
+    """Validate a raw CLI path value before Path(...) conversion; reject None/empty/whitespace/NUL."""
+    if raw is None:
+        if required:
+            raise VppError(f"{flag_name} must be a non-empty path without NUL bytes.", exit_code=2)
+        return None
+    raw_str = os.fspath(raw) if isinstance(raw, os.PathLike) else str(raw)
+    if not isinstance(raw_str, str) or not raw_str.strip() or "\x00" in raw_str:
+        raise VppError(f"{flag_name} must be a non-empty path without NUL bytes.", exit_code=2)
+    return raw_str.strip()
 
 
 def run_assets_command(args: Any) -> int:
@@ -54,6 +67,10 @@ def run_assets_command(args: Any) -> int:
     pfh = runtime.pfh
 
     json_output = bool(getattr(args, "json_output", False))
+    out_arg = _validate_cli_path(getattr(args, "output", None), "--output", required=False)
+    out_md_arg = _validate_cli_path(getattr(args, "output_md", None), "--output-md", required=False)
+    merge_arg = _validate_cli_path(getattr(args, "merge", None), "--merge", required=False)
+    assets_arg = _validate_cli_path(getattr(args, "assets", None), "--assets", required=False)
 
     if action == "compile":
         col_map: Dict[str, str] = {}
@@ -63,13 +80,15 @@ def run_assets_command(args: Any) -> int:
 
         checked_inputs: List[Path] = []
         for inp in getattr(args, "inputs", None) or []:
+            inp_str = _validate_cli_path(inp, "input path", required=True)
+            assert inp_str is not None
             # Raw inventory export sources are unconditionally fail-closed on symlinks
             # (matching inventory_compiler._read_bytes_safe Pillar 4 invariant).
             try:
-                check_sym_fn(Path(inp).expanduser(), label="Inventory Export")
+                check_sym_fn(Path(inp_str).expanduser(), label="Inventory Export")
             except ValueError as exc:
                 raise VppError(str(exc), exit_code=1) from exc
-            checked_inputs.append(pfh.ensure_readable_file(inp, label="Inventory Export"))
+            checked_inputs.append(pfh.ensure_readable_file(inp_str, label="Inventory Export"))
         try:
             compiled = compile_inventory_sources(
                 checked_inputs,
@@ -84,9 +103,8 @@ def run_assets_command(args: Any) -> int:
 
         stats = dict(compiled.get("stats") or {})
         out_doc: Dict[str, Any] = {"version": "v2", "rules": list(compiled.get("rules") or [])}
-        merge_arg = getattr(args, "merge", None)
         merge_stats: Optional[Dict[str, int]] = None
-        if merge_arg:
+        if merge_arg is not None:
             if getattr(pfh, "forbid_symlinks_read", True):
                 try:
                     check_sym_fn(Path(merge_arg).expanduser(), label="Existing Assets Config")
@@ -107,8 +125,7 @@ def run_assets_command(args: Any) -> int:
             except Exception as exc:
                 raise VppError(f"Failed to merge compiled rules with '{merge_arg}': {exc}", exit_code=1) from exc
 
-        out_arg = getattr(args, "output", None)
-        if out_arg:
+        if out_arg is not None:
             out_path = auth_out_fn(pfh, out_arg, label="Compiled Assets YAML")
             try:
                 written = write_assets_yaml(out_path, out_doc, pfh=pfh)
@@ -162,10 +179,11 @@ def run_assets_command(args: Any) -> int:
         return 0
 
     if action == "audit":
-        db_path = auth_db_fn(pfh, args.db, read_only=True)
+        db_str = _validate_cli_path(getattr(args, "db", None), "--db", required=True)
+        assert db_str is not None
+        db_path = auth_db_fn(pfh, db_str, read_only=True)
         asset_matcher: Optional[AssetContextMatcher] = None
-        assets_arg = getattr(args, "assets", None)
-        if assets_arg:
+        if assets_arg is not None:
             asset_matcher, _ = load_assets_fn(pfh, assets_arg)
 
         try:
@@ -182,9 +200,9 @@ def run_assets_command(args: Any) -> int:
         except Exception as exc:
             raise VppError(f"Assets audit failed: {exc}", exit_code=1) from exc
 
-        if getattr(args, "output_md", None):
+        if out_md_arg is not None:
             md_text = render_assets_audit_markdown(audit)
-            written_md = write_text_fn(pfh, Path(args.output_md), md_text, label="Assets Audit Markdown")
+            written_md = write_text_fn(pfh, Path(out_md_arg), md_text, label="Assets Audit Markdown")
             if not json_output:
                 print(f"[OK] Wrote assets audit report: {written_md}")
 
@@ -220,7 +238,9 @@ def run_assets_command(args: Any) -> int:
         return 0
 
     if action == "bootstrap":
-        db_path = auth_db_fn(pfh, args.db, read_only=True)
+        db_str = _validate_cli_path(getattr(args, "db", None), "--db", required=True)
+        assert db_str is not None
+        db_path = auth_db_fn(pfh, db_str, read_only=True)
         try:
             with db_cls(db_path, read_only=True) as db:
                 runs = list_runs_fn(db)
@@ -237,9 +257,8 @@ def run_assets_command(args: Any) -> int:
         except Exception as exc:
             raise VppError(f"Assets bootstrap failed: {exc}", exit_code=1) from exc
 
-        merge_arg = getattr(args, "merge", None)
         merge_stats = None
-        if merge_arg:
+        if merge_arg is not None:
             if getattr(pfh, "forbid_symlinks_read", True):
                 try:
                     check_sym_fn(Path(merge_arg).expanduser(), label="Existing Assets Config")
@@ -258,8 +277,7 @@ def run_assets_command(args: Any) -> int:
             except Exception as exc:
                 raise VppError(f"Failed to merge bootstrapped stubs with '{merge_arg}': {exc}", exit_code=1) from exc
 
-        out_arg = getattr(args, "output", None)
-        if out_arg:
+        if out_arg is not None:
             out_path = auth_out_fn(pfh, out_arg, label="Bootstrapped Assets YAML")
             written = write_assets_yaml(out_path, out_doc, pfh=pfh)
             if json_output:
@@ -319,7 +337,12 @@ def run_simulate_command(args: Any) -> int:
         return 0
     pfh = runtime.pfh
 
-    db_path = auth_db_fn(pfh, args.db, read_only=True)
+    db_str = _validate_cli_path(getattr(args, "db", None), "--db", required=True)
+    assert db_str is not None
+    out_html_arg = _validate_cli_path(getattr(args, "output_html", None), "--output-html", required=False)
+    out_md_arg = _validate_cli_path(getattr(args, "output_md", None), "--output-md", required=False)
+    out_json_arg = _validate_cli_path(getattr(args, "output_json", None), "--output-json", required=False)
+    db_path = auth_db_fn(pfh, db_str, read_only=True)
     action_ids = [str(x).strip() for x in (getattr(args, "action_id", None) or []) if str(x).strip()]
     top_n = getattr(args, "top", None)
     action_types = [str(x).strip() for x in (getattr(args, "action_type", None) or []) if str(x).strip()]
@@ -350,10 +373,10 @@ def run_simulate_command(args: Any) -> int:
                 target_risk_pct=target_risk_pct,
             )
 
-            if getattr(args, "output_html", None):
+            if out_html_arg is not None:
                 sim_html = render_simulator_html(db, run_id)
                 written_html = write_text_fn(
-                    pfh, Path(args.output_html), sim_html, label="Interactive Simulator HTML"
+                    pfh, Path(out_html_arg), sim_html, label="Interactive Simulator HTML"
                 )
                 if not getattr(args, "json_output", False):
                     print(f"[OK] Exported simulator-html: {written_html}")
@@ -362,14 +385,14 @@ def run_simulate_command(args: Any) -> int:
     except Exception as exc:
         raise VppError(f"Remediation simulation failed: {exc}", exit_code=1) from exc
 
-    if getattr(args, "output_md", None):
+    if out_md_arg is not None:
         md_text = render_simulation_markdown(sim)
-        written_md = write_text_fn(pfh, Path(args.output_md), md_text, label="Simulation QBR Markdown")
+        written_md = write_text_fn(pfh, Path(out_md_arg), md_text, label="Simulation QBR Markdown")
         if not getattr(args, "json_output", False):
             print(f"[OK] Exported simulation Markdown: {written_md}")
 
-    if getattr(args, "output_json", None):
-        out_json = auth_out_fn(pfh, args.output_json, label="Simulation JSON")
+    if out_json_arg is not None:
+        out_json = auth_out_fn(pfh, out_json_arg, label="Simulation JSON")
         with pfh.open_for_write(out_json, mode="w", encoding="utf-8", label="Simulation JSON") as fh:
             json.dump(sim, fh, indent=2, sort_keys=True, allow_nan=False)
             fh.write("\n")

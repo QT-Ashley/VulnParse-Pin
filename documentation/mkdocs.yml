@@ -20,11 +20,16 @@ nav:
     - Licensing: Licensing.md
   - Installation and Usage:
     - Getting Started in 5 Minutes: Getting Started In 5 Minutes.md
+    - Quickstart - Solo SysAdmin and Power Users: Quickstart - Solo SysAdmin and Power Users.md
+    - Quickstart - MSP and Pentester: Quickstart - MSP and Pentester.md
+    - Quickstart - DevSecOps, CI, and SRE: Quickstart - DevSecOps CI and SRE.md
+    - Quickstart - FCEB Operators: Quickstart - FCEB Operators.md
     - Operator Tutorial: Operator Tutorial.md
     - Installation: Installation.md
     - Usage: Usage.md
     - Workflow Examples: Workflow Examples.md
     - Remediation Handoff and GitOps: Remediation Handoff and GitOps Workflows.md
+    - BOD 26-04 Forensic Triage Tutorial: BOD 26-04 Forensic Triage Tutorial.md
     - Deployment Options: Deployment Options.md
     - Testing Guide: Testing Guide.md
     - Output Interpretation: Output Interpretation.md
@@ -61,6 +66,7 @@ nav:
     - Caching Deep Dive: Caching Deep Dive.md
     - Runtime Policy Deep Dive: Runtime Policy Deep Dive.md
     - Scoring and Prioritization Deep Dive: Scoring and Prioritization Deep Dive.md
+    - Forensic Triage Technical Deep Dive: Forensic Triage Technical Deep Dive.md
     - ACI Feature Explanation: ACI Feature Explanation.md
     - ACI Rule Authoring Tutorial: ACI Rule Authoring Tutorial.md
     - ACI Technical Deep Dive: ACI Technical Deep Dive.md

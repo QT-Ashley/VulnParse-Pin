@@ -145,6 +145,7 @@ from vulnparse_pin.cli.subcommands.surfaces_cmd import (
     run_mcp_command,
     run_ui_command,
 )
+from vulnparse_pin.cli.subcommands.triage_cmd import run_triage_command
 from vulnparse_pin.core.apppaths import AppPaths
 from vulnparse_pin.core.assets_context import (
     AssetContextMatcher,
@@ -202,9 +203,20 @@ from vulnparse_pin.storage.repositories import (
     ensure_run,
     get_run_summary_counts,
     get_shadow_assets,
+    get_triage_run,
     insert_ledger_events,
     list_runs,
+    list_triage_runs,
     save_remediation_handoff,
+    save_triage_run,
+    update_triage_run_evidence,
+)
+from vulnparse_pin.triage import (
+    build_triage_plan,
+    load_playbooks_from_dir,
+    pack_triage_evidence,
+    verify_triage_evidence_bundle,
+    write_triage_plan_kit,
 )
 from vulnparse_pin.utils.cvss_utils import compute_cvss_base_score, resolve_effective_cvss_fields
 from vulnparse_pin.utils.feed_cache import FeedCacheManager

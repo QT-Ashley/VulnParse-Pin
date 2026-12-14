@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
+import json
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
@@ -147,7 +149,17 @@ class ACIModel:
             has_exploit=has_exploit,
             in_kev=in_kev,
         )
-        sig_key = f"{text}\x1f{','.join(structured)}\x1f{int(has_exploit)}{int(in_kev)}{int('remote_port' in numeric)}"
+        sig_canonical = json.dumps(
+            {
+                "text": text,
+                "numeric": sorted((str(k), float(v)) for k, v in numeric.items()),
+                "structured": list(structured),
+            },
+            ensure_ascii=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        )
+        sig_key = hashlib.sha256(sig_canonical.encode("utf-8")).hexdigest()
         probs, attr_by_label = self.engine.predict_signature(
             sig_key,
             text=text,
@@ -175,10 +187,13 @@ class ACIModel:
                         "direction": str(item["direction"]),
                     }
 
-        top_attributions = sorted(
-            merged_by_feature.values(),
-            key=lambda item: (-abs(float(item["contribution"])), str(item["feature"])),
-        )[: max(1, int(top_k))]
+        top_attributions = [
+            dict(item)
+            for item in sorted(
+                merged_by_feature.values(),
+                key=lambda item: (-abs(float(item["contribution"])), str(item["feature"])),
+            )[: max(1, int(top_k))]
+        ]
 
         rounded_probs = {lbl: round(float(probs.get(lbl, 0.0)), 4) for lbl in self.engine.labels}
         confidence = round(max(probs.values(), default=0.0), 6)

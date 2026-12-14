@@ -34,6 +34,7 @@ SUBCOMMANDS = frozenset({
     "mcp",
     "assets",
     "simulate",
+    "triage",
 })
 
 _DEMO_NMAP_SAMPLE_NAME = "base_test_nmap.xml"
@@ -81,6 +82,12 @@ _VALUE_TAKING_FLAGS = frozenset({
     "--mcp-scopes", "--handoff-hmac-env", "--webhook-url", "--verify-handoff", "--base",
     "--vex", "--vulncheck-kev", "--euvd", "--vulncheck-token-env",
     "--output-fragment", "--fragment-dir", "--expected-sha256",
+    "--triage-manifest", "--asset-id",
+    "--collection-workspace", "--cve", "--handoff", "--playbook-dir",
+    "--min-free-mb", "--max-artifact-mb", "--max-bundle-mb",
+    "--plan", "--artifacts-dir", "--archive", "--triage-hmac-env",
+    "--emit-decision-fragment", "--decision-status", "--decision-owner",
+    "--decision-rationale", "--decision-expires-at",
 })
 
 
@@ -453,7 +460,14 @@ def _preprocess_legacy_argv(raw_argv: Sequence[str]) -> tuple[list[str], bool]:
     return tokens, False
 
 
-def _add_common_runtime_options(parser: argparse.ArgumentParser) -> None:
+def _add_common_runtime_options(
+    parser: argparse.ArgumentParser,
+    *,
+    suppress_defaults: bool = False,
+) -> None:
+    def _d(val: Any) -> Any:
+        return argparse.SUPPRESS if suppress_defaults else val
+
     gen_group = parser.add_argument_group("General Options", "General runtime flags.")
     file_group = parser.add_argument_group(
         "Filesystem Options",
@@ -461,11 +475,11 @@ def _add_common_runtime_options(parser: argparse.ArgumentParser) -> None:
     )
     port_group = parser.add_argument_group("Portability", "Options to run VulnParse in a portable setting.")
 
-    gen_group.add_argument("--log-file", "-Lf", default="vulnparse_pin.log", help="Log file destination.")
+    gen_group.add_argument("--log-file", "-Lf", default=_d("vulnparse_pin.log"), help="Log file destination.")
     gen_group.add_argument(
         "--log-level",
         "-Ll",
-        default="INFO",
+        default=_d("INFO"),
         choices=["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"],
         help="Sets logging level for log.",
         type=valid_log_level,
@@ -483,13 +497,14 @@ def _add_common_runtime_options(parser: argparse.ArgumentParser) -> None:
         "--forbid-symlinks_read",
         "-Sr",
         action="store_true",
-        default=True,
+        default=_d(True),
         help="Disables following symlinks when resolving paths during read operations (default: enabled).",
     )
     file_group.add_argument(
         "--allow-symlinks-read",
         dest="forbid_symlinks_read",
         action="store_false",
+        default=_d(True),
         help="Explicitly allow following symlinks when resolving paths during read operations.",
     )
     file_group.add_argument(
@@ -497,28 +512,28 @@ def _add_common_runtime_options(parser: argparse.ArgumentParser) -> None:
         "--forbid-symlinks_write",
         "-Sw",
         action="store_true",
-        default=True,
+        default=_d(True),
         help="Disables following symlinks when resolving paths during write operations.",
     )
     file_group.add_argument(
         "--enforce-root-read",
         "-err",
         action="store_true",
-        default=False,
+        default=_d(False),
         help="Enforces read operations only on files located within the list of acceptable roots.",
     )
     file_group.add_argument(
         "--enforce-root-write",
         "-erw",
         action="store_true",
-        default=True,
+        default=_d(True),
         help="Enforces write operations only on files located within the list of acceptable roots.",
     )
     file_group.add_argument(
         "--file-mode",
         "-fm",
         type=parse_mode,
-        default=0o600,
+        default=_d(0o600),
         metavar="0o600",
         help="POSIX ONLY - Enables file-level chmod permissions on file write operations (octal).",
     )
@@ -526,14 +541,14 @@ def _add_common_runtime_options(parser: argparse.ArgumentParser) -> None:
         "--dir-mode",
         "-dm",
         type=parse_mode,
-        default=0o700,
+        default=_d(0o700),
         metavar="0o700",
         help="POSIX ONLY - Enables directory-level chmod permissions on directory creation (octal).",
     )
     file_group.add_argument(
         "--debug-path-policy",
         action="store_true",
-        default=False,
+        default=_d(False),
         help="Display path policy for PFHandler and exit.",
     )
 
@@ -541,7 +556,7 @@ def _add_common_runtime_options(parser: argparse.ArgumentParser) -> None:
         "--portable",
         "-P",
         action="store_true",
-        default=False,
+        default=_d(False),
         help="Use ./data folder next to executable/script for application data (config/cache/logs/output).",
     )
 
@@ -835,7 +850,7 @@ def build_parser(prog: str = "vpp") -> tuple[argparse.ArgumentParser, dict[str, 
     )
     diff_p.add_argument(
         "--fail-on",
-        choices=["p1", "p2", "kev", "pre-kev", "stale-assumption", "handoff-unverified", "none"],
+        choices=["p1", "p2", "kev", "pre-kev", "stale-assumption", "handoff-unverified", "triage-unverified", "none"],
         default="none",
         help="Exit with code 2 when specified delta condition triggers.",
     )
@@ -925,12 +940,28 @@ def build_parser(prog: str = "vpp") -> tuple[argparse.ArgumentParser, dict[str, 
     # 6. vpp verify
     verify_p = subparsers.add_parser(
         "verify",
-        help="Verify RunManifest schema, digest, and hash-chained decision ledger.",
+        help="Verify RunManifest or TriageEvidenceManifest schema, digest, and integrity.",
         formatter_class=_OctalAwareDefaultsHelpFormatter,
         allow_abbrev=False,
     )
     _add_common_runtime_options(verify_p)
-    verify_p.add_argument("runmanifest", type=valid_input_file, help="Path to runmanifest JSON file.")
+    verify_p.add_argument(
+        "runmanifest",
+        type=valid_input_file_or_dir,
+        help="Path to runmanifest JSON file, triage evidence bundle directory, manifest JSON, or .tar.gz archive.",
+    )
+    verify_p.add_argument(
+        "--triage-hmac-env",
+        default=None,
+        metavar="ENV_VAR",
+        help="Environment variable holding HMAC-SHA256 signing credential for triage bundle verification (defaults to VP_TRIAGE_HMAC_KEY when set).",
+    )
+    verify_p.add_argument(
+        "--require-hmac",
+        action="store_true",
+        default=False,
+        help="Fail triage bundle verification unless a valid HMAC-SHA256 signature is present and verified.",
+    )
 
     # 7. vpp defer
     defer_p = subparsers.add_parser(
@@ -941,6 +972,7 @@ def build_parser(prog: str = "vpp") -> tuple[argparse.ArgumentParser, dict[str, 
     )
     _add_common_runtime_options(defer_p)
     defer_p.add_argument("--asset", dest="asset_pattern", required=True, metavar="PATTERN", help="Asset ID or glob pattern.")
+    defer_p.add_argument("--asset-id", dest="asset_id", default=None, metavar="ASSET_ID", help="Optional exact canonical asset_id pinned on the decision entry and verified against --triage-manifest scope.")
     defer_p.add_argument("--id", dest="cve_or_rule_id", required=True, metavar="CVE_OR_RULE", help="CVE ID or scanner rule/template ID.")
     defer_p.add_argument("--status", required=True, choices=["deferred", "accepted", "mitigated"], help="Decision status.")
     defer_p.add_argument("--rationale", required=True, metavar="TEXT", help="Audit-defensible rationale.")
@@ -956,6 +988,9 @@ def build_parser(prog: str = "vpp") -> tuple[argparse.ArgumentParser, dict[str, 
     defer_p.add_argument("--output-fragment", default=None, metavar="PATH", help="Emit a schema-validated single-decision YAML fragment to PATH for GitOps PR/MR review without mutating --decisions or DuckDB.")
     defer_p.add_argument("--fragment-dir", default=None, metavar="DIR", help="Emit a schema-validated <decision_id>.yaml fragment inside DIR (e.g. decisions.d/) for GitOps PR/MR review without mutating DuckDB.")
     defer_p.add_argument("--expected-sha256", default=None, metavar="SHA256", help="Optional optimistic concurrency SHA-256 digest (sha256:<hex> or <64-hex>) checked before mutating --decisions.")
+    defer_p.add_argument("--triage-manifest", default=None, metavar="PATH", help="Optional verified CLEAN_NO_IOC_DETECTED TriageEvidenceManifest@1.0 bundle, manifest JSON, or .tar.gz archive to attach BOD 26-04 forensic_evidence.")
+    defer_p.add_argument("--triage-hmac-env", default=None, metavar="ENV_VAR", help="Environment variable holding HMAC-SHA256 signing credential for --triage-manifest verification (defaults to VP_TRIAGE_HMAC_KEY when set).")
+    defer_p.add_argument("--require-hmac", action="store_true", default=False, help="Require a verified HMAC-SHA256 signature on --triage-manifest.")
     defer_p.add_argument("--db", default=None, metavar="PATH", help="Optional .vpp.db to refresh triage decisions.")
     defer_p.add_argument("--run-id", default=None, metavar="ID", help="Optional target run_id when refreshing --db (defaults to latest).")
 
@@ -1066,12 +1101,12 @@ def build_parser(prog: str = "vpp") -> tuple[argparse.ArgumentParser, dict[str, 
         metavar="HOST",
         help="Explicitly allowed HTTP Host/Origin hostname or IP literal (repeatable; required for unspecified wildcard binds).",
     )
-    mcp_p.add_argument("--allow-write", action="store_true", default=False, help="Enable opt-in write MCP tools (scan, deferral, export, handoff).")
+    mcp_p.add_argument("--allow-write", action="store_true", default=False, help="Enable opt-in write MCP tools (scan, deferral, export, handoff, triage).")
     mcp_p.add_argument(
         "--mcp-scopes",
         default=None,
         metavar="SCOPES",
-        help="Comma-separated MCP tool scopes (read,export,handoff,defer,scan); write scopes require --allow-write.",
+        help="Comma-separated MCP tool scopes (read,export,handoff,defer,scan,triage); write scopes require --allow-write.",
     )
     mcp_p.add_argument("--assets", type=valid_input_file_or_dir, default=None, metavar="PATH", help="Optional assets.yaml file or assets.d/ directory for MCP scan tool.")
     mcp_p.add_argument("--decisions", default=None, metavar="PATH", help="Optional decisions.yaml file or decisions.d/ directory for MCP deferral/scan tools.")
@@ -1180,6 +1215,91 @@ def build_parser(prog: str = "vpp") -> tuple[argparse.ArgumentParser, dict[str, 
     sim_p.add_argument("--output-html", default=None, metavar="PATH", help="Write standalone client-shareable interactive simulator HTML.")
     sim_p.add_argument("--json", dest="json_output", action="store_true", default=False, help="Print simulation payload as JSON to stdout.")
 
+    # 14. vpp triage
+    triage_p = subparsers.add_parser(
+        "triage",
+        help="Plan, pack, and verify Automated CISA BOD 26-04 '3-Day Tier' forensic triage bundles.",
+        formatter_class=_OctalAwareDefaultsHelpFormatter,
+        allow_abbrev=False,
+    )
+    _add_common_runtime_options(triage_p)
+    triage_subparsers = triage_p.add_subparsers(
+        dest="triage_action",
+        metavar="{plan,pack,verify}",
+        required=True,
+    )
+
+    triage_plan_p = triage_subparsers.add_parser(
+        "plan",
+        help="Route 3-day BOD 26-04 findings to forensic playbooks and generate offline collection kits.",
+        formatter_class=_OctalAwareDefaultsHelpFormatter,
+        allow_abbrev=False,
+    )
+    _add_common_runtime_options(triage_plan_p, suppress_defaults=True)
+    triage_plan_p.add_argument("--db", default=".vpp.db", metavar="PATH", help="DuckDB workspace path.")
+    triage_plan_p.add_argument("--run-id", default=None, metavar="ID", help="Target run_id (defaults to latest run).")
+    triage_plan_p.add_argument("--output-dir", default=None, metavar="DIR", help="Output kit directory (default: vpp_triage_plan_<run_id>).")
+    triage_plan_p.add_argument("--collection-workspace", default=None, metavar="DIR", help="On-host collection staging workspace directory override.")
+    triage_plan_p.add_argument("--strict-4factor", action="store_true", default=False, help="Restrict selection strictly to 4-factor SSVC 3-day findings.")
+    triage_plan_p.add_argument("--include-14day", action="store_true", default=False, help="Include 14-day BOD 26-04 tier findings in addition to 3-day tier.")
+    triage_plan_p.add_argument("--cve", action="append", default=None, dest="cves", metavar="CVE", help="Filter selection to specific CVE ID(s) (repeatable).")
+    triage_plan_p.add_argument("--asset", action="append", default=None, dest="assets", metavar="ASSET", help="Filter selection to specific asset ID/host/IP selector(s) (repeatable).")
+    triage_plan_p.add_argument("--handoff", default=None, metavar="ID_OR_PATH", help="Scope triage plan to a RemediationHandoff@1.0 ID or handoff JSON file path.")
+    triage_plan_p.add_argument("--playbook-dir", default=None, metavar="DIR", help="Optional custom TriagePlaybook@1.0 YAML directory.")
+    triage_plan_p.add_argument("--min-free-mb", type=int, default=512, metavar="MB", help="Minimum free disk space (MB) enforced by generated collector scripts.")
+    triage_plan_p.add_argument("--max-artifact-mb", type=int, default=64, metavar="MB", help="Maximum per-artifact size (MB) enforced by generated collector scripts.")
+    triage_plan_p.add_argument("--max-bundle-mb", type=int, default=256, metavar="MB", help="Maximum total bundle size (MB) enforced by generated collector scripts.")
+    triage_plan_p.add_argument("--ml-mode", choices=["off", "shadow", "active"], default="active", help="ML routing assistance mode (off, shadow, active).")
+    triage_plan_p.add_argument("--no-record", action="store_true", default=False, help="Do not persist the triage plan into DuckDB triage_runs or ledger_events.")
+
+    triage_pack_p = triage_subparsers.add_parser(
+        "pack",
+        help="Analyze collected forensic artifacts and seal a TriageEvidenceManifest@1.0 evidence bundle.",
+        formatter_class=_OctalAwareDefaultsHelpFormatter,
+        allow_abbrev=False,
+    )
+    _add_common_runtime_options(triage_pack_p, suppress_defaults=True)
+    triage_pack_p.add_argument("--plan", required=True, metavar="PATH_OR_ID", help="Path to triage_plan.json or triage_id stored in --db.")
+    triage_pack_p.add_argument("--artifacts-dir", required=True, metavar="DIR", help="Collected artifacts directory or .tar.gz/.tgz/.zip archive.")
+    triage_pack_p.add_argument("--output-dir", default=None, metavar="DIR", help="Output evidence bundle directory (default: vpp_triage_evidence_<triage_id>).")
+    triage_pack_p.add_argument("--archive", default=None, metavar="PATH", help="Optional deterministic .tar.gz archive output path.")
+    triage_pack_p.add_argument("--hash-only-artifacts", action="store_true", default=False, help="Record SHA-256 digests without copying raw artifact payloads into the sealed bundle.")
+    triage_pack_p.add_argument(
+        "--collected-before-patch",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Record whether forensic artifacts were collected before patching (default: enabled).",
+    )
+    triage_pack_p.add_argument(
+        "--collected-after-patch",
+        dest="collected_before_patch",
+        action="store_false",
+        default=argparse.SUPPRESS,
+        help="Mark forensic artifacts as collected after patching (alias for --no-collected-before-patch).",
+    )
+    triage_pack_p.add_argument("--triage-hmac-env", default=None, metavar="ENV_VAR", help="Environment variable holding optional HMAC-SHA256 signing credential (e.g. VP_TRIAGE_HMAC_KEY).")
+    triage_pack_p.add_argument("--playbook-dir", default=None, metavar="DIR", help="Optional custom TriagePlaybook@1.0 YAML directory.")
+    triage_pack_p.add_argument("--db", default=None, metavar="PATH", help="Optional DuckDB workspace path to resolve --plan triage_id and record packed evidence.")
+    triage_pack_p.add_argument("--emit-decision-fragment", default=None, metavar="PATH", help="Emit GitOps decision YAML fragment(s) to file or .d/ directory (refused unless verdict is CLEAN_NO_IOC_DETECTED).")
+    triage_pack_p.add_argument("--decision-status", choices=["deferred", "accepted", "mitigated"], default="deferred", help="Decision status for --emit-decision-fragment.")
+    triage_pack_p.add_argument("--decision-owner", default=None, metavar="NAME", help="Responsible owner for --emit-decision-fragment.")
+    triage_pack_p.add_argument("--decision-rationale", default=None, metavar="TEXT", help="Audit-defensible rationale for --emit-decision-fragment.")
+    triage_pack_p.add_argument("--decision-expires-at", type=valid_iso_date, default=None, metavar="YYYY-MM-DD", help="Optional expiration date (YYYY-MM-DD or ISO-8601) for --emit-decision-fragment.")
+    triage_pack_p.add_argument("--fail-on", choices=["none", "suspicious", "inconclusive"], default="none", help="Exit with code 2 if analysis verdict triggers the specified policy gate.")
+
+    triage_verify_p = triage_subparsers.add_parser(
+        "verify",
+        help="Cryptographically verify a sealed TriageEvidenceManifest@1.0 bundle, manifest, or archive.",
+        formatter_class=_OctalAwareDefaultsHelpFormatter,
+        allow_abbrev=False,
+    )
+    _add_common_runtime_options(triage_verify_p, suppress_defaults=True)
+    triage_verify_p.add_argument("target", metavar="TARGET", help="Path to evidence bundle directory, triage_evidence_manifest.json, or .tar.gz archive.")
+    triage_verify_p.add_argument("--triage-hmac-env", default=None, metavar="ENV_VAR", help="Environment variable holding HMAC-SHA256 signing credential (defaults to VP_TRIAGE_HMAC_KEY when set).")
+    triage_verify_p.add_argument("--require-hmac", action="store_true", default=False, help="Fail verification unless a valid HMAC-SHA256 signature is present and verified.")
+    triage_verify_p.add_argument("--fail-on", choices=["tamper", "suspicious", "inconclusive"], default="tamper", help="Policy gate mode (exit 1 on tamper, exit 2 on verdict policy breach).")
+    triage_verify_p.add_argument("--db", default=None, metavar="PATH", help="Optional DuckDB workspace path to record VERIFIED status and ledger event.")
+
     return parser, {
         "scan": scan_p,
         "demo": demo_p,
@@ -1194,6 +1314,7 @@ def build_parser(prog: str = "vpp") -> tuple[argparse.ArgumentParser, dict[str, 
         "mcp": mcp_p,
         "assets": assets_p,
         "simulate": sim_p,
+        "triage": triage_p,
     }
 
 
@@ -1314,13 +1435,21 @@ def get_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
 
     rewritten_pre_sep = rewritten[: rewritten.index("--")] if "--" in rewritten else rewritten
     if "--debug-path-policy" in rewritten_pre_sep and not any(t in ("-h", "--help") for t in rewritten_pre_sep):
-        for subparser in subparsers_map.values():
-            for action in subparser._actions:
+        def _relax_for_debug(subp: argparse.ArgumentParser) -> None:
+            for action in subp._actions:
                 if getattr(action, "required", False):
                     action.required = False
+                if isinstance(action, argparse._SubParsersAction):
+                    for nested in (action.choices or {}).values():
+                        if isinstance(nested, argparse.ArgumentParser):
+                            _relax_for_debug(nested)
+                    continue
                 if not action.option_strings and action.nargs is None:
                     action.nargs = "?"
                     action.default = None
+
+        for subparser in subparsers_map.values():
+            _relax_for_debug(subparser)
 
     args = parser.parse_args(rewritten)
 
@@ -1331,74 +1460,163 @@ def get_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
             file=sys.stderr,
         )
 
+    def _validate_non_empty_cli_path(
+        subp: argparse.ArgumentParser,
+        attr_name: str,
+        flag_name: str,
+    ) -> None:
+        raw_val = getattr(args, attr_name, None)
+        if raw_val is not None:
+            cleaned = str(raw_val).strip()
+            if not cleaned or "\x00" in cleaned:
+                subp.error(f"{flag_name} must be a non-empty path without NUL bytes.")
+            setattr(args, attr_name, Path(cleaned) if isinstance(raw_val, Path) else cleaned)
+
     if args.command == "scan":
         _validate_scan_args(subparsers_map["scan"], args)
     elif args.command == "diff":
         if not getattr(args, "debug_path_policy", False):
+            diff_subp = subparsers_map["diff"]
             base_opt = getattr(args, "base_opt", None)
             target_opt = getattr(args, "target_opt", None)
             if args.base is not None and base_opt is not None:
-                subparsers_map["diff"].error("Cannot specify both positional base and --base.")
+                diff_subp.error("Cannot specify both positional base and --base.")
             if args.target is not None and target_opt is not None:
-                subparsers_map["diff"].error("Cannot specify both positional target and --target.")
+                diff_subp.error("Cannot specify both positional target and --target.")
             if args.base is None and base_opt is not None:
                 args.base = base_opt
             if args.target is None and target_opt is not None:
                 args.target = target_opt
+            for attr_name, flag_name in (
+                ("base", "--base"),
+                ("target", "--target"),
+                ("db", "--db"),
+                ("decisions", "--decisions"),
+                ("assets", "--assets"),
+                ("output_pr_comment", "--output-pr-comment"),
+                ("output_md", "--output-md"),
+                ("output_json", "--output-json"),
+                ("template_dir", "--template-dir"),
+            ):
+                _validate_non_empty_cli_path(diff_subp, attr_name, flag_name)
             if getattr(args, "handoff_hmac_env", None) is not None:
                 env_name = str(args.handoff_hmac_env).strip()
                 if not env_name or not _ENV_VAR_NAME_RE.fullmatch(env_name):
-                    subparsers_map["diff"].error("--handoff-hmac-env must be a valid environment variable name.")
+                    diff_subp.error("--handoff-hmac-env must be a valid environment variable name.")
                 args.handoff_hmac_env = env_name
             if getattr(args, "verify_handoff", None) is not None:
                 cleaned_refs: list[str] = []
                 for ref in args.verify_handoff:
                     ref_s = str(ref or "").strip()
                     if not ref_s or "\x00" in ref_s:
-                        subparsers_map["diff"].error("--verify-handoff requires a non-empty handoff ID or file path.")
+                        diff_subp.error("--verify-handoff requires a non-empty handoff ID or file path.")
                     cleaned_refs.append(ref_s)
                 args.verify_handoff = cleaned_refs
     elif args.command == "export":
         _validate_export_args(subparsers_map["export"], args)
     elif args.command == "intel":
         _validate_intel_args(subparsers_map["intel"], args)
+    elif args.command == "ui":
+        if not getattr(args, "debug_path_policy", False):
+            ui_subp = subparsers_map["ui"]
+            for attr_name, flag_name in (
+                ("db", "--db"),
+                ("decisions", "--decisions"),
+                ("assets", "--assets"),
+                ("output_dir", "--output-dir"),
+                ("template_dir", "--template-dir"),
+            ):
+                _validate_non_empty_cli_path(ui_subp, attr_name, flag_name)
+    elif args.command == "ml":
+        if not getattr(args, "debug_path_policy", False):
+            ml_subp = subparsers_map["ml"]
+            for attr_name, flag_name in (
+                ("db", "--db"),
+                ("corpus", "--corpus"),
+                ("output", "--output"),
+                ("model_dir", "--model-dir"),
+                ("model", "--model"),
+            ):
+                _validate_non_empty_cli_path(ml_subp, attr_name, flag_name)
     elif args.command == "mcp":
         if not getattr(args, "debug_path_policy", False):
+            mcp_subp = subparsers_map["mcp"]
             if args.port < 0 or args.port > 65535:
-                subparsers_map["mcp"].error("--port must be between 0 and 65535.")
+                mcp_subp.error("--port must be between 0 and 65535.")
+            for attr_name, flag_name in (
+                ("db", "--db"),
+                ("decisions", "--decisions"),
+                ("assets", "--assets"),
+                ("workspace_root", "--workspace-root"),
+            ):
+                _validate_non_empty_cli_path(mcp_subp, attr_name, flag_name)
             if getattr(args, "mcp_scopes", None) is not None:
                 from vulnparse_pin.mcp.tools import parse_mcp_scopes
 
                 try:
                     parse_mcp_scopes(args.mcp_scopes, allow_write=bool(args.allow_write))
                 except ValueError as exc:
-                    subparsers_map["mcp"].error(str(exc))
+                    mcp_subp.error(str(exc))
                 args.mcp_scopes = str(args.mcp_scopes).strip()
     elif args.command == "gui":
         if not getattr(args, "debug_path_policy", False):
+            gui_subp = subparsers_map["gui"]
             if args.port < 0 or args.port > 65535:
-                subparsers_map["gui"].error("--port must be between 0 and 65535.")
+                gui_subp.error("--port must be between 0 and 65535.")
+            for attr_name, flag_name in (
+                ("db", "--db"),
+                ("decisions", "--decisions"),
+                ("assets", "--assets"),
+                ("workspace_root", "--workspace-root"),
+                ("template_dir", "--template-dir"),
+            ):
+                _validate_non_empty_cli_path(gui_subp, attr_name, flag_name)
     elif args.command == "simulate":
         if not getattr(args, "debug_path_policy", False):
+            sim_subp = subparsers_map["simulate"]
             if args.top is not None and (args.top < 1 or args.top > 500):
-                subparsers_map["simulate"].error("--top must be between 1 and 500.")
+                sim_subp.error("--top must be between 1 and 500.")
             if args.target_risk_pct is not None and (
                 not math.isfinite(args.target_risk_pct) or not (0.0 < args.target_risk_pct <= 100.0)
             ):
-                subparsers_map["simulate"].error("--target-risk-pct must be in (0.0, 100.0].")
+                sim_subp.error("--target-risk-pct must be in (0.0, 100.0].")
             if args.target_risk_pct is not None and args.goal != "risk-pct":
-                subparsers_map["simulate"].error("--target-risk-pct requires --goal risk-pct.")
+                sim_subp.error("--target-risk-pct requires --goal risk-pct.")
+            for attr_name, flag_name in (
+                ("db", "--db"),
+                ("output_md", "--output-md"),
+                ("output_json", "--output-json"),
+                ("output_html", "--output-html"),
+            ):
+                _validate_non_empty_cli_path(sim_subp, attr_name, flag_name)
     elif args.command == "assets":
         if not getattr(args, "debug_path_policy", False):
+            assets_subp = subparsers_map["assets"]
             if args.action == "compile" and not args.inputs:
-                subparsers_map["assets"].error("'vpp assets compile' requires at least one input export file.")
+                assets_subp.error("'vpp assets compile' requires at least one input export file.")
             if args.action in ("audit", "bootstrap") and args.inputs:
-                subparsers_map["assets"].error(
+                assets_subp.error(
                     f"'vpp assets {args.action}' does not accept positional input files (use --db and optional --assets)."
                 )
+            for attr_name, flag_name in (
+                ("db", "--db"),
+                ("assets", "--assets"),
+                ("merge", "--merge"),
+                ("output", "--output"),
+                ("output_md", "--output-md"),
+            ):
+                _validate_non_empty_cli_path(assets_subp, attr_name, flag_name)
+            cleaned_inputs: list[str] = []
+            for raw_inp in args.inputs or []:
+                inp_s = str(raw_inp).strip()
+                if not inp_s or "\x00" in inp_s:
+                    assets_subp.error("Input export paths must be non-empty paths without NUL bytes.")
+                cleaned_inputs.append(inp_s)
+            if args.inputs:
+                args.inputs = cleaned_inputs
             for raw_map in args.column_map or []:
                 if "=" not in str(raw_map) or not str(raw_map).split("=", 1)[0].strip() or not str(raw_map).split("=", 1)[1].strip():
-                    subparsers_map["assets"].error(
+                    assets_subp.error(
                         f"Invalid --column-map '{raw_map}': expected FIELD=HEADER."
                     )
     elif args.command == "demo":
@@ -1426,37 +1644,123 @@ def get_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
             args.output_runmanifest = "demo_runmanifest.json"
             args._legacy_demo = True
     elif args.command == "defer":
+        defer_subp = subparsers_map["defer"]
         if args.max_epss is not None and (not math.isfinite(args.max_epss) or not (0.0 <= args.max_epss <= 1.0)):
-            subparsers_map["defer"].error("--max-epss must be between 0.0 and 1.0")
+            defer_subp.error("--max-epss must be between 0.0 and 1.0")
         if args.max_epss_percentile is not None and (
             not math.isfinite(args.max_epss_percentile) or not (0.0 <= args.max_epss_percentile <= 1.0)
         ):
-            subparsers_map["defer"].error("--max-epss-percentile must be between 0.0 and 1.0")
+            defer_subp.error("--max-epss-percentile must be between 0.0 and 1.0")
         if args.max_cvss is not None and (not math.isfinite(args.max_cvss) or not (0.0 <= args.max_cvss <= 10.0)):
-            subparsers_map["defer"].error("--max-cvss must be between 0.0 and 10.0")
+            defer_subp.error("--max-cvss must be between 0.0 and 10.0")
+        _validate_non_empty_cli_path(defer_subp, "decisions", "--decisions")
+        _validate_non_empty_cli_path(defer_subp, "db", "--db")
+        _validate_non_empty_cli_path(defer_subp, "triage_manifest", "--triage-manifest")
+        if getattr(args, "asset_id", None) is not None:
+            aid_clean = str(args.asset_id).strip()
+            if not aid_clean or "\x00" in aid_clean:
+                defer_subp.error("--asset-id must be a non-empty asset identifier without NUL bytes.")
+            args.asset_id = aid_clean
+        if getattr(args, "triage_hmac_env", None) is not None:
+            env_name = str(args.triage_hmac_env).strip()
+            if not env_name or not _ENV_VAR_NAME_RE.fullmatch(env_name):
+                defer_subp.error("--triage-hmac-env must be a valid environment variable name.")
+            args.triage_hmac_env = env_name
         if getattr(args, "output_fragment", None) is not None:
             out_frag = str(args.output_fragment).strip()
             if not out_frag or "\x00" in out_frag:
-                subparsers_map["defer"].error("--output-fragment must be a non-empty path without NUL bytes.")
+                defer_subp.error("--output-fragment must be a non-empty path without NUL bytes.")
             args.output_fragment = out_frag
         if getattr(args, "fragment_dir", None) is not None:
             frag_dir = str(args.fragment_dir).strip()
             if not frag_dir or "\x00" in frag_dir:
-                subparsers_map["defer"].error("--fragment-dir must be a non-empty directory path without NUL bytes.")
+                defer_subp.error("--fragment-dir must be a non-empty directory path without NUL bytes.")
             args.fragment_dir = frag_dir
         if getattr(args, "output_fragment", None) and getattr(args, "fragment_dir", None):
-            subparsers_map["defer"].error("--output-fragment and --fragment-dir are mutually exclusive.")
+            defer_subp.error("--output-fragment and --fragment-dir are mutually exclusive.")
         if getattr(args, "expected_sha256", None) is not None:
             exp_sha = str(args.expected_sha256).strip()
             if not exp_sha or "\x00" in exp_sha or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in exp_sha):
-                subparsers_map["defer"].error(
+                defer_subp.error(
                     "--expected-sha256 must be a 64-character hex SHA-256 digest (optional 'sha256:' prefix)."
                 )
             cleaned_sha = exp_sha[7:] if exp_sha.lower().startswith("sha256:") else exp_sha
             if not re.fullmatch(r"[0-9a-fA-F]{64}", cleaned_sha):
-                subparsers_map["defer"].error(
+                defer_subp.error(
                     "--expected-sha256 must be a 64-character hex SHA-256 digest (optional 'sha256:' prefix)."
                 )
             args.expected_sha256 = f"sha256:{cleaned_sha.lower()}"
+    elif args.command == "verify":
+        if not getattr(args, "debug_path_policy", False):
+            verify_subp = subparsers_map["verify"]
+            if getattr(args, "triage_hmac_env", None) is not None:
+                env_name = str(args.triage_hmac_env).strip()
+                if not env_name or not _ENV_VAR_NAME_RE.fullmatch(env_name):
+                    verify_subp.error("--triage-hmac-env must be a valid environment variable name.")
+                args.triage_hmac_env = env_name
+    elif args.command == "triage":
+        if not getattr(args, "debug_path_policy", False):
+            triage_subp = subparsers_map["triage"]
+            t_act = getattr(args, "triage_action", None)
+            if t_act == "plan":
+                for attr_name, flag_name in (
+                    ("db", "--db"),
+                    ("output_dir", "--output-dir"),
+                    ("collection_workspace", "--collection-workspace"),
+                    ("handoff", "--handoff"),
+                    ("playbook_dir", "--playbook-dir"),
+                ):
+                    _validate_non_empty_cli_path(triage_subp, attr_name, flag_name)
+                if args.min_free_mb < 1 or args.min_free_mb > 1_048_576:
+                    triage_subp.error("--min-free-mb must be between 1 and 1048576.")
+                if args.max_artifact_mb < 1 or args.max_artifact_mb > 4096:
+                    triage_subp.error("--max-artifact-mb must be between 1 and 4096.")
+                if args.max_bundle_mb < 1 or args.max_bundle_mb > 16_384:
+                    triage_subp.error("--max-bundle-mb must be between 1 and 16384.")
+                if args.max_artifact_mb > args.max_bundle_mb:
+                    triage_subp.error("--max-artifact-mb must not exceed --max-bundle-mb.")
+                if getattr(args, "cves", None):
+                    cleaned_cves: list[str] = []
+                    for c_raw in args.cves:
+                        c_s = str(c_raw or "").strip()
+                        if not c_s or "\x00" in c_s:
+                            triage_subp.error("--cve must be a non-empty CVE identifier.")
+                        cleaned_cves.append(c_s)
+                    args.cves = cleaned_cves
+                if getattr(args, "assets", None):
+                    cleaned_assets: list[str] = []
+                    for a_raw in args.assets:
+                        a_s = str(a_raw or "").strip()
+                        if not a_s or "\x00" in a_s:
+                            triage_subp.error("--asset must be a non-empty asset selector.")
+                        cleaned_assets.append(a_s)
+                    args.assets = cleaned_assets
+            elif t_act == "pack":
+                for attr_name, flag_name in (
+                    ("plan", "--plan"),
+                    ("artifacts_dir", "--artifacts-dir"),
+                    ("output_dir", "--output-dir"),
+                    ("archive", "--archive"),
+                    ("playbook_dir", "--playbook-dir"),
+                    ("db", "--db"),
+                    ("emit_decision_fragment", "--emit-decision-fragment"),
+                ):
+                    _validate_non_empty_cli_path(triage_subp, attr_name, flag_name)
+                if getattr(args, "triage_hmac_env", None) is not None:
+                    env_name = str(args.triage_hmac_env).strip()
+                    if not env_name or not _ENV_VAR_NAME_RE.fullmatch(env_name):
+                        triage_subp.error("--triage-hmac-env must be a valid environment variable name.")
+                    args.triage_hmac_env = env_name
+            elif t_act == "verify":
+                for attr_name, flag_name in (
+                    ("target", "target"),
+                    ("db", "--db"),
+                ):
+                    _validate_non_empty_cli_path(triage_subp, attr_name, flag_name)
+                if getattr(args, "triage_hmac_env", None) is not None:
+                    env_name = str(args.triage_hmac_env).strip()
+                    if not env_name or not _ENV_VAR_NAME_RE.fullmatch(env_name):
+                        triage_subp.error("--triage-hmac-env must be a valid environment variable name.")
+                    args.triage_hmac_env = env_name
 
     return args

@@ -52,6 +52,7 @@ _ALLOWED_SNAPSHOT_TABLES = frozenset(
         "assets",
         "scores",
         "triage_decisions",
+        "triage_runs",
         "remediation_actions",
         "remediation_action_findings",
         "ledger_events",
@@ -261,6 +262,11 @@ def _safe_unlink_non_symlink(
         raise FilePathError(f"Refusing to unlink symlink during rollback for {label}: {raw_path}")
     if not stat.S_ISREG(st.st_mode):
         raise FilePathError(f"Refusing to unlink non-regular file during rollback for {label}: {raw_path}")
+    if os.name == "posix" and stat.S_ISREG(st.st_mode) and int(getattr(st, "st_nlink", 1)) > 1:
+        raise FilePathError(
+            f"Refusing to unlink hardlinked regular file during rollback for {label} "
+            f"(st_nlink={st.st_nlink}): {raw_path}"
+        )
 
     if (
         os.name == "posix"
@@ -278,6 +284,15 @@ def _safe_unlink_non_symlink(
                 raise FilePathError(
                     f"Refusing to unlink non-regular file during rollback for {label}: {raw_path}"
                 )
+            if (st_at.st_dev, st_at.st_ino) != (st.st_dev, st.st_ino):
+                raise FilePathError(
+                    f"Concurrent file replacement detected before rollback unlink for {label}: {raw_path}"
+                )
+            if int(getattr(st_at, "st_nlink", 1)) > 1:
+                raise FilePathError(
+                    f"Refusing to unlink hardlinked regular file during rollback for {label} "
+                    f"(st_nlink={st_at.st_nlink}): {raw_path}"
+                )
             os.unlink(raw_path.name, dir_fd=dir_fd)
         finally:
             os.close(dir_fd)
@@ -289,6 +304,15 @@ def _safe_unlink_non_symlink(
         raise FilePathError(f"Refusing to unlink symlink during rollback for {label}: {raw_path}")
     if not stat.S_ISREG(st_again.st_mode):
         raise FilePathError(f"Refusing to unlink non-regular file during rollback for {label}: {raw_path}")
+    if (st_again.st_dev, st_again.st_ino) != (st.st_dev, st.st_ino):
+        raise FilePathError(
+            f"Concurrent file replacement detected before rollback unlink for {label}: {raw_path}"
+        )
+    if os.name == "posix" and int(getattr(st_again, "st_nlink", 1)) > 1:
+        raise FilePathError(
+            f"Refusing to unlink hardlinked regular file during rollback for {label} "
+            f"(st_nlink={st_again.st_nlink}): {raw_path}"
+        )
     os.unlink(raw_path)
 
 

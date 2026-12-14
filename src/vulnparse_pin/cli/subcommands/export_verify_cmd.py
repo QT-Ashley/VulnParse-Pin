@@ -7,6 +7,8 @@ import hmac
 import json
 import os
 from pathlib import Path
+import re
+import stat
 import sys
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
@@ -49,7 +51,15 @@ from vulnparse_pin.core.handoff import (
 from vulnparse_pin.io.pfhandler import FilePathError, FilePermissionError, PermFileHandler
 from vulnparse_pin.storage.db import VppDatabase, _check_no_symlinks_or_loops
 from vulnparse_pin.storage.repositories import _table_exists, list_runs, save_remediation_handoff
+from vulnparse_pin.triage import (
+    TRIAGE_HMAC_ENV,
+    is_triage_evidence_manifest_dict,
+    verify_triage_evidence_bundle,
+)
+from vulnparse_pin.triage.packager import MAX_MANIFEST_BYTES
 from vulnparse_pin.utils.logger import LoggerWrapper
+
+_VERIFY_ENV_NAME_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]{0,127}\Z")
 
 
 def run_export_command(args: Any) -> int:
@@ -580,12 +590,30 @@ def _verify_listed_manifest_outputs(
                 )
 
 
+def _looks_like_triage_archive(path: Path) -> bool:
+    low = path.name.lower()
+    return low.endswith((".tar.gz", ".tgz", ".tar", ".zip"))
+
+
+def _peek_is_triage_manifest_json(path: Path, pfh: PermFileHandler) -> bool:
+    try:
+        with pfh.open_for_read(path, mode="rb", label="Manifest file") as fh:
+            raw = fh.read(MAX_MANIFEST_BYTES + 1)
+        if len(raw) > MAX_MANIFEST_BYTES:
+            return False
+        parsed = json.loads(raw.decode("utf-8"))
+    except Exception:
+        return False
+    return isinstance(parsed, dict) and is_triage_evidence_manifest_dict(parsed)
+
+
 def run_verify_command(args: Any) -> int:
     import vulnparse_pin.utils.runmanifest as _rm
 
     build_verify_fn = _cmd_attr("_build_verify_pfh", _build_verify_pfh)
     check_sym_fn = _cmd_attr("_check_no_symlinks_or_loops", _check_no_symlinks_or_loops)
     verify_outputs_fn = _cmd_attr("_verify_listed_manifest_outputs", _verify_listed_manifest_outputs)
+    verify_triage_fn = _cmd_attr("verify_triage_evidence_bundle", verify_triage_evidence_bundle)
 
     if bool(getattr(args, "debug_path_policy", False)):
         build_verify_fn(args)
@@ -597,7 +625,68 @@ def run_verify_command(args: Any) -> int:
         pfh = build_verify_fn(args)
         if getattr(pfh, "forbid_symlinks_read", True):
             check_sym_fn(verify_path, label="RunManifest file")
-        readable_verify_path = Path(pfh.ensure_readable_file(verify_path, label="RunManifest file"))
+
+        delegate_triage = False
+        if os.path.lexists(str(verify_path)):
+            st_target = os.lstat(verify_path)
+            if stat.S_ISDIR(st_target.st_mode):
+                if os.path.lexists(str(verify_path / "triage_evidence_manifest.json")):
+                    delegate_triage = True
+                else:
+                    raise ValueError(
+                        f"Directory does not contain triage_evidence_manifest.json: {verify_path}"
+                    )
+            elif stat.S_ISREG(st_target.st_mode) and _looks_like_triage_archive(verify_path):
+                delegate_triage = True
+
+        if not delegate_triage:
+            readable_verify_path = Path(pfh.ensure_readable_file(verify_path, label="RunManifest file"))
+            if _peek_is_triage_manifest_json(readable_verify_path, pfh):
+                delegate_triage = True
+        else:
+            readable_verify_path = verify_path
+
+        if delegate_triage:
+            require_hmac = bool(getattr(args, "require_hmac", False))
+            triage_hmac_env = getattr(args, "triage_hmac_env", None)
+            mac_bytes: Optional[bytes] = None
+            if triage_hmac_env is not None:
+                mac_env_name = str(triage_hmac_env).strip()
+                if not mac_env_name or not _VERIFY_ENV_NAME_RE.fullmatch(mac_env_name):
+                    raise ValueError("--triage-hmac-env must be a valid environment variable name.")
+                raw_mac = os.environ.get(mac_env_name)
+                if not raw_mac or not raw_mac.strip():
+                    raise ValueError(
+                        f"Environment variable '{mac_env_name}' referenced by --triage-hmac-env is unset or empty."
+                    )
+                mac_bytes = raw_mac.encode("utf-8")
+            else:
+                raw_mac = os.environ.get(TRIAGE_HMAC_ENV)
+                if raw_mac and raw_mac.strip():
+                    mac_bytes = raw_mac.encode("utf-8")
+            res = verify_triage_fn(
+                readable_verify_path,
+                pfh=pfh,
+                hmac_key=mac_bytes,
+                require_hmac=require_hmac,
+                fail_on="tamper",
+            )
+            if bool(res.get("verified")) and bool(res.get("integrity_ok")):
+                print(
+                    f"[OK] TriageEvidenceManifest verified: {verify_path} "
+                    f"(triage_id={res.get('triage_id')}, verdict={res.get('verdict')}, "
+                    f"files={res.get('files_verified')}, hmac={res.get('hmac_verified')})"
+                )
+                return 0
+            err_msg = "; ".join(str(e) for e in (res.get("errors") or [])) or str(
+                res.get("failure_reason") or "verification failed"
+            )
+            print(
+                f"[FAIL] TriageEvidenceManifest verification failed: {verify_path}: {err_msg}",
+                file=sys.stderr,
+            )
+            return 1
+
         try:
             manifest = verify_fn(readable_verify_path, pfh=pfh)
         except TypeError:

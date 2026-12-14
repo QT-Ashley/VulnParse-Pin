@@ -12,7 +12,14 @@ from types import SimpleNamespace
 from typing import Any, List, Optional, Sequence
 
 from vulnparse_pin.cli.subcommands import _cmd_attr
-from vulnparse_pin.core.diff_engine import _evaluate_assumed_state_predicates
+from vulnparse_pin.core.diff_engine import (
+    _evaluate_assumed_state_predicates,
+    _reject_non_finite_json_constant,
+)
+from vulnparse_pin.core.passes.Triage.triage_pass import (
+    _load_run_triage_runs_map,
+    _validate_forensic_triage_db_attestation,
+)
 from vulnparse_pin.storage.db import VppDatabase, copy_readonly_duckdb_snapshot
 from vulnparse_pin.utils.cvss_utils import compute_cvss_base_score, resolve_effective_cvss_fields
 
@@ -107,10 +114,15 @@ def _re_evaluate_stored_triage_assumptions(
             fc_agg.fc_epss_vals,
             fc_agg.fc_epss_pct_vals,
             fc_agg.fc_cvss_vals,
-            s.score_trace_json
+            s.score_trace_json,
+            tgt.profile,
+            tgt.sla_bucket,
+            f.asset_id
         FROM triage_decisions src
         JOIN findings f ON f.run_id = ? AND f.finding_id = src.finding_id
         JOIN assets a ON a.run_id = f.run_id AND a.asset_id = f.asset_id
+        LEFT JOIN triage_decisions tgt
+          ON tgt.run_id = f.run_id AND tgt.finding_id = src.finding_id
         LEFT JOIN enrichment_snapshots e
           ON e.run_id = f.run_id AND UPPER(e.cve_id) = UPPER(COALESCE(f.primary_cve, ''))
         LEFT JOIN (
@@ -146,6 +158,7 @@ def _re_evaluate_stored_triage_assumptions(
     if not rows:
         return
 
+    triage_runs_by_id = _load_run_triage_runs_map(db.conn, target_run_id)
     now_dt = datetime.now(timezone.utc)
     for (
         fid,
@@ -167,14 +180,54 @@ def _re_evaluate_stored_triage_assumptions(
         fc_epss_pct,
         fc_cvss,
         score_trace_raw,
+        tgt_profile,
+        tgt_sla_bucket,
+        tgt_asset_id,
     ) in rows:
-        try:
-            payload = json.loads(assumed_raw) if assumed_raw else {}
-        except Exception:
+        corrupt_assumed_json = False
+        corrupt_assumed_reason = ""
+        if isinstance(assumed_raw, str):
+            raw_assumed_text = assumed_raw.strip()
+            if raw_assumed_text:
+                try:
+                    parsed_payload = json.loads(
+                        raw_assumed_text,
+                        parse_constant=_reject_non_finite_json_constant,
+                    )
+                except Exception as exc:
+                    payload = {}
+                    corrupt_assumed_json = True
+                    corrupt_assumed_reason = (
+                        f"corrupt_assumed_state_json: failed to parse stored assumed_state_json ({exc})"
+                    )
+                else:
+                    if not isinstance(parsed_payload, dict):
+                        bad_type = type(parsed_payload).__name__
+                        payload = {}
+                        corrupt_assumed_json = True
+                        corrupt_assumed_reason = (
+                            f"corrupt_assumed_state_json: expected JSON object, got {bad_type}"
+                        )
+                    else:
+                        payload = parsed_payload
+            else:
+                payload = {}
+        elif assumed_raw is not None:
             payload = {}
-        if not isinstance(payload, dict):
+            corrupt_assumed_json = True
+            corrupt_assumed_reason = (
+                f"corrupt_assumed_state_json: expected JSON string, got {type(assumed_raw).__name__}"
+            )
+        else:
             payload = {}
-        inner = payload.get("assumed_state") if isinstance(payload.get("assumed_state"), dict) else payload
+        raw_inner = payload.get("assumed_state")
+        if "assumed_state" in payload and raw_inner is not None and not isinstance(raw_inner, dict):
+            corrupt_assumed_json = True
+            if not corrupt_assumed_reason:
+                corrupt_assumed_reason = (
+                    f"corrupt_assumed_state_json: nested assumed_state must be a JSON object, got {type(raw_inner).__name__}"
+                )
+        inner = raw_inner if isinstance(raw_inner, dict) else payload
         eval_assumed = dict(inner) if isinstance(inner, dict) else {}
         if "expires_at" not in eval_assumed and payload.get("expires_at"):
             eval_assumed["expires_at"] = payload.get("expires_at")
@@ -209,15 +262,99 @@ def _re_evaluate_stored_triage_assumptions(
                 if scan_check is not None and not math.isfinite(scan_check):
                     eff_cvss = float("nan")
 
+        eff_facing = t_facing
         violated, reasons = eval_pred_fn(
             eval_assumed,
             target_in_kev=eff_in_kev,
             target_epss=eff_epss,
             target_epss_pct=eff_epss_pct,
-            target_facing=bool(t_facing) if t_facing is not None else None,
+            target_facing=eff_facing,
             target_cvss=eff_cvss,
             now_dt=now_dt,
         )
+        if corrupt_assumed_json:
+            if "corrupt_assumed_state_json" not in violated:
+                violated.append("corrupt_assumed_state_json")
+            if corrupt_assumed_reason and corrupt_assumed_reason not in reasons:
+                reasons.append(corrupt_assumed_reason)
+        raw_expected_facing = eval_assumed.get("internet_facing")
+        if (
+            isinstance(raw_expected_facing, bool)
+            and eff_facing is None
+            and "exposure_unknown" not in violated
+        ):
+            violated.append("exposure_unknown")
+            reasons.append(
+                f"exposure_unknown: expected internet_facing={raw_expected_facing}, actual=None"
+            )
+
+        prev_violated = [
+            str(p).strip()
+            for p in (payload.get("violated_predicates") or [])
+            if isinstance(p, str) and str(p).strip()
+        ]
+        prev_reasons = [
+            str(r).strip()
+            for r in (payload.get("reasons") or [])
+            if isinstance(r, str) and str(r).strip()
+        ]
+        if "corrupt_assumed_state_json" in prev_violated:
+            if "corrupt_assumed_state_json" not in violated:
+                violated.append("corrupt_assumed_state_json")
+            for pr in prev_reasons:
+                if "corrupt_assumed_state_json" in pr and pr not in reasons:
+                    reasons.append(pr)
+        prior_forensic_viols = [p for p in prev_violated if p.startswith("forensic_triage_")]
+        eff_profile = str(tgt_profile or "").strip().lower()
+        eff_sla = str(tgt_sla_bucket or "").strip().lower()
+        require_bod_forensic = eff_profile == "bod-26-04" and eff_sla.startswith("3-day")
+        raw_fe = payload.get("forensic_evidence")
+
+        def _norm_sha64(raw_val: Any) -> str:
+            s_val = str(raw_val or "").strip().lower()
+            if s_val.startswith("sha256:"):
+                s_val = s_val[7:]
+            return s_val if len(s_val) == 64 and all(c in "0123456789abcdef" for c in s_val) else ""
+
+        if require_bod_forensic or raw_fe is not None:
+            if not isinstance(raw_fe, dict):
+                if require_bod_forensic and "forensic_triage_missing" not in violated:
+                    violated.append("forensic_triage_missing")
+                    reasons.append(
+                        "BOD-26-04: 3-day tier waiver requires verified CLEAN_NO_IOC_DETECTED forensic_evidence"
+                    )
+            else:
+                fe_tid = str(raw_fe.get("triage_id") or "").strip()
+                fe_verdict = str(raw_fe.get("verdict") or "").strip()
+                fe_sha = _norm_sha64(raw_fe.get("manifest_sha256"))
+                if fe_verdict != "CLEAN_NO_IOC_DETECTED" or not fe_sha:
+                    if "forensic_triage_not_clean" not in violated:
+                        violated.append("forensic_triage_not_clean")
+                        reasons.append(
+                            f"forensic_triage_not_clean: verdict={fe_verdict!r}"
+                        )
+                elif require_bod_forensic:
+                    att_viols, att_reasons = _validate_forensic_triage_db_attestation(
+                        fe_tid=fe_tid,
+                        fe_sha=fe_sha,
+                        asset_id=str(tgt_asset_id or "").strip(),
+                        finding_id=str(fid or "").strip(),
+                        triage_runs_by_id=triage_runs_by_id,
+                        run_id_label=str(target_run_id),
+                    )
+                    for av in att_viols:
+                        if av not in violated:
+                            violated.append(av)
+                    for ar in att_reasons:
+                        if ar not in reasons:
+                            reasons.append(ar)
+        elif prior_forensic_viols:
+            for pv in prior_forensic_viols:
+                if pv not in violated:
+                    violated.append(pv)
+            for pr in prev_reasons:
+                if "forensic" in pr.lower() and pr not in reasons:
+                    reasons.append(pr)
         base_stat = str(src_status or "deferred").strip().lower()
         for suffix in ("_valid", "_invalidated"):
             if base_stat.endswith(suffix):

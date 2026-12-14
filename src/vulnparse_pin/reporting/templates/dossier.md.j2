@@ -150,6 +150,26 @@ No non-prioritized findings in this scope.
 - **PCI DSS v4.0.1 (Requirements 6.3.1 & 11.3.1):** Risk-based prioritization combines authoritative CVSS provenance (`NVD > CNA > GHSA > OSV > Scanner-Supplied`), CISA KEV active exploitation status, FIRST EPSS v5 exploit prediction probabilities/percentiles, and asset exposure context. Documented deferrals carry explicit owners, compensating/environmental assumptions, and expiration dates, with automated stale-assumption re-evaluation on every scan.
 - **CISA BOD 26-04 / SSVC:** Remediation SLAs (`3-day + Forensic Triage`, `14-day`, `60-day`, `Fix on Upgrade`) follow Stakeholder-Specific Vulnerability Categorization (SSVC) decision trees over public exposure, exploitation maturity, automatability, and technical impact rather than raw scanner severity labels alone.
 
+{% if forensic_triage and (forensic_triage.three_day_total | default(0) > 0 or forensic_triage.runs) %}
+---
+
+## BOD 26-04 3-Day Forensic Triage Readiness & Evidence Ledger
+
+- **3-Day Tier Findings in Scope:** {{ forensic_triage.three_day_total | default(0) }}
+- **Covered by Triage Plan / Run:** {{ forensic_triage.covered_3day_findings | default(0) }}
+- **Verified Clean (`CLEAN_NO_IOC_DETECTED`):** {{ forensic_triage.verified_clean_3day_findings | default(0) }}
+
+{% if forensic_triage.runs %}
+| Triage ID | Playbooks | Status | Verdict | Targets / Findings | IOC Hits | Sealed Manifest SHA-256 | Updated (UTC) |
+|-----------|-----------|--------|---------|--------------------|----------|-------------------------|---------------|
+{% for tr in forensic_triage.runs %}
+| `{{ tr.triage_id | inline_code_escape }}` | {{ (tr.playbooks | join(', ') or 'N/A') | md_escape }} | {{ tr.status | md_escape }} | {{ (tr.verdict or 'PENDING') | md_escape }} | {{ tr.target_asset_count }} / {{ tr.target_finding_count }} | {{ tr.ioc_hit_count }} | {% if tr.manifest_sha256 %}`{{ tr.manifest_sha256 | inline_code_escape }}`{% else %}Pending pack{% endif %} | {{ (tr.updated_at_utc or 'N/A') | md_escape }} |
+{% endfor %}
+{% else %}
+No forensic triage plans or sealed evidence bundles have been recorded for this run yet. Run `vpp triage plan --db <workspace.vpp.db>` to generate offline collection scripts.
+{% endif %}
+
+{% endif %}
 {% if remediation_actions %}
 ---
 

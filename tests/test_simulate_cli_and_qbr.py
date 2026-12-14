@@ -367,7 +367,7 @@ def test_p1_simulate_selectors_goals_and_mcp_contract(tmp_path: Path) -> None:
         ],
     )
     by_id = {r["id"]: r for r in resps}
-    assert len(by_id[1]["result"]["tools"]) == 7
+    assert len(by_id[1]["result"]["tools"]) == 8
 
     sc_top2 = by_id[2]["result"]["structuredContent"]
     assert by_id[2]["result"]["isError"] is False

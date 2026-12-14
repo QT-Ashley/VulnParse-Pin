@@ -44,6 +44,9 @@ _EXACT_DIR_OPTIONS = frozenset({
     "--workspace-root",
     "--model-dir",
     "--fragment-dir",
+    "--collection-workspace",
+    "--playbook-dir",
+    "--artifacts-dir",
 })
 _EXACT_FILE_OPTIONS = frozenset({
     "--file",
@@ -77,6 +80,10 @@ _EXACT_FILE_OPTIONS = frozenset({
     "--nmap-ctx",
     "--merge",
     "--verify-runmanifest",
+    "--plan",
+    "--archive",
+    "--triage-manifest",
+    "--emit-decision-fragment",
 })
 
 _NO_VALUE_ACTION_TYPES = (
@@ -706,6 +713,24 @@ def _bash_case_pattern(tokens: Sequence[str]) -> str:
     return "|".join(_bash_sq(tok) for tok in tokens)
 
 
+def _collect_subcommand_options(sub: SubcommandSpec) -> tuple[OptionSpec, ...]:
+    """Return deduplicated options for a subcommand and any nested subparsers."""
+    seen_flags: set[tuple[str, ...]] = set()
+    merged: list[OptionSpec] = []
+    for opt in sub.options:
+        key = opt.option_strings
+        if key not in seen_flags:
+            seen_flags.add(key)
+            merged.append(opt)
+    for nested in sub.nested_subparsers:
+        for opt in nested.options:
+            key = opt.option_strings
+            if key not in seen_flags:
+                seen_flags.add(key)
+                merged.append(opt)
+    return tuple(merged)
+
+
 def render_bash_completion(
     parser: argparse.ArgumentParser | None = None,
     subparsers: Mapping[str, argparse.ArgumentParser] | None = None,
@@ -840,7 +865,7 @@ def render_bash_completion(
         file_flags: list[str] = []
         dir_flags: list[str] = []
 
-        for opt in sub.options:
+        for opt in _collect_subcommand_options(sub):
             for flag in opt.option_strings:
                 if flag not in all_flags:
                     all_flags.append(flag)
@@ -1060,7 +1085,7 @@ def render_zsh_completion(
 
     for sub in spec.subcommands:
         arg_lines: list[str] = []
-        for opt in sub.options:
+        for opt in _collect_subcommand_options(sub):
             arg_lines.extend(_zsh_option_specs(opt))
         pos_index = 1
         for pos in sub.positionals:
@@ -1272,7 +1297,7 @@ def render_fish_completion(
                         f"-d {_fish_sq_desc(f'{sub.name} {nested}')}"
                     )
 
-            for opt in sub.options:
+            for opt in _collect_subcommand_options(sub):
                 desc = _fish_sq_desc(opt.help_text or opt.dest)
                 for flag in opt.option_strings:
                     switch = _fish_flag_switch(flag)

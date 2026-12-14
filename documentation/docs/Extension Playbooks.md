@@ -65,7 +65,7 @@ class CustomStreamParser(BaseParser):
 ### Rules for DuckDB extensions
 
 1. **Parameterized SQL only:** Never interpolate user/scanner strings into SQL. Use `?` parameter bindings and explicit allowlists for sort/table identifiers. Validate DuckDB `memory_limit`, `threads`, and `temp_directory` strictly (`_resolve_duckdb_pragmas` in `db.py`).
-2. **Idempotent schema migrations:** Whenever adding columns or tables (currently 16 tables including `remediation_handoffs` and `vex_statements`), update both `schema.sql` and `ensure_v21_schema()` (`ALTER TABLE ... ADD COLUMN IF NOT EXISTS` / `CREATE TABLE IF NOT EXISTS`) so existing `.vpp.db` files migrate cleanly on write, while read-only query paths (`_table_exists`, `_table_columns`) keep working on older workspaces without mutating them.
+2. **Idempotent schema migrations:** Whenever adding columns or tables (currently 17 tables including `remediation_handoffs`, `vex_statements`, and `triage_runs`), update both `schema.sql` and `ensure_v21_schema()` (`ALTER TABLE ... ADD COLUMN IF NOT EXISTS` / `CREATE TABLE IF NOT EXISTS`) so existing `.vpp.db` files migrate cleanly on write, while read-only query paths (`_table_exists`, `_table_columns`) keep working on older workspaces without mutating them.
 3. **Deterministic ordering:** Every query driving scores, triage, remediation, diffing, or UI pagination must end with deterministic tie-breakers (`asset_id ASC` / `finding_id ASC`, or `rank ASC` for `remediation_actions`).
 4. **Bulk ingestion & WAL compaction:** Batch writes (`> 100` rows) must stage via `TEMP TABLE` + `conn.appender(...)` inside `BEGIN TRANSACTION` / `COMMIT`, followed by `VppDatabase.checkpoint()` post-commit on writable workspaces.
 5. **Pass DAG isolation:** Declare `name`, semantic `version`, and `requires_passes` on the `Pass` subclass (for example, `RemediationPass` declares `name = "Remediation"`, `version = "1.0"`, `requires_passes = ("Triage@2.0",)`), write outputs to `.vpp.db` tables for the active `run_id`, and return `DerivedPassResult`.
@@ -94,9 +94,13 @@ class CustomStreamParser(BaseParser):
 
 ### Offline ML models (`src/vulnparse_pin/ml/`)
 
-- Keep default inference dependency-free (`distilled.py`, `aci_model.py`, `pre_kev.py`, `calibration.py`) with optional ONNX Runtime hooks (`[ml]`) and optional scikit-learn retraining (`[ml-train]`).
+- Keep default inference dependency-free (`distilled.py`, `aci_model.py`, `pre_kev.py`, `triage_archetype.py`, `calibration.py`) with optional ONNX Runtime hooks (`[ml]`) and optional scikit-learn retraining (`[ml-train]`).
 - Load and write models only through `src/vulnparse_pin/ml/registry.py` (`load_signed_model`, `write_signed_model_artifact`), enforcing regular non-symlink files, `< 2 MiB` distilled JSON / `< 64 MiB` ONNX caps, and `VP_MODEL_HMAC_KEY` anti-downgrade verification.
 - Preserve `ml.mode: shadow` score neutrality (never alter `Scoring@3.0` numerical scores unless `ml.mode == "active"`) and record model IDs/hashes in `RunManifest` (`ml_governance`).
+
+### Custom BOD 26-04 Triage Playbooks (`src/vulnparse_pin/triage/`)
+
+- Author custom `TriagePlaybook@1.0` YAML files validated against `src/vulnparse_pin/core/schemas/triage_playbook.schema.json` and loaded via `vpp triage plan --playbook-dir DIR`. Keep collector artifacts strictly within `ALLOWED_COLLECTOR_KINDS` (`playbook_loader.py` rejects `FORBIDDEN_ARTIFACT_KEYS` such as `command`/`shell`/`script` fail-closed, and `validate_safe_regex_pattern()` blocks backreferences and nested quantifiers).
 
 ### Inventory importers & GitOps overlays (`src/vulnparse_pin/core/inventory_compiler.py` & `assets_context.py`)
 
@@ -105,7 +109,7 @@ class CustomStreamParser(BaseParser):
 
 ### MCP tools & HTML workbench (`src/vulnparse_pin/mcp/`)
 
-- Register new tools via `McpToolSpec` (`src/vulnparse_pin/mcp/handlers/common.py`) and `build_mcp_tool_specs()` (`src/vulnparse_pin/mcp/handlers/tool_specs.py`) alongside domain handler mixins (`read_handlers.py`, `diff_handlers.py`, `scan_handlers.py`, `defer_export_handlers.py`, `handoff_handlers.py`) composed by `McpToolDispatcher` (`src/vulnparse_pin/mcp/handlers/dispatcher.py`, re-exported via the `src/vulnparse_pin/mcp/tools.py` façade). Define `additionalProperties: false` JSON input schemas and explicit `required_scope` (`read`, `export`, `handoff`, `defer`, `scan`), marking mutating tools `write_required=True` so they stay disabled unless `--allow-write` (and matching `--mcp-scopes`) is supplied, framing untrusted scanner/VEX fields via `prompt_sanitization.py`, and confining file operations via `PermFileHandler`.
+- Register new tools via `McpToolSpec` (`src/vulnparse_pin/mcp/handlers/common.py`) and `build_mcp_tool_specs()` (`src/vulnparse_pin/mcp/handlers/tool_specs.py`) alongside domain handler mixins (`read_handlers.py`, `diff_handlers.py`, `scan_handlers.py`, `defer_export_handlers.py`, `handoff_handlers.py`, `triage_handlers.py`) composed by `McpToolDispatcher` (`src/vulnparse_pin/mcp/handlers/dispatcher.py`, re-exported via the `src/vulnparse_pin/mcp/tools.py` façade). Currently exposing 13 tools (8 read-only + 5 write-gated), new tools must define `additionalProperties: false` JSON input schemas and an explicit `required_scope` (`read`, `export`, `handoff`, `defer`, `scan`, `triage`), marking mutating tools `write_required=True` so they stay disabled unless `--allow-write` (and matching `--mcp-scopes`) is supplied, framing untrusted scanner/VEX fields via `prompt_sanitization.py`, and confining file operations via `PermFileHandler`.
 - Keep `src/vulnparse_pin/mcp/ui_app.py` (used by `vpp mcp`, `vpp gui`, and `simulator-html` exports) self-contained with zero external CDN requests, strict Content Security Policy headers, `Sec-Fetch-Site` / `X-VPP-CSRF` / OCC `409 Conflict` protections, and HTML-escaped dynamic values.
 
 ---

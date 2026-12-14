@@ -354,8 +354,64 @@ def _seed_comprehensive_runs(db: VppDatabase) -> Dict[str, Any]:
             {"finding_id": target_map["New Active KEV P1"]["finding_id"], "asset_id": target_map["New Active KEV P1"]["asset_id"], "profile": "bod-26-04", "priority_tier": "P1", "sla_bucket": "3-day + Forensic Triage", "sla_days": 3, "ssvc_action": "Act", "decision_status": "active"},
             {"finding_id": target_map["New P2 High"]["finding_id"], "asset_id": target_map["New P2 High"]["asset_id"], "profile": "bod-26-04", "priority_tier": "P2", "sla_bucket": "60-day", "sla_days": 60, "ssvc_action": "Attend", "decision_status": "active"},
             {"finding_id": target_map["New Low Risk P4"]["finding_id"], "asset_id": target_map["New Low Risk P4"]["asset_id"], "profile": "bod-26-04", "priority_tier": "P4", "sla_bucket": "Fix on Upgrade", "ssvc_action": "Track", "decision_status": "active"},
-            {"finding_id": target_map["New Deferred P1"]["finding_id"], "asset_id": target_map["New Deferred P1"]["asset_id"], "profile": "bod-26-04", "priority_tier": "P1", "sla_bucket": "3-day + Forensic Triage", "sla_days": 3, "ssvc_action": "Act", "decision_status": "deferred_valid", "decision_id": "dec-new-p1"},
+            {
+                "finding_id": target_map["New Deferred P1"]["finding_id"],
+                "asset_id": target_map["New Deferred P1"]["asset_id"],
+                "profile": "bod-26-04",
+                "priority_tier": "P1",
+                "sla_bucket": "3-day + Forensic Triage",
+                "sla_days": 3,
+                "ssvc_action": "Act",
+                "decision_status": "deferred_valid",
+                "decision_id": "dec-new-p1",
+                "assumed_state": {
+                    "decision_id": "dec-new-p1",
+                    "assumed_state": {"in_kev": True, "internet_facing": True},
+                    "expires_at": "2026-12-31",
+                    "forensic_evidence": {
+                        "triage_id": "trg_v1_9004c0ffee123456",
+                        "manifest_sha256": "sha256:" + "9" * 64,
+                        "verdict": "CLEAN_NO_IOC_DETECTED",
+                    },
+                },
+            },
             {"finding_id": target_map["New Shadow Asset Vuln"]["finding_id"], "asset_id": target_map["New Shadow Asset Vuln"]["asset_id"], "profile": "bod-26-04", "priority_tier": "P1", "sla_bucket": "14-day", "sla_days": 14, "ssvc_action": "Act", "decision_status": "active"},
+        ],
+    )
+
+    # BOD 26-04 3-day tier deferral requires registered CLEAN_NO_IOC_DETECTED forensic triage attestation.
+    nd_info = target_map["New Deferred P1"]
+    db.execute(
+        """
+        INSERT OR REPLACE INTO triage_runs (
+            triage_id, run_id, handoff_id, created_at_utc, updated_at_utc,
+            schema_version, status, verdict, selector_json,
+            target_asset_ids_json, target_finding_ids_json, playbook_ids_json,
+            routing_trace_json, plan_sha256, manifest_sha256, plan_json,
+            manifest_json, bundle_path, ioc_hit_count, metadata_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        [
+            "trg_v1_9004c0ffee123456",
+            "run-target",
+            None,
+            "2026-02-10T00:00:00Z",
+            "2026-02-10T00:00:00Z",
+            "TriagePlan@1.0",
+            "VERIFIED",
+            "CLEAN_NO_IOC_DETECTED",
+            "{}",
+            json.dumps([nd_info["asset_id"]]),
+            json.dumps([nd_info["finding_id"]]),
+            json.dumps(["linux_os_baseline"]),
+            "{}",
+            "sha256:" + "0" * 64,
+            "sha256:" + "9" * 64,
+            json.dumps({"triage_id": "trg_v1_9004c0ffee123456", "run_id": "run-target"}),
+            json.dumps({"triage_id": "trg_v1_9004c0ffee123456", "run_id": "run-target"}),
+            None,
+            0,
+            "{}",
         ],
     )
 
@@ -400,6 +456,11 @@ def _seed_comprehensive_runs(db: VppDatabase) -> Dict[str, Any]:
                     "assumptions": {
                         "in_kev": True,
                         "internet_facing": True,
+                    },
+                    "forensic_evidence": {
+                        "triage_id": "trg_v1_9004c0ffee123456",
+                        "manifest_sha256": "sha256:" + "9" * 64,
+                        "verdict": "CLEAN_NO_IOC_DETECTED",
                     },
                 },
             ],

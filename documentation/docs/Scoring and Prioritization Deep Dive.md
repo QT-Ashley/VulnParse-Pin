@@ -40,7 +40,7 @@ VulnParse-Pin applies a real-world exploitation and exposure-first triage model:
 7. `Summary@2.0` (`SummaryV2Pass`) → unified SQL summary aggregation
 
 > [!NOTE]
-> Legacy in-memory `ScanResult` passes (`Scoring@2.0`, `ACI@1.0`, `TopN@1.0`, `Summary@1.0`) remain available only for backward-compatible Python API callers; the v2.2.0 CLI exposes 13 subcommands (`scan`, `demo`, `diff`, `ui`, `gui`, `export`, `verify`, `defer`, `intel`, `ml`, `mcp`, `assets`, `simulate`) operating over `.vpp.db` and `run_v2_duckdb_pipeline()` rather than the legacy in-memory pipeline.
+> Legacy in-memory `ScanResult` passes (`Scoring@2.0`, `ACI@1.0`, `TopN@1.0`, `Summary@1.0`) remain available only for backward-compatible Python API callers; the v2.2.0 CLI exposes 14 subcommands (`scan`, `demo`, `diff`, `ui`, `gui`, `export`, `verify`, `defer`, `intel`, `ml`, `mcp`, `assets`, `simulate`, `triage`) operating over `.vpp.db` and `run_v2_duckdb_pipeline()` rather than the legacy in-memory pipeline.
 
 ### Pre-KEV & EPSS Velocity Hydration (`populate_enrichment_snapshots`)
 
@@ -205,7 +205,7 @@ Implemented in `src/vulnparse_pin/core/vex.py` and evaluated during `Triage@2.0`
    - **Implicit baseline drift (`_detect_implicit_baseline_drift`):** A persisting finding that was previously in a baseline/deferred posture (`P3`, `P4`, `Fix on Upgrade`, or `60-day`) and escalated to `P1`/`P2` (`14-day` or `3-day + Forensic Triage`) driven by KEV flip, EPSS increase, CVSS increase, exposure flip, or verified exploit addition.
 5. `shadow_assets_delta`: newly observed, resolved, or became-shadow unmatched assets.
 
-`evaluate_fail_gate(report, fail_on)` (`VALID_FAIL_ON_VALUES = {"none", "p1", "p2", "kev", "stale-assumption", "pre-kev", "handoff-unverified"}`) returns exit code `2` on policy breach:
+`evaluate_fail_gate(report, fail_on)` (`VALID_FAIL_ON_VALUES = {"none", "p1", "p2", "kev", "stale-assumption", "pre-kev", "handoff-unverified", "triage-unverified"}`) returns exit code `2` on policy breach:
 
 - `--fail-on stale-assumption`: fails closed (`exit 2`) whenever `invalidated_assumptions > 0` (covering both explicit `decisions.yaml` invalidations and `60-day -> 14-day/3-day` implicit baseline drift).
 - `--fail-on p1`: fails on active new `P1`, escalation to `P1`, or invalidated assumption escalating to `P1`.
@@ -213,6 +213,7 @@ Implemented in `src/vulnparse_pin/core/vex.py` and evaluated during `Triage@2.0`
 - `--fail-on kev`: fails on active new KEV findings or persisting findings newly entering KEV.
 - `--fail-on pre-kev`: fails when newly introduced or persisting active findings carry `pre_kev_flag = true`.
 - `--fail-on handoff-unverified`: fails closed (`exit 2`) when zero handoffs were verified or when any verified `RemediationHandoff@1.0` contract (`--verify-handoff`) has status other than `VERIFIED_CLOSED` (`PARTIALLY_CLOSED`, `UNRESOLVED`, `UNVERIFIED_ASSET_MISSING`, or `REGRESSED_OR_NEW_EXPOSURE`).
+- `--fail-on triage-unverified`: fails closed (`exit 2`) when any BOD 26-04 `3-day + Forensic Triage` finding (in the target run or covered by a `--verify-handoff` contract) lacks a verified `CLEAN_NO_IOC_DETECTED` row in `triage_runs`.
 
 ## Related Pages
 

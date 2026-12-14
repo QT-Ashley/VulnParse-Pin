@@ -276,3 +276,27 @@ CREATE TABLE IF NOT EXISTS vex_statements (
     requires_subcomponent_purl BOOLEAN NOT NULL DEFAULT FALSE,
     PRIMARY KEY (run_id, statement_id)
 );
+
+CREATE TABLE IF NOT EXISTS triage_runs (
+    triage_id VARCHAR NOT NULL,
+    run_id VARCHAR NOT NULL,
+    handoff_id VARCHAR,
+    created_at_utc VARCHAR NOT NULL,
+    updated_at_utc VARCHAR NOT NULL,
+    schema_version VARCHAR NOT NULL,
+    status VARCHAR NOT NULL,
+    verdict VARCHAR,
+    selector_json VARCHAR,
+    target_asset_ids_json VARCHAR NOT NULL,
+    target_finding_ids_json VARCHAR NOT NULL,
+    playbook_ids_json VARCHAR NOT NULL,
+    routing_trace_json VARCHAR DEFAULT '{}',
+    plan_sha256 VARCHAR NOT NULL,
+    manifest_sha256 VARCHAR,
+    plan_json VARCHAR NOT NULL,
+    manifest_json VARCHAR,
+    bundle_path VARCHAR,
+    ioc_hit_count INTEGER NOT NULL DEFAULT 0,
+    metadata_json VARCHAR DEFAULT '{}',
+    PRIMARY KEY (run_id, triage_id)
+);

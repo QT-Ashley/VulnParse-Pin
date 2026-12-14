@@ -372,7 +372,7 @@ def test_pillar1_gui_workbench_html_headers_and_readonly_rpcs(tmp_path: Path, mo
     with _running_gui_server(cfg) as srv:
         port = srv.server_port
 
-        # GET / returns 7-tab HTML with strict security headers and CSRF meta
+        # GET / returns 8-tab HTML with strict security headers and CSRF meta
         status, hdrs, raw_html = _http_call(port, "GET", "/")
         assert status == 200
         assert "text/html" in hdrs["content-type"]
@@ -390,8 +390,9 @@ def test_pillar1_gui_workbench_html_headers_and_readonly_rpcs(tmp_path: Path, mo
         assert csrf == srv.csrf_token
         assert _extract_meta(doc, "vpp-gui-mode") == "loopback"
         assert _extract_meta(doc, "vpp-allow-write") == "false"
-        for tab_id in ("overview", "simulator", "findings", "assets", "deferrals", "diff", "exports"):
+        for tab_id in ("overview", "simulator", "findings", "assets", "deferrals", "diff", "exports", "triage"):
             assert f'data-tab="{tab_id}"' in doc
+            assert f'data-panel="{tab_id}"' in doc
 
         # GET /healthz
         st_hz, _, raw_hz = _http_call(port, "GET", "/healthz")

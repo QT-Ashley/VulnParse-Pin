@@ -10,7 +10,7 @@ This guide explains how to upgrade to **v2.2.0** from **`v2.1.2`**, **`v2.1.1`**
 
 ### What Is New & Automatic in v2.2.0
 
-1. **Automatic DuckDB Workspace Migration (14 -> 16 Tables):** Opening an existing pre-`v2.2.0` `.vpp.db` workspace in writable mode automatically runs `ensure_v21_schema()` (`src/vulnparse_pin/storage/repositories.py`). This idempotently adds two new tables—`remediation_handoffs` and `vex_statements`—bringing the workspace to **16 tables**, along with additive columns on existing tables:
+1. **Automatic DuckDB Workspace Migration (14 -> 17 Tables):** Opening an existing pre-`v2.2.0` `.vpp.db` workspace in writable mode automatically runs `ensure_v21_schema()` (`src/vulnparse_pin/storage/repositories.py`). This idempotently adds three new tables—`remediation_handoffs`, `vex_statements`, and `triage_runs`—bringing the workspace to **17 tables**, along with additive columns on existing tables:
    - `runs`: `vex_sha256`
    - `enrichment_snapshots`: `in_vulncheck_kev`, `vulncheck_ransomware`, `euvd_id`, `euvd_exploited`, `euvd_score`
    - `triage_decisions`: `vex_status`, `vex_statement_id`, `vex_rationale`
@@ -22,7 +22,8 @@ This guide explains how to upgrade to **v2.2.0** from **`v2.1.2`**, **`v2.1.1`**
    - **GitOps Overlay Directories (`assets.d/` & `decisions.d/`):** Pass directories instead of single YAML files to `--assets` and `--decisions`, emit single-decision fragments via `vpp defer --output-fragment`/`--fragment-dir` or GUI "Copy GitOps Fragment YAML", and protect concurrent edits with `ETag`/`If-Match` (`409 Conflict`) and `--expected-sha256` optimistic concurrency control.
    - **VulnCheck KEV++ & ENISA EUVD Overlays:** Import offline snapshots (`--vulncheck-kev`, `--euvd`) or sync online (`vpp intel sync --feed vulncheck|euvd`) into `vulncheck_euvd_cache.sqlite3` while keeping CISA KEV as the sole `BOD 26-04` trigger.
    - **Enterprise CMDB Adapters & Fetcher:** Compile `servicenow-json`, `qualys-asset-xml`, `qualys-asset-json`, and `crowdstrike-hosts-json` via `vpp assets compile`, optionally pulling snapshots over pinned-IP HTTPS with `scripts/pull_cmdb_snapshot.py`.
-   - **Least-Privilege MCP & Browser Hardening:** Scope agent write access with `vpp mcp --mcp-scopes read,export,handoff,defer,scan`, authorize explicit hostnames with `--allowed-host`, and enforce `Sec-Fetch-Site`/`Origin`/`Referer` guards in `vpp gui`.
+   - **Least-Privilege MCP & Browser Hardening:** Scope agent write access with `vpp mcp --mcp-scopes read,export,handoff,defer,scan,triage` across `13` MCP tools (`8` read-only + `5` write-gated, adding `vpp_list_triage_runs` and `vpp_create_triage_plan`), authorize explicit hostnames with `--allowed-host`, and enforce `Sec-Fetch-Site`/`Origin`/`Referer` guards in `vpp gui` (plus the Overview 3-Day BOD 26-04 Forensic Triage Readiness card backed by `GET /api/triage-runs`).
+   - **Automated BOD 26-04 3-Day Forensic Triage (`vpp triage`):** Ships `7` CISA 6-step `TriagePlaybook@1.0` YAML playbooks, `triage_archetype_v1_core` (`vpp ml eval --model triage_archetype`), zero-interpolation PowerShell/POSIX collectors, `TriageEvidenceManifest@1.0` bundles (auto-detected by `vpp verify` with `--triage-hmac-env` / `--require-hmac`), `vpp diff --fail-on triage-unverified`, and a DB-backed `CLEAN_NO_IOC_DETECTED` 3-day waiver gate (`vpp defer --triage-manifest --asset-id`).
 
 ### Quick `v2.1.2 -> v2.2.0` Upgrade Steps
 

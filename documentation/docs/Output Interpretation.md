@@ -1,16 +1,17 @@
 # Output Interpretation
 
-This guide explains how to generate, read, and interpret all VulnParse-Pin **v2.2.0** (`Apache-2.0`) output artifacts across the 13-subcommand CLI (`scan`, `demo`, `diff`, `ui`, `gui`, `export`, `verify`, `defer`, `intel`, `ml`, `mcp`, `assets`, `simulate`).
+This guide explains how to generate, read, and interpret all VulnParse-Pin **v2.2.0** (`Apache-2.0`) output artifacts across the 14-subcommand CLI (`scan`, `demo`, `diff`, `ui`, `gui`, `export`, `verify`, `defer`, `intel`, `ml`, `mcp`, `simulate`, `assets`, `triage`).
 
 ## v2.2.0 Output Artifact Types
 
 | Artifact | CLI Flag / Command | Purpose |
 | --- | --- | --- |
-| **DuckDB Workspace** | `vpp scan --db workspace.vpp.db ...` *(default `.vpp.db`)* | Persistent 16-table columnar workspace (`runs`, `assets`, `asset_aliases`, `findings`, `finding_evidence`, `finding_cves`, `enrichment_snapshots`, `aci_signals`, `scores`, `triage_decisions`, `diff_events`, `ledger_events`, `remediation_actions`, `remediation_action_findings`, `remediation_handoffs`, `vex_statements`) |
+| **DuckDB Workspace** | `vpp scan --db workspace.vpp.db ...` *(default `.vpp.db`)* | Persistent 17-table columnar workspace (`runs`, `assets`, `asset_aliases`, `findings`, `finding_evidence`, `finding_cves`, `enrichment_snapshots`, `aci_signals`, `scores`, `triage_decisions`, `diff_events`, `ledger_events`, `remediation_actions`, `remediation_action_findings`, `remediation_handoffs`, `vex_statements`, `triage_runs`) |
 | **Decision Defense Dossier** | `--output-dossier PATH`, `--output-html PATH`, or `vpp export --format dossier-md\|dossier-html` | Audit-ready HTML & Markdown explanation of why findings were prioritized, suppressed via VEX (`vex_not_affected`), overridden (`VEX_CONFLICT_OVERRIDE`), deferred, invalidated, or deprioritized |
 | **Executive Client Roadmap** | `--output-md PATH` or `vpp export --format roadmap-md\|roadmap-html` | Leadership & engineering roadmap grouped by SLA bucket, asset owner, quick wins, and shadow assets |
 | **Remediation Plan (`Remediation@1.0`)** | `vpp export --format remediation-json\|remediation-md` | Ranked minimum-patch-set actions (`remediation.v1` JSON or Markdown) grouping findings into `upgrade_package`, `rebuild_image`, `remediate_service`, and `fix_code_location` |
 | **Remediation Handoff & Agent-PR Bundle** | `vpp export --format handoff-json\|agent-pr-bundle` | Cryptographically sealed `RemediationHandoff@1.0` contract (`handoff.json`) and PR bundle (`handoff.json`, `PR_BRIEF.md`, `CHECKLIST.md`, `SHA256SUMS`), verifiable on re-scan via `vpp diff --verify-handoff` |
+| **BOD 26-04 Forensic Triage Kit & Evidence Bundle** | `vpp triage plan\|pack\|verify` | Pre-patch `TriagePlan@1.0` collection kit (`triage_plan.json`, `PLAYBOOK.md`, `SHA256SUMS`, `.ps1`/`.sh` collectors, `guides/`) and sealed `TriageEvidenceManifest@1.0` bundle (`CLEAN_NO_IOC_DETECTED` / `SUSPICIOUS_ESCALATE_IR` / `INCONCLUSIVE_MISSING_ARTIFACTS`) |
 | **Counterfactual Simulation & Simulator HTML** | `vpp simulate --output-md\|--output-json\|--output-html` or `vpp export --format simulator-html` | What-if risk reduction memos (QBR/outbrief Markdown, JSON, or zero-CDN offline `vpp.simulator.v1` interactive HTML) |
 | **Asset Inventory Audit** | `vpp assets audit --output-md PATH` / `--json` | Coverage %, `shadow_assets`, `unknown_exposure_assets`, and `stale_rules` report |
 | **PR Diff Comment** | `vpp diff --output-pr-comment PATH` *(or `--output-md PATH`)* | Concise CI pull-request delta summary, Pre-KEV signal check, and stale-assumption alert |
@@ -61,7 +62,7 @@ vpp export --db workspace.vpp.db --format dossier-md --finding-id fid_v2_... --o
    - `ACI@2.0` capabilities, chains, confidence, and uplift
    - `score_breakdown` and cross-scanner `finding_evidence` provenance (`source_count`, `is_deduplicated`)
 3. **Why Deprioritized / Deferred / VEX Suppressed:**
-   - **Invalidated Deferrals & Stale-Assumption Alerts:** Findings whose `decisions.yaml` / `decisions.d/` predicates failed (`expired`, `kev_flipped`, `epss_exceeded`, `epss_percentile_exceeded`, `exposure_flipped`, `cvss_exceeded`).
+   - **Invalidated Deferrals & Stale-Assumption Alerts:** Findings whose `decisions.yaml` / `decisions.d/` predicates failed (`expired`, `kev_flipped`, `epss_exceeded`, `epss_percentile_exceeded`, `exposure_flipped`, `cvss_exceeded`, or BOD 26-04 3-day forensic waiver checks `forensic_triage_missing`, `forensic_triage_unregistered`, `forensic_triage_not_clean`, `forensic_triage_digest_mismatch`, `forensic_triage_scope_mismatch`).
    - **VEX Conflict Overrides (`VEX_CONFLICT_OVERRIDE`):** Vendor `not_affected` claims overridden fail-closed because CISA KEV, `BOD 26-04` P1, `active_dast`, or `exploit_evidence` contradicted the suppression claim (findings remain active).
    - **Validly Deferred / Risk-Accepted / Mitigated & `vex_not_affected` Findings:** Documented governance suppressions with owner, expiration, and rationale—or verified OpenVEX/CycloneDX `not_affected` statements (`justification` + `impact_statement`).
    - **Threat-Evidence & Exposure Deprioritized Findings:** Explains why findings—including `CVSS >= 7.0` or High/Critical scanner severity—were placed in non-urgent tiers (`deprioritization_reasons`).
@@ -150,7 +151,7 @@ vpp diff --db workspace.vpp.db run_base run_head \
   --output-json out/diff_report.json
 ```
 
-Surfaces delta counts (`newly_introduced_high_risk`, `threat_intel_escalated`, `verified_remediated` split into `patched` vs `asset_missing`, `invalidated_assumptions`, `shadow_assets_new`/`resolved`), verifies handoff contracts into one of five deterministic statuses (`VERIFIED_CLOSED`, `PARTIALLY_CLOSED`, `UNRESOLVED`, `UNVERIFIED_ASSET_MISSING`, `REGRESSED_OR_NEW_EXPOSURE`), and returns exit code `2` when `--fail-on` (`p1|p2|kev|pre-kev|stale-assumption|handoff-unverified`) triggers.
+Surfaces delta counts (`newly_introduced_high_risk`, `threat_intel_escalated`, `verified_remediated` split into `patched` vs `asset_missing`, `invalidated_assumptions`, `shadow_assets_new`/`resolved`), verifies handoff contracts into one of five deterministic statuses (`VERIFIED_CLOSED`, `PARTIALLY_CLOSED`, `UNRESOLVED`, `UNVERIFIED_ASSET_MISSING`, `REGRESSED_OR_NEW_EXPOSURE`), checks BOD 26-04 3-day forensic triage readiness (`triage_runs`), and returns exit code `2` when `--fail-on` (`p1|p2|kev|pre-kev|stale-assumption|handoff-unverified|triage-unverified`) triggers.
 
 ---
 
@@ -217,7 +218,7 @@ When configured in `config.yaml` (`webhook.enabled: true`) or overridden via `--
 
 ## Interactive Workbenches (`vpp gui` & `vpp ui`)
 
-For browser-based exploration with zero optional dependencies (core install), launch the 7-tab local workbench (`Overview`, `What-If Simulator`, `Findings & Trace`, `Assets & Shadow IT`, `Deferrals & Waivers`, `Diff & Drift`, `Exports & Proof`):
+For browser-based exploration with zero optional dependencies (core install), launch the 8-tab local workbench (`Overview`, `What-If Simulator`, `Findings & Trace`, `Assets & Shadow IT`, `Deferrals & Waivers`, `Diff & Drift`, `Exports & Proof`, `Forensic Triage`):
 
 ```bash
 vpp gui --db workspace.vpp.db --assets assets.yaml --decisions decisions.yaml

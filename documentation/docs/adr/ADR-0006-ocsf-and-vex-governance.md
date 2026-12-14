@@ -51,13 +51,13 @@ Implement the **OCSF Cloud, VEX Governance, Extended Intel & Enterprise CMDB Sea
 3. `BOD 26-04` compliance stays strictly faithful to CISA KEV while non-statutory prioritization benefits from VulnCheck KEV++ and ENISA EUVD signals.
 
 **Negative:**
-1. Expands `schema.sql` with `vex_statements`, `runs.vex_sha256`, `triage_decisions.vex_*`, and `enrichment_snapshots` VulnCheck/EUVD columns (`16` tables total).
+1. Expands `schema.sql` with `vex_statements`, `runs.vex_sha256`, `triage_decisions.vex_*`, and `enrichment_snapshots` VulnCheck/EUVD columns (`17` tables total in `v2.2.0` alongside `remediation_handoffs` and `triage_runs`).
 2. `not_affected` VEX statements missing `justification` or `impact_statement` will not suppress findings (`advisory_incomplete`)—by design, requiring teams to supply complete VEX metadata.
 
 ## Compatibility & Licensing Impact
 
 - Classification: `additive`
-- Affected contracts: `schema.sql` (`16` tables; auto-migrated cleanly for existing DBs), `OCSFParser` (`ocsf-2002`/`ocsf-2003` detection, `cloud_cspm: 0.85`), `vpp scan --vex`, `vpp scan` / `vpp intel sync` `--vulncheck-kev` / `--euvd`, `vpp assets compile --source servicenow-json|qualys-asset-xml|qualys-asset-json|crowdstrike-hosts-json`, `VEX_CONFLICT_OVERRIDE` ledger reason code, and `runs.vex_sha256` in `RunManifest`.
+- Affected contracts: `schema.sql` (`17` tables; auto-migrated cleanly for existing DBs), `OCSFParser` (`ocsf-2002`/`ocsf-2003` detection, `cloud_cspm: 0.85`), `vpp scan --vex`, `vpp scan` / `vpp intel sync` `--vulncheck-kev` / `--euvd`, `vpp assets compile --source servicenow-json|qualys-asset-xml|qualys-asset-json|crowdstrike-hosts-json`, `VEX_CONFLICT_OVERRIDE` ledger reason code, and `runs.vex_sha256` in `RunManifest`.
 - Clean-room Apache-2.0 dependency compliance verified: `yes` (pure Python stdlib + existing core Apache-2.0/MIT/BSD deps).
 - Migration guidance: Additive flags (`--vex`, `--vulncheck-kev`, `--euvd`) are opt-in; existing `v2.0.x`/`v2.1.x` workspaces auto-migrate cleanly or operate read-only with `information_schema` fallbacks.
 

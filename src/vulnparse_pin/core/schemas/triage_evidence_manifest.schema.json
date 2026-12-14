@@ -1,0 +1,364 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://vulnparse-pin.local/schemas/triage_evidence_manifest.schema.json",
+  "title": "VulnParse-Pin Forensic Triage Evidence Manifest Contract (TriageEvidenceManifest@1.0)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "triage_id",
+    "run_id",
+    "handoff_id",
+    "created_at_utc",
+    "packed_at_utc",
+    "vpp_version",
+    "profile",
+    "scope",
+    "collection_provenance",
+    "artifacts",
+    "analysis",
+    "integrity"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "TriageEvidenceManifest@1.0"
+    },
+    "triage_id": {
+      "type": "string",
+      "pattern": "^trg_v1_[0-9a-f]{16}$"
+    },
+    "run_id": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S"
+    },
+    "handoff_id": {
+      "type": ["string", "null"],
+      "pattern": "^hof_v1_[0-9a-f]{16}$"
+    },
+    "created_at_utc": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?Z$"
+    },
+    "packed_at_utc": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?Z$"
+    },
+    "vpp_version": {
+      "type": "string",
+      "minLength": 1
+    },
+    "profile": {
+      "type": "string",
+      "minLength": 1
+    },
+    "scope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "asset_ids",
+        "finding_ids",
+        "cves",
+        "playbook_ids",
+        "routing_trace"
+      ],
+      "properties": {
+        "asset_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "finding_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "cves": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "playbook_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]{2,63}$"
+          }
+        },
+        "routing_trace": {
+          "type": ["object", "array"]
+        }
+      }
+    },
+    "collection_provenance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "workspace_label",
+        "collected_before_patch",
+        "host_manifests",
+        "hash_only_artifacts"
+      ],
+      "properties": {
+        "workspace_label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "collected_before_patch": {
+          "type": ["boolean", "null"]
+        },
+        "host_manifests": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "hash_only_artifacts": {
+          "type": "array",
+          "items": {
+            "oneOf": [
+              {
+                "type": "string",
+                "minLength": 1
+              },
+              {
+                "type": "object"
+              }
+            ]
+          }
+        }
+      }
+    },
+    "artifacts": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/EvidenceArtifact"
+      }
+    },
+    "analysis": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "rules_evaluated",
+        "hits",
+        "missing_required_artifacts",
+        "tamper_anomalies",
+        "verdict",
+        "escalation_required"
+      ],
+      "properties": {
+        "rules_evaluated": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "hits": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/IocHit"
+          }
+        },
+        "missing_required_artifacts": {
+          "type": "array",
+          "items": {
+            "oneOf": [
+              {
+                "type": "string",
+                "minLength": 1
+              },
+              {
+                "type": "object"
+              }
+            ]
+          }
+        },
+        "tamper_anomalies": {
+          "type": "array",
+          "items": {
+            "oneOf": [
+              {
+                "type": "string",
+                "minLength": 1
+              },
+              {
+                "type": "object"
+              }
+            ]
+          }
+        },
+        "verdict": {
+          "type": "string",
+          "enum": [
+            "CLEAN_NO_IOC_DETECTED",
+            "SUSPICIOUS_ESCALATE_IR",
+            "INCONCLUSIVE_MISSING_ARTIFACTS"
+          ]
+        },
+        "escalation_required": {
+          "type": "boolean"
+        }
+      }
+    },
+    "integrity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "payload_sha256",
+        "sha256sums_sha256"
+      ],
+      "properties": {
+        "canonical_alg": {
+          "const": "sha256"
+        },
+        "payload_sha256": {
+          "type": "string",
+          "pattern": "^(?:sha256:)?[0-9a-f]{64}$"
+        },
+        "sha256sums_sha256": {
+          "type": "string",
+          "pattern": "^(?:sha256:)?[0-9a-f]{64}$"
+        },
+        "signature_alg": {
+          "const": "hmac-sha256"
+        },
+        "hmac_sha256": {
+          "type": ["string", "null"],
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    }
+  },
+  "$defs": {
+    "EvidenceArtifact": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "artifact_id",
+        "asset_id",
+        "rel_path",
+        "sha256",
+        "size_bytes",
+        "required",
+        "status"
+      ],
+      "properties": {
+        "artifact_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "asset_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "rel_path": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512,
+              "pattern": "^[^\\\\\\x00-\\x1f\\x7f]+$",
+              "not": {
+                "pattern": "(?:^/|(?:^|/)\\.\\.(?:/|$))"
+              }
+            }
+          ]
+        },
+        "sha256": {
+          "type": ["string", "null"],
+          "pattern": "^(?:sha256:)?[0-9a-f]{64}$"
+        },
+        "size_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "required": {
+          "type": "boolean"
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "collected",
+            "missing",
+            "truncated",
+            "hash_only",
+            "tampered",
+            "skipped",
+            "error"
+          ]
+        }
+      }
+    },
+    "IocHit": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "rule_id",
+        "title",
+        "severity"
+      ],
+      "properties": {
+        "rule_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "severity": {
+          "type": "string",
+          "enum": ["low", "medium", "high", "critical"]
+        },
+        "mitre_attack_id": {
+          "type": ["string", "null"]
+        },
+        "playbook_id": {
+          "type": ["string", "null"]
+        },
+        "artifact_id": {
+          "type": ["string", "null"]
+        },
+        "asset_id": {
+          "type": ["string", "null"]
+        },
+        "rel_path": {
+          "type": ["string", "null"]
+        },
+        "rule_kind": {
+          "type": ["string", "null"]
+        },
+        "line_number": {
+          "type": ["integer", "null"],
+          "minimum": 1
+        },
+        "matched_value": {
+          "type": ["string", "null"],
+          "maxLength": 1024
+        },
+        "evidence_excerpt": {
+          "type": ["string", "null"],
+          "maxLength": 1024
+        },
+        "rationale": {
+          "type": ["string", "null"],
+          "maxLength": 1024
+        }
+      }
+    }
+  }
+}

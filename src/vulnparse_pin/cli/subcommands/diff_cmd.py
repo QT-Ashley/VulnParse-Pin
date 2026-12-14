@@ -46,6 +46,18 @@ from vulnparse_pin.storage.repositories import ensure_run
 from vulnparse_pin.utils.prompt_sanitization import sanitize_untrusted_text
 
 
+def _validate_cli_path(raw: Any, flag_name: str, *, required: bool = True) -> Optional[str]:
+    """Validate a raw CLI path value before Path(...) conversion; reject None/empty/whitespace/NUL."""
+    if raw is None:
+        if required:
+            raise VppError(f"{flag_name} must be a non-empty path without NUL bytes.", exit_code=2)
+        return None
+    raw_str = os.fspath(raw) if isinstance(raw, os.PathLike) else str(raw)
+    if not isinstance(raw_str, str) or not raw_str.strip() or "\x00" in raw_str:
+        raise VppError(f"{flag_name} must be a non-empty path without NUL bytes.", exit_code=2)
+    return raw_str.strip()
+
+
 def run_diff_command(args: Any) -> int:
     verify_caches_fn = _cmd_attr("_verify_sqlite_caches_fail_closed", _verify_sqlite_caches_fail_closed)
     app_paths_cls = _cmd_attr("AppPaths", AppPaths)
@@ -142,8 +154,22 @@ def run_diff_command(args: Any) -> int:
                         exit_code=1,
                     ) from exc
 
-    base_arg = getattr(args, "base", None) or getattr(args, "base_opt", None)
-    target_arg = getattr(args, "target", None) or getattr(args, "target_opt", None)
+    raw_base_arg = getattr(args, "base", None)
+    if raw_base_arg is None:
+        raw_base_arg = getattr(args, "base_opt", None)
+    raw_target_arg = getattr(args, "target", None)
+    if raw_target_arg is None:
+        raw_target_arg = getattr(args, "target_opt", None)
+    base_arg = _validate_cli_path(raw_base_arg, "--base", required=False)
+    target_arg = _validate_cli_path(raw_target_arg, "--target", required=False)
+    decisions_arg = _validate_cli_path(getattr(args, "decisions", None), "--decisions", required=False)
+    assets_arg = _validate_cli_path(getattr(args, "assets", None), "--assets", required=False)
+    output_pr_comment_arg = _validate_cli_path(
+        getattr(args, "output_pr_comment", None), "--output-pr-comment", required=False
+    )
+    output_md_arg = _validate_cli_path(getattr(args, "output_md", None), "--output-md", required=False)
+    output_json_arg = _validate_cli_path(getattr(args, "output_json", None), "--output-json", required=False)
+    template_dir = _validate_cli_path(getattr(args, "template_dir", None), "--template-dir", required=False)
     verify_handoffs_raw = getattr(args, "verify_handoff", None)
     verify_handoffs: Optional[List[str]] = None
     if verify_handoffs_raw is not None:
@@ -164,8 +190,8 @@ def run_diff_command(args: Any) -> int:
 
     decisions_sha: Optional[str] = None
     decisions_reg = None
-    if getattr(args, "decisions", None):
-        decisions_reg, decisions_sha = load_decisions_fn(pfh, args.decisions)
+    if decisions_arg is not None:
+        decisions_reg, decisions_sha = load_decisions_fn(pfh, decisions_arg)
 
     def _is_file_or_symlink(raw_val: Optional[str]) -> bool:
         if not raw_val:
@@ -203,8 +229,8 @@ def run_diff_command(args: Any) -> int:
         diff_ctx = apply_ml_ctx_fn(ctx, eff_bundle)
         diff_profile = getattr(args, "profile", None) or "default"
         asset_matcher = None
-        if getattr(args, "assets", None):
-            asset_matcher, _ = load_assets_fn(pfh, args.assets)
+        if assets_arg is not None:
+            asset_matcher, _ = load_assets_fn(pfh, assets_arg)
             if asset_matcher.inline_decisions:
                 decisions_reg = merge_dec_fn(decisions_reg, asset_matcher.inline_decisions_registry())
         with db_cls(":memory:") as db:
@@ -251,6 +277,7 @@ def run_diff_command(args: Any) -> int:
             except (ValueError, FilePathError, FilePermissionError, OSError, duckdb.Error) as exc:
                 raise VppError(str(exc), exit_code=1) from exc
     elif re_enrich:
+        _validate_cli_path(getattr(args, "db", None), "--db", required=True)
         report = _run_diff_re_enrich(
             args=args,
             runtime=runtime,
@@ -264,7 +291,9 @@ def run_diff_command(args: Any) -> int:
             handoff_signing_val=handoff_signing_val,
         )
     else:
-        db_path = auth_db_fn(pfh, args.db, read_only=False)
+        db_str = _validate_cli_path(getattr(args, "db", None), "--db", required=True)
+        assert db_str is not None
+        db_path = auth_db_fn(pfh, db_str, read_only=False)
         try:
             db_ctx = db_cls(db_path)
         except (duckdb.Error, OSError, ValueError) as exc:
@@ -295,9 +324,10 @@ def run_diff_command(args: Any) -> int:
     print(
         f"  Shadow Assets Delta        : +{sm.shadow_assets_new} new / -{sm.shadow_assets_resolved} resolved"
     )
+    fail_on_norm = str(getattr(args, "fail_on", "none") or "none").strip().lower()
     if (
         report.handoff_verifications
-        or str(getattr(args, "fail_on", "none") or "none").strip().lower() == "handoff-unverified"
+        or fail_on_norm in ("handoff-unverified", "triage-unverified")
     ):
         print(
             f"  Handoff Verifications      : {sm.handoffs_verified} checked "
@@ -306,34 +336,39 @@ def run_diff_command(args: Any) -> int:
         for hv in report.handoff_verifications:
             clean_source, _ = sanitize_fn(hv.source, max_chars=200)
             clean_summary, _ = sanitize_fn(hv.summary, max_chars=300)
+            triage_status = getattr(hv, "forensic_triage_status", "NOT_REQUIRED")
             print(
                 f"    - [{hv.status}] {hv.handoff_id} ({clean_source}): "
                 f"closed={len(hv.closed_finding_ids)}/{hv.expected_findings_count}, "
                 f"remaining={len(hv.remaining_finding_ids)}, "
-                f"new_p1_or_kev={len(hv.new_p1_or_kev_finding_ids)} — {clean_summary}"
+                f"new_p1_or_kev={len(hv.new_p1_or_kev_finding_ids)}, "
+                f"forensic_triage={triage_status} — {clean_summary}"
+            )
+        if fail_on_norm == "triage-unverified" or getattr(sm, "unverified_3day_triage_count", 0) > 0:
+            print(
+                f"  Unverified 3-Day Triage    : {int(getattr(sm, 'unverified_3day_triage_count', 0) or 0)}"
             )
 
-    template_dir = getattr(args, "template_dir", None)
-    if getattr(args, "output_pr_comment", None):
+    if output_pr_comment_arg is not None:
         from vulnparse_pin.reporting import renderer as _renderer
 
         try:
             pr_md = _renderer.render_diff_pr_comment(report, template_dir=template_dir)
         except (TemplateError, FileNotFoundError, OSError, ValueError) as exc:
             raise VppError(f"Failed to render PR diff comment: {exc}", exit_code=1) from exc
-        write_text_fn(pfh, Path(args.output_pr_comment), pr_md, label="PR Diff Comment")
+        write_text_fn(pfh, Path(output_pr_comment_arg), pr_md, label="PR Diff Comment")
 
-    if getattr(args, "output_md", None):
+    if output_md_arg is not None:
         from vulnparse_pin.reporting import renderer as _renderer
 
         try:
             diff_md = _renderer.render_diff_pr_comment(report, template_dir=template_dir)
         except (TemplateError, FileNotFoundError, OSError, ValueError) as exc:
             raise VppError(f"Failed to render Markdown diff report: {exc}", exit_code=1) from exc
-        write_text_fn(pfh, Path(args.output_md), diff_md, label="Markdown Diff Report")
+        write_text_fn(pfh, Path(output_md_arg), diff_md, label="Markdown Diff Report")
 
-    if getattr(args, "output_json", None):
-        out_json = auth_out_fn(pfh, args.output_json, label="JSON Diff Report")
+    if output_json_arg is not None:
+        out_json = auth_out_fn(pfh, output_json_arg, label="JSON Diff Report")
         with pfh.open_for_write(out_json, mode="w", encoding="utf-8", label="JSON Diff Report") as fh:
             json.dump(report.to_dict(), fh, indent=2, allow_nan=False)
             fh.write("\n")

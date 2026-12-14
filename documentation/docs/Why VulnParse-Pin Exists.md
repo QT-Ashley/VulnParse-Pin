@@ -19,12 +19,12 @@ Scanner output is valuable, but raw scan files leave four major gaps between det
 
 ## What VulnParse-Pin v2.2.0 changes
 
-VulnParse-Pin turns raw multi-scanner and OCSF cloud exports into a persistent 16-table DuckDB workspace (`.vpp.db`) and a verifiable decision stream:
+VulnParse-Pin turns raw multi-scanner and OCSF cloud exports into a persistent 17-table DuckDB workspace (`.vpp.db`) and a verifiable decision stream:
 
 - **Cross-scanner & cloud deduplication + enrichment:** Streaming format detection and normalized `aid_v2_` / `fid_v2_` identities (including AWS ARN, GCP resource path, and Azure Resource ID correlation) enriched offline with CISA KEV, FIRST EPSS v5 (plus 90-day velocity slopes), NVD CVSS provenance, Exploit-DB, GHSA, OSV, VulnCheck KEV++, and ENISA EUVD.
 - **Dual-track prioritization, VEX governance & explainable offline ML:** `Scoring@3.0`, `ACI@3.0` / Pre-KEV breakout detection (`vpp ml`), and `Triage@2.0` (`--profile bod-26-04` SSVC, `default`, and fail-closed OpenVEX/CycloneDX `--vex` evaluation) keep every score backed by an inspectable `score_trace`.
 - **Minimum-patch optimization, counterfactual simulation & closed-loop handoff:** `Remediation@1.0`, `vpp simulate`, standalone `simulator-html` exports, signed `RemediationHandoff@1.0` / `Agent-PR` bundles, and `vpp diff --verify-handoff` show which ranked patch actions clear KEV, P1, Pre-KEV, or target risk percentages and prove whether fixes closed the exposure on re-scan.
-- **Automated inventory, GitOps overlays & assumption drift gates:** `vpp assets compile|audit|bootstrap` turns NetBox, AWS EC2, GCP, Azure, ServiceNow, Qualys Asset, CrowdStrike Hosts, CSV, and Nmap exports into `assets.yaml` rules while supporting `assets.d/` and `decisions.d/` GitOps overlays, zero-DB-write fragment exports (`vpp defer --fragment-dir`), Shadow IT gates (`--fail-on shadow|stale-rules|any`), and CI gates (`vpp diff --fail-on p1|p2|kev|pre-kev|stale-assumption|handoff-unverified|none`).
+- **Automated inventory, GitOps overlays & assumption drift gates:** `vpp assets compile|audit|bootstrap` turns NetBox, AWS EC2, GCP, Azure, ServiceNow, Qualys Asset, CrowdStrike Hosts, CSV, and Nmap exports into `assets.yaml` rules while supporting `assets.d/` and `decisions.d/` GitOps overlays, zero-DB-write fragment exports (`vpp defer --fragment-dir`), Shadow IT gates (`--fail-on shadow|stale-rules|any`), and CI gates (`vpp diff --fail-on p1|p2|kev|pre-kev|stale-assumption|handoff-unverified|triage-unverified|none`).
 - **Offline workbenches & agent safety rails:** Explore runs in the zero-dependency localhost browser GUI (`vpp gui` / `vpp demo --gui`), optional terminal UI (`vpp ui`), or scoped read-only-by-default MCP server (`vpp mcp` + `--mcp-scopes` + `ui://vpp/workbench.html`), and verify everything read-only via `RunManifest` v2 (`vpp verify`).
 
 ## Design principles
@@ -33,7 +33,7 @@ VulnParse-Pin turns raw multi-scanner and OCSF cloud exports into a persistent 1
 - **Deterministic over ad hoc:** stable canonical identities, repeatable DuckDB pass outputs, and signed offline caches.
 - **Secure-by-default over convenience-only:** fail-closed path/symlink checks, read-only-by-default `vpp gui` and `vpp mcp`, `Sec-Fetch-Site`/CSRF/CSP/OCC browser protections, untrusted text framing, and sanitized exports.
 - **Scale-aware over best-case-only:** streaming parsers (including bounded `.gz` OCSF streams) and DuckDB vectorized execution benchmarked up to `1,000,000` multi-scanner findings.
-- **Composable over monolithic:** clean pass contracts and 13 focused CLI subcommands (`scan`, `demo`, `diff`, `ui`, `gui`, `export`, `verify`, `defer`, `intel`, `ml`, `mcp`, `assets`, `simulate`).
+- **Composable over monolithic:** clean pass contracts and 14 focused CLI subcommands (`scan`, `demo`, `diff`, `ui`, `gui`, `export`, `verify`, `defer`, `intel`, `ml`, `mcp`, `simulate`, `assets`, `triage`).
 
 ## Who benefits
 

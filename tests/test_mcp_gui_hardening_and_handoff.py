@@ -104,6 +104,7 @@ _EXPECTED_READ_TOOLS: List[str] = [
     "vpp_simulate_remediation",
     "vpp_diff_and_drift",
     "vpp_verify_manifest",
+    "vpp_list_triage_runs",
 ]
 
 
@@ -494,7 +495,7 @@ def _seed_closed_loop_workspace(tmp_path: Path) -> Dict[str, Any]:
             "mitigated",
         )
         mitigated_triage["OpenSSL Denial of Service"] = ("P2", "60-day", 60, "Attend", "mitigated")
-        _seed_run_findings(
+        mit_map = _seed_run_findings(
             db,
             "run-target-mitigated",
             created_at_utc="2026-06-02T06:00:00Z",
@@ -503,6 +504,57 @@ def _seed_closed_loop_workspace(tmp_path: Path) -> Dict[str, Any]:
             score_specs=base_scores,
             triage_specs=mitigated_triage,
             baseline_run_id="run-base",
+        )
+        kev_mit = mit_map["OpenSSL KEV Remote Code Execution"]
+        db.execute(
+            """
+            INSERT OR REPLACE INTO triage_runs (
+                triage_id, run_id, handoff_id, created_at_utc, updated_at_utc,
+                schema_version, status, verdict, selector_json,
+                target_asset_ids_json, target_finding_ids_json, playbook_ids_json,
+                routing_trace_json, plan_sha256, manifest_sha256, plan_json,
+                manifest_json, bundle_path, ioc_hit_count, metadata_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                "trg_v1_c105ed100ec0ffee",
+                "run-target-mitigated",
+                None,
+                "2026-06-02T06:00:00Z",
+                "2026-06-02T06:00:00Z",
+                "TriagePlan@1.0",
+                "VERIFIED",
+                "CLEAN_NO_IOC_DETECTED",
+                "{}",
+                json.dumps([kev_mit["asset_id"]]),
+                json.dumps([kev_mit["finding_id"]]),
+                json.dumps(["linux_os_baseline"]),
+                "{}",
+                "sha256:" + "0" * 64,
+                "sha256:" + "a" * 64,
+                json.dumps({"triage_id": "trg_v1_c105ed100ec0ffee", "run_id": "run-target-mitigated"}),
+                json.dumps({"triage_id": "trg_v1_c105ed100ec0ffee", "run_id": "run-target-mitigated"}),
+                None,
+                0,
+                "{}",
+            ],
+        )
+        db.execute(
+            "UPDATE triage_decisions SET assumed_state_json = ? "
+            "WHERE run_id = 'run-target-mitigated' AND finding_id = ?",
+            [
+                json.dumps(
+                    {
+                        "decision_id": "dec-mit-kev",
+                        "forensic_evidence": {
+                            "triage_id": "trg_v1_c105ed100ec0ffee",
+                            "manifest_sha256": "sha256:" + "a" * 64,
+                            "verdict": "CLEAN_NO_IOC_DETECTED",
+                        },
+                    }
+                ),
+                kev_mit["finding_id"],
+            ],
         )
 
         # Target 2: PARTIALLY_CLOSED (KEV closed, P2 still active)

@@ -32,7 +32,7 @@ Implement the **`RemediationHandoff@1.0`** closed-loop contract and **Zero-Serve
      - `UNVERIFIED_ASSET_MISSING`: One or more `touched_asset_ids` are missing from the target run's `assets` table (preventing host-dropped or empty scans from minting false `VERIFIED_CLOSED` closures).
      - `REGRESSED_OR_NEW_EXPOSURE`: One or more new `P1` or CISA KEV findings introduced on `touched_asset_ids` (takes precedence whenever `disallow_new_p1_or_kev_on_touched_assets` is true).
 3. **Scoped MCP Handoff Tool & Hardened Transport (`src/vulnparse_pin/mcp/tools.py`, `server.py`, `src/vulnparse_pin/ui/gui_server.py`)**:
-   - Adds write-gated MCP tool `vpp_create_handoff` (expanding `vpp mcp` to **11 tools total**: 7 read-only + 4 opt-in write) guarded by `--mcp-scopes` (`read,export,handoff,defer,scan`; write scopes require `--allow-write`).
+   - Adds write-gated MCP tool `vpp_create_handoff` (initially expanding `vpp mcp` to 11 tools, and subsequently expanded to **13 tools total**: 8 read-only including `vpp_list_triage_runs` + 5 opt-in write including `vpp_create_triage_plan`) guarded by `--mcp-scopes` (`read,export,handoff,defer,scan,triage`; write scopes require `--allow-write`).
    - Hardens `stdio` framing (`8 KiB` `\n`-terminated header cap, `parse_constant` non-finite JSON rejection) and HTTP handling (bracketed IPv6 `Host` parsing, `--allowed-host` explicit allowlisting while blocking wildcard `0.0.0.0`/`::` host headers, `Sec-Fetch-Site`, `Origin`, `Referer`, constant-time `X-VPP-CSRF`, and deferred `Expect: 100-continue` checks).
    - Adds GUI **Handoff Builder** (`gui_create_handoff`), **Shadow-IT Quick-Tag** (`gui_promote_shadow_asset` -> `GUI_ASSET_RULE_PROMOTED`), and read-only **Copy GitOps Fragment YAML** (`gui_render_decision_fragment`) endpoints.
 4. **Zero-Server GitOps Overlays (`assets.d/` & `decisions.d/`) and OCC (`src/vulnparse_pin/core/assets_context.py`, `deferral_tx.py`)**:
@@ -58,7 +58,7 @@ Implement the **`RemediationHandoff@1.0`** closed-loop contract and **Zero-Serve
 3. Scoped MCP tokens (`--mcp-scopes`) and OCC (`409 Conflict`) enforce least privilege and prevent concurrent overwrite races.
 
 **Negative:**
-1. Adds the `remediation_handoffs` DuckDB table (`schema.sql` expanded alongside `vex_statements` to 16 tables total) and new `REMEDIATION_HANDOFF_CREATED` / `GUI_ASSET_RULE_PROMOTED` ledger event types.
+1. Adds the `remediation_handoffs` DuckDB table (`schema.sql` expanded alongside `vex_statements` and `triage_runs` to 17 tables total) and new `REMEDIATION_HANDOFF_CREATED` / `GUI_ASSET_RULE_PROMOTED` ledger event types.
 2. Multi-fragment overlay directories require teams to avoid conflicting duplicate `id`s across separate YAML files (by design, fail-closed).
 
 ## Compatibility & Licensing Impact

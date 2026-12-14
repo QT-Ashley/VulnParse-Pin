@@ -634,6 +634,55 @@
       {% endif %}
     </section>
 
+    {% if forensic_triage and (forensic_triage.three_day_total | default(0) > 0 or forensic_triage.runs) %}
+    <section>
+      <h2>BOD 26-04 3-Day Forensic Triage Readiness &amp; Evidence Ledger</h2>
+      <p class="section-lead">Forensic compromise-assessment coverage for urgent 3-day tier vulnerabilities (<strong>{{ forensic_triage.covered_3day_findings | default(0) }} / {{ forensic_triage.three_day_total | default(0) }}</strong> covered; <strong>{{ forensic_triage.verified_clean_3day_findings | default(0) }}</strong> verified clean).</p>
+      {% if forensic_triage.runs %}
+      <table>
+        <thead>
+          <tr>
+            <th>Triage ID</th>
+            <th>Playbooks</th>
+            <th>Status</th>
+            <th>Verdict</th>
+            <th>Assets / Findings</th>
+            <th>IOC Hits</th>
+            <th>Sealed Manifest SHA-256</th>
+            <th>Updated (UTC)</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for tr in forensic_triage.runs %}
+          <tr>
+            <td><code>{{ tr.triage_id }}</code></td>
+            <td>{{ tr.playbooks | join(', ') or 'N/A' }}</td>
+            <td>{{ tr.status }}</td>
+            <td>
+              {% if tr.verdict == 'CLEAN_NO_IOC_DETECTED' %}
+              <span class="badge badge-ok">{{ tr.verdict }}</span>
+              {% elif tr.verdict == 'SUSPICIOUS_ESCALATE_IR' %}
+              <span class="badge badge-p1">{{ tr.verdict }}</span>
+              {% elif tr.verdict %}
+              <span class="badge badge-p2">{{ tr.verdict }}</span>
+              {% else %}
+              PENDING
+              {% endif %}
+            </td>
+            <td>{{ tr.target_asset_count }} / {{ tr.target_finding_count }}</td>
+            <td>{{ tr.ioc_hit_count }}</td>
+            <td>{% if tr.manifest_sha256 %}<code>{{ tr.manifest_sha256 }}</code>{% else %}Pending pack{% endif %}</td>
+            <td>{{ tr.updated_at_utc or 'N/A' }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+      {% else %}
+      <p>No forensic triage plans or sealed evidence bundles have been recorded for this run yet. Run <code>vpp triage plan</code> to generate offline collection scripts.</p>
+      {% endif %}
+    </section>
+    {% endif %}
+
     {% if diff %}
     <section>
       <h2>Scan-over-Scan Diff Context (<code>{{ diff.base_run_id }}</code> &rarr; <code>{{ diff.target_run_id }}</code>)</h2>

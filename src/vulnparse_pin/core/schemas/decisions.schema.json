@@ -84,6 +84,36 @@
               "maximum": 10.0
             }
           }
+        },
+        "forensic_evidence": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "required": ["triage_id", "manifest_sha256", "verdict"],
+          "properties": {
+            "triage_id": {
+              "type": "string",
+              "pattern": "^trg_v1_[0-9a-f]{16}$"
+            },
+            "manifest_sha256": {
+              "type": "string",
+              "pattern": "^(?:sha256:)?[0-9a-fA-F]{64}$"
+            },
+            "verdict": {
+              "type": "string",
+              "enum": [
+                "CLEAN_NO_IOC_DETECTED",
+                "SUSPICIOUS_ESCALATE_IR",
+                "INCONCLUSIVE_MISSING_ARTIFACTS"
+              ]
+            },
+            "verified_at_utc": {
+              "type": ["string", "null"]
+            },
+            "bundle_ref": {
+              "type": ["string", "null"],
+              "maxLength": 512
+            }
+          }
         }
       }
     }

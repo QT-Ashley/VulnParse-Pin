@@ -6,10 +6,10 @@ This policy defines how VulnParse-Pin (`vpp`) introduces, warns on, deprecates, 
 
 Applies to:
 
-1. CLI subcommands (13 total in `v2.2.0`), flags, and exit code semantics
+1. CLI subcommands (14 total in `v2.2.0`), flags, and exit code semantics
 2. Parser selection behavior and parser lifecycle states (`PARSER_SPECS`)
-3. Pass output contracts under `derived` (`ACI@2.0`, `ACI@3.0`, `Scoring@3.0`, `Triage@2.0`, `Remediation@1.0`, `TopN@2.0`, `Summary@2.0`), `RemediationHandoff@1.0`, and `MLPolicyV2` governance
-4. DuckDB workspace schema (`.vpp.db`, 16 tables in `v2.2.0`), JSON/CSV/Dossier/Roadmap/Remediation/Simulator/Handoff artifacts, and `RunManifest` v2 contracts
+3. Pass output contracts under `derived` (`ACI@2.0`, `ACI@3.0`, `Scoring@3.0`, `Triage@2.0`, `Remediation@1.0`, `TopN@2.0`, `Summary@2.0`), `RemediationHandoff@1.0`, `TriagePlaybook@1.0`, `TriagePlan@1.0`, `TriageEvidenceManifest@1.0`, and `MLPolicyV2` governance
+4. DuckDB workspace schema (`.vpp.db`, 17 tables in `v2.2.0`), JSON/CSV/Dossier/Roadmap/Remediation/Simulator/Handoff/Triage artifacts, and `RunManifest` v2 contracts
 5. Runtime security and filesystem defaults (`PermFileHandler`, GitOps `assets.d/` & `decisions.d/` overlays, VEX `VEX_CONFLICT_OVERRIDE` governance, cache/model integrity, HTTP loopback & `--allow-write`/`--mcp-scopes` controls, CSV sanitization)
 
 ## Versioning & Licensing Model
@@ -77,9 +77,9 @@ In `v2.2.0`, top-level legacy v1 invocations continue to be rewritten by `_prepr
 
 ### v2.1.0 & v2.2.0 CLI, Pass & Policy Guarantees
 
-- **Subcommand surface (`vpp gui`, `vpp ml`, `vpp mcp`, `vpp assets`, `vpp simulate`):** All five subcommands introduced in `v2.1.0` (and expanded in `v2.2.0`) follow `v2.x` minor-release stability guarantees. `vpp gui` and `vpp mcp` remain strictly read-only by default (write operations require explicit `--allow-write`), `vpp mcp` supports granular least-privilege `--mcp-scopes` (`read,export,handoff,defer,scan`) across its **11 MCP tools** (`7` read-only + `4` write-gated), and non-loopback HTTP binds fail closed unless `--auth-token-env` (plus `--allowed-host` for wildcard binds) is configured.
+- **Subcommand surface (`vpp gui`, `vpp ml`, `vpp mcp`, `vpp assets`, `vpp simulate`, `vpp triage`):** All subcommands introduced in `v2.1.0` and `v2.2.0` follow `v2.x` minor-release stability guarantees. `vpp gui` and `vpp mcp` remain strictly read-only by default (write operations require explicit `--allow-write`), `vpp mcp` supports granular least-privilege `--mcp-scopes` (`read,export,handoff,defer,scan,triage`) across its **13 MCP tools** (`8` read-only + `5` write-gated), and non-loopback HTTP binds fail closed unless `--auth-token-env` (plus `--allowed-host` for wildcard binds) is configured.
 - **`Remediation@1.0` & `RemediationHandoff@1.0`:** Minimum-patch-set clustering, read-only simulation, and cryptographically sealed handoff contracts (`src/vulnparse_pin/core/schemas/remediation_handoff.schema.json`, `vpp export --format handoff-json|agent-pr-bundle`, `vpp_create_handoff`, and `vpp diff --verify-handoff`) persist additive `remediation_actions`, `remediation_action_findings`, and `remediation_handoffs` tables while preserving backward compatibility on older `v2.0.x`/`v2.1.x` `.vpp.db` workspaces.
-- **16-Table DuckDB Schema, VEX & GitOps Overlays (`v2.2.0`):** `ensure_v21_schema()` expands `.vpp.db` idempotently to **16 tables** (adding `remediation_handoffs` and `vex_statements`, plus additive VEX/VulnCheck/EUVD columns). OpenVEX v0.2.0 and CycloneDX 1.5/1.6 VEX ingestion (`--vex`) enforces `VEX_CONFLICT_OVERRIDE` against CISA KEV, `BOD 26-04` `P1`, and exploit evidence, while `assets.d/` and `decisions.d/` overlay directories remain opt-in drop-in alternatives to single `assets.yaml`/`decisions.yaml` files.
+- **17-Table DuckDB Schema, VEX, GitOps Overlays & BOD 26-04 Forensic Triage (`v2.2.0`):** `ensure_v21_schema()` expands `.vpp.db` idempotently to **17 tables** (adding `remediation_handoffs`, `vex_statements`, and `triage_runs`, plus additive VEX/VulnCheck/EUVD columns). OpenVEX v0.2.0 and CycloneDX 1.5/1.6 VEX ingestion (`--vex`) enforces `VEX_CONFLICT_OVERRIDE` against CISA KEV, `BOD 26-04` `P1`, and exploit evidence, `vpp triage {plan,pack,verify}` ships `7` `TriagePlaybook@1.0` playbooks and `TriageEvidenceManifest@1.0` verification, `Triage@2.0` gates 3-day BOD 26-04 waivers on DB-backed `CLEAN_NO_IOC_DETECTED` `triage_runs` records, and `assets.d/` / `decisions.d/` overlay directories remain opt-in drop-in alternatives to single `assets.yaml`/`decisions.yaml` files.
 - **`ACI@3.0` & `MLPolicyV2`:** `ml.mode` defaults to `shadow` so `Scoring@3.0` numerical scores remain identical to `v2.0.x` unless `active` is explicitly enabled. Signed ML model digests (`ml_governance`) are additive in `RunManifest` v2.
 
 ### Legacy Configs & Pass Contracts

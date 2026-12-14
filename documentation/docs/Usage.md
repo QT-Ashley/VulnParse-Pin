@@ -16,27 +16,28 @@ vpp [--version | -v] [--help | -h] COMMAND ...
 | `vpp demo` | Run the 100% offline bundled multi-scanner demo pack and optional TUI or browser GUI |
 | `vpp diff` | Compare two runs in `.vpp.db` (or two scan files) and evaluate CI fail gates |
 | `vpp ui` | Launch the interactive Textual TUI workbench over `.vpp.db` (requires `[ui]` extra) |
-| `vpp gui` | Launch the zero-dependency 7-tab local browser GUI workbench over `.vpp.db` (included in core install) |
+| `vpp gui` | Launch the zero-dependency 8-tab local browser GUI workbench over `.vpp.db` (included in core install) |
 | `vpp export` | Export Decision Defense Dossiers, Executive Roadmaps, Remediation Plans, Simulator HTML, `RemediationHandoff@1.0` / Agent-PR bundles, CSV, or JSON from `.vpp.db` |
-| `vpp verify` | Read-only verification of `RunManifest` schema, digest, ledger chain, and listed outputs |
-| `vpp defer` | Upsert a deferral, acceptance, or mitigation entry in `decisions.yaml` / `decisions.d/` (or emit a GitOps fragment) and optionally refresh `.vpp.db` |
+| `vpp verify` | Read-only verification of `RunManifest` or `TriageEvidenceManifest@1.0` schema, digest, ledger chain, and listed outputs/bundles |
+| `vpp defer` | Upsert a deferral, acceptance, or mitigation entry in `decisions.yaml` / `decisions.d/` (or emit a GitOps fragment) with optional `--triage-manifest` forensic evidence and refresh `.vpp.db` |
 | `vpp intel` | Inspect local threat-intel cache integrity/freshness (`status`) or sync feeds (`sync`) |
-| `vpp ml` | Inspect, evaluate, calibrate, or train offline `ACI@3.0` and `Pre-KEV` models |
+| `vpp ml` | Inspect, evaluate, calibrate, or train offline `ACI@3.0`, `Pre-KEV`, and `TriageArchetype@1.0` models |
 | `vpp mcp` | Run the VulnParse-Pin MCP server (read-only by default) over `stdio` or `streamable-http` |
 | `vpp assets` | Compile CMDB/cloud/Nmap exports to `assets.yaml`, audit drift against `.vpp.db`, or bootstrap Shadow-IT stubs |
 | `vpp simulate` | Run read-only counterfactual `Remediation@1.0` what-if simulations and QBR exports |
+| `vpp triage` | Plan, pack, and verify Automated CISA BOD 26-04 "3-Day Tier" forensic triage bundles (`plan`, `pack`, `verify`) |
 
 ## Exit Codes
 
 | Exit Code | Meaning |
 | --- | --- |
-| `0` | Success (including `vpp diff` and `vpp assets audit` when the `--fail-on` gate passes) |
-| `1` | Runtime error, input/parser failure, path/symlink policy error (`FilePathError` / `FilePermissionError`), missing `.vpp.db` or `[ui]` extra, invalid model integrity, or `vpp verify` integrity failure |
-| `2` | CLI argument/usage error, `--no-csv-sanitize` without `--confirm-unsafe-csv`, invalid `--offline` URL override, `vpp diff --fail-on` policy/drift gate breach (`p1`, `p2`, `kev`, `pre-kev`, `stale-assumption`, `handoff-unverified`), or `vpp assets audit --fail-on` drift breach (`shadow`, `stale-rules`, `any`) |
+| `0` | Success (including `vpp diff`, `vpp assets audit`, `vpp triage pack`, and `vpp triage verify` when the `--fail-on` gate passes) |
+| `1` | Runtime error, input/parser failure, path or permission policy error, missing `.vpp.db` or `[ui]` extra, invalid model integrity, or `vpp verify` / `vpp triage verify` integrity failure |
+| `2` | CLI argument/usage error, `--no-csv-sanitize` without `--confirm-unsafe-csv`, invalid `--offline` URL override, `vpp diff --fail-on` policy/drift gate breach (`p1`, `p2`, `kev`, `pre-kev`, `stale-assumption`, `handoff-unverified`, `triage-unverified`), `vpp triage pack/verify --fail-on` verdict policy breach (`suspicious`, `inconclusive`), `vpp defer --triage-manifest` rejection, or `vpp assets audit --fail-on` drift breach (`shadow`, `stale-rules`, `any`) |
 
 ## Shared Runtime, Security & Portability Flags
 
-Every subcommand (`scan`, `demo`, `diff`, `ui`, `gui`, `export`, `verify`, `defer`, `intel`, `ml`, `mcp`, `assets`, `simulate`) accepts these shared options:
+Every subcommand (`scan`, `demo`, `diff`, `ui`, `gui`, `export`, `verify`, `defer`, `intel`, `ml`, `mcp`, `assets`, `simulate`, `triage`) accepts these shared options:
 
 ### General Options
 
@@ -44,20 +45,20 @@ Every subcommand (`scan`, `demo`, `diff`, `ui`, `gui`, `export`, `verify`, `defe
 - `--log-level <LEVEL>`, `-Ll <LEVEL>`: Logging level: `DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL` (default: `INFO`).
 - `--version`, `-v`: Show program version and exit.
 
-### Filesystem Security Options (`PermFileHandler`)
+### Filesystem Security Options
 
 - `--forbid-symlinks-read`, `--forbid-symlinks_read`, `-Sr`: Reject symlinks when resolving read paths (default: `True`).
 - `--allow-symlinks-read`: Explicitly allow following symlinks during read operations (default: disabled; symlinks are blocked unless passed). Note that `vpp assets compile` unconditionally rejects symlinked raw inventory export files even when `--allow-symlinks-read` is set.
 - `--forbid-symlinks-write`, `--forbid-symlinks_write`, `-Sw`: Reject symlinks when resolving write paths (default: `True`).
-- `--enforce-root-read`, `-err`: Restrict read operations to `PermFileHandler` acceptable roots (default: `False`). Without `--portable`, `root_dir` is the OS user data directory (for example `~/.local/share/VulnParse-Pin/`), so scanning files under `$PWD` fails closed with `FilePathError`. Pair `--enforce-root-read` with `--portable` (`-P`) when scanning or verifying files under `$PWD`.
-- `--enforce-root-write`, `-erw`: Restrict write operations to `PermFileHandler` acceptable roots (default: `True`; explicit CLI output paths are authorized via `authorize_output_path` without escaping symlink checks).
+- `--enforce-root-read`, `-err`: Restrict read operations to allowed workspace/data directories (default: `False`). Without `--portable`, the default root directory is the OS user data directory (for example `~/.local/share/VulnParse-Pin/`), so scanning files under `$PWD` fails closed. Pair `--enforce-root-read` with `--portable` (`-P`) when scanning or verifying files under `$PWD`.
+- `--enforce-root-write`, `-erw`: Restrict write operations to allowed workspace/data directories (default: `True`; explicit CLI output paths are individually authorized without bypassing symlink checks).
 - `--file-mode <OCTAL>`, `-fm <OCTAL>`: POSIX-only chmod mode for written files (default: `0o600`).
 - `--dir-mode <OCTAL>`, `-dm <OCTAL>`: POSIX-only chmod mode for created directories (default: `0o700`).
-- `--debug-path-policy`: Print the active `PermFileHandler` path policy and exit.
+- `--debug-path-policy`: Print the active filesystem path-security policy and exit.
 
 ### Portability
 
-- `--portable`, `-P`: Store config, cache, logs, and default outputs in `./data` relative to the current working directory (or frozen executable directory) instead of OS user data directories, and set `$PWD` as `PermFileHandler.root_dir` (allowing `--enforce-root-read` to permit inputs under `$PWD`). Also enabled by setting `VULNPARSE_PIN_PORTABLE=1` (or `true`/`yes`/`y`/`on`).
+- `--portable`, `-P`: Store config, cache, logs, and default outputs in `./data` relative to the current working directory (or frozen executable directory) instead of OS user data directories, and set `$PWD` as the active root directory (allowing `--enforce-root-read` to permit inputs under `$PWD`). Also enabled by setting `VULNPARSE_PIN_PORTABLE=1` (or `true`/`yes`/`y`/`on`).
 
 ---
 
@@ -84,7 +85,7 @@ vpp scan [OPTIONS] [files ...]
 | `--profile {default,bod-26-04}` | `default` | Triage decision profile (`default` or CISA BOD 26-04 SSVC). |
 | `--ml-mode {off,shadow,active}` | `None` (uses `config.yaml` `ml.mode`, default `shadow`) | Override `v2.1` explainable offline ML mode (`off`, `shadow`, `active`). |
 | `--run-id ID` | Auto-generated | Explicit run identifier (overwrites if `run_id` already exists in `.vpp.db`). |
-| `--baseline-run-id ID` | `None` | Baseline `run_id` in `.vpp.db` for automatic scan-over-scan `DiffEngine` comparison. |
+| `--baseline-run-id ID` | `None` | Baseline `run_id` in `.vpp.db` for automatic scan-over-scan comparison. |
 | `--strict-schema` | `False` | Enforce strict schema validation across inputs and configs (also enables strict ingestion). |
 | `--allow-large`, `-al` | `False` | Raise input size limit from default `500 MiB` up to `50 GiB`. |
 | `--allow-degraded-input` / `--no-allow-degraded-input` | `True` | Allow or reject degraded/partial parser findings during normalization. |
@@ -129,7 +130,7 @@ vpp scan [OPTIONS] [files ...]
 | `--csv-profile {full,analyst,audit}` | `full` | Select CSV schema (`non-default` profiles require `--output-csv`). |
 | `--output-md PATH`, `-oM PATH` | `None` | Write Executive Roadmap Markdown report. |
 | `--output-md-technical PATH`, `-oMT PATH` | `None` | Write technical Decision Defense Dossier Markdown report. |
-| `--output-runmanifest PATH`, `-oRM PATH` | `None` | Write `RunManifest` v2 JSON artifact (hashes written outputs and updates `runs.manifest_digest` in `.vpp.db`). |
+| `--output-runmanifest PATH`, `-oRM PATH` | `None` | Write `RunManifest` v2 JSON artifact (hashes written outputs and records the manifest digest for the run in `.vpp.db`). |
 | `--output-all BASENAME`, `--output_all`, `-oA` | `None` | Derive all standard outputs from `BASENAME`: `.json`, `.csv`, `_summary.md`, `_technical.md`, `_dossier.md`/`.html` (unless `--output-html` is set), and `_runmanifest.json`. |
 | `--runmanifest-mode {compact,expanded}` | `compact` | Decision detail level in the `RunManifest` ledger. |
 | `--pretty-print`, `-pp` | `False` | Pretty-print JSON output (`4`-space indentation). |
@@ -197,7 +198,7 @@ vpp diff [OPTIONS] [base] [target]
 | `--re-enrich` | `False` | Re-evaluate target run CVEs against current local KEV/EPSS/NVD caches before diffing without mutating frozen historical `runs` rows (works in both 1-run and multi-run `.vpp.db` workspaces for scheduled drift checks when no new scan files are supplied). |
 | `--verify-handoff ID_OR_PATH` | `None` | Verify a `RemediationHandoff@1.0` ID or `handoff.json` file path against the target run (repeatable). Emits one of five statuses: `VERIFIED_CLOSED`, `PARTIALLY_CLOSED`, `UNRESOLVED`, `UNVERIFIED_ASSET_MISSING`, or `REGRESSED_OR_NEW_EXPOSURE`. |
 | `--handoff-hmac-env ENV_VAR` | `None` (`VP_HANDOFF_HMAC_KEY` if set) | Environment variable holding HMAC-SHA256 signing credential for handoff verification. |
-| `--fail-on {p1,p2,kev,pre-kev,stale-assumption,handoff-unverified,none}` | `none` | Exit with code `2` when the specified delta condition triggers (`p1` and `p2` also trigger on non-implicit invalidated deferrals whose active target tier reaches `P1`, or `P1`/`P2` for `p2`, even when suppressed in baseline; `pre-kev` fires on newly flagged Pre-KEV breakout CVEs; `handoff-unverified` fires unless every verified handoff reaches `VERIFIED_CLOSED`). |
+| `--fail-on {p1,p2,kev,pre-kev,stale-assumption,handoff-unverified,triage-unverified,none}` | `none` | Exit with code `2` when the specified delta condition triggers (`p1` and `p2` also trigger on non-implicit invalidated deferrals whose active target tier reaches `P1`, or `P1`/`P2` for `p2`, even when suppressed in baseline; `pre-kev` fires on newly flagged Pre-KEV breakout CVEs; `handoff-unverified` fires unless every verified handoff reaches `VERIFIED_CLOSED`; `triage-unverified` fires when any 3-day BOD 26-04 finding in scope lacks a `CLEAN_NO_IOC_DETECTED` `triage_runs` record or carries `SUSPICIOUS_ESCALATE_IR`). |
 | `--output-md PATH` | `None` | Write Markdown diff report. |
 | `--output-pr-comment PATH` | `None` | Write concise PR comment Markdown. |
 | `--output-json PATH` | `None` | Write structured JSON diff report. |
@@ -215,7 +216,7 @@ vpp diff --base baseline-run --target retest-run --db .vpp.db --verify-handoff o
 
 ### 4. `vpp ui`
 
-Launch the interactive Textual TUI workbench (`VppApp`) over `.vpp.db` (requires `pip install "vulnparse-pin[ui]"`). `vpp ui` supports read-only `$HOME` / `XDG_DATA_HOME`, `--db`, and `--decisions` startup; when the workspace database or decisions target is read-only, in-TUI `f` deferral writes are automatically blocked.
+Launch the interactive Textual TUI workbench over `.vpp.db` (requires `pip install "vulnparse-pin[ui]"`). `vpp ui` supports read-only `$HOME` / `XDG_DATA_HOME`, `--db`, and `--decisions` startup; when the workspace database or decisions target is read-only, in-TUI `f` deferral writes are automatically blocked.
 
 ```bash
 vpp ui [OPTIONS]
@@ -223,10 +224,10 @@ vpp ui [OPTIONS]
 
 | Flag | Default | Description |
 | --- | --- | --- |
-| `--db PATH` | `.vpp.db` | DuckDB workspace path (external `--db` paths outside `$PWD` are authorized via `PermFileHandler` without symlink escapes). |
+| `--db PATH` | `.vpp.db` | DuckDB workspace path (external `--db` paths outside `$PWD` are authorized through the path-security policy without allowing symlink escapes). |
 | `--run-id ID` | Latest run | Target `run_id` to display. |
 | `--assets PATH` | `None` | Optional `assets.yaml` file or `assets.d/` directory for inline decisions and asset context. |
-| `--decisions PATH` | `None` | Optional `decisions.yaml` file or `decisions.d/` directory enabling interactive deferrals (`f` modal; external paths are authorized via `PermFileHandler`). |
+| `--decisions PATH` | `None` | Optional `decisions.yaml` file or `decisions.d/` directory enabling interactive deferrals (`f` modal; external paths are authorized through the path-security policy). |
 | `--output-dir DIR` | `.` | Directory for dossier exports triggered via `e` / `E`. |
 | `--template-dir DIR` | `None` | Custom Jinja2 templates directory. |
 
@@ -253,7 +254,7 @@ Keyboard shortcuts inside `vpp ui`:
 
 ### 5. `vpp gui`
 
-Launch the built-in, zero-dependency local browser GUI workbench over `.vpp.db` (included in the core install — zero optional `[ui]` or `[mcp]` extras required). Uses Python's stdlib HTTP server (`ThreadingHTTPServer`) and serves the unified zero-CDN 7-tab HTML/JS workbench (`Overview`, `What-If Simulator`, `Findings & Trace`, `Assets & Shadow IT`, `Deferrals & Waivers`, `Diff & Drift`, `Exports & Proof`), read-only by default. Built-in workflows include the **Handoff Builder** (`gui_preview_handoff` / `gui_create_handoff`), **Shadow-IT Quick-Tag** (`gui_render_asset_fragment` / `gui_promote_shadow_asset`), and **Copy GitOps Fragment YAML** (`gui_render_decision_fragment`) protected by `Sec-Fetch-Site`, `Origin`, `Referer`, `X-VPP-CSRF`, and `ETag`/`If-Match` (`409 Conflict`) OCC guards.
+Launch the built-in, zero-dependency local browser GUI workbench over `.vpp.db` (included in the core install — zero optional `[ui]` or `[mcp]` extras required). Uses Python's built-in multi-threaded HTTP server and serves the unified zero-CDN 8-tab HTML/JS workbench (`Overview`—including the 3-Day BOD 26-04 Forensic Triage Readiness card backed by `GET /api/triage-runs`—`What-If Simulator`, `Findings & Trace`, `Assets & Shadow IT`, `Deferrals & Waivers`, `Diff & Drift`, `Exports & Proof`, and `Forensic Triage`), read-only by default. Built-in workflows include the **Handoff Builder** (previewing and creating signed remediation handoffs), **Shadow-IT Quick-Tag** (previewing YAML fragments and promoting shadow assets), **Copy GitOps Fragment YAML** (rendering reviewable deferral fragments), **Forensic Triage** (read-only triage plan previews, artifact inspection, bundle verification, a live Copy CLI bar, and `--allow-write` plan creation, evidence packing, and DB-attested verification via `/api/triage/plan`, `/api/triage/pack`, and `/api/triage/verify`), and `forensic_evidence` deferral fields protected by `Sec-Fetch-Site`, `Origin`, `Referer`, `X-VPP-CSRF`, and `ETag`/`If-Match` (`409 Conflict`) optimistic concurrency checks.
 
 ```bash
 vpp gui [OPTIONS]
@@ -266,12 +267,12 @@ vpp gui [OPTIONS]
 | `--host HOST` | `127.0.0.1` | HTTP bind host (non-loopback refuses startup without `--auth-token-env` holding at least `16` characters). |
 | `--port PORT` | `8787` | HTTP listen port (`0..65535`; `0` selects an ephemeral OS-assigned port). |
 | `--no-open` | `False` | Do not automatically open a web browser on startup. |
-| `--allow-write` | `False` | Enable write-gated GUI actions: falsifiable deferrals (`GUI_DEFERRAL_RECORDED`), Shadow-IT rule promotion (`GUI_ASSET_RULE_PROMOTED`), and signed handoff creation (`REMEDIATION_HANDOFF_CREATED`). |
-| `--auth-token-env ENV_VAR` | `None` | Environment variable holding a Bearer token (required and `>= 16` chars for non-loopback binds; checked via `hmac.compare_digest`). |
+| `--allow-write` | `False` | Enable write-gated GUI actions: falsifiable deferrals (`GUI_DEFERRAL_RECORDED`), Shadow-IT rule promotion (`GUI_ASSET_RULE_PROMOTED`), signed handoff creation (`REMEDIATION_HANDOFF_CREATED`), and Forensic Triage kit compilation, evidence packing, and DB-attested verification (`MCP_TRIAGE_PLAN_CREATED`, `TRIAGE_EVIDENCE_PACKED`, `TRIAGE_EVIDENCE_VERIFIED`). |
+| `--auth-token-env ENV_VAR` | `None` | Environment variable holding a Bearer token (required and `>= 16` chars for non-loopback binds; verified with constant-time comparison). |
 | `--allowed-host HOST` | `None` | Explicitly allowed HTTP `Host`/`Origin` hostname or IP literal (repeatable; required when binding to unspecified wildcard addresses such as `0.0.0.0` or `::`). |
 | `--assets PATH` | `None` | Optional `assets.yaml` file or `assets.d/` directory for inventory audit (`Assets & Shadow IT` tab), GitOps YAML export, and Shadow-IT Quick-Tag promotion. |
 | `--decisions PATH` | `None` | Optional `decisions.yaml` file or `decisions.d/` directory for write-gated deferral recording. |
-| `--workspace-root DIR` | `None` | Explicit workspace root directory for `PermFileHandler` path confinement. When set, read confinement is enabled by default (`enforce_root_read=True`) and confines file reads and writes strictly to `[workspace_root]`. |
+| `--workspace-root DIR` | `None` | Explicit workspace root directory for path confinement. When set, read confinement is enabled by default and restricts file reads and writes strictly to the specified workspace root. |
 | `--template-dir DIR` | `None` | Custom Jinja2 reporting templates directory for GUI exports. |
 
 Examples:
@@ -325,16 +326,21 @@ vpp export --format FORMAT [OPTIONS]
 
 ### 7. `vpp verify`
 
-Verify a `RunManifest` JSON file's schema, `verification.manifest_digest`, SHA-256 hash-chained decision ledger, and all non-null listed output artifacts (`outputs` + `output_hashes` / `outputs_sha256`).
+Verify a `RunManifest` JSON file's schema, `verification.manifest_digest`, SHA-256 hash-chained decision ledger, and all non-null listed output artifacts (`outputs` + `output_hashes` / `outputs_sha256`), or auto-detect and cryptographically verify a `TriageEvidenceManifest@1.0` bundle directory, manifest JSON, or `.tar.gz`/`.tgz`/`.tar`/`.zip` archive.
 
 ```bash
 vpp verify [OPTIONS] runmanifest
 ```
 
-- **Positional `runmanifest`**: Path to the `runmanifest.json` file.
+| Flag / Positional | Default | Description |
+| --- | --- | --- |
+| `runmanifest` (positional) | **Required** | Path to `runmanifest.json` file, triage evidence bundle directory, `triage_evidence_manifest.json`, or `.tar.gz`/`.tgz`/`.tar`/`.zip` archive. |
+| `--triage-hmac-env ENV_VAR` | `None` (`VP_TRIAGE_HMAC_KEY` if set) | Environment variable holding HMAC-SHA256 signing credential for triage bundle verification. |
+| `--require-hmac` | `False` | Fail triage bundle verification unless a valid HMAC-SHA256 signature is present and verified. |
+
 - **Strictly Read-Only Default Behavior**: By default, `vpp verify` does **not** create `$HOME` / `XDG_DATA_HOME` / `./data` directories or write log files. Directories and a log file are only created if you explicitly pass a custom `--log-file` (other than the default `vulnparse_pin.log`).
 - Honors `--forbid-symlinks-read` (default `True`), `--allow-symlinks-read`, `--enforce-root-read`, and `--portable`.
-- Returns `0` on success, `1` if the manifest, ledger chain, or any listed output artifact fails verification or is missing/symlinked.
+- Returns `0` on success, `1` if the manifest, ledger chain, triage bundle, or any listed output artifact fails verification or is missing/symlinked.
 
 ---
 
@@ -349,6 +355,7 @@ vpp defer --asset PATTERN --id CVE_OR_RULE --status STATUS --rationale TEXT --ow
 | Flag | Default | Description |
 | --- | --- | --- |
 | `--asset PATTERN` | **Required** | Asset ID, hostname, IP, CIDR, or glob pattern. |
+| `--asset-id ASSET_ID` | `None` | Optional exact canonical `asset_id` pinned on the decision entry and verified against `--triage-manifest` scope. |
 | `--id CVE_OR_RULE` | **Required** | CVE ID or scanner rule/template ID. |
 | `--status {deferred,accepted,mitigated}` | **Required** | Decision status. |
 | `--rationale TEXT` | **Required** | Audit-defensible rationale. |
@@ -364,6 +371,9 @@ vpp defer --asset PATTERN --id CVE_OR_RULE --status STATUS --rationale TEXT --ow
 | `--output-fragment PATH` | `None` | Emit a schema-validated single-decision YAML fragment to `PATH` for GitOps PR/MR review without mutating `--decisions` or DuckDB (mutually exclusive with `--fragment-dir`). |
 | `--fragment-dir DIR` | `None` | Emit a schema-validated `<decision_id>.yaml` fragment inside `DIR` (for example `decisions.d/`) for GitOps PR/MR review without mutating DuckDB. |
 | `--expected-sha256 SHA256` | `None` | Optional optimistic concurrency SHA-256 digest (`sha256:<hex>` or `<64-hex>`) checked before mutating `--decisions`. |
+| `--triage-manifest PATH` | `None` | Optional verified `CLEAN_NO_IOC_DETECTED` `TriageEvidenceManifest@1.0` bundle directory, manifest JSON, or `.tar.gz`/`.tgz`/`.tar`/`.zip` archive to attach BOD 26-04 `forensic_evidence` (refuses non-clean verdicts or out-of-scope `--asset-id`/CVE). |
+| `--triage-hmac-env ENV_VAR` | `None` (`VP_TRIAGE_HMAC_KEY` if set) | Environment variable holding HMAC-SHA256 signing credential for `--triage-manifest` verification. |
+| `--require-hmac` | `False` | Require a verified HMAC-SHA256 signature on `--triage-manifest`. |
 | `--db PATH` | `None` | Optional `.vpp.db` to immediately refresh `triage_decisions` and `remediation_actions`. |
 | `--run-id ID` | Latest run | Optional target `run_id` when refreshing `--db`. |
 
@@ -420,7 +430,7 @@ vpp ml [status|eval|calibrate|train] [OPTIONS]
 | `--db PATH` | `.vpp.db` | DuckDB workspace path for read-only workspace ML telemetry in `vpp ml status` (fails closed if an explicitly provided `--db` is missing). |
 | `--run-id ID` | `None` | Target `run_id` for read-only `vpp ml status` workspace inspection (fails closed if missing in `--db`). |
 | `--corpus PATH` | `None` | Evaluation, calibration, or training corpus JSON/JSONL path, or `shipped` to use the bundled verified reference corpus (required for `eval`, `calibrate`, `train`). |
-| `--model MODEL` | `aci` | Target model identifier or custom signed artifact path (`aci`, `pre_kev`, or a path verified via its companion `.sig.json`). |
+| `--model MODEL` | `aci` | Target model identifier or custom signed artifact path (`aci`, `pre_kev`, `triage_archetype`, or a path verified via its companion `.sig.json`). |
 | `--task {aci_capabilities,pre_kev_breakout}` | `pre_kev_breakout` | Training task name for `vpp ml train`. |
 | `--model-dir DIR` | `None` | Directory used to discover signed models (`status`), resolve relative `--model` paths, or place default output artifacts (`calibrate`/`train`). |
 | `--output PATH`, `-o PATH` | `None` | Optional output path for calibrated/trained signed artifact. |
@@ -432,6 +442,7 @@ Examples:
 ```bash
 vpp ml status --json
 vpp ml eval --model aci --corpus shipped --json
+vpp ml eval --model triage_archetype --corpus shipped --json
 vpp ml eval --model aci --corpus holdout_aci.jsonl --json
 ```
 
@@ -439,7 +450,7 @@ vpp ml eval --model aci --corpus holdout_aci.jsonl --json
 
 ### 11. `vpp mcp`
 
-Run the VulnParse-Pin Model Context Protocol (MCP) server over `stdio` (default) or hardened `streamable-http`, exposing `.vpp.db` read-only (`read_only=True`) with `7` read-only tools by default and `4` opt-in write tools (`11` tools total) behind `--allow-write` and `--mcp-scopes`, plus the zero-CDN SEP-1865 UI (`ui://vpp/workbench.html`).
+Run the VulnParse-Pin Model Context Protocol (MCP) server over `stdio` (default) or hardened `streamable-http`, exposing `.vpp.db` in read-only mode with `8` read-only tools by default and `5` opt-in write tools (`13` tools total) behind `--allow-write` and `--mcp-scopes`, plus the zero-CDN SEP-1865 UI (`ui://vpp/workbench.html`).
 
 ```bash
 vpp mcp [OPTIONS]
@@ -451,18 +462,18 @@ vpp mcp [OPTIONS]
 | `--transport {stdio,streamable-http}` | `stdio` | MCP transport mode (`stdio` isolates all diagnostics to `stderr`). |
 | `--host HOST` | `127.0.0.1` | HTTP bind host (non-loopback refuses startup without `--auth-token-env`). |
 | `--port PORT` | `8765` | HTTP listen port for `streamable-http` (`0..65535`; `0` selects an ephemeral OS-assigned port). |
-| `--auth-token-env ENV_VAR` | `None` | Environment variable holding the Bearer token (required and `>= 16` chars for non-loopback HTTP binds; verified via `hmac.compare_digest`). |
+| `--auth-token-env ENV_VAR` | `None` | Environment variable holding the Bearer token (required and `>= 16` chars for non-loopback HTTP binds; verified with constant-time comparison). |
 | `--allowed-host HOST` | `None` | Explicitly allowed HTTP `Host`/`Origin` hostname or IP literal (repeatable; required when binding to unspecified wildcard addresses such as `0.0.0.0` or `::`). |
-| `--allow-write` | `False` | Enable opt-in write MCP tools (`vpp_scan_and_diff`, `vpp_propose_deferral`, `vpp_export_dossier`, `vpp_create_handoff`). |
-| `--mcp-scopes SCOPES` | `read` (or all 5 scopes when `--allow-write` is set) | Comma-separated least-privilege MCP tool scopes (`read,export,handoff,defer,scan`); requesting any write scope without `--allow-write` fails closed. |
+| `--allow-write` | `False` | Enable opt-in write MCP tools (`vpp_scan_and_diff`, `vpp_propose_deferral`, `vpp_export_dossier`, `vpp_create_handoff`, `vpp_create_triage_plan`). |
+| `--mcp-scopes SCOPES` | `read` (or all 6 scopes when `--allow-write` is set) | Comma-separated least-privilege MCP tool scopes (`read,export,handoff,defer,scan,triage`); requesting any write scope without `--allow-write` fails closed. |
 | `--assets PATH` | `None` | Optional `assets.yaml` file or `assets.d/` directory for MCP scan operations. |
 | `--decisions PATH` | `None` | Optional `decisions.yaml` file or `decisions.d/` directory for MCP deferral/scan operations. |
-| `--workspace-root DIR` | `None` | Explicit workspace root directory for `PermFileHandler` confinement. |
+| `--workspace-root DIR` | `None` | Explicit workspace root directory for path confinement. |
 
-**MCP Tool Inventory (11 Tools: 7 Read + 4 Write):**
+**MCP Tool Inventory (13 Tools: 8 Read + 5 Write):**
 
-- **Read-only (`read` scope):** `vpp_run_overview`, `vpp_query_findings`, `vpp_explain_finding`, `vpp_remediation_plan`, `vpp_simulate_remediation`, `vpp_diff_and_drift` (supports `verify_handoffs`, `auto_verify_recorded_handoffs`, `hmac_env`, and `fail_on: handoff-unverified`), `vpp_verify_manifest`.
-- **Write-gated (`--allow-write` + matching scope):** `vpp_scan_and_diff` (`scan`), `vpp_propose_deferral` (`defer`; supports `output_fragment`, `fragment_dir`, `expected_decisions_sha256`, `expected_sha256`), `vpp_export_dossier` (`export`), `vpp_create_handoff` (`handoff`; generates a sealed `RemediationHandoff@1.0` and optional `handoff.json` / Agent-PR bundle, persisted with a hash-chained ledger event).
+- **Read-only (`read` scope):** `vpp_run_overview`, `vpp_query_findings`, `vpp_explain_finding`, `vpp_remediation_plan`, `vpp_simulate_remediation`, `vpp_diff_and_drift` (supports `verify_handoffs`, `auto_verify_recorded_handoffs`, `hmac_env`, and `fail_on` including `handoff-unverified` and `triage-unverified`), `vpp_verify_manifest`, `vpp_list_triage_runs`.
+- **Write-gated (`--allow-write` + matching scope):** `vpp_scan_and_diff` (`scan`), `vpp_propose_deferral` (`defer`; supports `output_fragment`, `fragment_dir`, `expected_decisions_sha256`, `expected_sha256`, and optional `forensic_evidence`), `vpp_export_dossier` (`export`), `vpp_create_handoff` (`handoff`; generates a sealed `RemediationHandoff@1.0` and optional `handoff.json` / Agent-PR bundle, persisted with a hash-chained ledger event), `vpp_create_triage_plan` (`triage`; builds a deterministic BOD 26-04 3-day `TriagePlan@1.0` and optional offline collection kit inside `--workspace-root`, persisted in `triage_runs` with a hash-chained ledger event).
 
 **Upgraded `vpp_simulate_remediation` MCP Tool Parameters (read-only):**
 
@@ -570,6 +581,96 @@ vpp simulate --db .vpp.db --goal risk-pct --target-risk-pct 80 --action-type upg
 
 ---
 
+### 14. `vpp triage`
+
+Plan, pack, and verify Automated CISA BOD 26-04 "3-Day Tier" forensic triage kits and `TriageEvidenceManifest@1.0` bundles across the three nested actions `plan`, `pack`, and `verify`. See [BOD 26-04 Forensic Triage Tutorial](BOD%2026-04%20Forensic%20Triage%20Tutorial.md) for a step-by-step walkthrough.
+
+#### `vpp triage plan`
+
+Route 3-day BOD 26-04 findings to `TriagePlaybook@1.0` playbooks (using deterministic rules plus `triage_archetype_v1_core` when `--ml-mode` is `shadow` or `active`) and generate an offline collection kit (`triage_plan.json`, `PLAYBOOK.md`, `SHA256SUMS`, PowerShell `.ps1` / POSIX `.sh` collectors under `scripts/`, and vendor DFIR runbooks under `guides/`).
+
+```bash
+vpp triage plan [OPTIONS]
+```
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--db PATH` | `.vpp.db` | DuckDB workspace path. |
+| `--run-id ID` | Latest run | Target `run_id`. |
+| `--output-dir DIR` | `vpp_triage_plan_<run_id>` | Output kit directory. |
+| `--collection-workspace DIR` | Platform-safe default | On-host collection staging workspace directory override (strictly allowlisted; rejects OS system roots, symlinks, and traversal). Generated collectors also accept `-WorkspaceDir` (`.ps1`) or `--workspace-dir` (`.sh`) at runtime. |
+| `--strict-4factor` | `False` | Restrict selection strictly to 4-factor SSVC 3-day findings. |
+| `--include-14day` | `False` | Include 14-day BOD 26-04 tier findings in addition to 3-day tier. |
+| `--cve CVE` | `None` | Filter selection to specific CVE ID(s) (repeatable). |
+| `--asset ASSET` | `None` | Filter selection to specific asset ID, hostname, or IP selector(s) (repeatable). |
+| `--handoff ID_OR_PATH` | `None` | Scope triage plan to a `RemediationHandoff@1.0` ID or handoff JSON file path. |
+| `--playbook-dir DIR` | `None` | Optional custom `TriagePlaybook@1.0` YAML directory. |
+| `--min-free-mb MB` | `512` | Minimum free disk space in MB (`1..1048576`) enforced by generated collector scripts. |
+| `--max-artifact-mb MB` | `64` | Maximum per-artifact size in MB (`1..4096`) enforced by generated collector scripts. |
+| `--max-bundle-mb MB` | `256` | Maximum total bundle size in MB (`1..16384`) enforced by generated collector scripts. |
+| `--ml-mode {off,shadow,active}` | `active` | ML playbook-archetype routing assistance mode (`off`, `shadow`, `active`). |
+| `--no-record` | `False` | Do not persist the triage plan into DuckDB `triage_runs` or `ledger_events`. |
+
+#### `vpp triage pack`
+
+Analyze collected forensic artifacts offline against the routed playbook IOC rules (`CLEAN_NO_IOC_DETECTED`, `SUSPICIOUS_ESCALATE_IR`, `INCONCLUSIVE_MISSING_ARTIFACTS`) and seal a `TriageEvidenceManifest@1.0` evidence bundle (and optional `.tar.gz` archive).
+
+```bash
+vpp triage pack --plan PATH_OR_ID --artifacts-dir DIR [OPTIONS]
+```
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--plan PATH_OR_ID` | **Required** | Path to `triage_plan.json` or a `triage_id` (`trg_v1_...`) stored in `--db`. |
+| `--artifacts-dir DIR` | **Required** | Collected artifacts directory or `.tar.gz`/`.tgz`/`.tar`/`.zip` archive. |
+| `--output-dir DIR` | `vpp_triage_evidence_<triage_id>` | Output evidence bundle directory. |
+| `--archive PATH` | `None` | Optional deterministic `.tar.gz` archive output path. |
+| `--hash-only-artifacts` | `False` | Record SHA-256 digests without copying raw artifact payloads into the sealed bundle. |
+| `--collected-before-patch` / `--no-collected-before-patch` | `True` | Record whether forensic artifacts were collected before patching (`--collected-after-patch` is an alias for `--no-collected-before-patch`). |
+| `--triage-hmac-env ENV_VAR` | `None` (`VP_TRIAGE_HMAC_KEY` if set) | Environment variable holding optional HMAC-SHA256 signing credential. |
+| `--playbook-dir DIR` | `None` | Optional custom `TriagePlaybook@1.0` YAML directory. |
+| `--db PATH` | `None` | Optional DuckDB workspace path to resolve `--plan <triage_id>` and record packed evidence in `triage_runs`. |
+| `--emit-decision-fragment PATH` | `None` | Emit GitOps decision YAML fragment(s) to a file or `decisions.d/` directory; automatically rolls back `output_dir`, archive, fragments, and DuckDB if the verdict is non-clean (exit `2`) or `--db` is unwritable (exit `1`). |
+| `--decision-status {deferred,accepted,mitigated}` | `deferred` | Decision status for `--emit-decision-fragment`. |
+| `--decision-owner NAME` | `None` | Responsible owner for `--emit-decision-fragment`. |
+| `--decision-rationale TEXT` | `None` | Audit-defensible rationale for `--emit-decision-fragment`. |
+| `--decision-expires-at YYYY-MM-DD` | `None` | Optional expiration date (`YYYY-MM-DD` or ISO-8601) for `--emit-decision-fragment`. |
+| `--fail-on {none,suspicious,inconclusive}` | `none` | Exit with code `2` if the analysis verdict triggers the specified policy gate. |
+
+#### `vpp triage verify`
+
+Cryptographically verify a sealed `TriageEvidenceManifest@1.0` bundle directory, `triage_evidence_manifest.json`, or `.tar.gz`/`.tgz`/`.tar`/`.zip` archive.
+
+```bash
+vpp triage verify [OPTIONS] target
+```
+
+| Flag / Positional | Default | Description |
+| --- | --- | --- |
+| `target` (positional) | **Required** | Path to evidence bundle directory, `triage_evidence_manifest.json`, or `.tar.gz`/`.tgz`/`.tar`/`.zip` archive. |
+| `--triage-hmac-env ENV_VAR` | `None` (`VP_TRIAGE_HMAC_KEY` if set) | Environment variable holding HMAC-SHA256 signing credential. |
+| `--require-hmac` | `False` | Fail verification unless a valid HMAC-SHA256 signature is present and verified. |
+| `--fail-on {tamper,suspicious,inconclusive}` | `tamper` | Policy gate mode (exit `1` on tamper/integrity error, exit `2` on verdict policy breach). |
+| `--db PATH` | `None` | Optional DuckDB workspace path to record `VERIFIED` status and `TRIAGE_EVIDENCE_VERIFIED` ledger event (fails closed with exit `1` if `--db` is missing, unwritable, or backfill validation fails). |
+
+Examples:
+
+```bash
+# 1. Plan 3-day BOD 26-04 collection kit from .vpp.db
+vpp triage plan --db .vpp.db --output-dir out/triage_plan
+
+# 2. Pack collected artifacts with HMAC signing and emit GitOps waiver fragments if clean
+export VP_TRIAGE_HMAC_KEY="replace-with-triage-hmac-secret"
+vpp triage pack --plan out/triage_plan/triage_plan.json --artifacts-dir collected_artifacts/ \
+  --db .vpp.db --output-dir out/triage_evidence --archive out/triage_evidence.tar.gz \
+  --fail-on suspicious
+
+# 3. Verify bundle strictly with HMAC required (or via 'vpp verify --require-hmac')
+vpp triage verify out/triage_evidence.tar.gz --require-hmac --db .vpp.db --fail-on inconclusive
+```
+
+---
+
 ## Legacy Compatibility Shim (`v1.x` Flags)
 
 > [!WARNING]
@@ -586,6 +687,8 @@ Note: Inside `vpp scan`, `--file` / `-f` and `--nmap-ctx` / `-nmap` continue to 
 
 ## Related Docs
 
+- [BOD 26-04 Forensic Triage Tutorial](BOD%2026-04%20Forensic%20Triage%20Tutorial.md)
+- [Forensic Triage Technical Deep Dive](Forensic%20Triage%20Technical%20Deep%20Dive.md)
 - [Getting Started In 5 Minutes](Getting%20Started%20In%205%20Minutes.md)
 - [Workflow Examples](Workflow%20Examples.md)
 - [Deployment Options](Deployment%20Options.md)

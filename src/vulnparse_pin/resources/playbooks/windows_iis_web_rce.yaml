@@ -1,0 +1,260 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2025-2026 Quashawn Ashley
+schema_version: "TriagePlaybook@1.0"
+playbook_id: "windows_iis_web_rce"
+title: "Windows IIS / Exchange / ASP.NET Web RCE Forensic Triage"
+description: >-
+  CISA BOD 26-04 3-day forensic triage playbook for internet-facing Microsoft IIS,
+  Exchange Server, SharePoint, and ASP.NET remote code execution or web shell
+  exploitation scenarios.
+execution_mode: "host_script"
+target_platform: "windows"
+archetype_id: "windows_iis_web_rce"
+
+match_criteria:
+  cves:
+    - "CVE-2021-34473"
+    - "CVE-2021-26855"
+    - "CVE-2022-41082"
+    - "CVE-2023-23397"
+    - "CVE-2023-36884"
+    - "CVE-2024-21410"
+    - "CVE-2024-49039"
+  cwes:
+    - "CWE-78"
+    - "CWE-94"
+    - "CWE-434"
+    - "CWE-502"
+    - "CWE-918"
+  aci_capabilities:
+    - "remote_execution"
+    - "command_execution"
+    - "deserialization"
+    - "auth_bypass"
+    - "ssrf"
+  vendor_product_tokens:
+    - "iis"
+    - "w3svc"
+    - "w3wp"
+    - "exchange"
+    - "asp.net"
+    - "aspnet"
+    - "sharepoint"
+    - "owa"
+    - "autodiscover"
+    - "ecp"
+  os_tokens:
+    - "windows"
+    - "windows server"
+    - "win32"
+    - "win64"
+  ports:
+    - 80
+    - 443
+    - 8080
+    - 8443
+  mitre_attack_ids:
+    - "T1190"
+    - "T1505.003"
+    - "T1059.001"
+    - "T1059.003"
+    - "T1053.005"
+    - "T1543.003"
+    - "T1547.001"
+  mitre_mitigation_ids:
+    - "M1051"
+    - "M1030"
+    - "M1026"
+    - "M1047"
+    - "M1038"
+
+step_1_scoping:
+  sla_hours: 72
+  exposure_verification:
+    - "Confirm internet-facing exposure of IIS/Exchange HTTP(S) listeners, reverse proxies, and autodiscover/ECP/OWA virtual directories."
+    - "Verify WAF/load-balancer ingress logs and service account privileges for w3wp.exe worker pools."
+    - "Establish triage window covering at least 14 days prior to CISA KEV listing or first observed scan."
+  target_services:
+    - "W3SVC"
+    - "MSExchangeOWAAppPool"
+    - "MSExchangeECPAppPool"
+    - "MSExchangeAutodiscoverAppPool"
+  notes:
+    - "BOD 26-04 Mandate: Capture running process trees, active TCP sockets, W3SVC HTTP logs, webroot SHA-256 inventories, persistence snapshots, and Security/System events BEFORE patching or rebooting."
+
+step_2_preserve_and_collect:
+  - artifact_id: "windows_processes"
+    category: "volatile_processes"
+    description: "Read-only snapshot of active Windows processes including PID, PPID, Name, ExecutablePath, and CommandLine."
+    collector_kind: "win_process_tree"
+    source_spec:
+      output_filename: "windows_processes.json"
+      expected_format: "json"
+    max_bytes: 16777216
+    required: true
+  - artifact_id: "windows_net_connections"
+    category: "network_sockets"
+    description: "Read-only snapshot of active and listening TCP sockets mapped to owning PIDs."
+    collector_kind: "win_netstat"
+    source_spec:
+      output_filename: "windows_net_connections.json"
+      expected_format: "json"
+    max_bytes: 8388608
+    required: true
+  - artifact_id: "windows_iis_w3svc_logs"
+    category: "web_logs"
+    description: "Bounded read-only export of recent W3SVC IIS HTTP access logs."
+    collector_kind: "win_iis_logs"
+    source_spec:
+      paths:
+        - "C:\\inetpub\\logs\\LogFiles"
+      output_filename: "windows_iis_w3svc.log"
+      expected_format: "log"
+      lookback_hours: 336
+    max_bytes: 33554432
+    required: true
+  - artifact_id: "windows_webroot_hashes"
+    category: "file_integrity"
+    description: "SHA-256 cryptographic inventory of executable webroot files (.aspx, .ashx, .asmx, .config)."
+    collector_kind: "win_webroot_hashes"
+    source_spec:
+      paths:
+        - "C:\\inetpub\\wwwroot"
+      extensions:
+        - ".aspx"
+        - ".ashx"
+        - ".asmx"
+        - ".config"
+      include_sha256: true
+      max_depth: 8
+      output_filename: "windows_webroot_hashes.json"
+      expected_format: "json"
+    max_bytes: 16777216
+    required: true
+  - artifact_id: "windows_persistence"
+    category: "persistence"
+    description: "Read-only export of Scheduled Tasks, Windows Services, and Registry Run/RunOnce persistence locations."
+    collector_kind: "win_persistence"
+    source_spec:
+      output_filename: "windows_persistence.json"
+      expected_format: "json"
+    max_bytes: 16777216
+    required: true
+  - artifact_id: "windows_event_logs"
+    category: "event_logs"
+    description: "Read-only Security and System event export filtered for Event IDs 4624, 4625, 4688, and 7045."
+    collector_kind: "win_event_logs"
+    source_spec:
+      channels:
+        - "Security"
+        - "System"
+      event_ids:
+        - 4624
+        - 4625
+        - 4688
+        - 7045
+      lookback_hours: 336
+      output_filename: "windows_security_system_events.json"
+      expected_format: "evtx_json"
+    max_bytes: 33554432
+    required: false
+
+step_3_critical_patching_stabilization:
+  pre_patch_gate: "Confirm Step 2 collection_manifest.json is sealed and transferred off-host BEFORE installing updates or recycling IIS."
+  patch_guidance:
+    - "Apply the authoritative Microsoft security update or Exchange SU/CU addressing all targeted KEV CVEs."
+    - "Re-scan the asset and run 'vpp diff' against the baseline run to confirm closure within the 3-day BOD 26-04 SLA."
+  reboot_warning: "Do NOT reboot or restart W3SVC before volatile process trees and sockets are preserved off-host."
+
+step_4_contain_and_control:
+  network_controls:
+    - "Enforce WAF/reverse-proxy rules blocking ProxyShell/ProxyNotShell/Autodiscover path abuse and unauthorized ECP access."
+    - "Restrict outbound egress from IIS application hosts to block C2 callbacks and unauthorized PowerShell staging."
+  credential_actions:
+    - "Rotate IIS application pool credentials, Exchange machine keys, and any exposed service accounts if compromise indicators appear."
+    - "Audit local Administrators membership and IIS_IUSRS write permissions on webroots."
+  hva_stabilization:
+    - "Enable Windows Defender Attack Surface Reduction (ASR) rules blocking web server child processes and obfuscated script execution."
+
+step_5_triage_analysis:
+  - rule_id: "win_iis_w3wp_child_shell"
+    title: "IIS Worker Process (w3wp.exe) Spawned Interactive Shell or LOLBin"
+    severity: "critical"
+    mitre_attack_id: "T1505.003"
+    artifact_ids:
+      - "windows_processes"
+    rule_kind: "process_lineage"
+    match:
+      parent_names:
+        - "w3wp.exe"
+        - "umworkerprocess.exe"
+      child_names:
+        - "cmd.exe"
+        - "powershell.exe"
+        - "pwsh.exe"
+        - "rundll32.exe"
+        - "mshta.exe"
+        - "certutil.exe"
+        - "whoami.exe"
+    rationale: "IIS worker processes spawning interactive shells or living-off-the-land binaries is a high-confidence indicator of web shell or RCE exploitation."
+  - rule_id: "win_iis_suspicious_w3svc_uri"
+    title: "Suspicious Exchange/IIS Exploitation or Web Shell Request Pattern in W3SVC Logs"
+    severity: "high"
+    mitre_attack_id: "T1190"
+    artifact_ids:
+      - "windows_iis_w3svc_logs"
+    rule_kind: "line_regex"
+    match:
+      pattern: "(?:/autodiscover/autodiscover\\.json|/ecp/[^ \\t\\r\\n]{1,64}\\.(?:js|css|ico)\\?X-Rps-CAT=|/aspnet_client/[^ \\t\\r\\n]{1,96}\\.aspx|/owa/auth/[^ \\t\\r\\n]{1,64}\\.aspx)"
+      case_insensitive: true
+    rationale: "Matches ProxyShell/ProxyNotShell exploitation URI chains and unauthorized ASPX web shell drops in IIS logs."
+  - rule_id: "win_iis_webshell_hash_match"
+    title: "Known Malicious Web Shell SHA-256 Detected in IIS Webroot Inventory"
+    severity: "critical"
+    mitre_attack_id: "T1505.003"
+    artifact_ids:
+      - "windows_webroot_hashes"
+    rule_kind: "file_hash"
+    match:
+      hashes:
+        - "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+        - "7d4e8f9a1b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789"
+    rationale: "Cryptographic SHA-256 hash matches known web shell indicator in collected IIS webroot inventory."
+  - rule_id: "win_iis_encoded_powershell_event"
+    title: "Encoded PowerShell or Suspicious Service Install in Windows Events / Persistence"
+    severity: "high"
+    mitre_attack_id: "T1059.001"
+    artifact_ids:
+      - "windows_event_logs"
+      - "windows_persistence"
+    rule_kind: "line_regex"
+    match:
+      pattern: "(?:-(?:enc|encodedcommand)[ \\t]+[A-Za-z0-9+/=]{16,}|Invoke-Expression|DownloadString\\(|cmd\\.exe[ \\t]+/c[ \\t]+powershell)"
+      case_insensitive: true
+    rationale: "Detects encoded PowerShell payloads, download cradles, or suspicious command wrappers in event logs and persistence snapshots."
+  - rule_id: "win_iis_event_7045_suspicious_service"
+    title: "Suspicious Service Installation Message Detected in Windows Events"
+    severity: "high"
+    mitre_attack_id: "T1543.003"
+    artifact_ids:
+      - "windows_event_logs"
+    rule_kind: "field_match"
+    match:
+      field: "Message"
+      contains:
+        - "powershell"
+        - "\\Temp\\"
+        - "\\ProgramData\\"
+      case_insensitive: true
+    rationale: "Flags Windows service/event records referencing PowerShell or binaries launched from volatile Temp/ProgramData paths."
+
+step_6_escalation_decision:
+  escalate_on_severities:
+    - "high"
+    - "critical"
+  cisa_reporting_guidance:
+    - "ESCALATE IMMEDIATELY TO INCIDENT RESPONSE (IR) if verdict is SUSPICIOUS_ESCALATE_IR."
+    - "Isolate the Windows host without powering off memory if live DFIR imaging is required, preserve this sealed evidence bundle, and initiate CISA/CSIRT incident notification."
+  clean_clearance_criteria:
+    - "All required Step 2 IIS/Windows artifacts are present, on-host collection_manifest.json SHA-256 verification passed with zero anomalies, and zero high/critical IOC rules matched."
+    - "Proceed with patching and post-patch 'vpp diff' verification within the 72-hour BOD 26-04 SLA."

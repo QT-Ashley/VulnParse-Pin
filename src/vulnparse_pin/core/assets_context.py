@@ -91,7 +91,38 @@ _DECISION_FIELD_ORDER: Tuple[str, ...] = (
     "created_at",
     "expires_at",
     "assumptions",
+    "forensic_evidence",
 )
+_FORENSIC_EVIDENCE_FIELD_ORDER: Tuple[str, ...] = (
+    "triage_id",
+    "manifest_sha256",
+    "verdict",
+    "verified_at_utc",
+    "bundle_ref",
+)
+_FORENSIC_TRIAGE_ID_RE = re.compile(r"\Atrg_v1_[0-9a-f]{16}\Z")
+_FORENSIC_MANIFEST_SHA256_RE = re.compile(r"\A(?:sha256:)?[0-9a-fA-F]{64}\Z")
+_FORENSIC_CLEAN_VERDICT = "CLEAN_NO_IOC_DETECTED"
+
+
+def _normalize_forensic_evidence(raw: Any) -> Optional[Dict[str, Any]]:
+    """Normalize a forensic_evidence mapping into deterministic key order."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        return None
+    out: Dict[str, Any] = {}
+    for key in _FORENSIC_EVIDENCE_FIELD_ORDER:
+        val = raw.get(key)
+        if val is None:
+            continue
+        text = str(val).strip()
+        if text:
+            out[key] = text
+    for key in sorted(raw.keys()):
+        if key not in out and raw[key] is not None:
+            out[str(key)] = raw[key]
+    return out if out else None
 
 
 def make_deterministic_decision_id(cve_or_rule_id: str, asset_pattern: str) -> str:
@@ -312,6 +343,10 @@ def discover_yaml_overlay_files(
         _raise_symlink_rejection(f"Refusing symlink {label}: {raw_path}", pfh)
 
     if stat.S_ISREG(st.st_mode):
+        if os.name == "posix" and int(getattr(st, "st_nlink", 1)) > 1:
+            raise ValueError(
+                f"Refusing hardlinked regular file for {label} (st_nlink={st.st_nlink}): {raw_path}"
+            )
         if st.st_size > _MAX_YAML_CONFIG_BYTES:
             raise ValueError(f"{label} exceeds {_MAX_YAML_CONFIG_BYTES} byte limit: {raw_path}")
         if pfh is not None:
@@ -360,6 +395,11 @@ def discover_yaml_overlay_files(
             if name.lower().endswith(_YAML_OVERLAY_EXTENSIONS):
                 if not stat.S_ISREG(child_st.st_mode):
                     raise ValueError(f"Refusing non-regular file in {label} directory: {child}")
+                if os.name == "posix" and int(getattr(child_st, "st_nlink", 1)) > 1:
+                    raise ValueError(
+                        f"Refusing hardlinked regular file in {label} directory "
+                        f"(st_nlink={child_st.st_nlink}): {child}"
+                    )
                 if child_st.st_size > _MAX_YAML_CONFIG_BYTES:
                     raise ValueError(
                         f"{label} fragment exceeds {_MAX_YAML_CONFIG_BYTES} byte limit: {child}"
@@ -424,6 +464,10 @@ def read_regular_yaml_bytes_safe(
         _raise_symlink_rejection(f"Refusing symlink {label}: {raw_path}", pfh)
     if not stat.S_ISREG(lst.st_mode):
         raise ValueError(f"Refusing non-regular file for {label}: {raw_path}")
+    if os.name == "posix" and stat.S_ISREG(lst.st_mode) and int(getattr(lst, "st_nlink", 1)) > 1:
+        raise ValueError(
+            f"Refusing hardlinked regular file for {label} (st_nlink={lst.st_nlink}): {raw_path}"
+        )
     if lst.st_size > _MAX_YAML_CONFIG_BYTES:
         raise ValueError(f"{label} exceeds {_MAX_YAML_CONFIG_BYTES} byte limit: {raw_path}")
     if aggregate_remaining is not None and lst.st_size > aggregate_remaining:
@@ -461,6 +505,10 @@ def read_regular_yaml_bytes_safe(
             raise ValueError(f"Refusing non-regular file for {label}: {raw_path}")
         if (fst.st_dev, fst.st_ino) != (lst.st_dev, lst.st_ino):
             raise ValueError(f"Concurrent file replacement detected while reading {label}: {raw_path}")
+        if os.name == "posix" and stat.S_ISREG(fst.st_mode) and int(getattr(fst, "st_nlink", 1)) > 1:
+            raise ValueError(
+                f"Refusing hardlinked regular file for {label} (st_nlink={fst.st_nlink}): {raw_path}"
+            )
         if fst.st_size > _MAX_YAML_CONFIG_BYTES:
             raise ValueError(f"{label} exceeds {_MAX_YAML_CONFIG_BYTES} byte limit: {raw_path}")
         if aggregate_remaining is not None and fst.st_size > aggregate_remaining:
@@ -1348,6 +1396,7 @@ class DecisionEntry:
     created_at: Optional[str]
     expires_at: Optional[str]
     assumptions: Dict[str, Any]
+    forensic_evidence: Optional[Dict[str, Any]] = None
 
 
 @dataclass(frozen=True)
@@ -1362,6 +1411,7 @@ class DecisionEvaluation:
     rationale: Optional[str] = None
     owner: Optional[str] = None
     expires_at: Optional[str] = None
+    forensic_evidence: Optional[Dict[str, Any]] = None
 
     def __post_init__(self) -> None:
         if self.assumed_state is None:
@@ -1383,6 +1433,8 @@ class DecisionsRegistry:
         for raw in decisions or []:
             clean = _to_json_compatible(raw)
             _validate_decision_entry(clean)
+            raw_fe = clean.get("forensic_evidence")
+            fe_norm = _normalize_forensic_evidence(raw_fe) if isinstance(raw_fe, dict) else None
             entry = DecisionEntry(
                 id=str(clean["id"]).strip(),
                 asset_id=str(clean["asset_id"]).strip() if clean.get("asset_id") else None,
@@ -1394,6 +1446,7 @@ class DecisionsRegistry:
                 created_at=str(clean["created_at"]).strip() if clean.get("created_at") else None,
                 expires_at=str(clean["expires_at"]).strip() if clean.get("expires_at") else None,
                 assumptions=dict(clean.get("assumptions") or {}),
+                forensic_evidence=fe_norm,
             )
             idx = len(self.entries)
             self.entries.append(entry)
@@ -1735,18 +1788,22 @@ class DecisionsRegistry:
                     actual_facing = _get_field(finding_facts, "internet_facing")
                     if actual_facing is None:
                         actual_facing = _get_field(asset_context, "internet_facing")
-                    if actual_facing is not None:
-                        if not isinstance(actual_facing, bool):
-                            violated.append("internet_facing_invalid")
-                            reasons.append(
-                                f"internet_facing_invalid: non-boolean actual internet_facing={actual_facing!r}"
-                            )
-                        elif actual_facing != raw_expected_facing:
-                            violated.append("exposure_flipped")
-                            reasons.append(
-                                f"exposure_flipped: expected internet_facing={raw_expected_facing}, "
-                                f"actual={actual_facing}"
-                            )
+                    if actual_facing is None:
+                        violated.append("exposure_unknown")
+                        reasons.append(
+                            f"exposure_unknown: expected internet_facing={raw_expected_facing}, actual=None"
+                        )
+                    elif not isinstance(actual_facing, bool):
+                        violated.append("internet_facing_invalid")
+                        reasons.append(
+                            f"internet_facing_invalid: non-boolean actual internet_facing={actual_facing!r}"
+                        )
+                    elif actual_facing != raw_expected_facing:
+                        violated.append("exposure_flipped")
+                        reasons.append(
+                            f"exposure_flipped: expected internet_facing={raw_expected_facing}, "
+                            f"actual={actual_facing}"
+                        )
 
             if assumptions.get("max_cvss") is not None:
                 raw_max_cvss = assumptions["max_cvss"]
@@ -1769,6 +1826,32 @@ class DecisionsRegistry:
                                 f"cvss_exceeded: cvss={actual_cvss:.1f} > max_cvss={max_cvss:.1f}"
                             )
 
+        forensic_out: Optional[Dict[str, Any]] = None
+        if best_entry.forensic_evidence is not None:
+            raw_fe = best_entry.forensic_evidence
+            if not isinstance(raw_fe, dict):
+                violated.append("forensic_triage_not_clean")
+                reasons.append(
+                    f"forensic_triage_not_clean: expected mapping forensic_evidence, got {type(raw_fe).__name__}"
+                )
+            else:
+                forensic_out = dict(raw_fe)
+                fe_tid = raw_fe.get("triage_id")
+                fe_sha = raw_fe.get("manifest_sha256")
+                fe_verdict = raw_fe.get("verdict")
+                if not isinstance(fe_tid, str) or not _FORENSIC_TRIAGE_ID_RE.fullmatch(fe_tid.strip()):
+                    violated.append("forensic_triage_not_clean")
+                    reasons.append(f"forensic_triage_not_clean: malformed triage_id={fe_tid!r}")
+                elif not isinstance(fe_sha, str) or not _FORENSIC_MANIFEST_SHA256_RE.fullmatch(fe_sha.strip()):
+                    violated.append("forensic_triage_not_clean")
+                    reasons.append("forensic_triage_not_clean: malformed manifest_sha256")
+                elif not isinstance(fe_verdict, str) or fe_verdict.strip() != _FORENSIC_CLEAN_VERDICT:
+                    violated.append("forensic_triage_not_clean")
+                    reasons.append(
+                        f"forensic_triage_not_clean: expected verdict={_FORENSIC_CLEAN_VERDICT}, "
+                        f"actual={fe_verdict!r}"
+                    )
+
         status = "valid" if not violated else "invalidated"
         return DecisionEvaluation(
             matched=True,
@@ -1781,6 +1864,7 @@ class DecisionsRegistry:
             rationale=best_entry.rationale,
             owner=best_entry.owner,
             expires_at=best_entry.expires_at,
+            forensic_evidence=forensic_out,
         )
 
 
@@ -1818,6 +1902,8 @@ def merge_decisions_registries(
                 raw["expires_at"] = entry.expires_at
             if entry.assumptions:
                 raw["assumptions"] = dict(entry.assumptions)
+            if entry.forensic_evidence:
+                raw["forensic_evidence"] = dict(entry.forensic_evidence)
             if eid_key not in merged_by_id:
                 ordered_ids.append(eid_key)
             merged_by_id[eid_key] = raw
@@ -1883,6 +1969,12 @@ def _normalize_decision_for_compare(raw_dec: Dict[str, Any]) -> Dict[str, Any]:
                 norm_assumptions[str(k)] = (
                     float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else v
                 )
+    fe_raw = clean.get("forensic_evidence")
+    norm_fe: Optional[Dict[str, Any]] = None
+    if isinstance(fe_raw, dict):
+        norm_fe = _normalize_forensic_evidence(fe_raw)
+        if norm_fe and "manifest_sha256" in norm_fe:
+            norm_fe["manifest_sha256"] = norm_fe["manifest_sha256"].lower()
     return {
         "id": str(clean["id"]).strip(),
         "asset_id": str(clean["asset_id"]).strip() if clean.get("asset_id") else None,
@@ -1894,6 +1986,7 @@ def _normalize_decision_for_compare(raw_dec: Dict[str, Any]) -> Dict[str, Any]:
         "created_at": str(clean["created_at"]).strip() if clean.get("created_at") else None,
         "expires_at": str(clean["expires_at"]).strip() if clean.get("expires_at") else None,
         "assumptions": norm_assumptions,
+        "forensic_evidence": norm_fe,
     }
 
 
@@ -1943,6 +2036,11 @@ def _prepare_decision_entry(
                 sorted_assumptions = {str(ak): val[ak] for ak in sorted(val.keys()) if val[ak] is not None}
                 if sorted_assumptions:
                     normalized["assumptions"] = sorted_assumptions
+            continue
+        if key == "forensic_evidence":
+            fe_norm = _normalize_forensic_evidence(val)
+            if fe_norm is not None:
+                normalized["forensic_evidence"] = fe_norm
             continue
         normalized[key] = str(val).strip()
     _validate_decision_entry(normalized)
@@ -2043,6 +2141,15 @@ def write_decision_fragment(
                 raise ValueError(f"Refusing symlink Decisions Config: {checked_dest}")
             if not stat.S_ISREG(st_dest.st_mode):
                 raise ValueError(f"Refusing non-regular file target for Decisions Config: {checked_dest}")
+            if (
+                os.name == "posix"
+                and stat.S_ISREG(st_dest.st_mode)
+                and int(getattr(st_dest, "st_nlink", 1)) > 1
+            ):
+                raise ValueError(
+                    f"Refusing hardlinked regular file target for Decisions Config "
+                    f"(st_nlink={st_dest.st_nlink}): {checked_dest}"
+                )
             if not overwrite:
                 raise FileExistsError(
                     f"Decisions Config fragment already exists and overwrite=False: {checked_dest}"
@@ -2159,6 +2266,16 @@ def locked_yaml_target(
                 raise ValueError(f"Refusing non-regular file for {label}: {p}")
         else:
             target_is_dir = is_dir
+        if (
+            not target_is_dir
+            and os.name == "posix"
+            and stat.S_ISREG(existing_st.st_mode)
+            and int(getattr(existing_st, "st_nlink", 1)) > 1
+        ):
+            raise ValueError(
+                f"Refusing hardlinked regular file for {label} "
+                f"(st_nlink={existing_st.st_nlink}): {p}"
+            )
     else:
         target_is_dir = bool(is_dir)
 
@@ -2208,6 +2325,11 @@ def locked_yaml_target(
         fst = os.fstat(lock_fd)
         if not stat.S_ISREG(fst.st_mode):
             raise ValueError(f"Refusing non-regular lock file for {label}: {lock_path}")
+        if os.name == "posix" and stat.S_ISREG(fst.st_mode) and int(getattr(fst, "st_nlink", 1)) > 1:
+            raise ValueError(
+                f"Refusing hardlinked regular lock file for {label} "
+                f"(st_nlink={fst.st_nlink}): {lock_path}"
+            )
         if hasattr(os, "fchmod"):
             os.fchmod(lock_fd, 0o600)
         lock_fh = os.fdopen(lock_fd, "r+")
@@ -2300,6 +2422,15 @@ def atomic_write_yaml_bytes(
             raise ValueError(f"Refusing symlink target for {label}: {p}")
         if not stat.S_ISREG(st_existing.st_mode):
             raise ValueError(f"Refusing non-regular file target for {label}: {p}")
+        if (
+            os.name == "posix"
+            and stat.S_ISREG(st_existing.st_mode)
+            and int(getattr(st_existing, "st_nlink", 1)) > 1
+        ):
+            raise ValueError(
+                f"Refusing hardlinked regular file target for {label} "
+                f"(st_nlink={st_existing.st_nlink}): {p}"
+            )
 
     tmp_path = p.parent / f".{p.name}.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(6)}.tmp"
     fd = os.open(
@@ -2312,6 +2443,11 @@ def atomic_write_yaml_bytes(
         fst = os.fstat(fd)
         if not stat.S_ISREG(fst.st_mode):
             raise ValueError(f"Refusing non-regular temp file for {label}: {tmp_path}")
+        if os.name == "posix" and stat.S_ISREG(fst.st_mode) and int(getattr(fst, "st_nlink", 1)) > 1:
+            raise ValueError(
+                f"Refusing hardlinked regular temp file for {label} "
+                f"(st_nlink={fst.st_nlink}): {tmp_path}"
+            )
         if hasattr(os, "fchmod"):
             os.fchmod(fd, file_mode)
         fh = os.fdopen(fd, "wb")
@@ -2322,8 +2458,21 @@ def atomic_write_yaml_bytes(
         fh.close()
         fh = None
 
-        if os.path.islink(str(p)):
-            raise ValueError(f"Refusing symlink target for {label}: {p}")
+        if os.path.lexists(str(p)):
+            st_final = os.lstat(p)
+            if stat.S_ISLNK(st_final.st_mode):
+                raise ValueError(f"Refusing symlink target for {label}: {p}")
+            if not stat.S_ISREG(st_final.st_mode):
+                raise ValueError(f"Refusing non-regular file target for {label}: {p}")
+            if (
+                os.name == "posix"
+                and stat.S_ISREG(st_final.st_mode)
+                and int(getattr(st_final, "st_nlink", 1)) > 1
+            ):
+                raise ValueError(
+                    f"Refusing hardlinked regular file target for {label} "
+                    f"(st_nlink={st_final.st_nlink}): {p}"
+                )
         os.replace(tmp_path, p)
     except Exception:
         if fd >= 0:

@@ -27,59 +27,64 @@ pip install -e ".[dev,ui]"
 ### Core v2.2 Handoffs, GitOps, OCSF, VEX, CMDB & Accuracy Suites
 
 - `tests/test_v22_phase1_gates.py`: Phase 1 adversarial security and protocol gate tests covering HTTP `Expect: 100-continue` pre-auth checks, wildcard `--allowed-host` fail-closed rules, strict IPv6 host normalization, `stdio` frame header smuggling defense, and finite/non-boolean numeric guards (`V22-001`–`V22-018`)
-- `tests/test_mcp_gui_hardening_and_handoff.py`: MCP `--mcp-scopes` least-privilege gating, `vpp_create_handoff`, `RemediationHandoff@1.0` sealing and `vpp diff --verify-handoff` verification, `prompt_sanitization.py` untrusted framing, and GUI `Sec-Fetch-Site`/`Origin`/`Referer`/OCC checks
+- `tests/test_mcp_gui_hardening_and_handoff.py`: MCP `--mcp-scopes` least-privilege gating, `vpp_create_handoff`, `RemediationHandoff@1.0` sealing and `vpp diff --verify-handoff` verification, prompt-injection untrusted framing, and GUI `Sec-Fetch-Site`/`Origin`/`Referer`/OCC checks
 - `tests/test_accuracy_benchmark_gates.py`: Unified Layer 1 temporal backtest and Layer 2 multi-scanner accuracy benchmark gates, plus adversarial leakage and symlink guards (`benchmarks/accuracy/run_accuracy_suite.py --strict`)
-- `tests/test_scale_operational_caveats.py`: Scale operational caveats (`VPP_DUCKDB_MEMORY_LIMIT`, `VPP_DUCKDB_THREADS`, `temp_directory`), WAL checkpointing, read-only snapshot isolation, and large-workspace lifecycle checks
-- `tests/test_ocsf_parser_and_cloud_correlation.py`: OCSF Security Finding (`class_uid: 2002`) and Compliance Finding (`class_uid: 2003`) streaming parser, `BoundedDecompressStream` gzip bomb limits, `cloud_cspm` reliability weighting, and cloud resource correlation
+- `tests/test_scale_operational_caveats.py`: Scale operational caveats (`VPP_DUCKDB_MEMORY_LIMIT`, `VPP_DUCKDB_THREADS`, and temporary spill-directory settings), WAL checkpointing, read-only snapshot isolation, and large-workspace lifecycle checks
+- `tests/test_ocsf_parser_and_cloud_correlation.py`: OCSF Security Finding (`class_uid: 2002`) and Compliance Finding (`class_uid: 2003`) streaming parser, bounded compressed-stream gzip-bomb limits, `cloud_cspm` reliability weighting, and cloud resource correlation
 - `tests/test_vex_ingestion_and_governance.py`: OpenVEX v0.2.0 and CycloneDX 1.5/1.6 VEX ingestion (`--vex`), `vex_statements` DuckDB persistence, `VEX_CONFLICT_OVERRIDE` governance under CISA KEV / `BOD 26-04` / exploit evidence, and incomplete-statement guards
 - `tests/test_vulncheck_euvd_overlays.py`: Offline/online VulnCheck KEV++ and ENISA EUVD overlay ingestion, `vulncheck_euvd_cache.sqlite3` HMAC/SHA-256 verification, SSRF guards, and `BOD 26-04` statutory KEV boundary isolation
 - `tests/test_enterprise_cmdb_adapters.py`: Enterprise CMDB adapters (`servicenow-json`, `qualys-asset-xml`, `qualys-asset-json`, `crowdstrike-hosts-json`) and `scripts/pull_cmdb_snapshot.py` pinned-IP SSRF and `0o600` atomic write guards
-- `tests/test_gitops_overlays_and_occ.py`: GitOps `assets.d/` and `decisions.d/` directory overlays (lexicographic discovery, 32/64 MiB caps, duplicate ID conflict rejection), `vpp defer --output-fragment`/`--fragment-dir`, GUI `gui_render_decision_fragment`, and HTTP `409 Conflict` / `--expected-sha256` OCC
+- `tests/test_gitops_overlays_and_occ.py`: GitOps `assets.d/` and `decisions.d/` directory overlays (lexicographic discovery, 32/64 MiB caps, duplicate ID conflict rejection), `vpp defer --output-fragment`/`--fragment-dir`, GUI decision-fragment rendering, and HTTP `409 Conflict` / `--expected-sha256` OCC
+- `tests/test_triage_forensic_runner.py`: CISA BOD 26-04 3-day forensic triage runner covering `TriagePlaybook@1.0` loading, 3-tier hybrid routing (`triage_archetype_v1_core.json`), CWE-78 zero-interpolation `.sh`/`.ps1` collectors, ReDoS-safe IOC analysis, and deterministic `TriageEvidenceManifest@1.0` packing/verification
+- `tests/test_triage_pack_verify_and_governance.py`: `vpp triage {plan,pack,verify}`, `vpp verify`, `vpp defer --triage-manifest`, `vpp diff --fail-on triage-unverified`, DuckDB `triage_runs` attestation, atomic rollback, and MCP `vpp_list_triage_runs` / `vpp_create_triage_plan` governance gates
+- `tests/test_gui_forensic_triage_tab.py`: GUI Tab **8. Forensic Triage** read-only plan preview, safe artifact inspection (`.jsonl`/`.ndjson`, bounded nested paths, `.tar`/`.zip`/oversized fallbacks), root confinement, and `--allow-write` pack/verify/deferral flows
+- `tests/test_v22_r5_phase1_gates.py`: Round 5 Phase 1 adversarial security gates covering ONNX HMAC manifest binding, `fstat` TOCTOU checks, `vpp diff` malformed saved-assumption-state invalidation, and cross-surface invariant enforcement
+- `benchmarks/triage_drill/run_bod_26_04_drill.py`: Self-contained 6-scenario offline BOD 26-04 drill runner validating clean vs. compromised detection across Windows IIS/Exchange, live POSIX Linux container runtime, and edge appliance (FortiOS, PAN-OS, Ivanti) DFIR exports
 
 ### Core v2.1 ML, Remediation, Workbench & Inventory Suites
 
 - `tests/test_ml_aci_v3.py`: `ACI@3.0` distilled ML capability inference, `ml.mode: shadow` parity (scores unchanged unless `active`), signed artifact validation (`VP_MODEL_HMAC_KEY`), and size/symlink guards
-- `tests/test_epss_velocity_pre_kev.py`: `EPSSFeedCache` 90-day `epss_history` tracking, EPSS velocity deltas (`7d`/`30d`/slope), Pre-KEV predictions, and `enrichment_snapshots` persistence
+- `tests/test_epss_velocity_pre_kev.py`: EPSS feed cache 90-day `epss_history` tracking, EPSS velocity deltas (`7d`/`30d`/slope), Pre-KEV predictions, and `enrichment_snapshots` persistence
 - `tests/test_vpp_ml_cli.py`: `vpp ml` subcommands (`status`, `eval`, `calibrate`, `train`) and JSON outputs
-- `tests/test_remediation_optimizer.py`: `Remediation@1.0` minimum-patch-set clustering, set-cover ranking, `remediation_actions` / `remediation_action_findings` tables (16-table DuckDB schema), and read-only simulation
+- `tests/test_remediation_optimizer.py`: `Remediation@1.0` minimum-patch-set clustering, set-cover ranking, `remediation_actions` / `remediation_action_findings` tables (17-table DuckDB schema), and read-only simulation
 - `tests/test_simulate_cli_and_qbr.py`: `vpp simulate` flags (`--top`, `--goal`, `--action-id`, `--target`), QBR Markdown/JSON exports, and standalone `simulator-html`
 - `tests/test_mcp_server.py`: `vpp mcp` (`stdio` and `streamable-http`), `--allow-write` gating, `Host`/`Origin`/Bearer security checks, and SEP-1865 workbench resource
 - `tests/test_gui_workbench.py`: `vpp gui` local HTTP workbench (`X-VPP-CSRF`, zero-CDN CSP, read-only default vs `--allow-write` deferral/Shadow-IT promotion, exports)
 - `tests/test_inventory_compiler.py`: `vpp assets` (`compile`, `audit`, `bootstrap`), multi-source CMDB/cloud/Nmap compilation, pinned-field preservation, and `--fail-on` exit codes
-- `tests/test_cli_v21_roundtable.py`: End-to-end `v2.1.0` cross-feature CLI integration (all 13 subcommands, `ml_governance` in `RunManifest`, `--fail-on pre-kev`, and `ensure_v21_schema()` migration)
+- `tests/test_cli_v21_roundtable.py`: End-to-end `v2.1.0` cross-feature CLI integration (all 14 subcommands, `ml_governance` in `RunManifest`, `--fail-on pre-kev`, and automatic schema migration)
 - `tests/test_validation_showcase.py`: Sanitized multi-scanner operational validation showcase checks
 - `tests/test_cicd_codeql_and_py311_gates.py`: CI/CD workflow CodeQL anti-cache-poisoning and tag-gating checks, `ci.yml`/`release.yml` dependency parity, `.gitignore` and `0o644` static asset hygiene, and repo-wide Python 3.11+ syntax compatibility
-- `tests/test_fuzz_parsers.py`: 4-pillar tests for the Atheris parser fuzzing harness (`fuzz/fuzz_parsers.py` and Atheris-free `fuzz/targets.py`) covering valid parser formats, 64 KiB boundary & zero temp-dir leak checks, offline socket isolation & `SchemaDetector` routing, hostile XXE/UTF-16/deep-JSON corpora, and strict non-masking of `KeyError`/`IndexError`/`RecursionError`
-- `tests/test_packaging_repos_and_homebrew.py`: End-to-end APT (`.deb`) and RPM (`.rpm`) repository generation, RPM 4.18+ `rpmbuild`/`rpmsign`/`rpmkeys`/`createrepo_c` signing (both padded and unpadded RPMs, tampered-sig/foreign-key rejections, `EphemeralGPGSigner` macro/path safety), and Homebrew bottle/formula verification
-- `tests/test_phase1_v212_cli_core_gates.py`: Regression checks for `PermFileHandler` symlink/FIFO guards, atomic config and directory initialization, `vpp ml` custom model and workspace telemetry, `vpp intel sync` fail-closed checks, `vpp diff` tier/run-order gates, and threat-intel redirect/traversal defenses
-- `tests/test_phase1_v212_engine_storage_gates.py`: Regression checks for DuckDB batch deduplication and zero-finding re-ingest, thread-safe `NVDFeedCache` locking, finite-number and thread-safe scoring/calibration/triage guards, parser chunking and buffer caps, and percentage formatting
+- `tests/test_fuzz_parsers.py`: 4-pillar tests for the Atheris parser fuzzing harness (`fuzz/fuzz_parsers.py` and Atheris-free `fuzz/targets.py`) covering valid parser formats, 64 KiB boundary & zero temp-dir leak checks, offline socket isolation & format auto-detection routing, hostile XXE/UTF-16/deep-JSON corpora, and strict non-masking of unexpected parser errors
+- `tests/test_packaging_repos_and_homebrew.py`: End-to-end APT (`.deb`) and RPM (`.rpm`) repository generation, RPM 4.18+ `rpmbuild`/`rpmsign`/`rpmkeys`/`createrepo_c` signing (both padded and unpadded RPMs, tampered-sig/foreign-key rejections, ephemeral GPG macro/path safety), and Homebrew bottle/formula verification
+- `tests/test_phase1_v212_cli_core_gates.py`: Regression checks for path-policy symlink/FIFO guards, atomic config and directory initialization, `vpp ml` custom model and workspace telemetry, `vpp intel sync` fail-closed checks, `vpp diff` tier/run-order gates, and threat-intel redirect/traversal defenses
+- `tests/test_phase1_v212_engine_storage_gates.py`: Regression checks for DuckDB batch deduplication and zero-finding re-ingest, thread-safe NVD feed-cache locking, finite-number and thread-safe scoring/calibration/triage guards, parser chunking and buffer caps, and percentage formatting
 - `tests/test_phase1_v212_mcp_ui_pkg_gates.py`: Regression checks for `--workspace-root` read confinement, multi-tier `P1`/`P1B` and `decision_status` filtering, workbench pagination and `Diff & Drift` selector state, Homebrew Formula hash-locked builds, and `check_release_drift.py` pre-release/supply-chain gates
 - `tests/test_phase2_v212_ergonomics_and_cleanup.py`: Regression checks for CLI help/flag symmetry (`--allow-symlinks-read`, `--overlay-mode`, `vpp ui --assets`), unified offline/HTTPS feed-override policy, centralized parser CVSS/IP helpers, version-tolerant pass resolution, and clean deprecated v1 JSON parser errors
-- `tests/test_shared_deferral_and_http_hardening.py`: Unit and adversarial tests for the shared transactional deferral engine (`deferral_tx.py`) and local HTTP security base (`http_hardening.py`) across `vpp mcp`, `vpp gui`, and `vpp ui`
-- `tests/test_r2_phase1_slice_a_gates.py`: Round 2 verification for OCI image normalization, `inventory_compiler` `--merge` indexing, `vpp defer` / `vpp export` parity, `config.schema.json` `bod-26-04` support, empty `--ghsa`/`--osv`/`--nvd` exit `2` enforcement, `--debug-path-policy` and read-only subcommand fallbacks, and `generate_cli_assets.py` path-option detection
-- `tests/test_r2_phase1_enrichment_parsers_gates.py`: Round 2 verification for zero-header ZIP bomb defense, OSV orphan index pruning, atomic `0o600` `.sig.json` / spool permissions, CSV `field_size_limit` restoration + `seekable()` guard, and non-bool finite float checks across SARIF/Nuclei/OpenVAS/webhook/canonical JSON
+- `tests/test_shared_deferral_and_http_hardening.py`: Unit and adversarial tests for the shared transactional deferral engine and local HTTP security middleware across `vpp mcp`, `vpp gui`, and `vpp ui`
+- `tests/test_r2_phase1_slice_a_gates.py`: Round 2 verification for OCI image normalization, asset-inventory `--merge` indexing, `vpp defer` / `vpp export` parity, `config.schema.json` `bod-26-04` support, empty `--ghsa`/`--osv`/`--nvd` exit `2` enforcement, `--debug-path-policy` and read-only subcommand fallbacks, and shell completion path-option generation
+- `tests/test_r2_phase1_enrichment_parsers_gates.py`: Round 2 verification for zero-header ZIP bomb defense, OSV orphan index pruning, atomic `0o600` `.sig.json` / spool permissions, CSV field-size limit restoration and non-seekable stream guards, and non-bool finite float checks across SARIF/Nuclei/OpenVAS/webhook/canonical JSON
 - `tests/test_r2_phase1_ml_gates.py`: Round 2 verification for unconditional primary `onnx_sha256` pinning and in-memory ONNX loading, colon-free text feature namespace isolation, `offensive_confidence` vs classifier `confidence`, and finite float guards across ML models
 - `tests/test_r2_phase1_passes_gates.py`: Round 2 verification for SSVC prefix stripping (`signal:`/`capability:`/`chain:`) and `"ACI@3.0"` lookups plus finite float enforcement across scoring, triage, remediation, and CVE selection
-- `tests/test_r2_phase1_storage_ui_gates.py`: Round 2 verification for `VppDatabase.query_findings_page` `decision_status` forwarding, DuckDB commit umask hardening, `--workspace-root` YAML defaulting, UI run-switch sequence guards, `build_simulator_snapshot` zero-finding/100%-waived assets + `static-simulator` controls, and TUI `DeferralModal` defaults/expiry/labeling
-- `tests/test_ml_quarterly_corpus_and_pipeline.py`: End-to-end verification for the shipped ML reference corpus (`src/vulnparse_pin/ml/corpus.py`, `resources/models/corpus/`, `--corpus shipped`), offline corpus harvester (`benchmarks/ml/harvest_corpus.py`), deterministic retrain/quality gates (`benchmarks/ml/train_models.py`), and quarterly GitHub/GitLab ML refresh workflows
+- `tests/test_r2_phase1_storage_ui_gates.py`: Round 2 verification for paged findings `decision_status` filtering, DuckDB commit umask hardening, `--workspace-root` YAML defaulting, UI run-switch sequence guards, simulator zero-finding/100%-waived assets + `static-simulator` controls, and TUI deferral modal defaults/expiry/labeling
+- `tests/test_ml_quarterly_corpus_and_pipeline.py`: End-to-end verification for the shipped ML reference corpus (`--corpus shipped`), offline corpus harvester (`benchmarks/ml/harvest_corpus.py`), deterministic retrain/quality gates (`benchmarks/ml/train_models.py`), and quarterly GitHub/GitLab ML refresh workflows
 
 ### Core v2.0 DuckDB, Pipeline, CLI & TUI Suites
 
-- `tests/test_storage_duckdb.py`: 16-table DuckDB `.vpp.db` schema (including `v2.0.x -> v2.1.0 -> v2.2.0` automatic migration), `0o600` POSIX permissions, symlink rejection, appender ingestion, deduplication, and parameterized UI/summary queries
-- `tests/test_assets_context.py`: `AssetContextMatcher` (5-tier IP/FQDN/URI/CIDR/glob matching & shadow assets) and `DecisionsRegistry` predicates + comment-preserving `upsert_decision`
+- `tests/test_storage_duckdb.py`: 17-table DuckDB `.vpp.db` schema (including `v2.0.x -> v2.1.0 -> v2.2.0` automatic migration and `triage_runs`), `0o600` POSIX permissions, symlink rejection, appender ingestion, deduplication, and parameterized UI/summary queries
+- `tests/test_assets_context.py`: Asset context matching (5-tier IP/FQDN/URI/CIDR/glob matching & shadow assets) and decision-registry predicates plus comment-preserving deferral updates
 - `tests/test_bod_26_04.py`: `--profile bod-26-04` vs `default` SSVC actions (`Act`/`Attend`/`Track*`/`Track`), SLA buckets, and `static_sast` P1-cap guardrail
 - `tests/test_scoring_v2.py`: `Scoring@3.0` dual-track (`cve_threat` + `exposure_weakness`), EPSS v5 monotonic piecewise breakpoints, Signal Reliability weighting, and `score_trace`
 - `tests/test_aci_v2.py`: `ACI@2.0` DuckDB signal enrichment across `finding_cves`, `finding_evidence`, and non-CVE Track B findings
-- `tests/test_diff_engine.py`: `DiffEngine` scan-over-scan deltas, stale-assumption deferral invalidations, and `evaluate_fail_gate` exit code `2`
+- `tests/test_diff_engine.py`: Scan-over-scan diff deltas, stale-assumption deferral invalidations, and `--fail-on` exit code `2` gates
 - `tests/test_reporting_v2.py`: Decision Defense Dossiers (HTML/MD), Executive Roadmaps, Remediation & Simulator exports, Diff PR comments, streaming DuckDB CSV/JSON exports, and `RunManifest` digest sealing
-- `tests/test_cli_v2.py`: Subcommand CLI (13 subcommands), read-only `vpp verify`, exit codes, and legacy compatibility shims
-- `tests/test_tui_pilot.py`: Textual `VppApp` pilot tests (tier/track/KEV/shadow filters, search, pagination, diff tab, dossier export, and deferral modal)
+- `tests/test_cli_v2.py`: Subcommand CLI (14 subcommands), read-only `vpp verify`, exit codes, and legacy compatibility shims
+- `tests/test_tui_pilot.py`: Interactive Textual TUI pilot tests (tier/track/KEV/shadow filters, search, pagination, diff tab, dossier export, and deferral modal)
 - `tests/test_demo_offline.py`: 100% offline `vpp demo` end-to-end execution and bundled multi-scanner fixture validation
 
 ### Parser, Security, Intel & Integration Suites
 
-- `tests/test_xxe_hardening.py`: Hardened streaming `lxml.etree.iterparse` XML guards blocking external DTDs, XXE, and Billion Laughs while permitting benign `<!DOCTYPE nmaprun>` / `<!DOCTYPE SCAN>`
-- `tests/test_streaming_parsers.py`: Bounded 64 KB sniffing, UTF-8 BOM handling, `iter_batches()`, chunked SARIF 2.1.0, Nuclei JSONL, and `--allow-large` (up to 50 GiB)
+- `tests/test_xxe_hardening.py`: Hardened streaming XML parser guards blocking external DTDs, XXE, and Billion Laughs while permitting benign `<!DOCTYPE nmaprun>` / `<!DOCTYPE SCAN>`
+- `tests/test_streaming_parsers.py`: Bounded 64 KB sniffing, UTF-8 BOM handling, streaming batch ingestion, chunked SARIF 2.1.0, Nuclei JSONL, and `--allow-large` (up to 50 GiB)
 - `tests/test_intel_v2.py`: CVSS v4.0/v3.x/v2.0 provenance precedence, EPSS v5 / KEV SQLite caches, GHSA package index, OSV archive hardening, and `vpp intel status`/`sync`
 - `tests/test_iter1_intel_sec.py`, `tests/test_iter1_math_diff.py`, `tests/test_iter1_parsers_cli.py`: Iteration 1 security, math/diff, and parser/CLI hardening regression tests
 - `tests/test_iter2_cross_component.py`: Iteration 2 cross-component security, CVSS provenance, TUI/Dossier, and `bod-26-04` contract tests
@@ -88,9 +93,9 @@ pip install -e ".[dev,ui]"
 
 - `tests/test_parser_*.py`, `tests/test_xml_parsers_realworld.py`: Parser behavior, fallback paths, and real-world XML fixture checks
 - `tests/test_pass_contracts.py`: Pass interface, dependency DAG, and backward-compatibility checks
-- `tests/test_cvss_utils.py`: Clean-room Apache-2.0 CVSS v2.0 / v3.x / v4.0 calculator and `resolve_effective_cvss_fields`
+- `tests/test_cvss_utils.py`: Clean-room Apache-2.0 CVSS v2.0 / v3.x / v4.0 calculator and effective CVSS version precedence
 - `tests/test_runmanifest.py`: `RunManifest` v2 schema, `ml_governance`, SHA-256 hash-chained decision ledger, and `vpp verify` enforcement
-- `tests/test_security_hardening.py`, `tests/test_pfh.py`, `tests/test_csv_sanitization.py`: `PermFileHandler` path policy, CSV formula sanitization, and symlink/root confinement
+- `tests/test_security_hardening.py`, `tests/test_pfh.py`, `tests/test_csv_sanitization.py`: File path-security policy, CSV formula sanitization, and symlink/root confinement
 - `tests/test_topn_exposure_inference.py`: Exposure and finding-text inference reliability guards (consolidates the former `test_topn_finding_text_inference.py` and `test_topn_inference_reliability_benchmark.py`)
 
 ## Recommended Test Commands
@@ -110,7 +115,10 @@ pytest -q
 ### Targeted v2.2 Handoffs, GitOps, OCSF, VEX, CMDB & Accuracy verification
 
 ```bash
-pytest tests/test_v22_phase1_gates.py tests/test_mcp_gui_hardening_and_handoff.py tests/test_accuracy_benchmark_gates.py tests/test_scale_operational_caveats.py tests/test_ocsf_parser_and_cloud_correlation.py tests/test_vex_ingestion_and_governance.py tests/test_vulncheck_euvd_overlays.py tests/test_enterprise_cmdb_adapters.py tests/test_gitops_overlays_and_occ.py -v
+pytest tests/test_v22_phase1_gates.py tests/test_mcp_gui_hardening_and_handoff.py tests/test_accuracy_benchmark_gates.py tests/test_scale_operational_caveats.py tests/test_ocsf_parser_and_cloud_correlation.py tests/test_vex_ingestion_and_governance.py tests/test_vulncheck_euvd_overlays.py tests/test_enterprise_cmdb_adapters.py tests/test_gitops_overlays_and_occ.py tests/test_triage_forensic_runner.py tests/test_triage_pack_verify_and_governance.py tests/test_gui_forensic_triage_tab.py tests/test_v22_r5_phase1_gates.py -v
+
+# 6-scenario offline BOD 26-04 3-day forensic triage drill
+python benchmarks/triage_drill/run_bod_26_04_drill.py
 ```
 
 ### Targeted v2.1 ML, Remediation, Workbench & Inventory verification
@@ -202,9 +210,9 @@ See [Benchmarks](Benchmarks.md) and [Performance Optimizations](Performance%20Op
 
 ## Test Expectations for Changes
 
-1. **Parser changes**: Preserve `iter_batches()` streaming, XXE/prolog safety, `--allow-large` (up to 50 GiB), and ingestion confidence/evidence fidelity.
-2. **Scoring, ML, remediation & triage changes**: Preserve deterministic `Scoring@3.0`, `ACI@2.0`/`ACI@3.0` (`ml.mode: shadow` score parity), `Triage@2.0` (`default` and `bod-26-04`), `Remediation@1.0`, and `DiffEngine` stale-assumption contracts.
-3. **Schema or output changes**: Update schemas under `src/vulnparse_pin/core/schemas/`, `storage/schema.sql`, `ensure_v21_schema()`, and validation tests together.
+1. **Parser changes**: Preserve streaming batch ingestion, XXE/prolog safety, `--allow-large` (up to 50 GiB), and ingestion confidence/evidence fidelity.
+2. **Scoring, ML, remediation & triage changes**: Preserve deterministic `Scoring@3.0`, `ACI@2.0`/`ACI@3.0` (`ml.mode: shadow` score parity), `Triage@2.0` (`default` and `bod-26-04`), `Remediation@1.0`, and scan-over-scan stale-assumption contracts.
+3. **Schema or output changes**: Update the bundled JSON schemas, the DuckDB workspace schema, automatic workspace schema migrations, and validation tests together.
 4. **RunManifest & CLI changes**: Validate read-only `vpp verify`, exit codes (`0`, `1`, `2`), and `RunManifest` digest/ledger/`ml_governance` verification.
 
 ## PR Verification Checklist

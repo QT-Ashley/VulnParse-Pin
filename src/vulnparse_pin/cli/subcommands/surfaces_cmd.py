@@ -26,9 +26,58 @@ from vulnparse_pin.cli.subcommands.shared import (
     _load_decisions_target,
 )
 from vulnparse_pin.core.apppaths import AppPaths
-from vulnparse_pin.io.pfhandler import PermFileHandler
+from vulnparse_pin.io.pfhandler import FilePathError, FilePermissionError, PermFileHandler
 from vulnparse_pin.storage.db import VppDatabase, _check_no_symlinks_or_loops, _validate_duckdb_paths
 from vulnparse_pin.storage.repositories import list_runs
+
+
+def _validate_cli_path(raw: Any, flag_name: str, *, required: bool = True) -> Optional[str]:
+    """Validate a raw CLI path value before Path(...) conversion; reject None/empty/whitespace/NUL."""
+    if raw is None:
+        if required:
+            raise VppError(f"{flag_name} must be a non-empty path without NUL bytes.", exit_code=2)
+        return None
+    raw_str = os.fspath(raw) if isinstance(raw, os.PathLike) else str(raw)
+    if not isinstance(raw_str, str) or not raw_str.strip() or "\x00" in raw_str:
+        raise VppError(f"{flag_name} must be a non-empty path without NUL bytes.", exit_code=2)
+    return raw_str.strip()
+
+
+def _is_overlay_dir_root(path: Path) -> bool:
+    if os.path.lexists(str(path)):
+        return stat.S_ISDIR(os.lstat(path).st_mode)
+    return path.name.endswith(".d")
+
+
+def _authorize_uncreated_overlay_dir(pfh: Any, raw_dir: Path, *, label: str) -> Path:
+    """Authorize a non-existent `*.d` overlay directory via PFH without creating it on disk."""
+    unresolved = (
+        pfh._to_unresolved_abs_path(raw_dir)
+        if hasattr(pfh, "_to_unresolved_abs_path")
+        else (raw_dir.expanduser() if raw_dir.expanduser().is_absolute() else Path(os.getcwd()) / raw_dir.expanduser())
+    )
+    if getattr(pfh, "forbid_symlinks_write", True) and hasattr(pfh, "_inspect_raw_symlinks"):
+        pfh._inspect_raw_symlinks(unresolved, label=label, op="write", raise_on_error=True)
+    anc = Path(os.path.normpath(str(unresolved)))
+    while not os.path.lexists(str(anc)):
+        parent = anc.parent
+        if parent == anc:
+            break
+        anc = parent
+    if anc.parent == anc:
+        raise FilePathError(f"{label} cannot be authorized at filesystem root: {unresolved}")
+    if not os.path.lexists(str(anc)):
+        raise FilePathError(f"Parent directory does not exist for {label}: {unresolved.parent}")
+    st_anc = os.lstat(anc)
+    if getattr(pfh, "forbid_symlinks_write", True) and stat.S_ISLNK(st_anc.st_mode):
+        raise FilePathError(f"Parent directory is a forbidden symlink for {label}: {anc}")
+    if not stat.S_ISDIR(st_anc.st_mode):
+        raise FilePathError(f"Parent path for {label} is not a directory: {anc}")
+    if not os.access(anc, os.W_OK | os.X_OK):
+        raise FilePermissionError(f"Parent directory is not writable for {label}: {anc}")
+    if hasattr(pfh, "allow_workspace_root"):
+        pfh.allow_workspace_root(anc)
+    return pfh.normalize(unresolved) if hasattr(pfh, "normalize") else unresolved.resolve(strict=False)
 
 
 def run_ui_command(args: Any) -> int:
@@ -74,7 +123,9 @@ def run_ui_command(args: Any) -> int:
         return 0
     pfh = runtime.pfh
 
-    raw_db = Path(args.db)
+    db_str = _validate_cli_path(getattr(args, "db", None), "--db", required=True)
+    assert db_str is not None
+    raw_db = Path(db_str)
     try:
         check_sym_fn(raw_db, label="DuckDB Workspace")
     except ValueError as exc:
@@ -95,17 +146,18 @@ def run_ui_command(args: Any) -> int:
     except (duckdb.Error, OSError, ValueError) as exc:
         raise VppError(f"Failed to open DuckDB workspace '{db_path}': {exc}", exit_code=1) from exc
 
-    decisions_arg = getattr(args, "decisions", None)
+    decisions_arg = _validate_cli_path(getattr(args, "decisions", None), "--decisions", required=False)
     decisions_path: Optional[Path] = None
-    if decisions_arg:
-        raw_dec = Path(str(decisions_arg)).expanduser()
+    if decisions_arg is not None:
+        raw_dec = Path(decisions_arg).expanduser()
         try:
             check_sym_fn(raw_dec, label="Decisions Config")
         except ValueError as exc:
             raise VppError(str(exc), exit_code=1) from exc
         load_decisions_fn(pfh, raw_dec)
         try:
-            dec_is_dir = stat.S_ISDIR(os.lstat(raw_dec).st_mode)
+            st_dec = os.lstat(raw_dec)
+            dec_is_dir = stat.S_ISDIR(st_dec.st_mode)
             dec_writable = db_writable and is_target_writable_fn(raw_dec, is_dir=dec_is_dir)
             if dec_is_dir:
                 decisions_path = (
@@ -113,21 +165,23 @@ def run_ui_command(args: Any) -> int:
                     if dec_writable
                     else pfh.ensure_readable_dir(raw_dec, label="Decisions Config")
                 )
-            else:
+            elif stat.S_ISREG(st_dec.st_mode):
                 decisions_path = (
                     auth_out_fn(pfh, raw_dec, label="Decisions Config")
                     if dec_writable
                     else pfh.ensure_readable_file(raw_dec, label="Decisions Config")
                 )
+            else:
+                raise ValueError(f"Refusing non-regular file for Decisions Config: {raw_dec}")
         except VppError:
             raise
         except Exception as exc:
             raise VppError(f"Invalid decisions config '{decisions_arg}': {exc}", exit_code=1) from exc
 
-    assets_arg = getattr(args, "assets", None)
+    assets_arg = _validate_cli_path(getattr(args, "assets", None), "--assets", required=False)
     assets_path: Optional[Path] = None
-    if assets_arg:
-        raw_assets = Path(str(assets_arg)).expanduser()
+    if assets_arg is not None:
+        raw_assets = Path(assets_arg).expanduser()
         target_is_dir = False
         try:
             target_is_dir = stat.S_ISDIR(os.stat(raw_assets).st_mode)
@@ -152,13 +206,22 @@ def run_ui_command(args: Any) -> int:
         except Exception as exc:
             raise VppError(f"Invalid assets config '{assets_arg}': {exc}", exit_code=1) from exc
 
+    raw_output_dir = getattr(args, "output_dir", ".")
+    output_dir_val = (
+        "."
+        if raw_output_dir is None
+        else _validate_cli_path(raw_output_dir, "--output-dir", required=True)
+    )
+    assert output_dir_val is not None
+    template_dir_ui = _validate_cli_path(getattr(args, "template_dir", None), "--template-dir", required=False)
+
     app = VppApp(
         db_path=db_path,
         run_id=requested_run_id,
         assets_path=assets_path,
         decisions_path=decisions_path,
-        output_dir=getattr(args, "output_dir", "."),
-        template_dir=getattr(args, "template_dir", None),
+        output_dir=output_dir_val,
+        template_dir=template_dir_ui,
         pfh=pfh,
         config_bundle=runtime.config_bundle,
         app_paths=runtime.paths,
@@ -223,14 +286,16 @@ def run_mcp_command(args: Any) -> int:
         except ValueError as exc:
             raise VppError(str(exc), exit_code=1) from exc
 
-    ws_root_arg = getattr(args, "workspace_root", None)
+    ws_root_arg = _validate_cli_path(getattr(args, "workspace_root", None), "--workspace-root", required=False)
     ws_root: Optional[Path] = None
-    if ws_root_arg:
+    if ws_root_arg is not None:
         ws_root = pfh.allow_workspace_root(ws_root_arg)
 
+    db_str_mcp = _validate_cli_path(getattr(args, "db", None), "--db", required=True)
+    assert db_str_mcp is not None
     needs_db_write = allow_write and bool(active_scopes & frozenset({"scan", "defer", "handoff"}))
     if needs_db_write:
-        raw_db = Path(args.db)
+        raw_db = Path(db_str_mcp)
         try:
             validate_db_fn(raw_db)
         except ValueError as exc:
@@ -240,50 +305,59 @@ def run_mcp_command(args: Any) -> int:
         else:
             db_path = auth_out_fn(pfh, raw_db, label="DuckDB Workspace")
     else:
-        db_path = auth_db_fn(pfh, args.db, read_only=True)
+        db_path = auth_db_fn(pfh, db_str_mcp, read_only=True)
 
-    assets_arg = getattr(args, "assets", None)
+    assets_arg = _validate_cli_path(getattr(args, "assets", None), "--assets", required=False)
     assets_path: Optional[Path] = None
-    if assets_arg:
-        raw_assets = Path(str(assets_arg)).expanduser()
+    if assets_arg is not None:
+        raw_assets = Path(assets_arg).expanduser()
         try:
             check_sym_fn(raw_assets, label="Assets Config")
         except ValueError as exc:
             raise VppError(str(exc), exit_code=1) from exc
         load_assets_fn(pfh, raw_assets, read_only=True)
         try:
-            if stat.S_ISDIR(os.lstat(raw_assets).st_mode):
+            st_assets = os.lstat(raw_assets)
+            if stat.S_ISDIR(st_assets.st_mode):
                 assets_path = pfh.ensure_readable_dir(raw_assets, label="Assets Config")
-            else:
+            elif stat.S_ISREG(st_assets.st_mode):
                 assets_path = pfh.ensure_readable_file(raw_assets, label="Assets Config")
+            else:
+                raise ValueError(f"Refusing non-regular file for Assets Config: {raw_assets}")
         except VppError:
             raise
         except Exception as exc:
             raise VppError(f"Invalid assets config '{assets_arg}': {exc}", exit_code=1) from exc
-    decisions_arg = getattr(args, "decisions", None)
+    decisions_arg = _validate_cli_path(getattr(args, "decisions", None), "--decisions", required=False)
     decisions_path: Optional[Path] = None
-    if decisions_arg:
-        raw_dec = Path(str(decisions_arg)).expanduser()
+    if decisions_arg is not None:
+        raw_dec = Path(decisions_arg).expanduser()
         try:
             check_sym_fn(raw_dec, label="Decisions Config")
         except ValueError as exc:
             raise VppError(str(exc), exit_code=1) from exc
         if os.path.lexists(str(raw_dec)):
             load_decisions_fn(pfh, raw_dec)
-            if stat.S_ISDIR(os.lstat(raw_dec).st_mode):
+            st_dec = os.lstat(raw_dec)
+            if stat.S_ISDIR(st_dec.st_mode):
                 decisions_path = (
                     auth_dir_fn(pfh, raw_dec, label="Decisions Config")
                     if (allow_write and "defer" in active_scopes)
                     else pfh.ensure_readable_dir(raw_dec, label="Decisions Config")
                 )
-            else:
+            elif stat.S_ISREG(st_dec.st_mode):
                 decisions_path = (
                     auth_out_fn(pfh, raw_dec, label="Decisions Config")
                     if (allow_write and "defer" in active_scopes)
                     else pfh.ensure_readable_file(raw_dec, label="Decisions Config")
                 )
+            else:
+                raise VppError(f"Refusing non-regular file for Decisions Config: {raw_dec}", exit_code=1)
         elif allow_write and "defer" in active_scopes:
-            decisions_path = auth_out_fn(pfh, raw_dec, label="Decisions Config")
+            if raw_dec.name.endswith(".d"):
+                decisions_path = _authorize_uncreated_overlay_dir(pfh, raw_dec, label="Decisions Config")
+            else:
+                decisions_path = auth_out_fn(pfh, raw_dec, label="Decisions Config")
         else:
             load_decisions_fn(pfh, raw_dec)
 
@@ -293,9 +367,13 @@ def run_mcp_command(args: Any) -> int:
     else:
         mcp_pfh_roots: List[Path] = [db_path.resolve().parent]
         if assets_path is not None:
-            mcp_pfh_roots.append(assets_path.resolve() if assets_path.is_dir() else assets_path.resolve().parent)
+            mcp_pfh_roots.append(
+                assets_path.resolve() if _is_overlay_dir_root(assets_path) else assets_path.resolve().parent
+            )
         if decisions_path is not None:
-            mcp_pfh_roots.append(decisions_path.resolve() if decisions_path.is_dir() else decisions_path.resolve().parent)
+            mcp_pfh_roots.append(
+                decisions_path.resolve() if _is_overlay_dir_root(decisions_path) else decisions_path.resolve().parent
+            )
         if bool(getattr(args, "portable", False)):
             mcp_pfh_roots.append(Path.cwd().resolve())
 
@@ -410,10 +488,12 @@ def run_gui_command(args: Any) -> int:
     except ValueError as exc:
         raise VppError(str(exc), exit_code=1) from exc
 
-    ws_root_arg = getattr(args, "workspace_root", None)
-    ws_root: Optional[Path] = pfh.allow_workspace_root(ws_root_arg) if ws_root_arg else None
+    ws_root_arg = _validate_cli_path(getattr(args, "workspace_root", None), "--workspace-root", required=False)
+    ws_root: Optional[Path] = pfh.allow_workspace_root(ws_root_arg) if ws_root_arg is not None else None
 
-    db_path = auth_db_fn(pfh, args.db, read_only=not allow_write)
+    db_str_gui = _validate_cli_path(getattr(args, "db", None), "--db", required=True)
+    assert db_str_gui is not None
+    db_path = auth_db_fn(pfh, db_str_gui, read_only=not allow_write)
     requested_run_id = getattr(args, "run_id", None)
     try:
         with db_cls(db_path, read_only=True) as db:
@@ -425,63 +505,75 @@ def run_gui_command(args: Any) -> int:
     except (duckdb.Error, OSError, ValueError) as exc:
         raise VppError(f"Failed to open DuckDB workspace '{db_path}': {exc}", exit_code=1) from exc
 
-    assets_arg = getattr(args, "assets", None)
+    assets_arg = _validate_cli_path(getattr(args, "assets", None), "--assets", required=False)
     assets_path: Optional[Path] = None
-    if assets_arg:
-        raw_assets = Path(str(assets_arg)).expanduser()
+    if assets_arg is not None:
+        raw_assets = Path(assets_arg).expanduser()
         try:
             check_sym_fn(raw_assets, label="Assets Config")
         except ValueError as exc:
             raise VppError(str(exc), exit_code=1) from exc
         if os.path.lexists(str(raw_assets)):
             load_assets_fn(pfh, raw_assets, read_only=not allow_write)
-            if stat.S_ISDIR(os.lstat(raw_assets).st_mode):
+            st_assets = os.lstat(raw_assets)
+            if stat.S_ISDIR(st_assets.st_mode):
                 assets_path = (
                     auth_dir_fn(pfh, raw_assets, label="Assets Config")
                     if allow_write
                     else pfh.ensure_readable_dir(raw_assets, label="Assets Config")
                 )
-            else:
+            elif stat.S_ISREG(st_assets.st_mode):
                 assets_path = (
                     auth_out_fn(pfh, raw_assets, label="Assets Config")
                     if allow_write
                     else pfh.ensure_readable_file(raw_assets, label="Assets Config")
                 )
+            else:
+                raise VppError(f"Refusing non-regular file for Assets Config: {raw_assets}", exit_code=1)
         elif allow_write:
-            assets_path = auth_out_fn(pfh, raw_assets, label="Assets Config")
+            if raw_assets.name.endswith(".d"):
+                assets_path = _authorize_uncreated_overlay_dir(pfh, raw_assets, label="Assets Config")
+            else:
+                assets_path = auth_out_fn(pfh, raw_assets, label="Assets Config")
         else:
             load_assets_fn(pfh, raw_assets, read_only=True)
 
-    decisions_arg = getattr(args, "decisions", None)
+    decisions_arg = _validate_cli_path(getattr(args, "decisions", None), "--decisions", required=False)
     decisions_path: Optional[Path] = None
-    if decisions_arg:
-        raw_dec = Path(str(decisions_arg)).expanduser()
+    if decisions_arg is not None:
+        raw_dec = Path(decisions_arg).expanduser()
         try:
             check_sym_fn(raw_dec, label="Decisions Config")
         except ValueError as exc:
             raise VppError(str(exc), exit_code=1) from exc
         if os.path.lexists(str(raw_dec)):
             load_decisions_fn(pfh, raw_dec)
-            if stat.S_ISDIR(os.lstat(raw_dec).st_mode):
+            st_dec = os.lstat(raw_dec)
+            if stat.S_ISDIR(st_dec.st_mode):
                 decisions_path = (
                     auth_dir_fn(pfh, raw_dec, label="Decisions Config")
                     if allow_write
                     else pfh.ensure_readable_dir(raw_dec, label="Decisions Config")
                 )
-            else:
+            elif stat.S_ISREG(st_dec.st_mode):
                 decisions_path = (
                     auth_out_fn(pfh, raw_dec, label="Decisions Config")
                     if allow_write
                     else pfh.ensure_readable_file(raw_dec, label="Decisions Config")
                 )
+            else:
+                raise VppError(f"Refusing non-regular file for Decisions Config: {raw_dec}", exit_code=1)
         elif allow_write:
-            decisions_path = auth_out_fn(pfh, raw_dec, label="Decisions Config")
+            if raw_dec.name.endswith(".d"):
+                decisions_path = _authorize_uncreated_overlay_dir(pfh, raw_dec, label="Decisions Config")
+            else:
+                decisions_path = auth_out_fn(pfh, raw_dec, label="Decisions Config")
         else:
             load_decisions_fn(pfh, raw_dec)
 
-    template_dir_arg = getattr(args, "template_dir", None)
+    template_dir_arg = _validate_cli_path(getattr(args, "template_dir", None), "--template-dir", required=False)
     template_dir: Optional[Path] = None
-    if template_dir_arg:
+    if template_dir_arg is not None:
         raw_tpl = Path(template_dir_arg).expanduser()
         if getattr(pfh, "forbid_symlinks_read", True):
             try:
@@ -496,9 +588,13 @@ def run_gui_command(args: Any) -> int:
     else:
         gui_roots: List[Path] = [db_path.resolve().parent]
         if assets_path is not None:
-            gui_roots.append(assets_path.resolve() if assets_path.is_dir() else assets_path.resolve().parent)
+            gui_roots.append(
+                assets_path.resolve() if _is_overlay_dir_root(assets_path) else assets_path.resolve().parent
+            )
         if decisions_path is not None:
-            gui_roots.append(decisions_path.resolve() if decisions_path.is_dir() else decisions_path.resolve().parent)
+            gui_roots.append(
+                decisions_path.resolve() if _is_overlay_dir_root(decisions_path) else decisions_path.resolve().parent
+            )
         if template_dir is not None and template_dir.exists():
             gui_roots.append(template_dir.resolve())
         if bool(getattr(args, "portable", False)):

@@ -29,22 +29,26 @@
 
 ![Static Badge](https://img.shields.io/badge/VulnParsePin-vpp-D91E2A?style=plastic&logo=github) ![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg) ![Python Version](https://img.shields.io/badge/python-3.11%2B-blue.svg) ![Security](https://img.shields.io/badge/security-audited-green.svg) ![Release Version](https://img.shields.io/github/v/tag/QT-Ashley/VulnParse-Pin) ![Last Commit](https://img.shields.io/github/last-commit/QT-Ashley/VulnParse-Pin) ![Stars](https://img.shields.io/github/stars/QT-Ashley/VulnParse-Pin) ![Issues](https://img.shields.io/github/issues/QT-Ashley/VulnParse-Pin) [![PyPI Downloads](https://static.pepy.tech/personalized-badge/vulnparse-pin?period=total&units=INTERNATIONAL_SYSTEM&left_color=BRIGHTGREEN&right_color=BRIGHTGREEN&left_text=PyPi+downloads)](https://pepy.tech/projects/vulnparse-pin) [![CodeQL](https://github.com/QT-Ashley/VulnParse-Pin/actions/workflows/codeql.yml/badge.svg)](https://github.com/QT-Ashley/VulnParse-Pin/actions/workflows/codeql.yml) [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/QT-Ashley/VulnParse-Pin/badge)](https://scorecard.dev/viewer/?uri=github.com/QT-Ashley/VulnParse-Pin) [![OpenSSF Best Practices](https://www.bestpractices.dev/projects/17524/badge)](https://www.bestpractices.dev/projects/17524) [![vpp-mcp MCP server – quality and maintenance score on Glama](https://glama.ai/mcp/servers/QT-Ashley/VulnParse-Pin/badges/score.svg)](https://glama.ai/mcp/servers/QT-Ashley/VulnParse-Pin)
 
-> ⭐ **If you find VulnParse-Pin (`vpp`) useful, consider starring it on [GitHub](https://github.com/QT-Ashley/VulnParse-Pin) or [sponsoring development on GitHub Sponsors](https://github.com/sponsors/QT-Ashley).** Starting with `v2.0.0`, VulnParse-Pin is licensed under **Apache-2.0** with zero copyleft Python runtime dependencies (`v1.0.0–v1.2.2` remain `AGPL-3.0-or-later`).
+> ⭐ **If you find VulnParse-Pin useful, consider starring it on [GitHub](https://github.com/QT-Ashley/VulnParse-Pin) or [sponsoring development on GitHub Sponsors](https://github.com/sponsors/QT-Ashley).** Starting with v2.0.0, VulnParse-Pin is licensed under **Apache-2.0** with zero copyleft runtime dependencies (earlier v1.0.0–v1.2.2 releases remain under AGPL-3.0-or-later).
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/QT-Ashley/VulnParse-Pin/main/documentation/img/vpp-decision-dossier.png" alt="VulnParse-Pin v2.2.0 Decision Defense Dossier (dossier.html)" width="920">
 </p>
 
+---
+
 ## What is VulnParse-Pin?
 
-**VulnParse-Pin (`vpp`)** is an offline-first vulnerability triage and decision-support CLI that consolidates scan results from infrastructure, container, web, and code scanners into a single, explainable remediation plan. It runs locally with zero telemetry, zero SaaS lock-in, and no outbound network traffic required in air-gapped environments.
+**VulnParse-Pin (vpp)** is an offline-first vulnerability triage and decision-support tool that combines scan results from infrastructure, container, web, cloud, and code scanners into one clear, defensible patch plan. It runs completely locally with zero telemetry, zero SaaS lock-in, and no outbound internet access required in air-gapped environments.
 
-DevSecOps and AppSec engineers use `vpp` to collapse cross-scanner alert floods into ranked patch actions and CI policy gates; MSPs, vCISOs, and pentesters use it to run live what-if patch simulations and deliver self-contained client roadmaps; federal and GRC teams use it for CISA BOD 26-04 triage and cryptographically verified audit trails; and AI/IDE teams expose it read-only over MCP as a policy-and-proof guardrail.
+DevSecOps and AppSec engineers use it to collapse noisy cross-scanner alerts into ranked patch actions and CI policy gates; MSPs, vCISOs, and pentesters use it to run live what-if patch simulations and deliver self-contained client roadmaps; federal and compliance teams use it for CISA BOD 26-04 triage and cryptographically verified audit trails; and AI/IDE teams expose it read-only over MCP as a safe policy guardrail.
 
-1. **Ingest & Deduplicate:** Streams reports from Nessus, OpenVAS, Qualys, Trivy/Grype/Semgrep/CodeQL SARIF, Nuclei, OCSF Cloud (`2002`/`2003`, `.json.gz`), and Nmap into one local 16-table DuckDB workspace (`.vpp.db`), merging duplicate detections while preserving every scanner's raw evidence.
-2. **Enrich, Govern VEX & Score Offline:** Layers CISA KEV, FIRST EPSS v5 (with 90-day velocity and Pre-KEV early warnings), NVD/GHSA/OSV CVSS provenance, Exploit-DB, VulnCheck KEV++ & ENISA EUVD overlays, OpenVEX/CycloneDX VEX (`--vex`), asset exposure (`assets.yaml` / `assets.d/` + `--nmap`), and scanner reliability into transparent risk scores.
-3. **Prioritize, Simulate & Hand Off Patches:** Applies operational or CISA BOD 26-04 SSVC triage rules, checks GitOps waiver assumptions (`decisions.yaml` / `decisions.d/`), simulates patches offline (`vpp simulate`), and exports signed `RemediationHandoff@1.0` contracts (`agent-pr-bundle`).
-4. **Verify Closure & Prove Audit Trails:** Proves post-patch remediation cleanly via `vpp diff --verify-handoff` (`VERIFIED_CLOSED`), exports zero-CDN HTML/Markdown Decision Defense Dossiers and Executive Roadmaps, and verifies SHA-256 hash-chained `RunManifest` files strictly read-only (`vpp verify`).
+1. **Ingest & Deduplicate:** Streams reports from Nessus, OpenVAS, Qualys, Trivy, Grype, Semgrep, CodeQL, Nuclei, cloud OCSF feeds, and Nmap into one local DuckDB workspace, merging duplicate alerts while keeping every scanner's original evidence intact.
+2. **Enrich & Score Offline:** Layers CISA KEV, FIRST EPSS (with 90-day trend velocity and early breakout alerts), NVD, GHSA, OSV, Exploit-DB, VulnCheck KEV++, ENISA EUVD, VEX advisories, asset exposure context, and scanner reliability into transparent risk scores.
+3. **Prioritize, Triage, Simulate & Hand Off Patches:** Applies operational or CISA BOD 26-04 decision rules, generates offline 3-day forensic evidence collection kits, validates risk waivers, simulates patch impact before making changes, and exports signed engineering handoff bundles.
+4. **Verify Closure & Prove Audit Trails:** Confirms post-patch closure automatically on follow-up scans, seals and verifies forensic evidence bundles, exports self-contained HTML and Markdown Decision Defense Dossiers and Executive Roadmaps, and verifies tamper-evident manifests strictly read-only.
+
+---
 
 ## Try It Offline in 60 Seconds
 
@@ -54,129 +58,150 @@ pipx install vulnparse-pin && vpp demo --gui
 
 # Or launch the interactive Textual terminal workbench (TUI)
 pipx install "vulnparse-pin[ui]" && vpp demo
-```
 
-*(Headless / CI mode without launching a UI: `pipx install vulnparse-pin && vpp demo --no-ui`.)*
+# Headless / CI mode without launching a UI
+pipx install vulnparse-pin && vpp demo --no-ui
+```
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/QT-Ashley/VulnParse-Pin/main/documentation/img/vpp-demo.gif" alt="VulnParse-Pin v2.2.0 offline MCP agent, closed-loop handoff, and browser GUI workbench demo" width="900">
 </p>
 
-`vpp demo` runs **100% offline** against a bundled multi-scanner sample pack (Nessus, Trivy, Nuclei, Semgrep, Nmap, asset rules, deferral waivers, and miniature threat-intel snapshots) and powers the full `v2.2.0` workflow shown above:
+The built-in demo runs **100% offline** against a bundled multi-scanner sample pack (Nessus, Trivy, Nuclei, Semgrep, Nmap, asset rules, risk waivers, and miniature threat-intelligence snapshots) to build the demo workspace, and the demo recording above walks through the full v2.2.0 workflow on top of it:
 
-- **Multi-Scanner Triage (`BOD 26-04`):** Deduplicates overlapping findings into `.vpp-demo.db`, scores CVE threats and non-CVE exposures (`default` or `--profile bod-26-04`), flags unmatched Shadow IT hosts, and catches invalidated waivers (`CVE-2024-3094: kev_flipped, epss_exceeded`).
-- **Governed MCP Agent & Closed-Loop Proof:** A scoped `vpp mcp --allow-write --mcp-scopes read,handoff --workspace-root .` session simulates a `clear-kev` plan (`risk 60.19 -> 5.68` across `2` actions), generates a prompt-sanitized `Agent-PR` bundle (`PR_BRIEF.md`, `CHECKLIST.md`, `handoff.json`, `SHA256SUMS`), blocks out-of-scope deferral writes (`DENIED`), verifies post-patch closure (`vpp diff --verify-handoff` -> `[VERIFIED_CLOSED]`), and verifies the SHA-256 `runmanifest.json` (`vpp verify`).
-- **Interactive Local Browser GUI (`vpp gui`):** Launches the zero-dependency 7-tab browser workbench (`http://127.0.0.1:8787/`) to inspect Overview KPIs, simulate `Clear KEVs` + preview signed `RemediationHandoff@1.0` packages, drill into live `score_trace` and `ACI@3.0` ML attributions, export read-only Shadow IT `assets.d/` GitOps YAML fragments, and review scan-over-scan Diff & Drift.
+- **Multi-Scanner Triage:** Deduplicates overlapping findings into a local demo workspace, scores both CVE threats and non-CVE exposures under standard or CISA BOD 26-04 rules, highlights unmatched Shadow IT hosts, and flags risk waivers whose assumptions no longer hold.
+- **Governed AI Agent & Closed-Loop Proof (shown in the recording):** Runs follow-on commands against the demo workspace in a least-privilege MCP session to simulate clearing all active KEVs in two patch actions, generate a prompt-sanitized pull-request handoff bundle, block out-of-scope deferral writes automatically, confirm closure after patching, and verify the tamper-evident run manifest offline.
+- **Interactive Local Browser Workbench:** Opens a zero-dependency 8-tab local browser interface to inspect risk KPIs, run what-if patch simulations, preview signed handoff bundles, inspect score traces and explainable ML attributions, export Shadow IT GitOps asset rules, review scan-over-scan drift, and build, pack, and verify CISA BOD 26-04 forensic triage kits with copyable CLI commands.
 
-*(Demo capture: [`vpp-demo.gif`](https://raw.githubusercontent.com/QT-Ashley/VulnParse-Pin/main/documentation/img/vpp-demo.gif) • VHS script: [`vpp-demo.tape`](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/demo/vpp-demo.tape).)*
+*(Demo capture: [Demo GIF](https://raw.githubusercontent.com/QT-Ashley/VulnParse-Pin/main/documentation/img/vpp-demo.gif) • Recording script: [VHS Script](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/demo/vpp-demo.tape).)*
+
+---
 
 ## Why Teams Use VulnParse-Pin
 
-| Traditional Scanners & Spreadsheets | VulnParse-Pin v2.2.0 (`vpp`) |
+| Traditional Scanners & Spreadsheets | VulnParse-Pin v2.2.0 |
 | --- | --- |
-| Flat CVSS sorting and alert overload | Real-world risk scoring combining CISA KEV, EPSS v5 + velocity, verified exploits, VulnCheck/EUVD overlays, exposure, and scanner reliability (**46.03% fewer alerts** at 80% recall in strict temporal backtests) |
-| Hundreds of per-CVE tickets | Compresses findings into ranked patch actions with `vpp simulate` what-if testing and signed `RemediationHandoff@1.0` PR bundles verified post-patch (`VERIFIED_CLOSED`) |
-| Black-box risk numbers & unverified VEX claims | Auditable score traces, clear CVSS provenance (`NVD > CNA > GHSA > OSV > Scanner`), fail-closed OpenVEX/CycloneDX VEX governance (`VEX_CONFLICT_OVERRIDE`), and SHA-256 `RunManifest` proof |
-| Duplicate alerts across tools & cloud feeds | Cross-scanner + OCSF (`2002`/`2003`) deduplication in `.vpp.db` while retaining every scanner's raw detection evidence (`1.0` dedup F1, `0.0` false merges) |
-| Stale risk-acceptance spreadsheets & merge conflicts | Zero-server GitOps `assets.d/` & `decisions.d/` fragments, `vpp diff --fail-on stale-assumption\|pre-kev\|handoff-unverified`, and automated `vpp assets` drift audits |
-| Hours building client or audit decks | One-command offline HTML/Markdown Dossiers, Executive Roadmaps, interactive Simulators, and built-in `vpp gui` |
+| Flat CVSS sorting and alert overload | Real-world risk scoring combining CISA KEV, FIRST EPSS trends, verified exploits, VulnCheck and EUVD overlays, asset exposure, and scanner reliability (**46.03% fewer alerts** at 80% exploit recall in strict temporal backtests) |
+| Hundreds of repetitive per-CVE tickets | Compresses findings into ranked patch actions with offline what-if simulation and signed engineering handoff bundles verified closed after patching |
+| Black-box risk scores and unverified VEX claims | Transparent score breakdowns, clear CVSS source precedence, fail-closed VEX governance that never hides active exploitation, and tamper-evident run manifests |
+| Duplicate alerts across tools and cloud feeds | Cross-scanner and cloud OCSF deduplication in one local database while keeping every scanner's original evidence intact (100% dedup accuracy, zero false merges) |
+| Stale risk-acceptance spreadsheets and merge conflicts | Zero-server GitOps YAML fragments for asset rules and waivers, automated CI failure gates on broken assumptions or new KEVs, and Shadow IT drift audits |
+| Hours building client or audit decks | One-command offline HTML and Markdown Decision Defense Dossiers, Executive Roadmaps, interactive Simulators, and built-in local browser GUI |
+
+---
 
 ## Proven Accuracy, Per-Scanner & 1M-Scale Validation
 
-Every accuracy claim, per-source throughput number, closed-loop patching proof, and million-finding scaling metric below is backed by offline reproducible harnesses and sanitized public reports in [`examples/v22-accuracy-and-scale-reports/`](https://github.com/QT-Ashley/VulnParse-Pin/tree/main/examples/v22-accuracy-and-scale-reports):
+Every claim below is backed by offline reproducible benchmarks and public validation reports:
 
-- **Strict No-Lookahead Temporal Backtest (`cutoff_year=2025`, `534` unseen CVEs, `0` feature leakage):** Trained strictly on `2020–2024` CVEs (`192` CVEs) and scored on unseen `2025–2026` CVEs (`534` CVEs, `0` overlap, `in_kev` excluded from features) — cutting alert volume by **`46.03%`** at 80% exploitation recall (`197` alerts vs. `365` for `CVSS >= 7.0` and `317` for CVSS rank) and **`39.18%`** at 90% recall (`222` alerts vs. `365` for `CVSS >= 7.0` and `510` for CVSS rank), with **`PR-AUC 1.0000`** (`ROC-AUC 1.0000`) vs. `0.6665` (`ROC-AUC 0.6984`) for CVSS and Brier calibration **`0.002663`** (`vpp_composite`) / **`0.002494`** (`vpp_pre_kev`).
-- **Multi-Scanner + Cloud OCSF + VEX Accuracy (`100%` Extraction, `0` False Merges):** Across the labeled multi-scanner ground-truth corpus (`--profile bod-26-04`), `vpp` achieved **`1.0` extraction completeness** (`23/23` Wave 1 + `13/13` Wave 2 across 8 formats, `0` silent drops), **`1.0` dedup F1** (`0.0` false merge rate across multi-NIC merges and NAT non-merge traps), **`5/5` CVSS provenance tiers** (`NVD`, `CNA`, `GHSA`, `OSV`, `Scanner-Supplied`), **`7/7` CISA BOD 26-04 SLAs**, `2/2` negation & static-SAST P1-cap guardrails, **`3/3` OCSF (`2002`/`2003`)** fixtures, and **`2/2` VEX (`VEX_CONFLICT_OVERRIDE`)** fixtures.
-- **Per-Scanner & Per-Source Throughput (Empirical 32 GB Linux Telemetry):**
-  - **All `11` finding streams (9 formats):** **`7,687.66–37,983.69` findings/s** with **`100%` extraction completeness** (`55,000 / 55,000` raw findings across Nessus XML/CSV, OpenVAS XML, Qualys XML/CSV, Nmap XML, SARIF 2.1.0, Nuclei JSONL, and OCSF `.json` / `.jsonl` / `.jsonl.gz`).
-  - **9-format cross-scanner + cloud OCSF fusion:** Collapsed **`3,247 -> 367` findings** (`88.70%` duplicate-row compression, `2,880` duplicates collapsed, **`0` false merges**, **`3/3` cloud assets correlated**, **`0 B` WAL**, `0.3794s` full pipeline).
-  - **VEX, GitOps & extended intel overlays:** OpenVEX `0.2.0` (`39,411.40` statements/s) and CycloneDX VEX `1.5` (`39,975.17` statements/s) with `VEX_CONFLICT_OVERRIDE` verification, GitOps `assets.d/` + `decisions.d/` overlays (`440.93` fragments/s with fail-closed conflict detection), and HMAC-signed `VulnCheck`/`EUVD` lookups (**`45,541.30`/s**).
-  - **All `11` CMDB & cloud inventory compilers:** **`3,841.06–7,899.12` records/s**, **`100%` auto-detected and schema-valid** (`2,000 -> 2,000` rules each across `netbox-json`, `netbox-csv`, `aws-ec2`, `gcp-compute`, `azure-vm`, `servicenow-json`, `qualys-asset-xml`, `qualys-asset-json`, `crowdstrike-hosts-json`, `csv`, `nmap-xml`).
-- **Closed-Loop Fleet Remediation Proof (`VERIFIED_CLOSED`):**
-  - **15-service, 3-subnet segmented fleet simulation:** Across `13` managed + `2` Shadow IT services (`0%` false merges), `vpp` exported a signed `agent-pr-bundle` (`--goal clear-kev`), failed closed pre-patch (`exit 2`, `UNRESOLVED`), verified real `pom.xml` Log4j patching (`3 -> 0` CISA KEVs), and passed `vpp diff --verify-handoff` (`VERIFIED_CLOSED`, `exit 0`).
-  - **6-scanner live showcase (Trivy, Grype, OpenGrep SAST, Nuclei, Nmap, Greenbone/OpenVAS):** Collapsed **`259` raw rows -> `242` Wave 1 / `243` Wave 2 unique findings -> `14` ranked patch actions** across 5 targets (3 managed + 2 Shadow IT) — where **`2` container rebuilds cleared 100% of CISA KEVs** (`4 -> 0`, `55.18%` risk cut), the **Top 3 actions eliminated `95.8%` of operational risk** (`232` findings), and `vpp diff --fail-on stale-assumption` caught **`2` invalidated deferrals** (`exit 2`). See the [Operational Validation Case Study](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Operational_Validation_Case_Study.md).
-- **1,000,000-Finding Full Lifecycle Scale (`32 GB` Host, `Linux 6.12 x86_64`, Python `3.12.16`, `--profile bod-26-04`):** Completed full Wave 1 ingest + `0 B` WAL checkpoint + sealed `RemediationHandoff@1.0` + read-only query + bounded Dossier render + Wave 2 `VERIFIED_CLOSED` verification in **`12.0 GiB` (`12,280.70 MiB`) Peak RSS** and **`723.26 MiB` `.vpp.db`**:
+- **Alert Volume Reduction on Unseen CVEs:** Trained on 2020–2024 data and tested on 534 unseen 2025–2026 CVEs with zero data leakage, VulnParse-Pin cuts alert volume by **46.03%** at 80% exploit recall vs. CVSS >= 7.0 (197 vs. 365 alerts, and vs. 317 by CVSS rank) and by **39.18%** at 90% exploit recall (222 vs. 365 for CVSS >= 7.0 and 510 by CVSS rank).
+- **100% Extraction & Zero False Merges:** Across our multi-scanner ground-truth test suite, VulnParse-Pin extracted **100%** of findings with zero silent drops and achieved **100% deduplication accuracy with zero false merges** across multi-NIC hosts, shared NAT gateways, cloud OCSF feeds, VEX active-exploit overrides, and CISA BOD 26-04 SLA tiers.
+- **High-Speed Multi-Scanner & CMDB Fusion:** Streams all 11 supported scanner and cloud feeds at **7,688–37,984 findings/sec** (collapsing 3,247 overlapping multi-scanner rows into 367 unique findings—an **88.70% duplicate reduction** in 0.38s) and compiles all 11 CMDB and cloud inventory formats at **3,841–7,899 records/sec**.
+- **Proven End-to-End Patch Verification:** Across a 15-service segmented fleet (including 2 unmanaged Shadow IT hosts), VulnParse-Pin blocked unpatched runs automatically and confirmed 100% CISA KEV closure (3 to 0) after real Log4j patching. In a live 6-scanner lab (Trivy, Grype, OpenGrep, Nuclei, Nmap, and OpenVAS), it compressed 259 raw alerts into 14 ranked actions—where **2 container rebuilds cleared 100% of CISA KEVs** (55.18% risk cut), the **top 3 actions eliminated 95.8% of operational risk**, and drift checks caught 2 invalidated waivers ([Operational Validation Case Study](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Operational_Validation_Case_Study.md)).
+- **1,000,000-Finding Scale on One 32 GB Linux Machine:** Runs full end-to-end ingestion, deduplication, scoring, patch handoff, queries, report export, and post-patch verification within **12.0 GiB peak memory** and a **723 MiB database**:
 
-| Raw Findings | Unique Findings | Assets (Shadow) | Wave 1 (s) | Checkpoint | Handoff (Closed) | RO Query | Render | Diff Verify | Peak RSS (MiB) | `.vpp.db` (MiB) |
-| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 250,000 | 201,435 | 1,007 (149) | 68.644 | 0.0007s (`0 B` WAL) | 6.391s (`5,209`) | 1,556.67 ms | 5.269s | 14.506s (`VERIFIED_CLOSED`) | 4,999.19 | 275.01 |
-| 500,000 | 342,395 | 1,207 (178) | 116.080 | 0.0011s (`0 B` WAL) | 10.127s (`8,333`) | 1,941.41 ms | 6.630s | 23.505s (`VERIFIED_CLOSED`) | 7,733.68 | 472.26 |
-| 1,000,000 | 560,706 | 1,207 (178) | 297.258 | 0.0007s (`0 B` WAL) | 16.331s (`8,334`) | 2,304.77 ms | 8.104s | 38.076s (`VERIFIED_CLOSED`) | 12,280.70 | 723.26 |
+| Raw Findings | Unique Findings | Assets (Shadow IT) | Ingest & Score | Patch Handoff | UI Query | Report Export | Patch Verify | Peak Memory | DB Size |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 250,000 | 201,435 | 1,007 (149) | 68.6s | 6.4s | 1.56s | 5.3s | 14.5s | 4.9 GiB | 275 MiB |
+| 500,000 | 342,395 | 1,207 (178) | 116.1s | 10.1s | 1.94s | 6.6s | 23.5s | 7.6 GiB | 472 MiB |
+| 1,000,000 | 560,706 | 1,207 (178) | 297.3s | 16.3s | 2.30s | 8.1s | 38.1s | 12.0 GiB | 723 MiB |
 
-**Sanitized Public Report Packs:** [`examples/v22-accuracy-and-scale-reports/`](https://github.com/QT-Ashley/VulnParse-Pin/tree/main/examples/v22-accuracy-and-scale-reports) ([`README.md`](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/examples/v22-accuracy-and-scale-reports/README.md) • [`accuracy_validation_report.md`](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/examples/v22-accuracy-and-scale-reports/accuracy_validation_report.md) • [`per_source_benchmark_report.md`](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/examples/v22-accuracy-and-scale-reports/per_source_benchmark_report.md) • [`operational_closed_loop_simulation_report.md`](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/examples/v22-accuracy-and-scale-reports/operational_closed_loop_simulation_report.md) • [`lifecycle_scaling_benchmark_report.md`](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/examples/v22-accuracy-and-scale-reports/lifecycle_scaling_benchmark_report.md) • [`sanitized_v22_benchmark_summary.json`](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/examples/v22-accuracy-and-scale-reports/sanitized_v22_benchmark_summary.json)) • [`examples/validation-reports/`](https://github.com/QT-Ashley/VulnParse-Pin/tree/main/examples/validation-reports) • [Accuracy and Validation Benchmarks](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Accuracy%20and%20Validation%20Benchmarks.md)
+Full methodology and sanitized report packs: [v2.2 Validation Reports](https://github.com/QT-Ashley/VulnParse-Pin/tree/main/examples/v22-accuracy-and-scale-reports) • [6-Scanner Showcase Reports](https://github.com/QT-Ashley/VulnParse-Pin/tree/main/examples/validation-reports) • [Accuracy and Validation Benchmarks](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Accuracy%20and%20Validation%20Benchmarks.md)
+
+---
 
 ## Core Capabilities
 
-- **Multi-Scanner & OCSF Cloud Streaming Ingestion:** Hardened streaming parsers for Nessus XML/CSV, OpenVAS/GVM XML, Qualys VMDR XML/CSV, Nmap XML, SARIF 2.1.0 (Trivy, Grype, Semgrep, OpenGrep, CodeQL, Snyk, Syft), Nuclei JSONL, and OCSF Cloud (`2002` Vulnerability & `2003` Compliance, including bounded `.json.gz`/`.jsonl.gz` and AWS/GCP/Azure asset correlation) — scaling up to `50 GiB` with `--allow-large`. See [**Input Scan Schemas**](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Input_Scan_Schemas.md).
-- **Offline Threat Intelligence, Native VEX & Explainable ML:** Hydrates local signed caches for CISA KEV, FIRST EPSS v5 (with 90-day velocity and Pre-KEV breakout alerts), NVD CVSS v2/v3/v4, Exploit-DB, GHSA, OSV, VulnCheck KEV++ (`--vulncheck-kev`), and ENISA EUVD (`--euvd`) alongside `< 2 MB` signed distilled ML models (`vpp ml`, defaulting to non-intrusive `shadow` mode) and fail-closed OpenVEX v0.2.0 / CycloneDX VEX (`--vex`, with `VEX_CONFLICT_OVERRIDE` ledger protection).
-- **Closed-Loop `RemediationHandoff@1.0` & What-If Simulation (`vpp export`, `vpp diff`, `vpp simulate`):** Groups active findings into ranked package upgrades, container rebuilds, service fixes, and code locations; exports prompt-sanitized `handoff-json` and `agent-pr-bundle` (`PR_BRIEF.md`, `CHECKLIST.md`, `SHA256SUMS`); and mathematically verifies post-patch closure (`vpp diff --verify-handoff` -> `VERIFIED_CLOSED`).
-- **Zero-Server GitOps Overlays (`assets.d/` & `decisions.d/`) & 11 Enterprise CMDB Compilers (`vpp assets`, `vpp defer`):** Merges lexicographic YAML fragments with fail-closed conflict detection and optimistic concurrency (`--expected-sha256` / HTTP `409 Conflict`), exports reviewable PR fragments (`--fragment-dir`), and compiles `assets.yaml` from all 11 supported inventory formats (`netbox-json`, `netbox-csv`, `aws-ec2`, `gcp-compute`, `azure-vm`, `servicenow-json`, `qualys-asset-xml`, `qualys-asset-json`, `crowdstrike-hosts-json`, `csv`, `nmap-xml`, plus `--source auto`).
-- **CISA BOD 26-04 Triage & Stale-Waiver CI Gates (`vpp diff`):** Evaluates operational or `--profile bod-26-04` SSVC rules (keeping CISA KEV as the strict statutory boundary), enforces a static-SAST P1-cap guardrail, and fails CI (`exit 2`) whenever new KEVs, Pre-KEV breakouts, invalidated deferral assumptions, or unverified handoffs appear.
-- **Zero-Dependency Local GUI (`vpp gui`), Terminal UI (`vpp ui`), & Scoped Agentic MCP (`vpp mcp`):** Inspect findings, build handoffs (**Handoff Builder**), promote Shadow IT (**Shadow-IT Quick-Tag**), or copy PR YAML (**Copy GitOps Fragment YAML**) in a localhost 7-tab browser workbench (read-only by default, zero Node/CDN), optional Textual TUI, or read-only-by-default MCP server (`11` tools: `7` read + `4` write-gated with `--mcp-scopes`; see [`plugins/vpp-mcp/`](https://github.com/QT-Ashley/VulnParse-Pin/tree/main/plugins/vpp-mcp)).
-- **Audit-Ready Offline Reports & Cryptographic Proof (`vpp verify`):** Generates zero-CDN HTML/Markdown Decision Defense Dossiers, Executive Roadmaps, CSV/JSON exports, and SHA-256 hash-chained `RunManifest` artifacts verified strictly read-only.
+- **Multi-Scanner & Cloud Finding Ingestion:** Streams reports from Nessus, OpenVAS, Qualys, Nmap, Nuclei, SARIF tools (Trivy, Grype, Semgrep, OpenGrep, CodeQL, Snyk, and Syft), and cloud OCSF security feeds from AWS, Google Cloud, and Azure—handling scan files up to 50 GiB. See [**Input Scan Schemas**](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Input_Scan_Schemas.md).
+- **Offline Threat Intelligence, VEX Governance & Explainable ML:** Hydrates local signed caches for CISA KEV, FIRST EPSS (with 90-day velocity and early Pre-KEV breakout alerts), NVD, Exploit-DB, GHSA, OSV, VulnCheck KEV++, and ENISA EUVD alongside three built-in offline machine-learning models (96.43% triage archetype accuracy) and VEX advisory filtering that never overrides confirmed active exploitation.
+- **Automated CISA BOD 26-04 3-Day Forensic Triage:** Captures volatile and host evidence **before** patching wipes artifacts using seven built-in CISA 6-step playbooks (Windows IIS/Exchange, Linux services and containers, FortiOS, PAN-OS, Ivanti Connect Secure, plus Windows and Linux baselines), safe read-only PowerShell and POSIX collection scripts, manual DFIR checklists for edge appliances, offline compromise checks, tamper-evident signed evidence bundles, verified 3-day waiver gating, and 6/6 passing offline drill scenarios. See the [**BOD 26-04 Forensic Triage Tutorial**](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/BOD%2026-04%20Forensic%20Triage%20Tutorial.md).
+- **Closed-Loop Patch Handoffs & What-If Simulation:** Groups active findings into ranked package upgrades, container rebuilds, service fixes, and code changes; lets teams simulate risk reduction offline before patching; exports prompt-sanitized engineering and PR handoff bundles; and verifies post-patch closure on the follow-up scan.
+- **Zero-Server GitOps Reviews & 11 Inventory Compilers:** Supports conflict-checked YAML fragments for team pull-request reviews of asset rules and risk waivers, and compiles asset inventories automatically from 11 sources (NetBox JSON/CSV, AWS EC2, Google Compute, Azure VM, ServiceNow, Qualys XML/JSON, CrowdStrike, CSV, and Nmap).
+- **CISA BOD 26-04 Prioritization & CI Policy Gates:** Applies standard operational or CISA BOD 26-04 decision rules, prevents static-code findings from crowding out active runtime risks, and fails CI pipelines automatically whenever new KEVs, Pre-KEV breakouts, invalidated waivers, unverified patch handoffs, or unverified 3-day forensic triage appear.
+- **Built-In Browser GUI, Terminal Workbench & Scoped MCP Server:** Inspect findings, run what-if patch simulations, build handoffs, promote Shadow IT hosts, copy GitOps review fragments, and run 3-day forensic triage workflows from a zero-dependency local 8-tab browser workbench (read-only by default), an optional interactive terminal UI, or a least-privilege MCP server for AI assistants (13 tools across 6 permission scopes; see the [MCP Plugin](https://github.com/QT-Ashley/VulnParse-Pin/tree/main/plugins/vpp-mcp)).
+- **Audit-Ready Offline Reports & Tamper-Evident Proof:** Exports self-contained HTML and Markdown Decision Defense Dossiers, Executive Roadmaps, CSV and JSON exports, and cryptographically chained run and forensic manifests that auditors can verify offline in read-only mode.
+
+---
 
 ## Workflows & Ways to Use VulnParse-Pin
 
-| Operational Domain | Primary Capabilities & Commands | Detailed Guides |
+| Operational Domain | Primary Capabilities & Workflows | Detailed Guides |
 | --- | --- | --- |
-| **1. Daily Analyst, Solo SecOps, Pentester & MSP Triage** | `vpp demo --gui`, `vpp gui` (7-tab browser workbench: **Handoff Builder**, **Shadow-IT Quick-Tag**, read-only **Copy GitOps Fragment YAML**, What-If Simulator), `vpp ui`, `vpp simulate` QBR exports | [Workflow Examples](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Workflow%20Examples.md) • [Operator Tutorial](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Operator%20Tutorial.md) |
-| **2. Scoped MCP & AI Coding / Remediation Agents** | Read-only-by-default `vpp mcp`, least-privilege `--allow-write --mcp-scopes` (`read,export,handoff,defer,scan`), prompt-sanitized payloads (`_content_trust`), `agent-pr-bundle` handoffs + `vpp diff --verify-handoff`, `--auth-token-env` + `--allowed-host` | [Workflow Examples](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Workflow%20Examples.md) • [Remediation Handoff & GitOps](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Remediation%20Handoff%20and%20GitOps%20Workflows.md) |
-| **3. CI/CD & DevSecOps Pipelines (VEX & PR Gates)** | Trivy/Semgrep SARIF + Cloud OCSF `.jsonl.gz` + OpenVEX/CycloneDX `--vex` (`VEX_CONFLICT_OVERRIDE` safety net), `--fail-on p1\|p2\|kev\|pre-kev\|stale-assumption\|handoff-unverified`, `--output-pr-comment` | [Workflow Examples](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Workflow%20Examples.md) • [GitHub Actions (Trivy)](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/examples/ci/github-actions-trivy-vpp.yml) • [GitHub Actions (Closed-Loop GitOps)](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/examples/ci/github-actions-vpp-closed-loop-gitops.yml) • [GitLab CI (Trivy)](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/examples/ci/gitlab-ci-trivy-vpp.yml) • [GitLab CI (Closed-Loop GitOps)](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/examples/ci/gitlab-ci-vpp-closed-loop-gitops.yml) |
-| **4. Multi-User GitOps Teams (`assets.d/` & `decisions.d/`)** | Lexicographic YAML fragments, zero-DB-write `vpp defer --fragment-dir decisions.d/`, GUI read-only **Copy GitOps Fragment YAML**, fail-closed conflict detection, optimistic concurrency (`--expected-sha256` / HTTP `409 Conflict`) | [Workflow Examples](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Workflow%20Examples.md) • [Remediation Handoff & GitOps](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Remediation%20Handoff%20and%20GitOps%20Workflows.md) |
-| **5. Cloud OCSF (`2002`/`2003`) & 11 CMDB Compilers** | AWS Security Hub, Google SCC & Azure Defender OCSF ingestion, `scripts/pull_cmdb_snapshot.py` (ServiceNow, Qualys, CrowdStrike), `vpp assets compile` across all 11 sources, `vpp assets audit --fail-on shadow`, `vpp assets bootstrap` | [Workflow Examples](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Workflow%20Examples.md) • [Input Scan Schemas](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Input_Scan_Schemas.md) |
-| **6. Federal (`--profile bod-26-04`), Production & Air-Gapped Enclaves** | Connected staging `vpp intel sync` + signed `VulnCheck KEV++` (`--vulncheck-kev`) / `ENISA EUVD` (`--euvd`) caches (with strict statutory CISA-KEV isolation for BOD 26-04 SLAs), `vpp diff --re-enrich`, `VPP_DUCKDB_MEMORY_LIMIT` / `VPP_DUCKDB_THREADS`, signed webhooks (`VP_WEBHOOK_HMAC_KEY`), `vpp verify` | [Workflow Examples](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Workflow%20Examples.md) • [Deployment Options](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Deployment%20Options.md) |
+| **1. Daily Analyst, Solo SecOps, Pentester & MSP Triage** | Offline 60-second demo, zero-dependency 8-tab browser workbench (patch simulator, handoff builder, Shadow IT tagging, GitOps YAML copy, and forensic triage), terminal UI, and quarterly executive briefing exports | [Solo SysAdmin Quickstart](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Quickstart%20-%20Solo%20SysAdmin%20and%20Power%20Users.md) • [MSP & Pentester Quickstart](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Quickstart%20-%20MSP%20and%20Pentester.md) • [Workflow Examples](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Workflow%20Examples.md) • [Operator Tutorial](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Operator%20Tutorial.md) |
+| **2. Scoped MCP & AI Coding / Remediation Agents** | Read-only-by-default MCP server, opt-in least-privilege permission scopes, prompt-sanitized finding data, pull-request handoff bundles verified post-patch, and token/host protection for remote binds | [DevSecOps, CI & SRE Quickstart](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Quickstart%20-%20DevSecOps%20CI%20and%20SRE.md) • [Remediation Handoff & GitOps](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Remediation%20Handoff%20and%20GitOps%20Workflows.md) |
+| **3. CI/CD & DevSecOps Pipelines (VEX & PR Gates)** | Container, code, and cloud OCSF scan ingestion with OpenVEX/CycloneDX safety overrides, automated pull-request summaries, and CI fail gates for priority findings, KEVs, stale waivers, and unverified handoffs | [DevSecOps, CI & SRE Quickstart](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Quickstart%20-%20DevSecOps%20CI%20and%20SRE.md) • [GitHub Actions (Trivy)](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/examples/ci/github-actions-trivy-vpp.yml) • [GitHub Actions (Closed-Loop GitOps)](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/examples/ci/github-actions-vpp-closed-loop-gitops.yml) • [GitLab CI (Trivy)](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/examples/ci/gitlab-ci-trivy-vpp.yml) • [GitLab CI (Closed-Loop GitOps)](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/examples/ci/gitlab-ci-vpp-closed-loop-gitops.yml) |
+| **4. Multi-User GitOps Teams** | Per-rule YAML fragments for assets and waivers, conflict-free pull-request reviews without touching the database, copyable fragments from the browser GUI, and optimistic write protection | [Workflow Examples](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Workflow%20Examples.md) • [Remediation Handoff & GitOps](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Remediation%20Handoff%20and%20GitOps%20Workflows.md) |
+| **5. Cloud OCSF & 11 CMDB Compilers** | AWS Security Hub, Google SCC, and Azure Defender OCSF ingestion, automated CMDB snapshot pulls (ServiceNow, Qualys, CrowdStrike), auto-detected asset compiling across 11 formats, and Shadow IT drift audits | [Workflow Examples](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Workflow%20Examples.md) • [Input Scan Schemas](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Input_Scan_Schemas.md) |
+| **6. Federal (BOD 26-04), Production & Air-Gapped Enclaves** | Offline threat-intel cache staging with strict CISA KEV SLA boundaries, pre-patch 3-day forensic triage kits and signed evidence bundles, scheduled offline drift re-enrichment, and read-only manifest verification | [FCEB Operators Quickstart](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Quickstart%20-%20FCEB%20Operators.md) • [BOD 26-04 Forensic Triage Tutorial](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/BOD%2026-04%20Forensic%20Triage%20Tutorial.md) • [Deployment Options](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Deployment%20Options.md) |
 
-**Starter Commands:**
+### 5-Minute Quickstart Profiles
 
-**1. DevSecOps & CI Closed-Loop Security Gate (Compress Alerts + Verify Patch Handoffs)**
+Pick the role closest to your environment—each snippet gets you running in 5 minutes and links to a full step-by-step guide:
+
+**1. Solo SysAdmin / Power Users** — *One-workstation multi-scanner fusion, shortest patch list, local browser GUI & guarded waivers* ([Full 5-Min Guide](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Quickstart%20-%20Solo%20SysAdmin%20and%20Power%20Users.md))
 
 ```bash
-trivy fs . --scanners vuln,misconfig --format sarif --output trivy.sarif
-vpp scan trivy.sarif --assets assets.d/ --decisions decisions.d/ --vex app.openvex.json \
-  --profile bod-26-04 --db .vpp.db --run-id wave1 --output-dossier out/dossier
-vpp export --db .vpp.db --run-id wave1 --format agent-pr-bundle --goal clear-kev -o out/handoff
-# After patching and scanning wave2:
-vpp diff --db .vpp.db --base wave1 --target wave2 --verify-handoff out/handoff/handoff.json \
-  --fail-on handoff-unverified --output-pr-comment out/pr_comment.md
+vpp scan homelab.nessus containers.trivy.sarif --nmap lan_nmap.xml \
+  --db .vpp.db --run-id week1 --output-dossier out/dossier --output-runmanifest out/runmanifest.json
+vpp assets bootstrap --db .vpp.db --all-assets --output assets.yaml
+vpp simulate --db .vpp.db --goal clear-kev --output-md out/patch_plan.md
+vpp gui --db .vpp.db --assets assets.yaml
 ```
 
-**2. AI / IDE & Scoped MCP Agents (Read-Only Policy Rail + Least-Privilege Handoffs)**
+**2. MSP / Pentester** — *Per-client workspace isolation, Shadow IT audit, offline executive deliverables & retest verification* ([Full 5-Min Guide](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Quickstart%20-%20MSP%20and%20Pentester.md))
 
 ```bash
-vpp mcp --db .vpp-demo.db --transport stdio
-# Optional scoped write-enabled mode (prompt-sanitized payloads + hash-chained ledger events)
-vpp mcp --db .vpp-demo.db --allow-write --mcp-scopes read,handoff --decisions decisions.d/ --workspace-root .
+vpp assets compile client_inventory.json --source auto --output assets.yaml
+vpp scan external.nessus webapp.nuclei.jsonl containers.trivy.sarif --nmap external_nmap.xml \
+  --assets assets.yaml --db client_acme.vpp.db --run-id initial --output-runmanifest out/runmanifest.json
+vpp assets audit --db client_acme.vpp.db --assets assets.yaml --fail-on shadow --output-md out/shadow_it_audit.md
+vpp simulate --db client_acme.vpp.db --goal risk-pct --target-risk-pct 80 --output-html out/remediation_simulator.html
+vpp export --db client_acme.vpp.db --format roadmap-html --output out/executive_roadmap.html
 ```
 
-**3. MSPs, vCISOs & Pentesters (Compile Inventory, Simulate QBRs, Launch Local GUI)**
+**3. DevSecOps / CI / SRE** — *GitOps asset and waiver folders, VEX governance, prompt-sanitized PR handoffs, scoped MCP & CI gates* ([Full 5-Min Guide](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Quickstart%20-%20DevSecOps%20CI%20and%20SRE.md))
 
 ```bash
-vpp assets compile inventory.json --source auto --merge assets.yaml --output assets.yaml
-vpp assets audit --db engagement.vpp.db --assets assets.yaml --fail-on shadow
-vpp simulate --db engagement.vpp.db --goal risk-pct --target-risk-pct 80 --output-md out/qbr.md --output-html out/simulator.html
-vpp gui --db engagement.vpp.db --assets assets.yaml --decisions decisions.yaml
+vpp scan trivy.sarif semgrep.sarif cloud_findings.ocsf.jsonl.gz \
+  --assets assets.d/ --decisions decisions.d/ --vex app.openvex.json \
+  --db .vpp.db --run-id main-baseline --output-dossier out/dossier
+vpp export --db .vpp.db --run-id main-baseline --format agent-pr-bundle --goal clear-kev --output out/handoff
+# After scanning the fix PR into --run-id pr-head, verify closure in CI (exit 2 if unresolved) or connect an IDE agent over MCP:
+vpp scan trivy_pr.sarif semgrep_pr.sarif --assets assets.d/ --decisions decisions.d/ --vex app.openvex.json \
+  --db .vpp.db --run-id pr-head
+vpp diff --db .vpp.db --base main-baseline --target pr-head --decisions decisions.d/ \
+  --verify-handoff out/handoff/handoff.json --fail-on handoff-unverified --output-pr-comment out/pr_comment.md
+vpp mcp --db .vpp.db --transport stdio
 ```
 
-**4. Federal, GRC & Air-Gapped Enclaves (Zero-Egress BOD 26-04 + Read-Only Verification)**
+**4. FCEB Operators (BOD 26-04)** — *Air-gapped BOD 26-04 triage, pre-patch 3-day forensic collection kits, signed evidence bundles & waiver gates* ([Full 5-Min Guide](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Quickstart%20-%20FCEB%20Operators.md))
 
 ```bash
-vpp scan nessus.nessus trivy.sarif nuclei.jsonl --nmap nmap.xml \
-  --assets assets.yaml --decisions decisions.yaml --offline --profile bod-26-04 \
-  --db enclave.vpp.db --output-dossier out/dossier --output-runmanifest out/runmanifest.json
+vpp scan nessus.nessus trivy.sarif nuclei.jsonl --nmap dmz_nmap.xml \
+  --assets assets.yaml --offline --profile bod-26-04 \
+  --db enclave.vpp.db --run-id fy27-w01 --output-dossier out/dossier --output-runmanifest out/runmanifest.json
+vpp triage plan --db enclave.vpp.db --run-id fy27-w01 --output-dir out/triage-kit
+# Collect pre-patch artifacts on target host / edge appliance, then HMAC-seal and verify:
+export VP_TRIAGE_HMAC_KEY="$(openssl rand -hex 32)"
+vpp triage pack --plan out/triage-kit/triage_plan.json --artifacts-dir collected_artifacts/ \
+  --output-dir out/evidence --archive out/evidence.tar.gz --triage-hmac-env VP_TRIAGE_HMAC_KEY --db enclave.vpp.db
+vpp triage verify out/evidence.tar.gz --triage-hmac-env VP_TRIAGE_HMAC_KEY --require-hmac --fail-on suspicious --db enclave.vpp.db
 vpp verify out/runmanifest.json
 ```
 
-Templates & recipes: [GitHub Actions (Trivy)](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/examples/ci/github-actions-trivy-vpp.yml) • [GitHub Actions (Closed-Loop GitOps)](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/examples/ci/github-actions-vpp-closed-loop-gitops.yml) • [GitLab CI (Trivy)](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/examples/ci/gitlab-ci-trivy-vpp.yml) • [GitLab CI (Closed-Loop GitOps)](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/examples/ci/gitlab-ci-vpp-closed-loop-gitops.yml) • [`examples/`](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/examples/README.md) • [Workflow Examples](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Workflow%20Examples.md)
+Templates & recipes: [GitHub Actions (Trivy)](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/examples/ci/github-actions-trivy-vpp.yml) • [GitHub Actions (Closed-Loop GitOps)](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/examples/ci/github-actions-vpp-closed-loop-gitops.yml) • [GitLab CI (Trivy)](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/examples/ci/gitlab-ci-trivy-vpp.yml) • [GitLab CI (Closed-Loop GitOps)](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/examples/ci/gitlab-ci-vpp-closed-loop-gitops.yml) • [Runnable Examples](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/examples/README.md) • [Workflow Examples](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Workflow%20Examples.md)
+
+---
 
 ## Installation
 
-**Homebrew (macOS & Linux)** — installs precompiled bottles (`arm64_sequoia`, `x86_64_linux`, `arm64_linux`), `[ui]` TUI, man pages, and shell completions:
+**Homebrew (macOS & Linux)** — installs precompiled bottles for Apple Silicon and Linux (x86_64 and ARM64) with the terminal UI, man pages, and shell completions:
 
 ```bash
 brew install qt-ashley/tap-vpp/vulnparse-pin
 ```
 
-**Debian, Ubuntu & Kali (Signed APT Repo & Universal `.deb`)** — self-contained CPython `3.12.16` + `[ui]`, no system Python needed:
+**Debian, Ubuntu & Kali (Signed APT Repository & Universal DEB Package)** — includes a self-contained Python 3.12 runtime and terminal UI, with no system Python required:
 
 ```bash
 sudo install -d -m 0755 /usr/share/keyrings
@@ -185,7 +210,7 @@ echo "deb [signed-by=/usr/share/keyrings/vulnparse-pin.gpg] https://pkg.vulnpars
 sudo apt-get update && sudo apt-get install -y vulnparse-pin
 ```
 
-**RHEL, Rocky, AlmaLinux & Fedora (Signed DNF/RPM Repo & Universal `.rpm`):**
+**RHEL, Rocky, AlmaLinux & Fedora (Signed DNF/RPM Repository & Universal RPM Package):**
 
 ```bash
 sudo tee /etc/yum.repos.d/vulnparse-pin.repo > /dev/null <<'EOF'
@@ -200,12 +225,12 @@ EOF
 sudo dnf install -y vulnparse-pin
 ```
 
-*(Air-gapped `.deb`/`.rpm` downloads with `SHA256SUMS.asc` GPG signatures and SLSA attestations are attached to [GitHub Releases](https://github.com/QT-Ashley/VulnParse-Pin/releases).)*
+*(Air-gapped DEB and RPM packages with GPG-signed checksums and SLSA build attestations are attached to [GitHub Releases](https://github.com/QT-Ashley/VulnParse-Pin/releases).)*
 
-**Python (`pipx` / `pip`), Portable Container (`ghcr.io`), & From Source:**
+**Python (pipx or pip), Portable Container, & From Source:**
 
 ```bash
-# Isolated CLI install with pipx (core includes built-in browser `vpp gui`, `vpp assets`, `vpp simulate`, `vpp mcp`)
+# Isolated CLI install with pipx (core includes built-in browser GUI, assets, simulate, and MCP)
 pipx install "vulnparse-pin[ui,mcp]"     # or: pipx install vulnparse-pin
 
 # Virtual environment with pip
@@ -220,43 +245,61 @@ docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges:true
 git clone https://github.com/QT-Ashley/VulnParse-Pin.git && cd VulnParse-Pin && pip install -e ".[dev,ui,mcp,ml]" && pytest -q
 ```
 
-See [Installation](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Installation.md) and [Deployment Options](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Deployment%20Options.md) for air-gapped wheelhouses, Docker Compose, Kubernetes `CronJob`, and `systemd` setups.
+See [Installation](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Installation.md) and [Deployment Options](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Deployment%20Options.md) for air-gapped offline installs, Docker Compose, Kubernetes CronJob, and systemd setups.
+
+---
 
 ## Scope & Reachability Boundary
 
-- **Honest Reachability Boundary:** VulnParse-Pin evaluates **network and operational reachability** using confirmed Nmap open ports (`--nmap`), declarative `assets.yaml` / `assets.d/` exposure rules, OpenVEX v0.2.0 and CycloneDX 1.5/1.6 VEX statements (`--vex`, with `VEX_CONFLICT_OVERRIDE` active-evidence protection), attack-capability signals, and scanner reliability weighting. It does **not** perform AST source-code call-graph reachability analysis or eBPF kernel execution tracing.
-- **Reproducing Benchmarks Offline:** Run `python3 benchmarks/accuracy/run_accuracy_suite.py --cutoff-year 2025 --strict` for Layer 1 & 2 accuracy gates, `python3 benchmarks/bench_per_source.py` for per-source parser/CMDB telemetry, and `python3 benchmarks/bench_scale.py --lifecycle --findings 250000 --findings 500000 --findings 1000000 --profile bod-26-04` for Layer 3 full-lifecycle scaling (alongside the historical `v2.0` 12-table baseline in [Benchmarks](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Benchmarks.md)). See [**Accuracy and Validation Benchmarks**](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Accuracy%20and%20Validation%20Benchmarks.md).
+- **Honest Reachability Boundary:** VulnParse-Pin evaluates **network and operational reachability** using confirmed Nmap open ports, your asset exposure rules, OpenVEX and CycloneDX VEX statements (with active-exploitation safety overrides), attack-capability signals, and scanner reliability weighting. It does **not** perform source-code call-graph reachability analysis or kernel-level runtime tracing.
+- **Reproducing Benchmarks Offline:** Every accuracy backtest, per-scanner throughput test, 6-scenario BOD 26-04 forensic drill, and 1,000,000-finding scaling run can be reproduced offline on your own hardware. Full commands and methodology are documented in [**Accuracy and Validation Benchmarks**](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Accuracy%20and%20Validation%20Benchmarks.md) and [Benchmarks](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Benchmarks.md).
+
+---
 
 ## Documentation
 
 | Category | Guides & References |
 | --- | --- |
-| **Start & Operate** | [Official Docs Portal (vulnparse-pin.com/docs)](https://vulnparse-pin.com/docs) • [Docs Index](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/index.md) • [Overview](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Overview.md) • [Getting Started (5 Min)](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Getting%20Started%20In%205%20Minutes.md) • [Operator Tutorial](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Operator%20Tutorial.md) • [Usage](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Usage.md) • [Workflow Examples](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Workflow%20Examples.md) • [Remediation Handoff & GitOps](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Remediation%20Handoff%20and%20GitOps%20Workflows.md) • [Upgrade & Migration](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Upgrade%20and%20Migration.md) |
+| **5-Minute Quickstarts** | [Getting Started (5 Min)](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Getting%20Started%20In%205%20Minutes.md) • [Solo SysAdmin & Power Users](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Quickstart%20-%20Solo%20SysAdmin%20and%20Power%20Users.md) • [MSP & Pentester](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Quickstart%20-%20MSP%20and%20Pentester.md) • [DevSecOps, CI & SRE](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Quickstart%20-%20DevSecOps%20CI%20and%20SRE.md) • [FCEB Operators](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Quickstart%20-%20FCEB%20Operators.md) |
+| **Start & Operate** | [Official Docs Portal (vulnparse-pin.com/docs)](https://vulnparse-pin.com/docs) • [Docs Index](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/index.md) • [Overview](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Overview.md) • [Operator Tutorial](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Operator%20Tutorial.md) • [Usage](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Usage.md) • [Workflow Examples](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Workflow%20Examples.md) • [Remediation Handoff & GitOps](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Remediation%20Handoff%20and%20GitOps%20Workflows.md) • [BOD 26-04 Forensic Triage Tutorial](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/BOD%2026-04%20Forensic%20Triage%20Tutorial.md) • [Upgrade & Migration](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Upgrade%20and%20Migration.md) |
 | **Schemas & Inputs** | [**Input Scan Schemas**](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Input_Scan_Schemas.md) • [Detection & Parsing](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Detection%20and%20Parsing.md) • [ScanResult & DuckDB Schemas](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/ScanResult_Schema.md) • [Output Interpretation](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Output%20Interpretation.md) • [RunManifest](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/RunManifest.md) |
-| **Validation & Deep Dives** | [**Accuracy & Validation Benchmarks**](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Accuracy%20and%20Validation%20Benchmarks.md) • [6-Scanner Validation Case Study](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Operational_Validation_Case_Study.md) • [Architecture](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Architecture.md) • [Pipeline](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Pipeline%20System.md) • [Scoring Deep Dive](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Scoring%20and%20Prioritization%20Deep%20Dive.md) • [ACI](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/ACI%20Feature%20Explanation.md) • [ML Calibration](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/ML%20Calibration%20and%20Benchmarks.md) • [Security Features](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Security%20Features.md) • [ADR-0003 (MCP)](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/adr/ADR-0003-mcp-agentic-seam.md) • [ADR-0004 (ML)](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/adr/ADR-0004-explainable-offline-ml.md) • [ADR-0005 (Handoff/GitOps)](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/adr/ADR-0005-remediation-handoff-and-gitops.md) • [ADR-0006 (OCSF/VEX)](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/adr/ADR-0006-ocsf-and-vex-governance.md) |
+| **Validation & Deep Dives** | [**Accuracy & Validation Benchmarks**](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Accuracy%20and%20Validation%20Benchmarks.md) • [6-Scanner Validation Case Study](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Operational_Validation_Case_Study.md) • [Architecture](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Architecture.md) • [Pipeline](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Pipeline%20System.md) • [Scoring Deep Dive](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Scoring%20and%20Prioritization%20Deep%20Dive.md) • [Forensic Triage Deep Dive](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Forensic%20Triage%20Technical%20Deep%20Dive.md) • [ACI](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/ACI%20Feature%20Explanation.md) • [ML Calibration](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/ML%20Calibration%20and%20Benchmarks.md) • [Security Features](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Security%20Features.md) • [ADR-0003 (MCP)](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/adr/ADR-0003-mcp-agentic-seam.md) • [ADR-0004 (ML)](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/adr/ADR-0004-explainable-offline-ml.md) • [ADR-0005 (Handoff/GitOps)](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/adr/ADR-0005-remediation-handoff-and-gitops.md) • [ADR-0006 (OCSF/VEX)](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/adr/ADR-0006-ocsf-and-vex-governance.md) |
 | **Project & Community** | [Roadmap](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/ROADMAP.md) • [Changelog](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/CHANGELOG.md) • [Contributing](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/CONTRIBUTING.md) • [Code of Conduct](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/CODE_OF_CONDUCT.md) • [Security Policy](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/SECURITY.md) • [Testing Guide](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Testing%20Guide.md) • [Licensing](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Licensing.md) |
+
+---
 
 ## Support, Sponsoring & Security
 
-- **Sponsor open-source development:** [GitHub Sponsors (`@QT-Ashley`)](https://github.com/sponsors/QT-Ashley) • [Star on GitHub](https://github.com/QT-Ashley/VulnParse-Pin)
+- **Sponsor open-source development:** [GitHub Sponsors (@QT-Ashley)](https://github.com/sponsors/QT-Ashley) • [Star on GitHub](https://github.com/QT-Ashley/VulnParse-Pin)
 - **Enterprise, MSSP & custom support inquiries:** [info@vulnparse-pin.com](mailto:info@vulnparse-pin.com) (general & enterprise) • [support@vulnparse-pin.com](mailto:support@vulnparse-pin.com) (technical support)
-- **Vulnerability disclosures:** [GitHub Private Vulnerability Reporting](https://github.com/QT-Ashley/VulnParse-Pin/security/advisories/new) or [security@vulnparse-pin.com](mailto:security@vulnparse-pin.com) (see [`SECURITY.md`](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/SECURITY.md))
+- **Vulnerability disclosures:** [GitHub Private Vulnerability Reporting](https://github.com/QT-Ashley/VulnParse-Pin/security/advisories/new) or [security@vulnparse-pin.com](mailto:security@vulnparse-pin.com) (see the [Security Policy](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/SECURITY.md))
 
 ### Field Testers & Design Partners
 
-Using `vpp` in a real lab, CI pipeline, MSP workflow, or air-gapped environment? I'm looking for a handful of practitioners to stress-test `v2.2` against messy, real-world exports (no sensitive data ever needed—sanitized snippets or schema edge cases only).
+Using VulnParse-Pin in a real lab, CI pipeline, MSP workflow, or air-gapped environment? I'm looking for a handful of practitioners to stress-test v2.2 against messy, real-world exports (no sensitive data ever needed—sanitized snippets or schema edge cases only).
 
 **What you get:**
 - Priority fixes for parser edge cases or workflow friction you hit.
 - Direct input on upcoming inventory compilers (NetBox, CSV, cloud exports) and integrations.
-- Optional credit (with a link to your GitHub, blog, or practice) in `ACKNOWLEDGMENTS.md` and `vulnparse-pin.com` — or stay 100% anonymous if you prefer.
+- Optional credit (with a link to your GitHub, blog, or practice) in Acknowledgments and on vulnparse-pin.com—or stay 100% anonymous if you prefer.
 
 Open a [GitHub Discussion](https://github.com/QT-Ashley/VulnParse-Pin/discussions) or reach out via the contact link on [vulnparse-pin.com](https://vulnparse-pin.com) if you'd like to put it through its paces.
 
+---
+
 ## License
 
-Starting with **v2.0.0**, VulnParse-Pin is licensed under the **Apache License, Version 2.0** (`Apache-2.0`) — permissive for internal security operations, MSSP/consulting engagements, CI/CD gates, commercial embedding, and hosted services. Historical `v1.0.0–v1.2.2` releases remain under `AGPL-3.0-or-later`. See [`LICENSE`](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/LICENSE), [`NOTICE`](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/NOTICE), and [Licensing](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Licensing.md).
+Starting with **v2.0.0**, VulnParse-Pin is licensed under the **Apache License, Version 2.0**—permissive for internal security operations, MSSP and consulting engagements, CI/CD gates, commercial embedding, and hosted services. Earlier v1.0.0–v1.2.2 releases remain under AGPL-3.0-or-later. See the [License](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/LICENSE), [Notice](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/NOTICE), and [Licensing Guide](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Licensing.md).
+
+---
 
 ## Disclaimers
 
-VulnParse-Pin is provided *"as is"*, without warranties or conditions of any kind, as described in Sections 7 and 8 of the Apache License, Version 2.0. VulnParse-Pin assists with vulnerability intelligence and triage prioritization and should be used alongside validation and authorized security operations; users are responsible for verifying external scanner outputs, threat-intelligence feed terms, and remediation actions.
+> [!IMPORTANT]
+> **Assistive Decision-Support Only (No Guarantee of Security, Non-Compromise, or Compliance):**
+> VulnParse-Pin is an **assistive prioritization, simulation, and forensic triage guide**—never a guarantee that an asset is uncompromised, unexploitable, patched safely, or regulatorily compliant.
+>
+> - **Independent Validation Required:** Risk scores, prioritization and BOD 26-04 tiers, machine-learning predictions, what-if patch simulations, collection scripts, and forensic triage verdicts (including clean no-IOC results) reflect only the configured rules, scanner inputs, and point-in-time artifacts you provide. Always perform independent human validation, threat hunting, change testing, and authorized incident response.
+> - **Sensible Defaults, Highly Configurable:** Out-of-the-box defaults are designed as a practical starting baseline, not universal ground truth. Tailor your asset rules, configuration, scoring and triage policies, risk waivers, machine-learning modes, and custom forensic playbooks to fit your organization's architecture, risk tolerance, and operational priorities.
+
+VulnParse-Pin is provided *"as is"*, without warranties or conditions of any kind, as described in Sections 7 and 8 of the Apache License, Version 2.0. Users are solely responsible for verifying scanner outputs, threat-intelligence feed terms, forensic findings, and remediation actions within authorized environments.

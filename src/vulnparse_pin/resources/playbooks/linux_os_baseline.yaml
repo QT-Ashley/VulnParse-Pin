@@ -1,0 +1,196 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2025-2026 Quashawn Ashley
+schema_version: "TriagePlaybook@1.0"
+playbook_id: "linux_os_baseline"
+title: "Linux / Unix Host Universal Baseline Forensic Triage (Fallback)"
+description: >-
+  Universal CISA BOD 26-04 3-day forensic triage baseline playbook for Linux and Unix
+  assets when a specific CVE or specialized archetype playbook does not match.
+execution_mode: "host_script"
+target_platform: "linux"
+archetype_id: "linux_os_baseline"
+
+match_criteria:
+  cves: []
+  cwes:
+    - "CWE-78"
+    - "CWE-94"
+    - "CWE-269"
+    - "CWE-287"
+    - "CWE-787"
+  aci_capabilities:
+    - "remote_execution"
+    - "command_execution"
+    - "privilege_escalation"
+    - "auth_bypass"
+    - "initial_access"
+  vendor_product_tokens:
+    - "linux"
+    - "unix"
+  os_tokens:
+    - "linux"
+    - "ubuntu"
+    - "debian"
+    - "rhel"
+    - "centos"
+    - "rocky"
+    - "alma"
+    - "alpine"
+    - "unix"
+    - "freebsd"
+  ports:
+    - 22
+    - 80
+    - 443
+    - 8080
+  mitre_attack_ids:
+    - "T1190"
+    - "T1059.004"
+    - "T1053.003"
+    - "T1098.004"
+    - "T1620"
+  mitre_mitigation_ids:
+    - "M1051"
+    - "M1030"
+    - "M1026"
+    - "M1047"
+
+step_1_scoping:
+  sla_hours: 72
+  exposure_verification:
+    - "Verify exposed listeners, active process trees (including unlinked/deleted binaries), and recent SSH/auth logins."
+    - "Capture read-only forensic artifacts within disk headroom and bundle size caps."
+  target_services:
+    - "sshd"
+    - "systemd"
+  notes:
+    - "BOD 26-04 Mandate: Run the read-only POSIX collector BEFORE upgrading packages or restarting daemons."
+
+step_2_preserve_and_collect:
+  - artifact_id: "linux_processes"
+    category: "volatile_processes"
+    description: "Read-only /proc process snapshot including PID, PPID, comm, cmdline, exe link, and deleted-binary flag."
+    collector_kind: "linux_proc_tree"
+    source_spec:
+      paths:
+        - "/proc"
+      output_filename: "linux_processes.json"
+      expected_format: "json"
+    max_bytes: 16777216
+    required: true
+  - artifact_id: "linux_sockets"
+    category: "network_sockets"
+    description: "Read-only snapshot of active and listening network sockets."
+    collector_kind: "linux_sockets"
+    source_spec:
+      paths:
+        - "/proc/net/tcp"
+        - "/proc/net/tcp6"
+      output_filename: "linux_sockets.txt"
+      expected_format: "txt"
+    max_bytes: 8388608
+    required: true
+  - artifact_id: "linux_auth_logs"
+    category: "auth_logs"
+    description: "Bounded read-only copy of /var/log/auth.log, /var/log/secure, or SSH journal entries."
+    collector_kind: "linux_auth_logs"
+    source_spec:
+      paths:
+        - "/var/log/auth.log"
+        - "/var/log/secure"
+      output_filename: "linux_auth.log"
+      expected_format: "log"
+      lookback_hours: 336
+    max_bytes: 33554432
+    required: true
+  - artifact_id: "linux_persistence"
+    category: "persistence"
+    description: "Read-only snapshot of cron jobs, systemd unit files, authorized_keys, and bounded SUID entries."
+    collector_kind: "linux_persistence"
+    source_spec:
+      paths:
+        - "/etc/crontab"
+        - "/etc/cron.d"
+        - "/etc/systemd/system"
+      output_filename: "linux_persistence.txt"
+      expected_format: "txt"
+      max_depth: 3
+    max_bytes: 16777216
+    required: true
+
+step_3_critical_patching_stabilization:
+  pre_patch_gate: "Ensure collection_manifest.json and all collected files are transferred off-host BEFORE patching or rebooting."
+  patch_guidance:
+    - "Upgrade affected OS packages and services to vendor-patched releases."
+    - "Re-scan the host and verify closure with 'vpp diff' within the 72-hour BOD 26-04 SLA."
+  reboot_warning: "Do not reboot or restart exposed daemons before capturing volatile /proc state."
+
+step_4_contain_and_control:
+  network_controls:
+    - "Restrict external SSH and management ports with firewall allowlists and drop non-essential outbound egress."
+  credential_actions:
+    - "Require SSH key/MFA authentication and rotate credentials/authorized_keys if unauthorized access is suspected."
+  hva_stabilization:
+    - "Audit /etc/cron*, /etc/systemd/system, and ~/.ssh/authorized_keys for unauthorized persistence entries."
+
+step_5_triage_analysis:
+  - rule_id: "lin_base_deleted_exe"
+    title: "Process Running From Deleted Executable (/proc/*/exe (deleted))"
+    severity: "critical"
+    mitre_attack_id: "T1620"
+    artifact_ids:
+      - "linux_processes"
+    rule_kind: "field_match"
+    match:
+      field: "deleted_exe"
+      equals: true
+    rationale: "Detects processes executing from unlinked/deleted binaries on disk (fileless execution)."
+  - rule_id: "lin_base_daemon_shell_spawn"
+    title: "Network Daemon Spawned Interactive Shell or Reverse Tunnel"
+    severity: "high"
+    mitre_attack_id: "T1059.004"
+    artifact_ids:
+      - "linux_processes"
+    rule_kind: "process_lineage"
+    match:
+      parent_names:
+        - "nginx"
+        - "apache2"
+        - "httpd"
+        - "java"
+        - "php-fpm"
+        - "node"
+      child_names:
+        - "sh"
+        - "bash"
+        - "dash"
+        - "nc"
+        - "ncat"
+        - "socat"
+        - "curl"
+        - "wget"
+    rationale: "Network-facing application daemons spawning interactive shells or download/tunnel binaries indicates active exploitation."
+  - rule_id: "lin_base_reverse_shell_or_pipe_sh"
+    title: "Suspicious Pipe-to-Shell Download or Reverse Shell Marker"
+    severity: "high"
+    mitre_attack_id: "T1053.003"
+    artifact_ids:
+      - "linux_persistence"
+      - "linux_auth_logs"
+      - "linux_processes"
+    rule_kind: "line_regex"
+    match:
+      pattern: "(?:(?:curl|wget)[ \\t]+[^\\r\\n|]{1,120}\\|[ \\t]*(?:sh|bash)|/dev/tcp/[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}/[0-9]{1,5}|useradd[ \\t]+-o[ \\t]+-u[ \\t]+0)"
+      case_insensitive: true
+    rationale: "Detects pipe-to-shell staging, /dev/tcp reverse shells, and unauthorized UID-0 backdoor user creation."
+
+step_6_escalation_decision:
+  escalate_on_severities:
+    - "high"
+    - "critical"
+  cisa_reporting_guidance:
+    - "ESCALATE IMMEDIATELY TO INCIDENT RESPONSE (IR) if verdict is SUSPICIOUS_ESCALATE_IR."
+    - "Isolate the Linux host, preserve this sealed evidence bundle, rotate credentials/SSH keys, and initiate DFIR investigation."
+  clean_clearance_criteria:
+    - "All required Linux baseline artifacts are present, verified, and clear of high/critical IOCs."
+    - "Proceed with patching and post-patch 'vpp diff' verification within the 72-hour BOD 26-04 SLA."

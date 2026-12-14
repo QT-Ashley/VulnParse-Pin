@@ -49,7 +49,8 @@ from vulnparse_pin.mcp.handlers.handoff_handlers import McpHandoffHandlersMixin
 from vulnparse_pin.mcp.handlers.read_handlers import McpReadHandlersMixin
 from vulnparse_pin.mcp.handlers.scan_handlers import McpScanHandlersMixin
 from vulnparse_pin.mcp.handlers.tool_specs import build_mcp_tool_specs
-from vulnparse_pin.storage.db import VppDatabase, _validate_duckdb_paths
+from vulnparse_pin.mcp.handlers.triage_handlers import McpTriageHandlersMixin
+from vulnparse_pin.storage.db import VppDatabase, _check_no_symlinks_or_loops, _validate_duckdb_paths
 
 
 class McpToolDispatcher(
@@ -58,6 +59,7 @@ class McpToolDispatcher(
     McpScanHandlersMixin,
     McpDeferExportHandlersMixin,
     McpHandoffHandlersMixin,
+    McpTriageHandlersMixin,
 ):
     """Executes VulnParse-Pin MCP tools with read-only defaults, scope gates, and PFH confinement."""
 
@@ -302,6 +304,13 @@ class McpToolDispatcher(
             try:
                 st = os.lstat(candidate)
             except FileNotFoundError as exc:
+                if self.config.allow_write and candidate.name.endswith(".d"):
+                    if self.pfh.forbid_symlinks_read or self.pfh.forbid_symlinks_write:
+                        try:
+                            _check_no_symlinks_or_loops(candidate, label="Assets Config")
+                        except ValueError as sym_exc:
+                            raise FilePathError(str(sym_exc)) from sym_exc
+                    return None
                 raise FilePathError(f"Configured assets_path does not exist: {candidate}") from exc
             except OSError as exc:
                 raise FilePathError(f"Configured assets_path cannot be accessed: {candidate} ({exc})") from exc

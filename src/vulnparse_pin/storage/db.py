@@ -9,6 +9,7 @@ from importlib import resources
 import os
 from pathlib import Path
 import re
+import secrets
 import stat
 import tempfile
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple, Union
@@ -167,6 +168,18 @@ def _resolve_duckdb_pragmas(
     return eff_memory, eff_temp_dir, eff_threads
 
 
+def _reject_hardlinked_regular_file(st: os.stat_result, path: Path, *, label: str) -> None:
+    """Fail closed on POSIX regular files with st_nlink > 1 (never rejects directories)."""
+    if (
+        os.name == "posix"
+        and stat.S_ISREG(st.st_mode)
+        and int(getattr(st, "st_nlink", 1)) > 1
+    ):
+        raise ValueError(
+            f"Refusing hardlinked regular file for {label} (st_nlink={st.st_nlink}): {path}"
+        )
+
+
 def _regular_file_size_fail_closed(path: Path, *, label: str) -> int:
     """Return file size in bytes (0 if absent), failing closed on symlinks or non-regular files."""
     _check_no_symlinks_or_loops(path, label=label)
@@ -182,6 +195,7 @@ def _regular_file_size_fail_closed(path: Path, *, label: str) -> int:
         raise ValueError(f"Refusing symlink {label}: {path}")
     if not stat.S_ISREG(st.st_mode):
         raise ValueError(f"Refusing non-regular file for {label}: {path}")
+    _reject_hardlinked_regular_file(st, path, label=label)
     return int(st.st_size)
 
 
@@ -305,7 +319,7 @@ def open_for_write_non_pfh(
     ensure_safe_dir_non_pfh(target.parent, label=f"{label} parent directory", dir_mode=dmode)
     _check_no_symlinks_or_loops(target, label=label)
 
-    if target.exists():
+    if os.path.lexists(str(target)):
         try:
             st = os.lstat(target)
         except OSError as exc:
@@ -314,6 +328,7 @@ def open_for_write_non_pfh(
             raise ValueError(f"Refusing symlink {label}: {target}")
         if not stat.S_ISREG(st.st_mode):
             raise ValueError(f"Refusing non-regular file for {label}: {target}")
+        _reject_hardlinked_regular_file(st, target, label=label)
 
     tmp_path: Optional[Path] = None
     fh: Any = None
@@ -346,8 +361,13 @@ def open_for_write_non_pfh(
         tmp_path = Path(fh.name)
         yield fh
         fh.flush()
-        if os.name == "posix" and hasattr(os, "fchmod"):
-            os.fchmod(fh.fileno(), fmode)
+        if hasattr(fh, "fileno"):
+            fst_tmp = os.fstat(fh.fileno())
+            if not stat.S_ISREG(fst_tmp.st_mode):
+                raise ValueError(f"Refusing non-regular temp file for {label}: {tmp_path}")
+            _reject_hardlinked_regular_file(fst_tmp, tmp_path, label=f"{label} staging file")
+            if os.name == "posix" and hasattr(os, "fchmod"):
+                os.fchmod(fh.fileno(), fmode)
         fh.close()
         fh = None
         if os.name == "posix" and not hasattr(os, "fchmod"):
@@ -356,6 +376,13 @@ def open_for_write_non_pfh(
             else:
                 os.chmod(tmp_path, fmode)
         _check_no_symlinks_or_loops(target, label=label)
+        if os.path.lexists(str(target)):
+            st_final = os.lstat(target)
+            if stat.S_ISLNK(st_final.st_mode):
+                raise ValueError(f"Refusing symlink {label}: {target}")
+            if not stat.S_ISREG(st_final.st_mode):
+                raise ValueError(f"Refusing non-regular file for {label}: {target}")
+            _reject_hardlinked_regular_file(st_final, target, label=label)
         os.replace(tmp_path, target)
         tmp_path = None
     finally:
@@ -393,24 +420,49 @@ def _stat_regular_snapshot_file(
         raise ValueError(f"Refusing symlink {label}: {path}")
     if not stat.S_ISREG(st.st_mode):
         raise ValueError(f"Refusing non-regular file for {label}: {path}")
+    _reject_hardlinked_regular_file(st, path, label=label)
     mtime_ns = st.st_mtime_ns if st.st_mtime_ns is not None else int(st.st_mtime * 1_000_000_000)
     return (st.st_dev, st.st_ino, st.st_size, mtime_ns)
 
 
 def _unlink_snapshot_artifact_best_effort(path: Path) -> None:
-    """Best-effort unlink of a snapshot artifact (never unlinking a symlink)."""
+    """Best-effort unlink of a snapshot artifact (never unlinking symlinks, non-regulars, or hardlinks)."""
     try:
         st = os.lstat(path)
     except FileNotFoundError:
         return
     except OSError:
         return
-    if stat.S_ISLNK(st.st_mode):
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return
+    if os.name == "posix" and int(getattr(st, "st_nlink", 1)) > 1:
         return
     try:
         os.unlink(path)
     except OSError:
         pass
+
+
+def _assert_safe_snapshot_destination(dst: Path, *, label: str) -> None:
+    """Reject pre-existing symlink, non-regular, or POSIX hardlinked regular snapshot destination."""
+    _check_no_symlinks_or_loops(dst, label=f"{label} snapshot destination")
+    if not os.path.lexists(str(dst)):
+        return
+    try:
+        lst_dst = os.lstat(dst)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(
+                f"Refusing symlink loop in {label} snapshot destination: {dst}"
+            ) from exc
+        raise
+    if stat.S_ISLNK(lst_dst.st_mode):
+        raise ValueError(f"Refusing symlink {label} snapshot destination: {dst}")
+    if not stat.S_ISREG(lst_dst.st_mode):
+        raise ValueError(f"Refusing non-regular file for {label} snapshot destination: {dst}")
+    _reject_hardlinked_regular_file(lst_dst, dst, label=f"{label} snapshot destination")
 
 
 def _copy_snapshot_file_0600(
@@ -423,17 +475,19 @@ def _copy_snapshot_file_0600(
     allow_missing_src: bool,
 ) -> Optional[int]:
     """
-    Copy a single regular snapshot file into `dst` with mode 0o600 and `O_NOFOLLOW`.
+    Atomically copy a single regular snapshot file into `dst` via an exclusive sibling temp
+    file (`O_CREAT | O_EXCL | O_NOFOLLOW`, mode `0o600`), `os.fsync`, and `os.replace`.
     Returns copied byte count, or `None` when a retryable concurrent source change
     (inode rotation or WAL disappearance) is detected.
     """
-    _check_no_symlinks_or_loops(dst, label=f"{label} snapshot destination")
+    _assert_safe_snapshot_destination(dst, label=label)
 
     src_fh: Any = None
     src_fd = -1
     dst_fh: Any = None
     dst_fd = -1
-    created_dst = False
+    tmp_dst: Optional[Path] = None
+    created_tmp = False
     try:
         if pfh is not None:
             try:
@@ -452,6 +506,7 @@ def _copy_snapshot_file_0600(
                 fst_src = os.fstat(src_fh.fileno())
                 if not stat.S_ISREG(fst_src.st_mode):
                     raise ValueError(f"Refusing non-regular file for {label}: {src}")
+                _reject_hardlinked_regular_file(fst_src, src, label=label)
                 if (fst_src.st_dev, fst_src.st_ino) != expected_dev_ino:
                     _stat_regular_snapshot_file(src, label=label, allow_missing=allow_missing_src)
                     return None
@@ -470,31 +525,38 @@ def _copy_snapshot_file_0600(
             fst_src = os.fstat(src_fd)
             if not stat.S_ISREG(fst_src.st_mode):
                 raise ValueError(f"Refusing non-regular file for {label}: {src}")
+            _reject_hardlinked_regular_file(fst_src, src, label=label)
             if (fst_src.st_dev, fst_src.st_ino) != expected_dev_ino:
                 _stat_regular_snapshot_file(src, label=label, allow_missing=allow_missing_src)
                 return None
             src_fh = os.fdopen(src_fd, "rb")
             src_fd = -1
 
-        open_write_flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+        tmp_dst = dst.parent / f".{dst.name}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
+        open_write_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
         try:
             if os.name == "posix":
                 with _UMASK_LOCK:
                     prev_umask = os.umask(0o177)
                     try:
-                        dst_fd = os.open(str(dst), open_write_flags, 0o600)
+                        dst_fd = os.open(str(tmp_dst), open_write_flags, 0o600)
                     finally:
                         os.umask(prev_umask)
             else:
-                dst_fd = os.open(str(dst), open_write_flags, 0o600)
+                dst_fd = os.open(str(tmp_dst), open_write_flags, 0o600)
         except OSError as exc:
             if exc.errno == errno.ELOOP:
-                raise ValueError(f"Refusing symlink {label} snapshot destination: {dst}") from exc
+                raise ValueError(
+                    f"Refusing symlink {label} snapshot destination: {tmp_dst}"
+                ) from exc
             raise
-        created_dst = True
+        created_tmp = True
         fst_dst = os.fstat(dst_fd)
         if not stat.S_ISREG(fst_dst.st_mode):
-            raise ValueError(f"Refusing non-regular file for {label} snapshot destination: {dst}")
+            raise ValueError(
+                f"Refusing non-regular file for {label} snapshot staging file: {tmp_dst}"
+            )
+        _reject_hardlinked_regular_file(fst_dst, tmp_dst, label=f"{label} snapshot staging file")
         if os.name == "posix" and hasattr(os, "fchmod"):
             os.fchmod(dst_fd, 0o600)
 
@@ -509,6 +571,13 @@ def _copy_snapshot_file_0600(
             dst_fh.write(chunk)
             bytes_copied += len(chunk)
         dst_fh.flush()
+        os.fsync(dst_fh.fileno())
+        dst_fh.close()
+        dst_fh = None
+
+        _assert_safe_snapshot_destination(dst, label=label)
+        os.replace(tmp_dst, dst)
+        created_tmp = False
         return bytes_copied
     except Exception:
         if dst_fh is not None:
@@ -523,8 +592,8 @@ def _copy_snapshot_file_0600(
             except OSError:
                 pass
             dst_fd = -1
-        if created_dst:
-            _unlink_snapshot_artifact_best_effort(dst)
+        if created_tmp and tmp_dst is not None:
+            _unlink_snapshot_artifact_best_effort(tmp_dst)
         raise
     finally:
         if dst_fh is not None:
@@ -584,8 +653,8 @@ def copy_readonly_duckdb_snapshot(
     _check_no_symlinks_or_loops(dst_path, label="DuckDB snapshot destination")
     _check_no_symlinks_or_loops(dst_wal, label="DuckDB WAL snapshot destination")
     ensure_safe_dir_non_pfh(dst_path.parent, label="DuckDB snapshot destination directory")
-    _check_no_symlinks_or_loops(dst_path, label="DuckDB snapshot destination")
-    _check_no_symlinks_or_loops(dst_wal, label="DuckDB WAL snapshot destination")
+    _assert_safe_snapshot_destination(dst_path, label="DuckDB Workspace")
+    _assert_safe_snapshot_destination(dst_wal, label="DuckDB WAL sidecar")
 
     try:
         for _attempt in range(max_attempts):
@@ -1013,3 +1082,61 @@ class VppDatabase:
         from vulnparse_pin.storage.repositories import list_runs
 
         return list_runs(self)
+
+    def save_triage_run(
+        self,
+        *,
+        run_id: str,
+        plan: Dict[str, Any],
+        bundle_path: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        from vulnparse_pin.storage.repositories import save_triage_run
+
+        return save_triage_run(
+            self,
+            run_id=run_id,
+            plan=plan,
+            bundle_path=bundle_path,
+            metadata=metadata,
+        )
+
+    def update_triage_run_evidence(
+        self,
+        *,
+        run_id: str,
+        triage_id: str,
+        manifest: Dict[str, Any],
+        status: str = "PACKED",
+        bundle_path: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        from vulnparse_pin.storage.repositories import update_triage_run_evidence
+
+        return update_triage_run_evidence(
+            self,
+            run_id=run_id,
+            triage_id=triage_id,
+            manifest=manifest,
+            status=status,
+            bundle_path=bundle_path,
+        )
+
+    def get_triage_run(
+        self,
+        *,
+        triage_id: str,
+        run_id: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        from vulnparse_pin.storage.repositories import get_triage_run
+
+        return get_triage_run(self, triage_id=triage_id, run_id=run_id)
+
+    def list_triage_runs(
+        self,
+        *,
+        run_id: Optional[str] = None,
+        limit: int = 200,
+    ) -> List[Dict[str, Any]]:
+        from vulnparse_pin.storage.repositories import list_triage_runs
+
+        return list_triage_runs(self, run_id=run_id, limit=limit)

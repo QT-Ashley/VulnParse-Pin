@@ -4,10 +4,12 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import json
 import os
 from pathlib import Path
+import re
 import stat
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set
 
 import duckdb
 
@@ -36,6 +38,144 @@ from vulnparse_pin.core.deferral_tx import (
 from vulnparse_pin.core.passes.Remediation.remediation_pass import RemediationPass
 from vulnparse_pin.core.passes.Triage.triage_pass import TriageDecisionPass
 from vulnparse_pin.storage.db import VppDatabase, _check_no_symlinks_or_loops
+from vulnparse_pin.storage.repositories import _table_exists
+from vulnparse_pin.triage import (
+    TRIAGE_HMAC_ENV,
+    VERDICT_CLEAN,
+    verify_triage_evidence_bundle,
+)
+
+_DEFER_CVE_RE = re.compile(r"\ACVE-\d{4}-\d{4,}\Z", re.IGNORECASE)
+_DEFER_ENV_NAME_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]{0,127}\Z")
+
+
+def _collect_db_scope_identifiers(
+    *,
+    db_arg: Any,
+    manifest_run_id: str,
+    scope_asset_ids: List[str],
+    scope_finding_ids: List[str],
+    pfh: Any,
+    requested_run_id: Any = None,
+) -> tuple[Dict[str, Set[str]], Dict[str, Set[str]]]:
+    """Collect per-asset identifiers (lowercased) and per-finding non-CVE rule IDs from optional DB."""
+    db_assets_by_aid: Dict[str, Set[str]] = {}
+    db_rules_by_fid: Dict[str, Set[str]] = {}
+    if db_arg is None or not manifest_run_id:
+        return db_assets_by_aid, db_rules_by_fid
+    raw_db = _validate_cli_path(db_arg, "--db", required=False)
+    if raw_db is None:
+        return db_assets_by_aid, db_rules_by_fid
+    cand_db = Path(raw_db).expanduser()
+    if not os.path.lexists(str(cand_db)):
+        if bool(str(requested_run_id or "").strip()) or raw_db != ".vpp.db":
+            raise VppError(
+                f"DuckDB workspace '{cand_db}' specified for triage scope attestation does not exist.",
+                exit_code=2,
+            )
+        return db_assets_by_aid, db_rules_by_fid
+    auth_db_fn = _cmd_attr("_authorize_existing_db_path", _authorize_existing_db_path)
+    db_cls = _cmd_attr("VppDatabase", VppDatabase)
+    try:
+        ro_db_path = auth_db_fn(pfh, cand_db, read_only=True)
+        with db_cls(ro_db_path, read_only=True) as ro_db:
+            if scope_asset_ids and _table_exists(ro_db.conn, "assets"):
+                for off in range(0, len(scope_asset_ids), 500):
+                    chunk = scope_asset_ids[off : off + 500]
+                    ph = ", ".join("?" for _ in chunk)
+                    for row in ro_db.execute(
+                        f"SELECT asset_id, hostname, ip_address, canonical_key FROM assets WHERE run_id = ? AND asset_id IN ({ph})",
+                        [manifest_run_id, *chunk],
+                    ).fetchall():
+                        aid_s = str(row[0] or "").strip()
+                        if not aid_s:
+                            continue
+                        bucket = db_assets_by_aid.setdefault(aid_s, set())
+                        for val in row:
+                            s = str(val or "").strip()
+                            if s:
+                                bucket.add(s.lower())
+            if scope_finding_ids and _table_exists(ro_db.conn, "findings"):
+                for off in range(0, len(scope_finding_ids), 500):
+                    chunk = scope_finding_ids[off : off + 500]
+                    ph = ", ".join("?" for _ in chunk)
+                    for fid_v, pcve_v in ro_db.execute(
+                        f"SELECT finding_id, primary_cve FROM findings WHERE run_id = ? AND finding_id IN ({ph})",
+                        [manifest_run_id, *chunk],
+                    ).fetchall():
+                        fid_s = str(fid_v or "").strip()
+                        if not fid_s:
+                            continue
+                        bucket = db_rules_by_fid.setdefault(fid_s, {fid_s})
+                        pcve_s = str(pcve_v or "").strip()
+                        if pcve_s:
+                            bucket.add(pcve_s)
+            if scope_finding_ids and _table_exists(ro_db.conn, "finding_evidence"):
+                for off in range(0, len(scope_finding_ids), 500):
+                    chunk = scope_finding_ids[off : off + 500]
+                    ph = ", ".join("?" for _ in chunk)
+                    for fid_v, sig_v in ro_db.execute(
+                        f"SELECT DISTINCT finding_id, scanner_sig FROM finding_evidence WHERE run_id = ? AND finding_id IN ({ph}) AND scanner_sig IS NOT NULL",
+                        [manifest_run_id, *chunk],
+                    ).fetchall():
+                        fid_s = str(fid_v or "").strip()
+                        sig_s = str(sig_v or "").strip()
+                        if fid_s and sig_s:
+                            db_rules_by_fid.setdefault(fid_s, {fid_s}).add(sig_s)
+    except VppError:
+        raise
+    except Exception as exc:
+        raise VppError(
+            f"Failed to query DuckDB '{cand_db}' for triage scope attestation: {exc}",
+            exit_code=2,
+        ) from exc
+    return db_assets_by_aid, db_rules_by_fid
+
+
+def _validate_cli_path(raw: Any, flag_name: str, *, required: bool = True) -> Optional[str]:
+    """Validate a raw CLI path string before Path(...) conversion; reject None/empty/whitespace/NUL."""
+    if raw is None:
+        if required:
+            raise VppError(f"{flag_name} must be a non-empty path without NUL bytes.", exit_code=2)
+        return None
+    raw_str = os.fspath(raw) if isinstance(raw, os.PathLike) else str(raw)
+    if not isinstance(raw_str, str) or not raw_str.strip() or "\x00" in raw_str:
+        raise VppError(f"{flag_name} must be a non-empty path without NUL bytes.", exit_code=2)
+    return raw_str.strip()
+
+
+def _validate_uncreated_target_before_occ(
+    pfh: Any,
+    raw_path: Path,
+    *,
+    label: str,
+    is_dir: bool,
+) -> None:
+    """Validate symlinks and writable nearest existing ancestor without creating directories."""
+    unresolved = (
+        pfh._to_unresolved_abs_path(raw_path)
+        if hasattr(pfh, "_to_unresolved_abs_path")
+        else (raw_path if raw_path.is_absolute() else Path(os.getcwd()) / raw_path)
+    )
+    if getattr(pfh, "forbid_symlinks_write", True) and hasattr(pfh, "_inspect_raw_symlinks"):
+        pfh._inspect_raw_symlinks(unresolved, label=label, op="write", raise_on_error=True)
+    anc = Path(os.path.normpath(str(unresolved if is_dir else unresolved.parent)))
+    while not os.path.lexists(str(anc)):
+        parent = anc.parent
+        if parent == anc:
+            break
+        anc = parent
+    if anc.parent == anc:
+        raise ValueError(f"{label} cannot be authorized at filesystem root: {unresolved}")
+    if not os.path.lexists(str(anc)):
+        raise ValueError(f"Parent directory does not exist for {label}: {unresolved.parent}")
+    st_anc = os.lstat(anc)
+    if getattr(pfh, "forbid_symlinks_write", True) and stat.S_ISLNK(st_anc.st_mode):
+        raise ValueError(f"Parent directory is a forbidden symlink for {label}: {anc}")
+    if not stat.S_ISDIR(st_anc.st_mode):
+        raise ValueError(f"Parent path for {label} is not a directory: {anc}")
+    if not os.access(anc, os.W_OK | os.X_OK):
+        raise ValueError(f"Parent directory is not writable for {label}: {anc}")
 
 
 def run_defer_command(args: Any) -> int:
@@ -58,6 +198,7 @@ def run_defer_command(args: Any) -> int:
     db_cls = _cmd_attr("VppDatabase", VppDatabase)
     triage_cls = _cmd_attr("TriageDecisionPass", TriageDecisionPass)
     remediation_cls = _cmd_attr("RemediationPass", RemediationPass)
+    verify_triage_fn = _cmd_attr("verify_triage_evidence_bundle", verify_triage_evidence_bundle)
 
     args._quiet_banner = True
     if not bool(getattr(args, "debug_path_policy", False)) and not bool(getattr(args, "no_nvd", False)):
@@ -77,19 +218,16 @@ def run_defer_command(args: Any) -> int:
         return 0
     pfh = runtime.pfh
 
-    raw_output_fragment = getattr(args, "output_fragment", None)
-    output_fragment: Optional[str] = None
-    if raw_output_fragment is not None:
-        output_fragment = str(raw_output_fragment).strip()
-        if not output_fragment or "\x00" in output_fragment:
-            raise VppError("--output-fragment must be a non-empty path without NUL bytes.", exit_code=2)
-
-    raw_fragment_dir = getattr(args, "fragment_dir", None)
-    fragment_dir: Optional[str] = None
-    if raw_fragment_dir is not None:
-        fragment_dir = str(raw_fragment_dir).strip()
-        if not fragment_dir or "\x00" in fragment_dir:
-            raise VppError("--fragment-dir must be a non-empty directory path without NUL bytes.", exit_code=2)
+    output_fragment = _validate_cli_path(
+        getattr(args, "output_fragment", None), "--output-fragment", required=False
+    )
+    fragment_dir = _validate_cli_path(
+        getattr(args, "fragment_dir", None), "--fragment-dir", required=False
+    )
+    db_arg = _validate_cli_path(getattr(args, "db", None), "--db", required=False)
+    triage_manifest_arg = _validate_cli_path(
+        getattr(args, "triage_manifest", None), "--triage-manifest", required=False
+    )
 
     if output_fragment is not None and fragment_dir is not None:
         raise VppError("--output-fragment and --fragment-dir are mutually exclusive.", exit_code=2)
@@ -97,7 +235,7 @@ def run_defer_command(args: Any) -> int:
     expected_sha256 = getattr(args, "expected_sha256", None)
     is_fragment_export = output_fragment is not None or fragment_dir is not None
     if is_fragment_export:
-        if getattr(args, "db", None):
+        if db_arg is not None:
             raise VppError(
                 "--output-fragment/--fragment-dir is a zero-DB-write GitOps export and cannot be combined "
                 "with --db; pass --decisions <decisions.d/> --db <workspace.db> to update both.",
@@ -123,6 +261,11 @@ def run_defer_command(args: Any) -> int:
         "owner": str(args.owner),
         "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
     }
+    raw_asset_id = getattr(args, "asset_id", None)
+    pinned_asset_id: Optional[str] = None
+    if raw_asset_id is not None and str(raw_asset_id).strip():
+        pinned_asset_id = str(raw_asset_id).strip()
+        entry["asset_id"] = pinned_asset_id
     if getattr(args, "expires_at", None):
         entry["expires_at"] = str(args.expires_at)
 
@@ -140,6 +283,173 @@ def run_defer_command(args: Any) -> int:
     if assumptions:
         entry["assumptions"] = assumptions
 
+    require_hmac = bool(getattr(args, "require_hmac", False))
+    triage_hmac_env = getattr(args, "triage_hmac_env", None)
+    if triage_manifest_arg is None and (require_hmac or triage_hmac_env is not None):
+        raise VppError(
+            "--require-hmac and --triage-hmac-env on 'vpp defer' require --triage-manifest.",
+            exit_code=2,
+        )
+
+    if triage_manifest_arg is not None:
+        tm_path = Path(triage_manifest_arg).expanduser()
+        mac_bytes: Optional[bytes] = None
+        if triage_hmac_env is not None:
+            mac_env_name = str(triage_hmac_env).strip()
+            if not mac_env_name or not _DEFER_ENV_NAME_RE.fullmatch(mac_env_name):
+                raise VppError("--triage-hmac-env must be a valid environment variable name.", exit_code=2)
+            raw_mac = os.environ.get(mac_env_name)
+            if not raw_mac or not raw_mac.strip():
+                raise VppError(
+                    f"Environment variable '{mac_env_name}' referenced by --triage-hmac-env is unset or empty.",
+                    exit_code=2,
+                )
+            mac_bytes = raw_mac.encode("utf-8")
+        else:
+            env_mac_val = os.environ.get(TRIAGE_HMAC_ENV)
+            if env_mac_val and env_mac_val.strip():
+                mac_bytes = env_mac_val.encode("utf-8")
+        try:
+            vres = verify_triage_fn(
+                tm_path,
+                pfh=pfh,
+                hmac_key=mac_bytes,
+                require_hmac=require_hmac,
+                fail_on="suspicious",
+            )
+        except Exception as exc:
+            raise VppError(
+                f"--triage-manifest verification failed for '{tm_path}': {exc}",
+                exit_code=2,
+            ) from exc
+        if not bool(vres.get("integrity_ok")):
+            err_detail = "; ".join(str(e) for e in (vres.get("errors") or [])) or "integrity check failed"
+            raise VppError(
+                f"Refusing tampered or invalid --triage-manifest '{tm_path}': {err_detail}",
+                exit_code=2,
+            )
+        verdict_val = str(vres.get("verdict") or "").strip()
+        if verdict_val != VERDICT_CLEAN:
+            raise VppError(
+                f"Refusing --triage-manifest '{tm_path}': verdict is '{verdict_val or 'UNKNOWN'}' "
+                f"(must be {VERDICT_CLEAN} to authorize BOD 26-04 deferral/waiver).",
+                exit_code=2,
+            )
+        manifest_obj = vres.get("manifest") if isinstance(vres.get("manifest"), dict) else {}
+        scope_obj = manifest_obj.get("scope") if isinstance(manifest_obj.get("scope"), dict) else {}
+        scope_asset_ids = [
+            str(a).strip() for a in (scope_obj.get("asset_ids") or []) if str(a or "").strip()
+        ]
+        scope_finding_ids = [
+            str(f).strip() for f in (scope_obj.get("finding_ids") or []) if str(f or "").strip()
+        ]
+        if not scope_asset_ids:
+            raise VppError(
+                f"Refusing --triage-manifest '{tm_path}': manifest scope.asset_ids is empty.",
+                exit_code=2,
+            )
+        plan_obj = vres.get("plan")
+        if not isinstance(plan_obj, dict):
+            raise VppError(
+                f"Refusing --triage-manifest '{tm_path}': verified bundle is missing a sealed triage_plan.json.",
+                exit_code=2,
+            )
+        manifest_run_id = str(vres.get("run_id") or manifest_obj.get("run_id") or "").strip()
+        db_assets_by_aid, db_rules_by_fid = _collect_db_scope_identifiers(
+            db_arg=getattr(args, "db", None),
+            manifest_run_id=manifest_run_id,
+            scope_asset_ids=scope_asset_ids,
+            scope_finding_ids=scope_finding_ids,
+            pfh=pfh,
+            requested_run_id=getattr(args, "run_id", None),
+        )
+        raw_asset_pat = str(args.asset_pattern or "").strip()
+        if pinned_asset_id is not None and pinned_asset_id not in scope_asset_ids:
+            raise VppError(
+                f"Refusing --triage-manifest '{tm_path}': --asset-id '{pinned_asset_id}' "
+                "is not covered by manifest scope.asset_ids.",
+                exit_code=2,
+            )
+        if pinned_asset_id is None and any(ch in raw_asset_pat for ch in "*?["):
+            raise VppError(
+                f"Refusing wildcard --asset '{raw_asset_pat}' with --triage-manifest '{tm_path}': "
+                "pass --asset-id explicitly to pin a verified manifest asset.",
+                exit_code=2,
+            )
+
+        cve_target = str(args.cve_or_rule_id or "").strip()
+        is_cve_target = bool(_DEFER_CVE_RE.fullmatch(cve_target))
+        scope_cves_upper = {str(c).strip().upper() for c in (scope_obj.get("cves") or ()) if str(c or "").strip()}
+        scope_fids_set = set(scope_finding_ids)
+        plan_targets = [t for t in (plan_obj.get("targets") or ()) if isinstance(t, dict)]
+        if not plan_targets:
+            raise VppError(
+                f"Refusing --triage-manifest '{tm_path}': sealed triage_plan.json contains no verified targets.",
+                exit_code=2,
+            )
+
+        matched_asset_any = False
+        matched_pair = False
+        for tgt in plan_targets:
+            t_aid = str(tgt.get("asset_id") or "").strip()
+            if not t_aid or t_aid not in scope_asset_ids:
+                continue
+            if pinned_asset_id is not None:
+                asset_ok = t_aid == pinned_asset_id
+            else:
+                t_idents: Set[str] = {t_aid.lower()} | db_assets_by_aid.get(t_aid, set())
+                for k in ("asset_id", "hostname", "ip_address", "safe_asset_slug"):
+                    v = str(tgt.get(k) or "").strip()
+                    if v:
+                        t_idents.add(v.lower())
+                asset_ok = bool(raw_asset_pat) and raw_asset_pat.lower() in t_idents
+            if not asset_ok:
+                continue
+            matched_asset_any = True
+            if is_cve_target:
+                t_cves = {str(c).strip().upper() for c in (tgt.get("cves") or ()) if str(c or "").strip()}
+                id_ok = cve_target.upper() in t_cves and cve_target.upper() in scope_cves_upper
+            else:
+                t_fids = {
+                    f for f in (str(x).strip() for x in (tgt.get("finding_ids") or ()))
+                    if f and f in scope_fids_set
+                }
+                t_rules: Set[str] = set(t_fids)
+                for fid_k in t_fids:
+                    t_rules.update(db_rules_by_fid.get(fid_k, ()))
+                id_ok = bool(cve_target) and cve_target in t_rules
+            if id_ok:
+                matched_pair = True
+                break
+        if not matched_asset_any:
+            raise VppError(
+                f"Refusing --triage-manifest '{tm_path}': asset '{pinned_asset_id or raw_asset_pat}' "
+                "does not match any verified target in the sealed triage plan.",
+                exit_code=2,
+            )
+        if not matched_pair:
+            raise VppError(
+                f"Refusing --triage-manifest '{tm_path}': identifier '{cve_target}' "
+                f"is not paired with asset '{pinned_asset_id or raw_asset_pat}' in the sealed triage plan.",
+                exit_code=2,
+            )
+
+        integrity_obj = manifest_obj.get("integrity") if isinstance(manifest_obj.get("integrity"), dict) else {}
+        payload_sha = str(integrity_obj.get("payload_sha256") or "").strip()
+        triage_id_val = str(vres.get("triage_id") or manifest_obj.get("triage_id") or "").strip()
+        if not triage_id_val or not payload_sha:
+            raise VppError(
+                f"Refusing --triage-manifest '{tm_path}': missing triage_id or integrity.payload_sha256.",
+                exit_code=2,
+            )
+        entry["forensic_evidence"] = {
+            "triage_id": triage_id_val,
+            "manifest_sha256": payload_sha,
+            "verdict": verdict_val,
+            "verified_at_utc": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+            "bundle_ref": str(tm_path)[:512],
+        }
+
     if is_fragment_export:
         try:
             # Validate decision entry & fragment ID BEFORE creating or authorizing any output directories
@@ -148,30 +458,43 @@ def run_defer_command(args: Any) -> int:
             if fragment_dir is not None:
                 safe_frag_id = validate_frag_fn(normalized_preview["id"])
 
+            dec_arg_opt = _validate_cli_path(
+                getattr(args, "decisions", None), "--decisions", required=False
+            )
+            assets_arg_opt = _validate_cli_path(
+                getattr(args, "assets", None), "--assets", required=False
+            )
+
             protected_paths: List[Any] = [
-                getattr(args, "db", None),
-                getattr(args, "assets", None),
+                db_arg,
+                assets_arg_opt,
                 runtime.cfg_yaml_path,
                 runtime.cfg_score_path,
                 runtime.cfg_topn_path,
             ]
-            raw_dec_arg = getattr(args, "decisions", None)
-            if raw_dec_arg is not None and str(raw_dec_arg).strip():
-                dec_probe = Path(str(raw_dec_arg)).expanduser()
-                if not (os.path.lexists(str(dec_probe)) and stat.S_ISDIR(os.lstat(dec_probe).st_mode)):
+            if dec_arg_opt is not None:
+                dec_probe = Path(dec_arg_opt).expanduser()
+                dec_is_dir_probe = (
+                    (os.path.lexists(str(dec_probe)) and stat.S_ISDIR(os.lstat(dec_probe).st_mode))
+                    or (not os.path.lexists(str(dec_probe)) and dec_probe.name.endswith(".d"))
+                )
+                if not dec_is_dir_probe:
                     protected_paths.append(dec_probe)
 
             protected_dirs: List[Any] = [
                 Path.cwd() / "assets.d",
                 runtime.paths.config_dir / "assets.d",
             ]
-            raw_assets_arg = getattr(args, "assets", None)
-            if raw_assets_arg is not None and str(raw_assets_arg).strip():
-                ap_probe = Path(str(raw_assets_arg)).expanduser()
-                if os.path.lexists(str(ap_probe)) and stat.S_ISDIR(os.lstat(ap_probe).st_mode):
+            if assets_arg_opt is not None:
+                ap_probe = Path(assets_arg_opt).expanduser()
+                ap_is_dir_probe = (
+                    (os.path.lexists(str(ap_probe)) and stat.S_ISDIR(os.lstat(ap_probe).st_mode))
+                    or (not os.path.lexists(str(ap_probe)) and ap_probe.name.endswith(".d"))
+                )
+                if ap_is_dir_probe:
                     protected_dirs.append(ap_probe)
-            if raw_dec_arg is not None and str(raw_dec_arg).strip():
-                protected_dirs.append(Path(str(raw_dec_arg)).expanduser().parent / "assets.d")
+            if dec_arg_opt is not None:
+                protected_dirs.append(Path(dec_arg_opt).expanduser().parent / "assets.d")
 
             def _cli_fragment_base_dir(cand: Path) -> Optional[Path]:
                 cand_abs = cand.expanduser().resolve(strict=False)
@@ -264,16 +587,19 @@ def run_defer_command(args: Any) -> int:
         )
         return 0
 
+    dec_str = _validate_cli_path(getattr(args, "decisions", None), "--decisions", required=True)
+    assert dec_str is not None
+
     db_path: Optional[Path] = None
-    if getattr(args, "db", None):
-        db_path = auth_db_fn(pfh, args.db, read_only=False)
+    if db_arg is not None:
+        db_path = auth_db_fn(pfh, db_arg, read_only=False)
         try:
             with db_cls(db_path) as _probe_db:
                 pass
         except (duckdb.Error, OSError, ValueError) as exc:
             raise VppError(f"Failed to open DuckDB workspace '{db_path}': {exc}", exit_code=1) from exc
 
-    raw_decisions = Path(str(args.decisions)).expanduser()
+    raw_decisions = Path(dec_str).expanduser()
     try:
         check_sym_fn(raw_decisions, label="Decisions Config")
         if os.path.lexists(str(raw_decisions)):
@@ -284,7 +610,27 @@ def run_defer_command(args: Any) -> int:
                 decisions_target = auth_out_fn(pfh, raw_decisions, label="Decisions Config")
             else:
                 raise ValueError(f"Refusing non-regular file for Decisions Config: {raw_decisions}")
+        elif raw_decisions.name.endswith(".d"):
+            if expected_sha256 is not None:
+                _validate_uncreated_target_before_occ(
+                    pfh, raw_decisions, label="Decisions Config", is_dir=True
+                )
+                raise VppError(
+                    f"Optimistic concurrency conflict on '{raw_decisions}': expected {expected_sha256}, "
+                    "current on-disk digest is absent.",
+                    exit_code=1,
+                )
+            decisions_target = auth_dir_fn(pfh, raw_decisions, label="Decisions Config")
         else:
+            if expected_sha256 is not None:
+                _validate_uncreated_target_before_occ(
+                    pfh, raw_decisions, label="Decisions Config", is_dir=False
+                )
+                raise VppError(
+                    f"Optimistic concurrency conflict on '{raw_decisions}': expected {expected_sha256}, "
+                    "current on-disk digest is absent.",
+                    exit_code=1,
+                )
             decisions_target = auth_out_fn(pfh, raw_decisions, label="Decisions Config")
     except VppError:
         raise

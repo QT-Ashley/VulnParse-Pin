@@ -164,6 +164,7 @@ def build_mcp_tool_specs(dispatcher: Any) -> List[McpToolSpec]:
                             "pre-kev",
                             "stale-assumption",
                             "handoff-unverified",
+                            "triage-unverified",
                         ],
                     },
                     "verify_handoffs": {
@@ -192,6 +193,21 @@ def build_mcp_tool_specs(dispatcher: Any) -> List[McpToolSpec]:
             },
             handler=dispatcher._handle_verify_manifest,
             required_scope="read",
+        ),
+        McpToolSpec(
+            name="vpp_list_triage_runs",
+            description="List recorded BOD 26-04 3-day forensic triage runs and readiness coverage KPIs for a run (read-only).",
+            input_schema={
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "run_id": {"type": "string", "description": "Optional run_id (defaults to latest populated run)."},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50},
+                },
+            },
+            handler=dispatcher._handle_list_triage_runs,
+            required_scope="read",
+            meta=app_and_model_meta,
         ),
         McpToolSpec(
             name="vpp_scan_and_diff",
@@ -244,6 +260,25 @@ def build_mcp_tool_specs(dispatcher: Any) -> List[McpToolSpec]:
                     "fragment_dir": {"type": "string"},
                     "expected_decisions_sha256": {"type": "string"},
                     "expected_sha256": {"type": "string"},
+                    "forensic_evidence": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "required": ["triage_id", "manifest_sha256", "verdict"],
+                        "properties": {
+                            "triage_id": {"type": "string"},
+                            "manifest_sha256": {"type": "string"},
+                            "verdict": {
+                                "type": "string",
+                                "enum": [
+                                    "CLEAN_NO_IOC_DETECTED",
+                                    "SUSPICIOUS_ESCALATE_IR",
+                                    "INCONCLUSIVE_MISSING_ARTIFACTS",
+                                ],
+                            },
+                            "verified_at_utc": {"type": "string"},
+                            "bundle_ref": {"type": "string"},
+                        },
+                    },
                 },
             },
             handler=dispatcher._handle_propose_deferral,
@@ -310,5 +345,31 @@ def build_mcp_tool_specs(dispatcher: Any) -> List[McpToolSpec]:
             handler=dispatcher._handle_create_handoff,
             write_required=True,
             required_scope="handoff",
+        ),
+        McpToolSpec(
+            name="vpp_create_triage_plan",
+            description="Build a deterministic BOD 26-04 3-day forensic TriagePlan@1.0 (and optional offline collection kit inside workspace), persisting into DuckDB triage_runs with a hash-chained ledger event.",
+            input_schema={
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "run_id": {"type": "string"},
+                    "strict_4factor": {"type": "boolean", "default": False},
+                    "include_14day": {"type": "boolean", "default": False},
+                    "cves": {"type": "array", "items": {"type": "string"}, "maxItems": 200},
+                    "asset_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 200},
+                    "handoff_id": {"type": "string", "pattern": "^hof_v1_[0-9a-f]{16}$"},
+                    "output_dir": {"type": "string"},
+                    "collection_workspace": {"type": "string"},
+                    "min_free_mb": {"type": "integer", "minimum": 1, "maximum": 1048576, "default": 512},
+                    "max_artifact_mb": {"type": "integer", "minimum": 1, "maximum": 4096, "default": 64},
+                    "max_bundle_mb": {"type": "integer", "minimum": 1, "maximum": 16384, "default": 256},
+                    "ml_mode": {"type": "string", "enum": ["off", "shadow", "active"], "default": "active"},
+                    "record_in_db": {"type": "boolean", "default": True},
+                },
+            },
+            handler=dispatcher._handle_create_triage_plan,
+            write_required=True,
+            required_scope="triage",
         ),
     ]

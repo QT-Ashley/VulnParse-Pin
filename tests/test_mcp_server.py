@@ -278,6 +278,7 @@ def test_stdio_protocol_and_all_7_readonly_tools(tmp_path: Path) -> None:
         "vpp_simulate_remediation",
         "vpp_diff_and_drift",
         "vpp_verify_manifest",
+        "vpp_list_triage_runs",
     ]
     overview_meta = next(t["_meta"] for t in tools if t["name"] == "vpp_run_overview")
     assert overview_meta["ui"]["resourceUri"] == WORKBENCH_RESOURCE_URI
@@ -614,7 +615,7 @@ def test_write_gated_scan_propose_deferral_and_export(
         ],
     )
     by_id = {r["id"]: r for r in resps}
-    assert len(by_id[1]["result"]["tools"]) == 11
+    assert len(by_id[1]["result"]["tools"]) == 13
     assert "vpp_create_handoff" in {t["name"] for t in by_id[1]["result"]["tools"]}
 
     scan_sc = by_id[2]["result"]["structuredContent"]
@@ -1084,10 +1085,47 @@ def test_rem01_and_mcp03_post_deferral_remediation_sync_and_fallback_suppression
         rows, _ = query_findings_page(db, "demo-current", limit=50)
         log4j_row = next(r for r in rows if r.get("primary_cve") == "CVE-2021-44228")
         log4j_fid = str(log4j_row["finding_id"])
+        log4j_asset_id = str(log4j_row["asset_id"])
         log4j_asset = str(
             log4j_row.get("ip_address")
             or log4j_row.get("hostname")
             or log4j_row.get("asset_id")
+        )
+
+    # Seed a verified CLEAN_NO_IOC_DETECTED triage_runs attestation covering log4j_row
+    with VppDatabase(db_path, read_only=False) as rw_db:
+        rw_db.execute(
+            """
+            INSERT OR REPLACE INTO triage_runs (
+                triage_id, run_id, handoff_id, created_at_utc, updated_at_utc,
+                schema_version, status, verdict, selector_json,
+                target_asset_ids_json, target_finding_ids_json, playbook_ids_json,
+                routing_trace_json, plan_sha256, manifest_sha256, plan_json,
+                manifest_json, bundle_path, ioc_hit_count, metadata_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                "trg_v1_0123456789abcdef",
+                "demo-current",
+                None,
+                "2026-06-01T00:00:00Z",
+                "2026-06-01T00:05:00Z",
+                "TriagePlan@1.0",
+                "VERIFIED",
+                "CLEAN_NO_IOC_DETECTED",
+                "{}",
+                json.dumps([log4j_asset_id]),
+                json.dumps([log4j_fid]),
+                json.dumps(["linux_os_baseline"]),
+                "{}",
+                "sha256:" + "0" * 64,
+                "sha256:" + "a" * 64,
+                json.dumps({"triage_id": "trg_v1_0123456789abcdef", "run_id": "demo-current"}),
+                json.dumps({"triage_id": "trg_v1_0123456789abcdef", "run_id": "demo-current"}),
+                None,
+                0,
+                "{}",
+            ],
         )
 
     plan_before = _rpc_stdio_exchange(
@@ -1115,6 +1153,11 @@ def test_rem01_and_mcp03_post_deferral_remediation_sync_and_fallback_suppression
                         "owner": "secops@acme.test",
                         "expires_at": "2028-12-31",
                         "assumptions": {"in_kev": True, "max_cvss": 10.0},
+                        "forensic_evidence": {
+                            "triage_id": "trg_v1_0123456789abcdef",
+                            "manifest_sha256": "sha256:" + "a" * 64,
+                            "verdict": "CLEAN_NO_IOC_DETECTED",
+                        },
                     },
                 },
             }

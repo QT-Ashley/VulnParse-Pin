@@ -7,6 +7,7 @@ import contextlib
 from dataclasses import asdict
 from datetime import datetime, timezone
 import hashlib
+import hmac
 import json
 import math
 import re
@@ -479,12 +480,201 @@ def _evaluate_default_decision(
     return "P4", "OAL-3", "Track", "Fix on Upgrade", None, reasons, False
 
 
+_BOD_3DAY_SLA_BUCKET = "3-day + Forensic Triage"
+_FORENSIC_CLEAN_VERDICT = "CLEAN_NO_IOC_DETECTED"
+_FORENSIC_SUSPICIOUS_VERDICT = "SUSPICIOUS_ESCALATE_IR"
+_FORENSIC_VALID_STATUSES: FrozenSet[str] = frozenset({"PACKED", "VERIFIED"})
+
+
+def _normalize_sha256_hex(val: Any) -> str:
+    if not isinstance(val, str):
+        return ""
+    s = val.strip().lower()
+    if s.startswith("sha256:"):
+        s = s[7:].strip()
+    return s
+
+
+def _normalize_str_set(raw: Any) -> FrozenSet[str]:
+    if raw is None:
+        return frozenset()
+    if isinstance(raw, str):
+        return frozenset(s.strip() for s in _parse_json_list(raw) if str(s or "").strip())
+    if isinstance(raw, (list, tuple, set, frozenset)):
+        return frozenset(str(x).strip() for x in raw if x is not None and str(x).strip())
+    return frozenset()
+
+
+def _load_run_triage_runs_map(conn: Any, run_id: str) -> Dict[str, Dict[str, Any]]:
+    """Load `triage_runs` rows strictly scoped to `run_id` for BOD 26-04 attestation checks."""
+    from vulnparse_pin.storage.repositories import _table_exists
+
+    out: Dict[str, Dict[str, Any]] = {}
+    if conn is None or not _table_exists(conn, "triage_runs"):
+        return out
+    for tr_tid, tr_sha, tr_verdict, tr_status, tr_assets_json, tr_fids_json, tr_updated in conn.execute(
+        """
+        SELECT
+            triage_id,
+            manifest_sha256,
+            verdict,
+            status,
+            target_asset_ids_json,
+            target_finding_ids_json,
+            updated_at_utc
+        FROM triage_runs
+        WHERE run_id = ?
+        ORDER BY updated_at_utc ASC
+        """,
+        [str(run_id)],
+    ).fetchall():
+        if not tr_tid:
+            continue
+        tid_s = str(tr_tid).strip()
+        if not tid_s:
+            continue
+        out[tid_s] = {
+            "run_id": str(run_id),
+            "triage_id": tid_s,
+            "manifest_sha256": tr_sha,
+            "verdict": tr_verdict,
+            "status": tr_status,
+            "target_asset_ids": _normalize_str_set(tr_assets_json),
+            "target_finding_ids": _normalize_str_set(tr_fids_json),
+            "updated_at_utc": tr_updated,
+        }
+    return out
+
+
+def _validate_forensic_triage_db_attestation(
+    *,
+    fe_tid: str,
+    fe_sha: str,
+    asset_id: str,
+    finding_id: str,
+    triage_runs_by_id: Optional[Dict[str, Dict[str, Any]]],
+    run_id_label: str = "",
+) -> Tuple[List[str], List[str]]:
+    """
+    Validate a waiver's `forensic_evidence` against DB-backed `triage_runs` rows for the current run.
+
+    Enforces fail-closed:
+      1. `triage_id` must exist in `triage_runs` for this run (`forensic_triage_unregistered`).
+      2. Stored row `status` must be `PACKED` or `VERIFIED` and `verdict == CLEAN_NO_IOC_DETECTED`
+         (`forensic_triage_not_clean`).
+      3. Normalized 64-hex `manifest_sha256` must match via `hmac.compare_digest`
+         (`forensic_triage_digest_mismatch`).
+      4. Stored row must cover non-empty `(asset_id, finding_id)` (`forensic_triage_scope_mismatch`).
+      5. No covering row in the same run may have `verdict == SUSPICIOUS_ESCALATE_IR`, and no
+         strictly newer `PACKED`/`VERIFIED` covering row may have a non-clean verdict
+         (`forensic_triage_not_clean`).
+    """
+    violated: List[str] = []
+    reasons: List[str] = []
+    if triage_runs_by_id is None or fe_tid not in triage_runs_by_id:
+        violated.append("forensic_triage_unregistered")
+        run_sfx = f" for run '{run_id_label}'" if run_id_label else " for the current run"
+        reasons.append(
+            f"BOD-26-04: forensic_evidence triage_id '{fe_tid or 'missing'}' is not registered "
+            f"in DuckDB triage_runs{run_sfx}"
+        )
+        return violated, reasons
+
+    db_row = triage_runs_by_id[fe_tid]
+    db_status = str(db_row.get("status") or "").strip().upper()
+    db_verdict = str(db_row.get("verdict") or "").strip()
+    db_sha = _normalize_sha256_hex(db_row.get("manifest_sha256"))
+    if db_status not in _FORENSIC_VALID_STATUSES:
+        if "forensic_triage_not_clean" not in violated:
+            violated.append("forensic_triage_not_clean")
+        reasons.append(
+            f"BOD-26-04: stored triage_runs status for {fe_tid} is '{db_status or 'UNKNOWN'}', "
+            "expected PACKED or VERIFIED"
+        )
+    if db_verdict != _FORENSIC_CLEAN_VERDICT:
+        if "forensic_triage_not_clean" not in violated:
+            violated.append("forensic_triage_not_clean")
+        reasons.append(
+            f"BOD-26-04: stored triage_runs verdict for {fe_tid} is "
+            f"'{db_verdict or 'UNPACKED'}', expected {_FORENSIC_CLEAN_VERDICT}"
+        )
+    if not db_sha or not fe_sha or not hmac.compare_digest(db_sha, fe_sha):
+        if "forensic_triage_digest_mismatch" not in violated:
+            violated.append("forensic_triage_digest_mismatch")
+        reasons.append(
+            f"BOD-26-04: forensic_evidence manifest_sha256 disagrees with stored "
+            f"triage_runs record for {fe_tid}"
+        )
+
+    cur_aid = str(asset_id or "").strip()
+    cur_fid = str(finding_id or "").strip()
+    row_aids = _normalize_str_set(
+        db_row.get("target_asset_ids")
+        if "target_asset_ids" in db_row
+        else db_row.get("target_asset_ids_json")
+    )
+    row_fids = _normalize_str_set(
+        db_row.get("target_finding_ids")
+        if "target_finding_ids" in db_row
+        else db_row.get("target_finding_ids_json")
+    )
+    if (not row_aids) or (cur_aid not in row_aids) or (not row_fids) or (cur_fid not in row_fids):
+        if "forensic_triage_scope_mismatch" not in violated:
+            violated.append("forensic_triage_scope_mismatch")
+        reasons.append(
+            f"BOD-26-04: stored triage_runs record '{fe_tid}' does not cover "
+            f"asset '{cur_aid}' and finding '{cur_fid}'"
+        )
+
+    db_updated = str(db_row.get("updated_at_utc") or "").strip()
+    if cur_aid and cur_fid:
+        for other in triage_runs_by_id.values():
+            other_aids = _normalize_str_set(
+                other.get("target_asset_ids")
+                if "target_asset_ids" in other
+                else other.get("target_asset_ids_json")
+            )
+            other_fids = _normalize_str_set(
+                other.get("target_finding_ids")
+                if "target_finding_ids" in other
+                else other.get("target_finding_ids_json")
+            )
+            if cur_aid not in other_aids or cur_fid not in other_fids:
+                continue
+            other_tid = str(other.get("triage_id") or "").strip()
+            other_verdict = str(other.get("verdict") or "").strip()
+            other_status = str(other.get("status") or "").strip().upper()
+            other_updated = str(other.get("updated_at_utc") or "").strip()
+            if other_verdict == _FORENSIC_SUSPICIOUS_VERDICT:
+                if "forensic_triage_not_clean" not in violated:
+                    violated.append("forensic_triage_not_clean")
+                reasons.append(
+                    f"BOD-26-04: active {_FORENSIC_SUSPICIOUS_VERDICT} triage run "
+                    f"'{other_tid or fe_tid}' covers asset '{cur_aid}' and finding '{cur_fid}'"
+                )
+            elif (
+                other_status in _FORENSIC_VALID_STATUSES
+                and other_verdict != _FORENSIC_CLEAN_VERDICT
+                and ((not db_updated) or (not other_updated) or (other_updated >= db_updated))
+            ):
+                if "forensic_triage_not_clean" not in violated:
+                    violated.append("forensic_triage_not_clean")
+                reasons.append(
+                    f"BOD-26-04: competing/newer triage run '{other_tid}' for asset '{cur_aid}' and "
+                    f"finding '{cur_fid}' has non-clean verdict '{other_verdict or 'UNKNOWN'}'"
+                )
+    return violated, reasons
+
+
 def _reconcile_decision_registry(
     registry: Optional["DecisionsRegistry"],
     *,
     asset_context: Dict[str, Any],
     finding_facts: Dict[str, Any],
     now_utc: Optional[Any] = None,
+    profile: str = "default",
+    sla_bucket: Optional[str] = None,
+    triage_runs_by_id: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Tuple[str, Optional[str], Dict[str, Any], List[str]]:
     if registry is None:
         return "active", None, {}, []
@@ -493,28 +683,74 @@ def _reconcile_decision_registry(
     if not ev.matched:
         return "active", None, {}, []
 
+    violated: List[str] = list(ev.violated_predicates)
+    reasons: List[str] = list(ev.reasons)
+    fe_obj: Optional[Dict[str, Any]] = (
+        dict(ev.forensic_evidence) if isinstance(ev.forensic_evidence, dict) else None
+    )
+
+    if (
+        str(profile or "").strip().lower() == "bod-26-04"
+        and str(sla_bucket or "").strip().lower().startswith("3-day")
+        and ev.decision_status in ("deferred", "accepted", "mitigated")
+    ):
+        if fe_obj is None:
+            if "forensic_triage_missing" not in violated:
+                violated.append("forensic_triage_missing")
+            reasons.append(
+                "BOD-26-04: 3-day tier waiver requires verified CLEAN_NO_IOC_DETECTED forensic_evidence"
+            )
+        else:
+            fe_verdict = str(fe_obj.get("verdict") or "").strip()
+            fe_tid = str(fe_obj.get("triage_id") or "").strip()
+            if fe_verdict != _FORENSIC_CLEAN_VERDICT:
+                if "forensic_triage_not_clean" not in violated:
+                    violated.append("forensic_triage_not_clean")
+                reasons.append(
+                    f"BOD-26-04: forensic_evidence verdict is '{fe_verdict or 'missing'}', "
+                    f"expected {_FORENSIC_CLEAN_VERDICT}"
+                )
+            else:
+                att_viols, att_reasons = _validate_forensic_triage_db_attestation(
+                    fe_tid=fe_tid,
+                    fe_sha=_normalize_sha256_hex(fe_obj.get("manifest_sha256")),
+                    asset_id=str(asset_context.get("asset_id") or "").strip(),
+                    finding_id=str(finding_facts.get("vuln_id") or finding_facts.get("finding_id") or "").strip(),
+                    triage_runs_by_id=triage_runs_by_id,
+                )
+                for av in att_viols:
+                    if av not in violated:
+                        violated.append(av)
+                for ar in att_reasons:
+                    if ar not in reasons:
+                        reasons.append(ar)
+
+    effective_validity = "valid" if not violated else "invalidated"
+
     notes: List[str] = []
     if ev.decision_status == "deferred":
-        status = "deferred_valid" if ev.status == "valid" else "deferred_invalidated"
+        status = "deferred_valid" if effective_validity == "valid" else "deferred_invalidated"
     elif ev.decision_status == "accepted":
-        status = "accepted_valid" if ev.status == "valid" else "accepted_invalidated"
+        status = "accepted_valid" if effective_validity == "valid" else "accepted_invalidated"
     elif ev.decision_status == "mitigated":
-        status = "mitigated"
+        status = "mitigated" if effective_validity == "valid" else "mitigated_invalidated"
     else:
         status = "active"
 
-    state = {
+    state: Dict[str, Any] = {
         "decision_id": ev.decision_id,
         "registry_status": ev.decision_status,
-        "validity": ev.status,
+        "validity": effective_validity,
         "assumed_state": dict(ev.assumed_state),
-        "violated_predicates": list(ev.violated_predicates),
-        "reasons": list(ev.reasons),
+        "violated_predicates": violated,
+        "reasons": reasons,
         "owner": ev.owner,
         "expires_at": ev.expires_at,
     }
-    if ev.status == "invalidated":
-        preds = ", ".join(ev.violated_predicates) or "assumption_violated"
+    if fe_obj is not None:
+        state["forensic_evidence"] = fe_obj
+    if effective_validity == "invalidated":
+        preds = ", ".join(violated) or "assumption_violated"
         notes.append(f"invalidated({ev.decision_id}: {preds})")
     else:
         notes.append(f"{status}({ev.decision_id})")
@@ -676,6 +912,8 @@ class TriageDecisionPass(Pass):
     name: str = "Triage"
     version: str = "2.0"
     requires_passes: tuple[str, ...] = ("Scoring@3.0", "ACI@2.0")
+    _load_run_triage_runs_map = staticmethod(_load_run_triage_runs_map)
+    _validate_forensic_triage_db_attestation = staticmethod(_validate_forensic_triage_db_attestation)
 
     def __init__(
         self,
@@ -823,6 +1061,12 @@ class TriageDecisionPass(Pass):
                     if fc_fid and fc_cve:
                         tmp_fc.setdefault(str(fc_fid), []).append(str(fc_cve))
             vex_fc_by_finding = {k: tuple(dict.fromkeys(v)) for k, v in tmp_fc.items()}
+
+        triage_runs_by_id: Dict[str, Dict[str, Any]] = (
+            _load_run_triage_runs_map(conn, run_id)
+            if (profile == "bod-26-04" and has_registry)
+            else {}
+        )
 
         cursor = conn.cursor()
         cursor.execute(
@@ -998,11 +1242,14 @@ class TriageDecisionPass(Pass):
                         verified_exploit = bool(trace.get("verified_exploit", False))
                         epss = _norm_prob(trace.get("epss_score"))
                         epss_pct = _norm_prob(trace.get("epss_percentile"))
-                        internet_facing = bool(
-                            trace.get("internet_facing")
-                            if trace.get("internet_facing") is not None
-                            else a_internet_facing
+                        raw_trace_facing = trace.get("internet_facing")
+                        raw_facing = (
+                            a_internet_facing
+                            if a_internet_facing is not None
+                            else raw_trace_facing
                         )
+                        actual_facing: Any = raw_facing
+                        internet_facing = bool(actual_facing) if isinstance(actual_facing, bool) else False
                         declared_crit = str(
                             trace.get("declared_criticality") or a_declared_crit or ""
                         ).strip().lower()
@@ -1264,7 +1511,7 @@ class TriageDecisionPass(Pass):
                                     "ip_address": ip_address,
                                     "target_uri": target_uri,
                                     "image_or_repo": image_or_repo,
-                                    "internet_facing": internet_facing,
+                                    "internet_facing": actual_facing,
                                     "aliases": aliases_by_asset.get(asset_id, ()),
                                 },
                                 finding_facts={
@@ -1278,10 +1525,13 @@ class TriageDecisionPass(Pass):
                                     "in_kev": in_kev,
                                     "epss_score": epss if _is_valid_finite_number(raw_epss) else raw_epss,
                                     "epss_percentile": epss_pct if _is_valid_finite_number(raw_epss_pct) else raw_epss_pct,
-                                    "internet_facing": internet_facing,
+                                    "internet_facing": actual_facing,
                                     "cvss_score": cvss_score_val if _is_valid_finite_number(raw_cvss) else raw_cvss,
                                 },
                                 now_utc=self._now_utc,
+                                profile=profile,
+                                sla_bucket=sla_bucket,
+                                triage_runs_by_id=triage_runs_by_id,
                             )
                             rationale_parts.extend(dec_notes)
 
@@ -1547,10 +1797,18 @@ class TriageDecisionPass(Pass):
         vex_suppressed = 0
         vex_conflict_overrides = 0
         ledger = getattr(getattr(ctx, "services", None), "ledger", None)
+        sr_db = getattr(ctx, "db", None) or getattr(getattr(ctx, "services", None), "db", None)
+        sr_rid = getattr(ctx, "run_id", None) or getattr(getattr(ctx, "services", None), "run_id", None)
+        sr_conn = _resolve_duckdb_conn(sr_db) if (sr_db is not None and sr_rid is not None) else None
+        sr_triage_runs: Dict[str, Dict[str, Any]] = (
+            _load_run_triage_runs_map(sr_conn, str(sr_rid))
+            if (sr_conn is not None and sr_rid is not None and profile == "bod-26-04")
+            else {}
+        )
 
         for asset in scan.assets:
             aid = str(getattr(asset, "asset_id", None) or getattr(asset, "ip_address", "") or "")
-            a_facing = bool(getattr(asset, "internet_facing", False))
+            a_facing_raw = getattr(asset, "internet_facing", None)
             a_crit = str(getattr(asset, "declared_criticality", None) or getattr(asset, "criticality", None) or "").strip().lower()
             for f in asset.findings:
                 total_triaged += 1
@@ -1572,7 +1830,9 @@ class TriageDecisionPass(Pass):
                 ver_exp = bool(trace.get("verified_exploit", getattr(f, "verified_exploit", False)))
                 epss = _norm_prob(trace.get("epss_score", getattr(f, "epss_score", None)))
                 epss_pct = _norm_prob(trace.get("epss_percentile", getattr(f, "epss_percentile", None)))
-                facing = bool(trace.get("internet_facing") if trace.get("internet_facing") is not None else a_facing)
+                raw_trace_facing = trace.get("internet_facing")
+                actual_facing: Any = a_facing_raw if a_facing_raw is not None else raw_trace_facing
+                facing = bool(actual_facing) if isinstance(actual_facing, bool) else False
                 track = str(trace.get("scoring_track") or ("cve_threat" if getattr(f, "cves", None) else "exposure_weakness")).lower()
                 sig_rel = _norm_float(trace.get("signal_reliability"), 0.70)
                 det_mode = str(getattr(f, "detection_mode", None) or trace.get("detection_mode") or "").strip().lower()
@@ -1651,7 +1911,7 @@ class TriageDecisionPass(Pass):
                         "asset_id": aid,
                         "hostname": getattr(asset, "hostname", None),
                         "ip_address": getattr(asset, "ip_address", None),
-                        "internet_facing": facing,
+                        "internet_facing": actual_facing,
                     },
                     finding_facts={
                         "primary_cve": (getattr(f, "cves", None) or [None])[0],
@@ -1664,10 +1924,13 @@ class TriageDecisionPass(Pass):
                         "in_kev": in_kev,
                         "epss_score": epss if _is_valid_finite_number(raw_epss) else raw_epss,
                         "epss_percentile": epss_pct if _is_valid_finite_number(raw_epss_pct) else raw_epss_pct,
-                        "internet_facing": facing,
+                        "internet_facing": actual_facing,
                         "cvss_score": _norm_float(raw_cvss, 0.0) if _is_valid_finite_number(raw_cvss) else raw_cvss,
                     },
                     now_utc=self._now_utc,
+                    profile=profile,
+                    sla_bucket=sla_bucket,
+                    triage_runs_by_id=sr_triage_runs,
                 )
                 rparts.extend(dec_notes)
                 vex_status_sr: Optional[str] = None

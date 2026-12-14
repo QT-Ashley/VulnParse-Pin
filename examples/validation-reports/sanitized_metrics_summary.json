@@ -538,7 +538,8 @@
       "new_pre_kev_count": 2,
       "handoffs_verified": 0,
       "handoffs_closed": 0,
-      "handoffs_unverified": 0
+      "handoffs_unverified": 0,
+      "unverified_3day_triage_count": 6
     }
   },
   "simulations": {

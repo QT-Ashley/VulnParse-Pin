@@ -26,7 +26,21 @@ Ready-to-use configuration files, CI pipelines, workflow scripts, and deployment
 
 ## v2.2.0 Interactive, GitOps & Closed-Loop Quick Recipes
 
-In addition to the CI pipelines and workflow scripts above, `v2.2.0` adds closed-loop remediation handoffs, zero-server GitOps overlay directories (`assets.d/` and `decisions.d/`), OCSF cloud ingestion, native VEX governance, and enterprise CMDB compilers:
+In addition to the CI pipelines and workflow scripts above, `v2.2.0` adds automated CISA BOD 26-04 3-day forensic triage (`vpp triage`), closed-loop remediation handoffs, zero-server GitOps overlay directories (`assets.d/` and `decisions.d/`), OCSF cloud ingestion, native VEX governance, and enterprise CMDB compilers:
+
+- **BOD 26-04 3-Day Forensic Triage (`vpp triage`):** Route active 3-day findings to CISA 6-step playbooks, collect read-only host artifacts, pack and seal a `TriageEvidenceManifest@1.0` bundle, and verify integrity before patching or deferring.
+
+```bash
+# 1. Generate a forensic triage kit for 3-day findings in .vpp.db
+vpp triage plan --db .vpp.db --output-dir out/triage-kit
+
+# 2. Analyze collected artifacts and seal a deterministic .tar.gz evidence bundle
+vpp triage pack --plan out/triage-kit/triage_plan.json --artifacts-dir collected/ \
+  --archive out/evidence-bundle.tar.gz --db .vpp.db
+
+# 3. Verify bundle integrity and attest VERIFIED status in .vpp.db
+vpp triage verify out/evidence-bundle.tar.gz --db .vpp.db
+```
 
 - **Closed-loop remediation handoffs (`vpp export` + `vpp diff --verify-handoff`):** Package ranked `Remediation@1.0` actions into a signed `RemediationHandoff@1.0` PR bundle, apply patches, and verify closure (`VERIFIED_CLOSED`) in CI (ready-to-copy templates: [`ci/github-actions-vpp-closed-loop-gitops.yml`](ci/github-actions-vpp-closed-loop-gitops.yml) and [`ci/gitlab-ci-vpp-closed-loop-gitops.yml`](ci/gitlab-ci-vpp-closed-loop-gitops.yml)).
 
@@ -78,7 +92,7 @@ vpp simulate --db .vpp.db --goal clear-kev --output-md qbr_outbrief.md --output-
 vpp export --db .vpp.db --format simulator-html -o simulator.html
 ```
 
-- **Local browser workbench (`vpp gui` / `vpp demo --gui`):** Explore findings, score traces, Pre-KEV signals, Shadow IT, Handoff Builder, Copy GitOps Fragment YAML, and the What-If Simulator in a zero-CDN local browser UI (read-only by default).
+- **Local browser workbench (`vpp gui` / `vpp demo --gui`):** Explore findings, score traces, Pre-KEV signals, Shadow IT, Handoff Builder, Copy GitOps Fragment YAML, the What-If Simulator, and Tab **8. Forensic Triage** in a zero-CDN local browser UI (read-only by default).
 
 ```bash
 # Try the 100% offline bundled demo and open the local browser workbench
@@ -100,6 +114,7 @@ vpp gui --db .vpp.db --allow-write --assets assets.d/ --decisions decisions.d/
 
 ## Related Documentation
 
+- [BOD 26-04 Forensic Triage Tutorial](../documentation/docs/BOD%2026-04%20Forensic%20Triage%20Tutorial.md)
 - [Remediation Handoff and GitOps Workflows](../documentation/docs/Remediation%20Handoff%20and%20GitOps%20Workflows.md)
 - [Accuracy and Validation Benchmarks](../documentation/docs/Accuracy%20and%20Validation%20Benchmarks.md)
 - [Operational Validation Case Study](../documentation/docs/Operational_Validation_Case_Study.md)

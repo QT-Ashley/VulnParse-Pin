@@ -18,7 +18,7 @@ Traditional vulnerability pipelines stop at **finding enumeration**: *"Scanner A
 ```mermaid
 flowchart LR
     Inputs["Multi-Scanner & Cloud Inputs\nNessus XML/CSV · Qualys XML/CSV\nOpenVAS · SARIF · OCSF · Nuclei · --nmap"] --> Norm["Streaming Normalizer\nXXE-hardened lxml · C JSONDecoder\nBounded .gz"]
-    Ctx["Context, VEX & GitOps Overlays\nassets.yaml / assets.d/ (vpp assets)\ndecisions.yaml / decisions.d/ · --vex"] --> DB[("DuckDB .vpp.db\n16 columnar tables\naid_v2_ / fid_v2_")]
+    Ctx["Context, VEX & GitOps Overlays\nassets.yaml / assets.d/ (vpp assets)\ndecisions.yaml / decisions.d/ · --vex"] --> DB[("DuckDB .vpp.db\n17 columnar tables\naid_v2_ / fid_v2_")]
     Intel["Signed Threat Intel\nNVD > CNA > GHSA > OSV\nKEV · VulnCheck/EUVD · EPSS v5 · Pre-KEV"] --> DB
     Norm --> DB
     DB --> Passes["Deterministic Pass DAG\nNmapAdapter@1.0 -> ACI@2.0 / ML ACI@3.0\nScoring@3.0 -> Triage@2.0\nRemediation@1.0 -> TopN@2.0"]
@@ -42,7 +42,7 @@ mkdir -p /tmp/vpp-tour && cd /tmp/vpp-tour
 # (including remediation_simulator.html), and opens the Textual TUI against .vpp-demo.db:
 vpp demo
 
-# Or launch the built-in 7-tab browser GUI (works on core install; read-only on 127.0.0.1:8787):
+# Or launch the built-in 8-tab browser GUI (works on core install; read-only on 127.0.0.1:8787):
 vpp demo --gui
 ```
 
@@ -146,7 +146,7 @@ Every score carries an auditable JSON `score_trace` broken down component-by-com
 
 ### Built-In Browser Workbench (`vpp gui` — Zero Optional Extras)
 
-Included in the core install (no `[ui]` or `[mcp]` extra needed), `vpp gui` launches a hardened stdlib HTTP server (`127.0.0.1:8787`, read-only by default, with `--allowed-host`, `Sec-Fetch-Site`, `Origin`, `Referer`, `X-VPP-CSRF`, and `ETag`/`If-Match` `409 Conflict` guards) serving the unified 7-tab zero-CDN HTML/JS workbench (`Overview`, `What-If Simulator`, `Findings & Trace`, `Assets & Shadow IT`, `Deferrals & Waivers`, `Diff & Drift`, `Exports & Proof`), including the **Handoff Builder**, **Shadow-IT Quick-Tag**, and **Copy GitOps Fragment YAML**:
+Included in the core install (no `[ui]` or `[mcp]` extra needed), `vpp gui` launches a hardened stdlib HTTP server (`127.0.0.1:8787`, read-only by default, with `--allowed-host`, `Sec-Fetch-Site`, `Origin`, `Referer`, `X-VPP-CSRF`, and `ETag`/`If-Match` `409 Conflict` guards) serving the unified 8-tab zero-CDN HTML/JS workbench (`Overview`, `What-If Simulator`, `Findings & Trace`, `Assets & Shadow IT`, `Deferrals & Waivers`, `Diff & Drift`, `Exports & Proof`, `Forensic Triage`), including the **Handoff Builder**, **Shadow-IT Quick-Tag**, **Copy GitOps Fragment YAML**, and **Forensic Triage** (live Copy CLI bar, read-only plan preview, Markdown/script inspector, and `--allow-write` plan/pack/verify):
 
 ```bash
 # Read-only exploration of .vpp-demo.db

@@ -1651,6 +1651,40 @@ async def test_tui_deferral_modal_validates_future_expiry_assumptions_and_inline
             in_kev=False,
             internet_facing=False,
         )
+        # BOD 26-04 3-day KEV waivers require a verified CLEAN_NO_IOC_DETECTED triage_runs record
+        db.execute(
+            """
+            INSERT OR REPLACE INTO triage_runs (
+                triage_id, run_id, handoff_id, created_at_utc, updated_at_utc,
+                schema_version, status, verdict, selector_json,
+                target_asset_ids_json, target_finding_ids_json, playbook_ids_json,
+                routing_trace_json, plan_sha256, manifest_sha256, plan_json,
+                manifest_json, bundle_path, ioc_hit_count, metadata_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                "trg_v1_0123456789abcdef",
+                "run-tui-r2c008",
+                None,
+                "2026-06-01T00:00:00Z",
+                "2026-06-01T00:05:00Z",
+                "TriagePlan@1.0",
+                "VERIFIED",
+                "CLEAN_NO_IOC_DETECTED",
+                "{}",
+                json.dumps(["aid-kev"]),
+                json.dumps(["f-kev-1"]),
+                json.dumps(["linux_os_baseline"]),
+                "{}",
+                "sha256:" + "0" * 64,
+                "sha256:" + "a" * 64,
+                json.dumps({"triage_id": "trg_v1_0123456789abcdef", "run_id": "run-tui-r2c008"}),
+                json.dumps({"triage_id": "trg_v1_0123456789abcdef", "run_id": "run-tui-r2c008"}),
+                None,
+                0,
+                "{}",
+            ],
+        )
 
     today_utc = datetime.now(timezone.utc).date()
     yesterday_str = (today_utc - timedelta(days=1)).isoformat()

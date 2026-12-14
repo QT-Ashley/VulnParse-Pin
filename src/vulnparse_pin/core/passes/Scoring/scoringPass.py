@@ -1435,7 +1435,7 @@ class ScoringV3Pass(Pass):
         detection_mode: Optional[str],
         signal_reliability: float,
         asset_inventory_status: Optional[str],
-        internet_facing: bool,
+        internet_facing: Optional[bool],
         declared_criticality: Optional[str],
         ml_aci_overlay: Optional[Tuple[float, Dict[str, Any]]] = None,
         profile: str = "default",
@@ -1596,7 +1596,7 @@ class ScoringV3Pass(Pass):
             "euvd_score": None,
         }
 
-        exposure_pts = float(pol.exposure_bonus) if internet_facing else 0.0
+        exposure_pts = float(pol.exposure_bonus) if bool(internet_facing) else 0.0
         crit_key = str(declared_criticality or "").strip().lower()
         crit_pts = float(pol.criticality_bonuses.get(crit_key, 0.0))
         ml_uplift = max(0.0, float(ml_aci_overlay[0])) if ml_aci_overlay is not None else 0.0
@@ -1683,7 +1683,7 @@ class ScoringV3Pass(Pass):
             "detection_mode": detection_mode,
             "signal_reliability": round(signal_reliability, 4),
             "asset_inventory_status": asset_inventory_status,
-            "internet_facing": bool(internet_facing),
+            "internet_facing": bool(internet_facing) if internet_facing is not None else None,
             "declared_criticality": declared_criticality,
             "breakdown": {
                 "cvss_points": round(float(primary["cvss_score"]), 4),
@@ -1720,7 +1720,7 @@ class ScoringV3Pass(Pass):
         detection_mode: Optional[str],
         signal_reliability: float,
         asset_inventory_status: Optional[str],
-        internet_facing: bool,
+        internet_facing: Optional[bool],
         declared_criticality: Optional[str],
         ml_aci_overlay: Optional[Tuple[float, Dict[str, Any]]] = None,
     ) -> Tuple[float, float, str, Dict[str, Any]]:
@@ -1770,7 +1770,7 @@ class ScoringV3Pass(Pass):
 
         aci_chain_bonus = float(exp_cfg.get("aci_chain_bonus", 1.0)) if aci_chains else 0.0
         cwe_bonus = float(exp_cfg.get("cwe_high_impact_bonus", 1.5)) if any(c in _HIGH_IMPACT_CWES for c in cwes) else 0.0
-        exposure_pts = float(exp_cfg.get("exposure_bonus", 1.5)) if internet_facing else 0.0
+        exposure_pts = float(exp_cfg.get("exposure_bonus", 1.5)) if bool(internet_facing) else 0.0
 
         ml_uplift = max(0.0, float(ml_aci_overlay[0])) if ml_aci_overlay is not None else 0.0
         unweighted_raw = base_score + aci_cap_bonus + aci_chain_bonus + cwe_bonus + exposure_pts
@@ -1812,7 +1812,7 @@ class ScoringV3Pass(Pass):
             "detection_mode": detection_mode,
             "signal_reliability": round(signal_reliability, 4),
             "asset_inventory_status": asset_inventory_status,
-            "internet_facing": bool(internet_facing),
+            "internet_facing": bool(internet_facing) if internet_facing is not None else None,
             "declared_criticality": declared_criticality,
             "breakdown": {
                 "base_score": round(base_score, 4),
@@ -2163,7 +2163,9 @@ class ScoringV3Pass(Pass):
             else:
                 cve_tuple = ()
 
-            facing_bool = bool(internet_facing)
+            facing_opt: Optional[bool] = (
+                bool(internet_facing) if internet_facing is not None else None
+            )
             exploit_bool = bool(exploit_ev)
             sr_key = (detection_mode, explicit_rel, ing_conf)
             sig_rel = sig_rel_memo.get(sr_key)
@@ -2195,7 +2197,7 @@ class ScoringV3Pass(Pass):
                     detection_mode,
                     sig_rel,
                     exploit_bool,
-                    facing_bool,
+                    facing_opt,
                     declared_crit,
                     inv_status,
                     caps_json,
@@ -2215,7 +2217,7 @@ class ScoringV3Pass(Pass):
                     sig_rel,
                     exploit_bool,
                     cwes_json,
-                    facing_bool,
+                    facing_opt,
                     declared_crit,
                     inv_status,
                     caps_json,
@@ -2256,7 +2258,7 @@ class ScoringV3Pass(Pass):
                         detection_mode=detection_mode,
                         signal_reliability=sig_rel,
                         asset_inventory_status=inv_status,
-                        internet_facing=facing_bool,
+                        internet_facing=facing_opt,
                         declared_criticality=declared_crit,
                         ml_aci_overlay=ml_overlay,
                         profile=profile,
@@ -2275,7 +2277,7 @@ class ScoringV3Pass(Pass):
                         detection_mode=detection_mode,
                         signal_reliability=sig_rel,
                         asset_inventory_status=inv_status,
-                        internet_facing=facing_bool,
+                        internet_facing=facing_opt,
                         declared_criticality=declared_crit,
                         ml_aci_overlay=ml_overlay,
                     )
@@ -2943,7 +2945,10 @@ class ScoringV3Pass(Pass):
         for asset in scan.assets:
             aid = str(getattr(asset, "asset_id", None) or getattr(asset, "ip_address", None) or "SENTINEL:AssetID_Missing")
             assets_by_id[aid] = asset
-            internet_facing = bool(getattr(asset, "internet_facing", False))
+            raw_asset_facing = getattr(asset, "internet_facing", None)
+            internet_facing: Optional[bool] = (
+                bool(raw_asset_facing) if raw_asset_facing is not None else None
+            )
             declared_crit = getattr(asset, "declared_criticality", None) or getattr(asset, "criticality", None)
             inv_status = getattr(asset, "inventory_status", None)
 

@@ -99,7 +99,7 @@ Using [`pipx`](https://pipx.pypa.io/) or [`uv`](https://docs.astral.sh/uv/) inst
   pipx install "vulnparse-pin[ui,mcp]"
   ```
 
-- **Core headless CLI & Browser Workbench (minimal dependencies; includes built-in `vpp gui` 7-tab browser workbench, stdlib `vpp mcp`, `vpp assets`, `vpp simulate`, and core ML inference):**
+- **Core headless CLI & Browser Workbench (minimal dependencies; includes built-in `vpp gui` 8-tab browser workbench, stdlib `vpp mcp`, `vpp assets`, `vpp simulate`, `vpp triage`, and core ML inference):**
 
   ```bash
   pipx install vulnparse-pin
@@ -153,7 +153,7 @@ Using [`pipx`](https://pipx.pypa.io/) or [`uv`](https://docs.astral.sh/uv/) inst
 
 | Optional Extra | Packages | Purpose |
 | --- | --- | --- |
-| *(Core install)* | *(stdlib + core dependencies)* | Includes `vpp gui` (7-tab zero-CDN browser workbench), `vpp assets`, `vpp simulate`, stdlib `vpp mcp`, and core ML inference — **zero optional extras required** |
+| *(Core install)* | *(stdlib + core dependencies)* | Includes `vpp gui` (8-tab zero-CDN browser workbench), `vpp assets`, `vpp simulate`, `vpp triage`, stdlib `vpp mcp`, and core ML inference — **zero optional extras required** |
 | `[ui]` | `textual>=2.1.0` | Interactive terminal TUI (`vpp ui`) |
 | `[mcp]` | `mcp>=1.6.0` | Optional MCP SDK ecosystem interop (core `vpp mcp` also runs with pure stdlib) |
 | `[ml]` | `onnxruntime>=1.20.0` (MIT) | Optional ONNX Runtime acceleration (`provider: onnx`) |
@@ -195,15 +195,16 @@ VulnParse-Pin supports the following environment variables across runtime storag
 
 | Environment Variable | Purpose | Default / Notes |
 | --- | --- | --- |
-| `VULNPARSE_PIN_PORTABLE` | Set to `1`, `true`, `yes`, `y`, or `on` to enable portable `./data` storage instead of OS user data directories | Unset (`false`); equivalent to passing `--portable` / `-P` (`src/vulnparse_pin/core/apppaths.py`) |
+| `VULNPARSE_PIN_PORTABLE` | Set to `1`, `true`, `yes`, `y`, or `on` to enable portable `./data` storage instead of OS user data directories | Unset (`false`); equivalent to passing `--portable` / `-P` |
 | `VP_SQLITE_HMAC_KEY` | HMAC-SHA256 signing key for local SQLite threat-intel index files (`nvd_cache.sqlite3`, `epss_cache.sqlite3`, `kev_cache.sqlite3`, `ghsa_cache.sqlite3`, `osv_cache.sqlite3`, `vulncheck_euvd_cache.sqlite3`) | Unset (falls back to unsigned SHA-256 digest verification in `.sig.json`); set a shared secret for tamper-evident cache enforcement (`vpp intel status`) |
-| `VP_FEED_CACHE_HMAC_KEY` | HMAC-SHA256 signing key for cached raw feed files managed by `FeedCacheManager` | Unset (falls back to SHA-256 checksum sidecar); required when verifying HMAC-signed raw feed bundles across staging and air-gapped enclaves |
-| `VP_GHSA_TK` | GitHub personal access token used by online `--ghsa` enrichment lookups (configured via `enrichment.ghsa_token_env` in `config.yaml`) | Unset; falls back to `GITHUB_TOKEN` if unset or invalid (`src/vulnparse_pin/utils/ghsa_enrichment.py`) |
+| `VP_FEED_CACHE_HMAC_KEY` | HMAC-SHA256 signing key for cached raw threat-intel feed files | Unset (falls back to SHA-256 checksum sidecar); required when verifying HMAC-signed raw feed bundles across staging and air-gapped enclaves |
+| `VP_GHSA_TK` | GitHub personal access token used by online `--ghsa` enrichment lookups (configured via `enrichment.ghsa_token_env` in `config.yaml`) | Unset; falls back to `GITHUB_TOKEN` if unset or invalid |
 | `GITHUB_TOKEN` | Standard GitHub Actions / CLI token fallback for online `--ghsa` lookups when `VP_GHSA_TK` is unset | Unset; increases GitHub API rate limits when querying GHSA online |
 | `VP_WEBHOOK_HMAC_KEY` | HMAC-SHA256 signing secret for outbound scan-complete webhook payloads (configured via `webhook.signing_key_env` in `config.yaml`) | Unset; required when delivering signed webhooks (`--webhook-endpoint` or `webhook.enabled: true` in `config.yaml`) |
 | `VP_HANDOFF_HMAC_KEY` | Default HMAC-SHA256 signing and verification key for `RemediationHandoff@1.0` payloads and Agent-PR bundles (`vpp export` / `vpp diff --verify-handoff` / `vpp mcp`) | Unset (payloads remain SHA-256 digest-verified; overridable with `--handoff-hmac-env`) |
+| `VP_TRIAGE_HMAC_KEY` | Default HMAC-SHA256 signing and verification key for BOD 26-04 `TriageEvidenceManifest@1.0` forensic triage bundles (`vpp triage pack/verify`, `vpp verify`, `vpp defer --triage-manifest`, and `vpp gui`) | Unset (bundles remain SHA-256 digest-verified; overridable via `--triage-hmac-env` on CLI and paired with `--require-hmac` to enforce signatures) |
 | `VULNCHECK_API_TOKEN` | Default VulnCheck API token for online VulnCheck KEV++ sync (`vpp intel sync --feed vulncheck --vulncheck-online`) | Unset (overridable via `--vulncheck-token-env`, or use offline snapshots with `--vulncheck-kev`) |
-| `VP_MODEL_HMAC_KEY` | Optional HMAC-SHA256 signing/verification secret for custom or enclave ML `.sig.json` model sidecars (`src/vulnparse_pin/ml/registry.py`) | Unset (falls back to SHA-256 verification on `.sig.json`); set to enforce HMAC authentication on model artifacts |
+| `VP_MODEL_HMAC_KEY` | Optional HMAC-SHA256 signing/verification secret for custom or enclave ML `.sig.json` model sidecars | Unset (falls back to SHA-256 verification on `.sig.json`); set to enforce HMAC authentication on model artifacts |
 | `VPP_DUCKDB_MEMORY_LIMIT` | Optional DuckDB memory cap applied when opening `.vpp.db` workspaces (for example `512MB`, `4GiB`, `12GB`) | Unset (uses DuckDB's default memory limit; validated against positive size units) |
 | `VPP_DUCKDB_THREADS` | Optional DuckDB worker thread limit (`1..256`) applied when opening `.vpp.db` workspaces | Unset (uses DuckDB's default CPU thread count) |
 

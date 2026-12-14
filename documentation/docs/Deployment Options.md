@@ -52,7 +52,7 @@ vpp scan --debug-path-policy
 
 ### Browser GUI Workbench Deployment (`vpp gui`)
 
-`vpp gui` runs directly on the core install with no optional extras and serves the zero-CDN 7-tab HTML/JS workbench over Python's stdlib `ThreadingHTTPServer`:
+`vpp gui` runs directly on the core install with no optional extras and serves the zero-CDN 8-tab HTML/JS workbench (including **8. Forensic Triage**) over Python's stdlib `ThreadingHTTPServer`:
 
 - **Default local posture (read-only loopback):** Binds to `127.0.0.1:8787` (`--port 0` selects an ephemeral port), opens `.vpp.db` read-only, blocks write modals, and validates `Host`, `Origin`, `Referer`, `Sec-Fetch-Site` (`same-origin`/`none` on mutating requests; `cross-site` rejected), `X-VPP-CSRF`, and `Content-Type: application/json` alongside strict `Content-Security-Policy` and `X-Frame-Options: DENY` headers.
 - **Headless / port-forwarded sessions:** Pass `--no-open` to skip opening a local browser tab. When exposing behind a reverse proxy or non-loopback address, pass repeatable `--allowed-host <HOST>` entries to authorize expected `Host`/`Origin` names (required whenever binding to wildcard addresses such as `0.0.0.0` or `::`).
@@ -202,7 +202,7 @@ All four templates apply `v2.2.0` CI hardening: 40-character SHA-pinned GitHub A
 | --- | --- | --- |
 | `0` | Success / gate passed | Scan, export, verify, intel sync, `vpp diff`, or `vpp assets audit` passed with zero policy violations |
 | `1` | Runtime, I/O, or integrity failure | Missing/corrupt input file, `RunManifest` verification failure, DuckDB symlink/path-policy error, unhandled exception |
-| `2` | Policy breach or invalid invocation | `vpp diff --fail-on <p1\|p2\|kev\|pre-kev\|stale-assumption\|handoff-unverified>` triggered; `vpp assets audit --fail-on <shadow\|stale-rules\|any>` triggered; `--no-csv-sanitize` without `--confirm-unsafe-csv`; invalid CLI flags (`argparse`); `--offline` with HTTP feed URL |
+| `2` | Policy breach or invalid invocation | `vpp diff --fail-on <p1\|p2\|kev\|pre-kev\|stale-assumption\|handoff-unverified\|triage-unverified>` triggered; `vpp triage pack/verify --fail-on <suspicious\|inconclusive>` triggered; `vpp assets audit --fail-on <shadow\|stale-rules\|any>` triggered; `--no-csv-sanitize` without `--confirm-unsafe-csv`; invalid CLI flags (`argparse`); `--offline` with HTTP feed URL |
 
 ---
 
@@ -311,6 +311,10 @@ export VP_SQLITE_HMAC_KEY="shared-enclave-sqlite-secret"
 ```
 
 Inside the enclave, extract `vpp-intel-bundle.tar.gz` into `./data/`, export the **exact same** `VP_FEED_CACHE_HMAC_KEY` and `VP_SQLITE_HMAC_KEY`, verify with `vpp intel status --portable --json`, and scan offline with `--portable --enforce-root-read`. Any tampered feed, missing sidecar, or mismatched HMAC key fails closed before scoring begins.
+
+### Step C: Air-Gapped BOD 26-04 Forensic Triage Kits & HMAC Verification
+
+For CISA BOD 26-04 3-day findings inside isolated enclaves, generate an offline collection kit (`vpp triage plan --db .vpp.db`), run the zero-interpolation PowerShell (`.ps1`) or POSIX `/bin/sh` (`.sh`) collector on target hosts before patching, seal the evidence bundle with `VP_TRIAGE_HMAC_KEY` (`vpp triage pack --plan ... --artifacts-dir ... --db .vpp.db --archive out/triage_evidence.tar.gz`), and verify strictly read-only with `vpp verify out/triage_evidence.tar.gz --require-hmac` (or `vpp triage verify --require-hmac`).
 
 ---
 

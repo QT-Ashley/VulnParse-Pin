@@ -1,6 +1,6 @@
 # Pipeline System
 
-VulnParse-Pin **v2.2.0** executes a streaming-to-DuckDB pipeline (`run_v2_duckdb_pipeline` in `src/vulnparse_pin/core/passes/__init__.py`) backed by `.vpp.db` persistence (16 tables), run-scoped threat-intel snapshots, native VEX evaluation, and versioned pass stages.
+VulnParse-Pin **v2.2.0** executes a streaming-to-DuckDB pipeline (`run_v2_duckdb_pipeline` in `src/vulnparse_pin/core/passes/__init__.py`) backed by `.vpp.db` persistence (17 tables), run-scoped threat-intel snapshots, native VEX evaluation, DB-backed BOD 26-04 3-day forensic waiver verification, and versioned pass stages.
 
 ## v2.2.0 End-to-end flow
 
@@ -66,7 +66,7 @@ Canonical `run_v2_duckdb_pipeline()` order:
 1. `nmap_adapter@1.0` (`NmapAdapterPass`, optional when `--nmap` / `--nmap-ctx` is provided)
 2. `ACI@2.0` (`ACIV2Pass`)
 3. `Scoring@3.0` (`ScoringV3Pass`)
-4. `Triage@2.0` (`TriageDecisionPass`, supporting `default` and `bod-26-04` profiles, `decisions.yaml`/`decisions.d/` waivers, and fail-closed OpenVEX/CycloneDX `--vex` evaluation)
+4. `Triage@2.0` (`TriageDecisionPass`, supporting `default` and `bod-26-04` profiles, `decisions.yaml`/`decisions.d/` waivers with DB-backed `triage_runs` `CLEAN_NO_IOC_DETECTED` verification on 3-day BOD 26-04 waivers, and fail-closed OpenVEX/CycloneDX `--vex` evaluation)
 5. `Remediation@1.0` (`RemediationPass`, computing minimum patch sets into `remediation_actions` and `remediation_action_findings`)
 6. `TopN@2.0` (`TopNV2Pass`)
 7. `Summary@2.0` (`SummaryV2Pass`)
@@ -89,7 +89,7 @@ For legacy callers using `ScanResult` directly in memory (`src/vulnparse_pin/app
 4. `TopN@1.0` (`TopNPass`)
 5. `Summary@1.0` (`SummaryPass`)
 
-All 13 **v2.2.0** CLI subcommands (`scan`, `demo`, `diff`, `ui`, `gui`, `export`, `verify`, `defer`, `intel`, `ml`, `mcp`, `assets`, `simulate`) operate over `.vpp.db` and `run_v2_duckdb_pipeline()` rather than the legacy in-memory `ScanResult` chain.
+All 14 **v2.2.0** CLI subcommands (`scan`, `demo`, `diff`, `ui`, `gui`, `export`, `verify`, `defer`, `intel`, `ml`, `mcp`, `simulate`, `assets`, `triage`) operate over `.vpp.db` and `run_v2_duckdb_pipeline()` (plus the `src/vulnparse_pin/triage/` kit/evidence pipeline for `vpp triage`) rather than the legacy in-memory `ScanResult` chain.
 
 ## Data flow guarantees
 

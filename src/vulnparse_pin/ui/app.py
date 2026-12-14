@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import math
 import os
@@ -12,7 +13,7 @@ import re
 import stat
 from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Mapping, Optional, Tuple, Union
 
 import duckdb
 from rich.text import Text
@@ -63,6 +64,7 @@ from vulnparse_pin.storage.db import (
 )
 from vulnparse_pin.utils.cvss_utils import resolve_effective_cvss_fields
 from vulnparse_pin.storage.repositories import (
+    _table_exists,
     get_finding_detail,
     get_run_summary_counts,
     get_shadow_assets,
@@ -72,6 +74,8 @@ from vulnparse_pin.storage.repositories import (
 )
 
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_TRIAGE_ID_RE = re.compile(r"^trg_v1_[0-9a-f]{16}$")
+_MANIFEST_SHA256_RE = re.compile(r"^(?:sha256:)?[0-9a-fA-F]{64}$")
 _OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\|$)")
 _DCS_RE = re.compile(r"\x1b[PX^_][^\x1b]*(?:\x1b\\|$)")
 _CSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
@@ -565,9 +569,17 @@ class DeferralModal(ModalScreen[Optional[Dict[str, Any]]]):
 
     BINDINGS = [Binding("escape", "cancel", "Cancel")]
 
-    def __init__(self, *, finding: Optional[Dict[str, Any]] = None) -> None:
+    def __init__(
+        self,
+        *,
+        finding: Optional[Dict[str, Any]] = None,
+        forensic_evidence: Optional[Mapping[str, Any]] = None,
+    ) -> None:
         super().__init__()
         self._finding = finding or {}
+        self._forensic_evidence: Optional[Dict[str, Any]] = (
+            dict(forensic_evidence) if isinstance(forensic_evidence, Mapping) else None
+        )
 
     def compose(self) -> ComposeResult:
         default_asset = _sanitize_tui_text(
@@ -588,8 +600,13 @@ class DeferralModal(ModalScreen[Optional[Dict[str, Any]]]):
             single_line=True,
         )
 
+        title_label = "Record / Update Triage Decision"
+        if self._forensic_evidence and self._forensic_evidence.get("triage_id"):
+            safe_tid = _sanitize_tui_text(self._forensic_evidence.get("triage_id"), single_line=True)
+            title_label = f"Record / Update Triage Decision [Forensic Verified: {safe_tid}]"
+
         with Vertical(id="defer-dialog"):
-            yield Label("Record / Update Triage Decision")
+            yield Label(title_label)
             with Horizontal(classes="defer-row"):
                 with Vertical(classes="defer-col"):
                     yield Label("Asset Pattern:")
@@ -678,10 +695,10 @@ class DeferralModal(ModalScreen[Optional[Dict[str, Any]]]):
             trace = {}
 
         finding_in_kev = bool(finding.get("in_kev") or trace.get("in_kev"))
-        raw_facing = trace.get("internet_facing")
+        raw_facing = finding.get("internet_facing")
         if raw_facing is None:
-            raw_facing = finding.get("internet_facing")
-        finding_facing: Optional[bool] = bool(raw_facing) if raw_facing is not None else None
+            raw_facing = trace.get("internet_facing")
+        finding_facing: Optional[bool] = raw_facing if isinstance(raw_facing, bool) else None
 
         raw_epss = finding.get("epss_score")
         if raw_epss is None:
@@ -776,6 +793,8 @@ class DeferralModal(ModalScreen[Optional[Dict[str, Any]]]):
         }
         if expires:
             payload["expires_at"] = expires
+        if self._forensic_evidence is not None:
+            payload["forensic_evidence"] = dict(self._forensic_evidence)
         self.dismiss(payload)
 
     @on(Input.Submitted)
@@ -1753,6 +1772,103 @@ class VppApp(App[None]):
     def action_export_full_dossier(self) -> None:
         self._export_dossier(finding_id=None)
 
+    def _lookup_verified_forensic_evidence_for_finding(
+        self,
+        db: VppDatabase,
+        detail: Mapping[str, Any],
+    ) -> Optional[Dict[str, Any]]:
+        """Look up newest verified CLEAN_NO_IOC_DETECTED attestation covering (run_id, asset_id, finding_id)."""
+        if not self.run_id or not _table_exists(db.conn, "triage_runs"):
+            return None
+        asset_id = str(detail.get("asset_id") or "").strip()
+        finding_id = str(detail.get("finding_id") or "").strip()
+        if not asset_id or not finding_id:
+            return None
+        try:
+            rows = db.execute(
+                """
+                SELECT
+                    triage_id,
+                    manifest_sha256,
+                    verdict,
+                    status,
+                    target_asset_ids_json,
+                    target_finding_ids_json,
+                    updated_at_utc,
+                    bundle_path
+                FROM triage_runs
+                WHERE run_id = ?
+                ORDER BY
+                    COALESCE(updated_at_utc, '') DESC,
+                    COALESCE(created_at_utc, '') DESC,
+                    CASE WHEN verdict = 'CLEAN_NO_IOC_DETECTED' THEN 1 ELSE 0 END ASC,
+                    triage_id ASC
+                """,
+                [str(self.run_id)],
+            ).fetchall()
+        except duckdb.Error:
+            return None
+
+        covering_rows: List[Tuple[Any, ...]] = []
+        for row in rows:
+            assets_json = row[4]
+            fids_json = row[5]
+            try:
+                asset_list = json.loads(assets_json) if isinstance(assets_json, str) else []
+                fid_list = json.loads(fids_json) if isinstance(fids_json, str) else []
+            except (ValueError, TypeError):
+                continue
+            if not isinstance(asset_list, list) or not isinstance(fid_list, list):
+                continue
+            if asset_id not in {str(x).strip() for x in asset_list}:
+                continue
+            if finding_id not in {str(x).strip() for x in fid_list}:
+                continue
+            covering_rows.append(row)
+
+        if not covering_rows:
+            return None
+
+        # Any active SUSPICIOUS_ESCALATE_IR row covering this finding blocks clean auto-attachment fail-closed.
+        for row in covering_rows:
+            if str(row[2] or "").strip() == "SUSPICIOUS_ESCALATE_IR":
+                return None
+
+        packed_covering = [
+            row for row in covering_rows if str(row[3] or "").strip().upper() in ("PACKED", "VERIFIED")
+        ]
+        if not packed_covering:
+            return None
+
+        newest_row = packed_covering[0]
+        newest_verdict = str(newest_row[2] or "").strip()
+        if newest_verdict != "CLEAN_NO_IOC_DETECTED":
+            return None
+        newest_clean_ts = str(newest_row[6] or "").strip()
+
+        # Non-clean packed/verified row with empty/NULL timestamp or >= newest_clean_ts overrides clean fail-closed.
+        for row in packed_covering:
+            if str(row[2] or "").strip() != "CLEAN_NO_IOC_DETECTED":
+                nc_ts = str(row[6] or "").strip()
+                if (not newest_clean_ts) or (not nc_ts) or (nc_ts >= newest_clean_ts):
+                    return None
+
+        tr_tid, tr_sha, _tr_verdict, _tr_status, _aj, _fj, updated_utc, bundle_path = newest_row
+        tid_s = str(tr_tid or "").strip()
+        sha_s = str(tr_sha or "").strip()
+        if not _TRIAGE_ID_RE.match(tid_s) or not _MANIFEST_SHA256_RE.match(sha_s):
+            return None
+        ev: Dict[str, Any] = {
+            "triage_id": tid_s,
+            "manifest_sha256": sha_s,
+            "verdict": newest_verdict,
+        }
+        if updated_utc:
+            ev["verified_at_utc"] = str(updated_utc)
+        if bundle_path:
+            ev["bundle_ref"] = str(bundle_path)[:512]
+        return ev
+
     def action_open_defer_modal(self) -> None:
         if not self.run_id or not self.selected_finding_id or not self.db_path.exists():
             self._set_status("[WARN] Select a finding first to defer.")
@@ -1765,10 +1881,14 @@ class VppApp(App[None]):
         try:
             with VppDatabase(self.db_path, read_only=True) as db:
                 detail = get_finding_detail(db, self.run_id, self.selected_finding_id)
+                verified_fe = self._lookup_verified_forensic_evidence_for_finding(db, detail)
         except (duckdb.Error, OSError, ValueError) as exc:
             self._set_status(f"[ERR] Unable to load finding details: {exc}")
             return
-        self.push_screen(DeferralModal(finding=detail), callback=self._on_defer_saved)
+        self.push_screen(
+            DeferralModal(finding=detail, forensic_evidence=verified_fe),
+            callback=self._on_defer_saved,
+        )
 
     def _resolve_active_config_bundle_and_paths(
         self,
@@ -1870,6 +1990,8 @@ class VppApp(App[None]):
                     decisions_target = authorize_output_path(pfh, decisions_src, label="TUI Decisions Config")
                 else:
                     raise ValueError(f"Refusing non-regular file for TUI Decisions Config: {decisions_src}")
+            elif decisions_src.name.endswith(".d"):
+                decisions_target = authorize_output_dir(pfh, decisions_src, label="TUI Decisions Config")
             else:
                 decisions_target = authorize_output_path(pfh, decisions_src, label="TUI Decisions Config")
 
@@ -1886,6 +2008,8 @@ class VppApp(App[None]):
                 entry["expires_at"] = result["expires_at"]
             if result.get("assumptions"):
                 entry["assumptions"] = result["assumptions"]
+            if isinstance(result.get("forensic_evidence"), dict):
+                entry["forensic_evidence"] = dict(result["forensic_evidence"])
 
             cfg_bundle: Optional[RuntimeConfigBundle] = None
             paths: Optional[AppPaths] = None

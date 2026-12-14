@@ -38,6 +38,7 @@ from vulnparse_pin.storage.repositories import (
     get_remediation_for_finding,
     get_run_summary_counts,
     get_shadow_assets,
+    list_triage_runs,
     list_vex_statements,
     query_remediation_actions,
 )
@@ -1757,6 +1758,133 @@ def _fetch_extended_intel_findings(
     return [hydrated[fid] for fid in fids if fid in hydrated]
 
 
+def _fetch_triage_runs_summary(
+    conn: Any,
+    run_id: str,
+    *,
+    finding_id: Optional[str] = None,
+    limit: int = 50,
+) -> Dict[str, Any]:
+    """Fetch bounded BOD 26-04 3-day forensic triage readiness and evidence ledger summary."""
+    rid = str(run_id)
+    three_day_total = 0
+    if _table_exists(conn, "triage_decisions"):
+        if finding_id is not None:
+            row = conn.execute(
+                """
+                SELECT COUNT(*)
+                FROM triage_decisions
+                WHERE run_id = ? AND finding_id = ?
+                  AND LOWER(TRIM(COALESCE(sla_bucket, ''))) LIKE '3-day%'
+                """,
+                [rid, str(finding_id)],
+            ).fetchone()
+        else:
+            row = conn.execute(
+                """
+                SELECT COUNT(*)
+                FROM triage_decisions
+                WHERE run_id = ?
+                  AND LOWER(TRIM(COALESCE(sla_bucket, ''))) LIKE '3-day%'
+                """,
+                [rid],
+            ).fetchone()
+        three_day_total = int((row[0] if row else 0) or 0)
+
+    if not _table_exists(conn, "triage_runs"):
+        return {
+            "three_day_total": three_day_total,
+            "covered_3day_findings": 0,
+            "verified_clean_3day_findings": 0,
+            "run_count": 0,
+            "runs": [],
+        }
+
+    raw_runs = list_triage_runs(conn, run_id=rid, limit=max(1, min(int(limit), 200)))
+    if finding_id is not None:
+        fid_str = str(finding_id)
+        raw_runs = [
+            tr
+            for tr in raw_runs
+            if fid_str in {str(x) for x in (tr.get("target_finding_ids") or [])}
+        ]
+
+    all_triage_fids: List[str] = []
+    clean_triage_fids: List[str] = []
+    seen_all: set[str] = set()
+    seen_clean: set[str] = set()
+    formatted_runs: List[Dict[str, Any]] = []
+
+    for tr in raw_runs:
+        fids = [str(f).strip() for f in (tr.get("target_finding_ids") or []) if str(f or "").strip()]
+        aids = [str(a).strip() for a in (tr.get("target_asset_ids") or []) if str(a or "").strip()]
+        playbooks = [str(p).strip() for p in (tr.get("playbook_ids") or []) if str(p or "").strip()]
+        verdict = str(tr.get("verdict") or "").strip() or None
+        for fid in fids:
+            if fid not in seen_all:
+                seen_all.add(fid)
+                all_triage_fids.append(fid)
+            if verdict == "CLEAN_NO_IOC_DETECTED" and fid not in seen_clean:
+                seen_clean.add(fid)
+                clean_triage_fids.append(fid)
+        formatted_runs.append(
+            {
+                "triage_id": str(tr.get("triage_id") or ""),
+                "status": str(tr.get("status") or "PLANNED"),
+                "verdict": verdict,
+                "playbooks": playbooks,
+                "target_asset_count": len(aids),
+                "target_finding_count": len(fids),
+                "ioc_hit_count": int(tr.get("ioc_hit_count") or 0),
+                "manifest_sha256": str(tr.get("manifest_sha256") or "") or None,
+                "plan_sha256": str(tr.get("plan_sha256") or "") or None,
+                "updated_at_utc": str(tr.get("updated_at_utc") or tr.get("created_at_utc") or ""),
+            }
+        )
+
+    def _count_matching_3day(cand_fids: Sequence[str]) -> int:
+        if not cand_fids or not _table_exists(conn, "triage_decisions"):
+            return 0
+        matched = 0
+        for off in range(0, len(cand_fids), 500):
+            chunk = list(cand_fids[off : off + 500])
+            placeholders = ", ".join("?" for _ in chunk)
+            if finding_id is not None:
+                c_row = conn.execute(
+                    f"""
+                    SELECT COUNT(DISTINCT finding_id)
+                    FROM triage_decisions
+                    WHERE run_id = ? AND finding_id = ?
+                      AND LOWER(TRIM(COALESCE(sla_bucket, ''))) LIKE '3-day%'
+                      AND finding_id IN ({placeholders})
+                    """,
+                    [rid, str(finding_id), *chunk],
+                ).fetchone()
+            else:
+                c_row = conn.execute(
+                    f"""
+                    SELECT COUNT(DISTINCT finding_id)
+                    FROM triage_decisions
+                    WHERE run_id = ?
+                      AND LOWER(TRIM(COALESCE(sla_bucket, ''))) LIKE '3-day%'
+                      AND finding_id IN ({placeholders})
+                    """,
+                    [rid, *chunk],
+                ).fetchone()
+            matched += int((c_row[0] if c_row else 0) or 0)
+        return matched
+
+    covered_3day_findings = _count_matching_3day(all_triage_fids)
+    verified_clean_3day_findings = _count_matching_3day(clean_triage_fids)
+    return {
+        "three_day_total": three_day_total,
+        "covered_3day_findings": covered_3day_findings,
+        "verified_clean_3day_findings": verified_clean_3day_findings,
+        "run_count": len(formatted_runs),
+        "runs": formatted_runs,
+    }
+
+
 def _build_dossier_context(
     db: Any,
     run_id: str,
@@ -1871,6 +1999,10 @@ def _build_dossier_context(
         "findings": ext_intel_findings,
     }
 
+    forensic_triage = _fetch_triage_runs_summary(
+        conn, rid, finding_id=finding_id, limit=50
+    )
+
     shown_findings = len(all_findings)
     total_findings = int(summary.get("total_findings") or section_totals["total_findings"])
     is_truncated = finding_id is None and (
@@ -1915,6 +2047,7 @@ def _build_dossier_context(
         "ml_attributed_findings": ml_attributed_findings,
         "vex_governance": vex_governance,
         "extended_intel": extended_intel,
+        "forensic_triage": forensic_triage,
         "truncation": truncation,
         "diff": _coerce_diff_report(diff_report),
     }

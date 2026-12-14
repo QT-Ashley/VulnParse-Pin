@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
@@ -380,12 +382,17 @@ class PreKEVModel:
             cwes=cwes,
             text=text,
         )
-        sig_key = (
-            f"{numeric['epss_score']}|{numeric['epss_percentile']}|{numeric['epss_delta_7d']}|"
-            f"{numeric['epss_delta_30d']}|{numeric['epss_slope']}|{numeric['cvss_norm']}|"
-            f"{int(verified_exploit)}{int(heuristic_exploit)}{int(has_advisory)}|"
-            f"{','.join(structured)}|{clean_text}"
+        sig_canonical = json.dumps(
+            {
+                "text": clean_text,
+                "numeric": sorted((str(k), float(v)) for k, v in numeric.items()),
+                "structured": list(structured),
+            },
+            ensure_ascii=True,
+            separators=(",", ":"),
+            allow_nan=False,
         )
+        sig_key = hashlib.sha256(sig_canonical.encode("utf-8")).hexdigest()
         probs, attr_map = self.engine.predict_signature(
             sig_key,
             text=clean_text,
@@ -396,7 +403,7 @@ class PreKEVModel:
         )
         score = round(_require_finite_float(probs.get("pre_kev", 0.0), name="pre_kev_score"), 4)
         flagged = (not bool(in_kev)) and (score >= threshold_f)
-        attrs = attr_map.get("pre_kev", [])
+        attrs = [dict(item) for item in attr_map.get("pre_kev", [])]
         reasons = [
             _format_pre_kev_reason(
                 str(item["feature"]),

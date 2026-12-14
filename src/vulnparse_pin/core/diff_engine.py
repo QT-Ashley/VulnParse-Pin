@@ -17,6 +17,7 @@ import duckdb
 
 from vulnparse_pin.core.assets_context import DecisionEvaluation, DecisionsRegistry
 from vulnparse_pin.core.handoff import load_handoff_file, verify_handoff_integrity
+from vulnparse_pin.core.passes.Triage.triage_pass import TriageDecisionPass
 from vulnparse_pin.storage.repositories import (
     _db_transaction,
     _table_columns,
@@ -29,9 +30,16 @@ from vulnparse_pin.utils.cvss_utils import resolve_effective_cvss_fields
 
 
 VALID_FAIL_ON_VALUES = frozenset(
-    {"none", "p1", "p2", "kev", "stale-assumption", "pre-kev", "handoff-unverified"}
+    {"none", "p1", "p2", "kev", "stale-assumption", "pre-kev", "handoff-unverified", "triage-unverified"}
 )
 _HANDOFF_ID_RE = re.compile(r"^hof_v1_[0-9a-f]{16}$")
+_FORENSIC_CLEAN_VERDICT = "CLEAN_NO_IOC_DETECTED"
+_FORENSIC_SUSPICIOUS_VERDICT = "SUSPICIOUS_ESCALATE_IR"
+_FORENSIC_SHA256_RE = re.compile(r"^(?:sha256:)?[0-9a-fA-F]{64}$")
+
+
+def _is_3day_sla_bucket(sla_bucket: Optional[str]) -> bool:
+    return str(sla_bucket or "").strip().lower().startswith("3-day")
 
 
 class NoBaselineRunError(ValueError):
@@ -123,8 +131,11 @@ _FINDING_RUN_CTE_PRE_KEV_TEMPLATE = """
         td.decision_status,
         td.decision_id,
         td.assumed_state_json,
-        td.rationale_summary
+        td.rationale_summary,
+        COALESCE(NULLIF(TRIM(rn.profile), ''), NULLIF(TRIM(td.profile), '')) AS run_profile
     FROM findings f
+    LEFT JOIN runs rn
+        ON rn.run_id = f.run_id
     LEFT JOIN assets a
         ON a.run_id = f.run_id AND a.asset_id = f.asset_id
     LEFT JOIN scores s
@@ -498,17 +509,21 @@ def _evaluate_assumed_state_predicates(
             reasons.append(
                 f"internet_facing_invalid: expected boolean internet_facing, got {raw_expected_facing!r}"
             )
-        elif target_facing is not None:
-            if not isinstance(target_facing, bool):
-                violated.append("internet_facing_invalid")
-                reasons.append(
-                    f"internet_facing_invalid: non-boolean target internet_facing={target_facing!r}"
-                )
-            elif target_facing != raw_expected_facing:
-                violated.append("exposure_flipped")
-                reasons.append(
-                    f"exposure_flipped: expected internet_facing={raw_expected_facing}, actual={target_facing}"
-                )
+        elif target_facing is None:
+            violated.append("exposure_unknown")
+            reasons.append(
+                f"exposure_unknown: expected internet_facing={raw_expected_facing}, actual=None"
+            )
+        elif not isinstance(target_facing, bool):
+            violated.append("internet_facing_invalid")
+            reasons.append(
+                f"internet_facing_invalid: non-boolean target internet_facing={target_facing!r}"
+            )
+        elif target_facing != raw_expected_facing:
+            violated.append("exposure_flipped")
+            reasons.append(
+                f"exposure_flipped: expected internet_facing={raw_expected_facing}, actual={target_facing}"
+            )
 
     if assumed_state.get("max_cvss") is not None:
         raw_max_cvss = assumed_state["max_cvss"]
@@ -552,6 +567,67 @@ def _coerce_decisions_registry(
     raise TypeError(f"Unsupported decisions_registry type: {type(decisions_registry).__name__}")
 
 
+def _reject_non_finite_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant: {token}")
+
+
+def _validate_bod_3day_forensic_waiver(
+    *,
+    fe_obj: Any,
+    asset_id: str,
+    finding_id: str,
+    triage_runs_by_id: Optional[Dict[str, Dict[str, Any]]],
+    run_id_label: str = "",
+) -> Tuple[List[str], List[str]]:
+    """Fail-closed BOD 26-04 3-day forensic_evidence + DuckDB triage_runs attestation validator."""
+    violated: List[str] = []
+    reasons: List[str] = []
+    if not isinstance(fe_obj, dict):
+        violated.append("forensic_triage_missing")
+        reasons.append(
+            "BOD-26-04: 3-day tier waiver requires verified CLEAN_NO_IOC_DETECTED forensic_evidence"
+        )
+        return violated, reasons
+
+    fe_verdict = str(fe_obj.get("verdict") or "").strip()
+    fe_tid = str(fe_obj.get("triage_id") or "").strip()
+    raw_sha = str(fe_obj.get("manifest_sha256") or "").strip().lower()
+    if raw_sha.startswith("sha256:"):
+        raw_sha = raw_sha[7:].strip()
+    fe_sha = (
+        raw_sha
+        if len(raw_sha) == 64 and all(c in "0123456789abcdef" for c in raw_sha)
+        else ""
+    )
+    if fe_verdict != _FORENSIC_CLEAN_VERDICT:
+        violated.append("forensic_triage_not_clean")
+        reasons.append(
+            f"BOD-26-04: forensic_evidence verdict is '{fe_verdict or 'missing'}', "
+            f"expected {_FORENSIC_CLEAN_VERDICT}"
+        )
+    elif not fe_sha:
+        violated.append("forensic_triage_digest_mismatch")
+        reasons.append(
+            "BOD-26-04: forensic_evidence is missing a valid 64-hex manifest_sha256 digest"
+        )
+    else:
+        att_viols, att_reasons = TriageDecisionPass._validate_forensic_triage_db_attestation(
+            fe_tid=fe_tid,
+            fe_sha=fe_sha,
+            asset_id=asset_id,
+            finding_id=finding_id,
+            triage_runs_by_id=triage_runs_by_id if triage_runs_by_id is not None else {},
+            run_id_label=run_id_label,
+        )
+        for av in att_viols:
+            if av not in violated:
+                violated.append(av)
+        for ar in att_reasons:
+            if ar not in reasons:
+                reasons.append(ar)
+    return violated, reasons
+
+
 def _resolve_target_decision_state(
     *,
     r: Dict[str, Any],
@@ -567,16 +643,44 @@ def _resolve_target_decision_state(
     t_cvss: Any,
     t_facing: Optional[bool],
     now_dt: datetime,
+    run_profile: Optional[str] = None,
+    triage_runs_by_id: Optional[Dict[str, Dict[str, Any]]] = None,
+    run_id_label: str = "",
 ) -> Tuple[Optional[str], Optional[str], bool, bool, List[str], List[str], Dict[str, Any]]:
     """
     Resolve effective decision status, active flag, and any explicit invalidation details
     from DecisionsRegistry (if supplied) or DuckDB triage_decisions.
     """
-    t_assumed_state_db = _json_loads_safe(r["t_assumed_state_json"], {})
-    if not isinstance(t_assumed_state_db, dict):
+    raw_assumed_db = r.get("t_assumed_state_json")
+    corrupt_db_assumed = False
+    if isinstance(raw_assumed_db, str):
+        raw_assumed_text = raw_assumed_db.strip()
+        if raw_assumed_text:
+            try:
+                parsed_assumed = json.loads(
+                    raw_assumed_text,
+                    parse_constant=_reject_non_finite_json_constant,
+                )
+            except Exception:
+                t_assumed_state_db: Dict[str, Any] = {}
+                corrupt_db_assumed = True
+            else:
+                if isinstance(parsed_assumed, dict):
+                    t_assumed_state_db = parsed_assumed
+                else:
+                    t_assumed_state_db = {}
+                    corrupt_db_assumed = True
+        else:
+            t_assumed_state_db = {}
+    elif raw_assumed_db is not None:
+        t_assumed_state_db = {}
+        corrupt_db_assumed = True
+    else:
         t_assumed_state_db = {}
 
     inner_assumed = t_assumed_state_db.get("assumed_state")
+    if "assumed_state" in t_assumed_state_db and inner_assumed is not None and not isinstance(inner_assumed, dict):
+        corrupt_db_assumed = True
     if isinstance(inner_assumed, dict):
         eval_assumed: Dict[str, Any] = dict(inner_assumed)
         if "expires_at" not in eval_assumed and t_assumed_state_db.get("expires_at"):
@@ -632,16 +736,36 @@ def _resolve_target_decision_state(
     explicit_assumed: Dict[str, Any] = dict(eval_assumed)
     is_explicit_invalidated = False
 
+    eff_profile = str(run_profile or r.get("t_run_profile") or "").strip().lower()
+    sla_bucket = r.get("t_sla_bucket")
+    require_bod_3day = eff_profile == "bod-26-04" and _is_3day_sla_bucket(sla_bucket)
+
     if reg_eval is not None and reg_eval.matched:
         effective_id = reg_eval.decision_id
         explicit_assumed = dict(reg_eval.assumed_state)
         if reg_eval.expires_at is not None:
             explicit_assumed.setdefault("expires_at", reg_eval.expires_at)
         base_stat = (reg_eval.decision_status or "deferred").strip().lower()
-        if reg_eval.status == "invalidated":
+        violated: List[str] = list(reg_eval.violated_predicates)
+        reasons: List[str] = list(reg_eval.reasons)
+        if require_bod_3day and base_stat in ("deferred", "accepted", "mitigated"):
+            fe_viols, fe_reasons = _validate_bod_3day_forensic_waiver(
+                fe_obj=reg_eval.forensic_evidence,
+                asset_id=asset_id,
+                finding_id=finding_id,
+                triage_runs_by_id=triage_runs_by_id,
+                run_id_label=run_id_label,
+            )
+            for fv in fe_viols:
+                if fv not in violated:
+                    violated.append(fv)
+            for fr in fe_reasons:
+                if fr not in reasons:
+                    reasons.append(fr)
+        if reg_eval.status == "invalidated" or violated:
             effective_status = f"{base_stat}_invalidated"
-            explicit_violated = list(reg_eval.violated_predicates)
-            explicit_reasons = list(reg_eval.reasons)
+            explicit_violated = violated or ["decision_invalidated"]
+            explicit_reasons = reasons or [f"Decision status is {effective_status}"]
             is_explicit_invalidated = True
         else:
             effective_status = "mitigated" if base_stat == "mitigated" else f"{base_stat}_valid"
@@ -658,25 +782,51 @@ def _resolve_target_decision_state(
                 target_cvss=t_cvss,
                 now_dt=now_dt,
             )
+            if corrupt_db_assumed:
+                if "corrupt_assumed_state_json" not in v_preds:
+                    v_preds.append("corrupt_assumed_state_json")
+                v_reasons.append("Stored assumed_state_json in triage_decisions is malformed JSON")
             explicit_violated = v_preds or ["decision_invalidated"]
             explicit_reasons = v_reasons or (
                 [str(r["t_rationale_summary"])]
                 if r["t_rationale_summary"]
                 else [f"Decision status is {db_decision_status}"]
             )
-        elif db_stat_low in _VALID_SUPPRESSED_STATUSES and db_stat_low != "vex_not_affected" and eval_assumed:
-            v_preds, v_reasons = _evaluate_assumed_state_predicates(
-                eval_assumed,
-                target_in_kev=t_in_kev,
-                target_epss=t_epss,
-                target_epss_pct=t_epss_pct,
-                target_facing=t_facing,
-                target_cvss=t_cvss,
-                now_dt=now_dt,
+        elif db_stat_low in _VALID_SUPPRESSED_STATUSES and db_stat_low != "vex_not_affected":
+            v_preds, v_reasons = (
+                _evaluate_assumed_state_predicates(
+                    eval_assumed,
+                    target_in_kev=t_in_kev,
+                    target_epss=t_epss,
+                    target_epss_pct=t_epss_pct,
+                    target_facing=t_facing,
+                    target_cvss=t_cvss,
+                    now_dt=now_dt,
+                )
+                if eval_assumed
+                else ([], [])
             )
+            if corrupt_db_assumed:
+                if "corrupt_assumed_state_json" not in v_preds:
+                    v_preds.append("corrupt_assumed_state_json")
+                v_reasons.append("Stored assumed_state_json in triage_decisions is malformed JSON")
+            if require_bod_3day:
+                fe_viols, fe_reasons = _validate_bod_3day_forensic_waiver(
+                    fe_obj=t_assumed_state_db.get("forensic_evidence"),
+                    asset_id=asset_id,
+                    finding_id=finding_id,
+                    triage_runs_by_id=triage_runs_by_id,
+                    run_id_label=run_id_label,
+                )
+                for fv in fe_viols:
+                    if fv not in v_preds:
+                        v_preds.append(fv)
+                for fr in fe_reasons:
+                    if fr not in v_reasons:
+                        v_reasons.append(fr)
             if v_preds:
                 is_explicit_invalidated = True
-                base_stat = db_stat_low.removesuffix("_valid")
+                base_stat = "mitigated" if db_stat_low == "mitigated" else db_stat_low.removesuffix("_valid")
                 effective_status = f"{base_stat}_invalidated"
                 explicit_violated = v_preds
                 explicit_reasons = v_reasons
@@ -1052,6 +1202,8 @@ class HandoffVerificationResult:
     observed_risk_reduced: float
     integrity_verified: bool
     summary: str
+    forensic_triage_status: str = "NOT_REQUIRED"
+    unverified_3day_finding_ids: List[str] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -1079,6 +1231,7 @@ class DiffSummary:
     handoffs_verified: int = 0
     handoffs_closed: int = 0
     handoffs_unverified: int = 0
+    unverified_3day_triage_count: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -1105,6 +1258,7 @@ class DiffReport:
     pre_kev_breakouts: List[PreKEVBreakoutFinding] = field(default_factory=list)
     new_pre_kev_count: int = 0
     handoff_verifications: List[HandoffVerificationResult] = field(default_factory=list)
+    unverified_3day_finding_ids: List[str] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -1123,6 +1277,7 @@ class DiffReport:
             "pre_kev_breakouts": [x.to_dict() for x in self.pre_kev_breakouts],
             "new_pre_kev_count": self.new_pre_kev_count,
             "handoff_verifications": [x.to_dict() for x in self.handoff_verifications],
+            "unverified_3day_finding_ids": list(self.unverified_3day_finding_ids),
             "shadow_assets_delta": self.shadow_assets_delta.to_dict(),
             "persisted_events_count": self.persisted_events_count,
         }
@@ -1438,6 +1593,35 @@ def clone_run_for_re_enrichment(
                     """,
                     [str(new_run_id), str(source_run_id)],
                 )
+        if _table_exists(tx_conn, "triage_runs"):
+            existing_tr_cnt = tx_conn.execute(
+                "SELECT COUNT(*) FROM triage_runs WHERE run_id = ?",
+                [str(new_run_id)],
+            ).fetchone()
+            if existing_tr_cnt is not None and int(existing_tr_cnt[0] or 0) > 0:
+                raise ValueError(
+                    f"Destination run_id '{new_run_id}' already has pre-existing triage_runs rows."
+                )
+            tx_conn.execute(
+                """
+                INSERT INTO triage_runs (
+                    triage_id, run_id, handoff_id, created_at_utc, updated_at_utc,
+                    schema_version, status, verdict, selector_json,
+                    target_asset_ids_json, target_finding_ids_json, playbook_ids_json,
+                    routing_trace_json, plan_sha256, manifest_sha256, plan_json,
+                    manifest_json, bundle_path, ioc_hit_count, metadata_json
+                )
+                SELECT
+                    triage_id, ?, handoff_id, created_at_utc, updated_at_utc,
+                    schema_version, status, verdict, selector_json,
+                    target_asset_ids_json, target_finding_ids_json, playbook_ids_json,
+                    routing_trace_json, plan_sha256, manifest_sha256, plan_json,
+                    manifest_json, bundle_path, ioc_hit_count, metadata_json
+                FROM triage_runs
+                WHERE run_id = ?
+                """,
+                [str(new_run_id), str(source_run_id)],
+            )
     return str(new_run_id)
 
 
@@ -1682,6 +1866,18 @@ def evaluate_fail_gate(report: DiffReport, fail_on: Optional[str]) -> int:
             return 2
         return 0
 
+    if mode == "triage-unverified":
+        verifications = getattr(report, "handoff_verifications", ()) or ()
+        if any(
+            getattr(item, "forensic_triage_status", "NOT_REQUIRED")
+            in ("ESCALATED_IR", "UNVERIFIED_MISSING")
+            for item in verifications
+        ):
+            return 2
+        if len(getattr(report, "unverified_3day_finding_ids", ()) or ()) > 0:
+            return 2
+        return 0
+
     raise ValueError(f"Unhandled fail_on mode: {fail_on}")
 
 
@@ -1869,7 +2065,8 @@ class DiffEngine:
                 t.decision_status AS t_decision_status,
                 t.decision_id AS t_decision_id,
                 t.assumed_state_json AS t_assumed_state_json,
-                t.rationale_summary AS t_rationale_summary
+                t.rationale_summary AS t_rationale_summary,
+                t.run_profile AS t_run_profile
             FROM base_rows b
             FULL OUTER JOIN target_rows t
                 ON b.asset_id = t.asset_id AND b.finding_id = t.finding_id
@@ -1993,6 +2190,121 @@ class DiffEngine:
 
         return loaded
 
+    def _load_single_run_forensic_coverage(
+        self,
+        run_id: str,
+        asset_by_fid: Optional[Dict[str, str]] = None,
+    ) -> Tuple[Set[str], Set[str], Set[str]]:
+        """Return (clean_fids, suspicious_fids, non_clean_fids) for a single run, bound to asset_id."""
+        if not _table_exists(self.conn, "triage_runs"):
+            return set(), set(), set()
+        clean_fids: Set[str] = set()
+        suspicious_fids: Set[str] = set()
+        clean_empty_ts_fids: Set[str] = set()
+        non_clean_empty_ts_fids: Set[str] = set()
+        latest_clean_ts: Dict[str, str] = {}
+        latest_non_clean_ts: Dict[str, str] = {}
+        seen_tids: Set[str] = set()
+        rows = self.conn.execute(
+            """
+            SELECT triage_id, verdict, status, target_asset_ids_json, target_finding_ids_json, updated_at_utc, manifest_sha256
+            FROM triage_runs
+            WHERE run_id = ?
+            """,
+            [str(run_id)],
+        ).fetchall()
+        for r_tid, r_verdict, r_status, r_aids_json, r_fids_json, r_updated, r_manifest_sha in rows:
+            tid_key = str(r_tid or "")
+            if tid_key in seen_tids:
+                continue
+            seen_tids.add(tid_key)
+            verdict = str(r_verdict or "").strip()
+            status_u = str(r_status or "").strip().upper()
+            ts = str(r_updated or "").strip()
+            has_valid_sha = isinstance(r_manifest_sha, str) and bool(
+                _FORENSIC_SHA256_RE.fullmatch(r_manifest_sha.strip())
+            )
+            try:
+                raw_aids = json.loads(r_aids_json) if isinstance(r_aids_json, str) else []
+            except (ValueError, TypeError):
+                raw_aids = []
+            aids_set = (
+                {str(a).strip() for a in raw_aids if str(a or "").strip()}
+                if isinstance(raw_aids, list)
+                else set()
+            )
+            try:
+                raw_fids = json.loads(r_fids_json) if isinstance(r_fids_json, str) else []
+            except (ValueError, TypeError):
+                raw_fids = []
+            if not isinstance(raw_fids, list):
+                raw_fids = []
+            fids: List[str] = []
+            for raw_f in raw_fids:
+                fid_s = str(raw_f or "").strip()
+                if not fid_s:
+                    continue
+                if asset_by_fid is not None:
+                    expected_aid = str(asset_by_fid.get(fid_s) or "").strip()
+                    if not expected_aid or expected_aid not in aids_set:
+                        continue
+                fids.append(fid_s)
+            if verdict == _FORENSIC_SUSPICIOUS_VERDICT:
+                suspicious_fids.update(fids)
+            elif status_u in ("PACKED", "VERIFIED"):
+                if verdict == _FORENSIC_CLEAN_VERDICT:
+                    if has_valid_sha:
+                        for fid in fids:
+                            clean_fids.add(fid)
+                            if not ts:
+                                clean_empty_ts_fids.add(fid)
+                            elif ts > latest_clean_ts.get(fid, ""):
+                                latest_clean_ts[fid] = ts
+                else:
+                    for fid in fids:
+                        if not ts:
+                            non_clean_empty_ts_fids.add(fid)
+                        elif ts >= latest_non_clean_ts.get(fid, ""):
+                            latest_non_clean_ts[fid] = ts
+        non_clean_override_fids: Set[str] = set(non_clean_empty_ts_fids)
+        for fid, nc_ts in latest_non_clean_ts.items():
+            if (
+                fid not in clean_fids
+                or fid in clean_empty_ts_fids
+                or nc_ts >= latest_clean_ts.get(fid, "")
+            ):
+                non_clean_override_fids.add(fid)
+        clean_fids.difference_update(suspicious_fids)
+        clean_fids.difference_update(non_clean_override_fids)
+        return clean_fids, suspicious_fids, non_clean_override_fids
+
+    def _load_forensic_triage_coverage(
+        self,
+        base_run_id: str,
+        target_run_id: str,
+        *,
+        base_asset_by_fid: Optional[Dict[str, str]] = None,
+        target_asset_by_fid: Optional[Dict[str, str]] = None,
+    ) -> Tuple[Set[str], Set[str], Set[str], Set[str], Set[str], Set[str]]:
+        """Return per-run asset-bound (base_clean, base_susp, base_non_clean, target_clean, target_susp, target_non_clean)."""
+        base_map = (
+            {**(target_asset_by_fid or {}), **(base_asset_by_fid or {})}
+            if (base_asset_by_fid is not None or target_asset_by_fid is not None)
+            else None
+        )
+        target_map = (
+            {**(base_asset_by_fid or {}), **(target_asset_by_fid or {})}
+            if (base_asset_by_fid is not None or target_asset_by_fid is not None)
+            else None
+        )
+        base_clean, base_susp, base_non_clean = self._load_single_run_forensic_coverage(
+            base_run_id, asset_by_fid=base_map
+        )
+        target_clean, target_susp, target_non_clean = self._load_single_run_forensic_coverage(
+            target_run_id, asset_by_fid=target_map
+        )
+        return base_clean, base_susp, base_non_clean, target_clean, target_susp, target_non_clean
+
     @staticmethod
     def _evaluate_handoff_verifications(
         *,
@@ -2004,6 +2316,15 @@ class DiffEngine:
         target_asset_ids: Set[str],
         target_state_by_fid: Dict[str, Tuple[bool, Optional[str], bool]],
         new_p1_or_kev_by_asset: Dict[str, List[str]],
+        base_3day_fids: Optional[Set[str]] = None,
+        target_3day_fids: Optional[Set[str]] = None,
+        clean_triage_fids: Optional[Set[str]] = None,
+        suspicious_triage_fids: Optional[Set[str]] = None,
+        base_clean_triage_fids: Optional[Set[str]] = None,
+        base_suspicious_triage_fids: Optional[Set[str]] = None,
+        target_clean_triage_fids: Optional[Set[str]] = None,
+        target_suspicious_triage_fids: Optional[Set[str]] = None,
+        target_non_clean_triage_fids: Optional[Set[str]] = None,
     ) -> List[HandoffVerificationResult]:
         results: List[HandoffVerificationResult] = []
         for source, payload in loaded_handoffs:
@@ -2120,6 +2441,54 @@ class DiffEngine:
                     f"({len(remaining_fids)} still active in target run)."
                 )
 
+            target_3day_set = target_3day_fids or set()
+            scoped_3day_pool = (base_3day_fids or set()) | target_3day_set
+            closed_fids_set = set(closed_fids)
+            use_split = (
+                base_clean_triage_fids is not None
+                or target_clean_triage_fids is not None
+                or base_suspicious_triage_fids is not None
+                or target_suspicious_triage_fids is not None
+                or target_non_clean_triage_fids is not None
+            )
+            b_clean = base_clean_triage_fids or set()
+            b_susp = base_suspicious_triage_fids or set()
+            t_clean = target_clean_triage_fids or set()
+            t_susp = target_suspicious_triage_fids or set()
+            t_non_clean = target_non_clean_triage_fids or set()
+            legacy_clean = clean_triage_fids or set()
+            legacy_susp = suspicious_triage_fids or set()
+            scoped_3day = [fid for fid in expected_fids if fid in scoped_3day_pool]
+            if not scoped_3day:
+                forensic_triage_status = "NOT_REQUIRED"
+                unverified_3day_fids: List[str] = []
+            else:
+                esc_3day: List[str] = []
+                miss_3day: List[str] = []
+                for fid in scoped_3day:
+                    if not use_split:
+                        if fid in legacy_susp:
+                            esc_3day.append(fid)
+                        elif fid not in legacy_clean:
+                            miss_3day.append(fid)
+                    elif (fid in target_3day_set) or (fid not in closed_fids_set):
+                        if fid in t_susp or fid in b_susp:
+                            esc_3day.append(fid)
+                        elif fid not in t_clean:
+                            miss_3day.append(fid)
+                    else:
+                        if fid in b_susp or fid in t_susp:
+                            esc_3day.append(fid)
+                        elif (fid in t_non_clean) or ((fid not in b_clean) and (fid not in t_clean)):
+                            miss_3day.append(fid)
+                unverified_3day_fids = sorted(set(esc_3day) | set(miss_3day))
+                if esc_3day:
+                    forensic_triage_status = "ESCALATED_IR"
+                elif miss_3day:
+                    forensic_triage_status = "UNVERIFIED_MISSING"
+                else:
+                    forensic_triage_status = "VERIFIED_CLEAN"
+
             results.append(
                 HandoffVerificationResult(
                     handoff_id=handoff_id,
@@ -2135,6 +2504,8 @@ class DiffEngine:
                     observed_risk_reduced=observed_risk,
                     integrity_verified=True,
                     summary=summary_text,
+                    forensic_triage_status=forensic_triage_status,
+                    unverified_3day_finding_ids=unverified_3day_fids,
                 )
             )
         return results
@@ -2183,6 +2554,18 @@ class DiffEngine:
         target_aliases_by_asset, target_sigs_by_finding = self._load_target_decision_lookups(
             resolved_target, registry
         )
+        target_profile_row = self.conn.execute(
+            "SELECT profile FROM runs WHERE run_id = ?",
+            [resolved_target],
+        ).fetchone()
+        target_run_profile: Optional[str] = (
+            str(target_profile_row[0]).strip()
+            if target_profile_row and target_profile_row[0] is not None
+            else None
+        )
+        target_triage_runs_by_id = TriageDecisionPass._load_run_triage_runs_map(
+            self.conn, resolved_target
+        )
         joined_rows = self._query_joined_findings(resolved_base, resolved_target)
 
         newly_introduced_high_risk: List[NewlyIntroducedFinding] = []
@@ -2195,6 +2578,9 @@ class DiffEngine:
 
         base_score_by_fid: Dict[str, float] = {}
         base_asset_by_fid: Dict[str, str] = {}
+        target_asset_by_fid: Dict[str, str] = {}
+        base_3day_fids: Set[str] = set()
+        target_3day_fids: Set[str] = set()
         target_state_by_fid: Dict[str, Tuple[bool, Optional[str], bool]] = {}
         new_p1_or_kev_by_asset: Dict[str, List[str]] = {}
 
@@ -2213,8 +2599,11 @@ class DiffEngine:
                 b_op_score = _safe_float(r["b_operational_score"])
                 base_score_by_fid[finding_id] = max(0.0, b_op_score) if b_op_score is not None else 0.0
                 base_asset_by_fid[finding_id] = asset_id
+                if _is_3day_sla_bucket(r["b_sla_bucket"]):
+                    base_3day_fids.add(finding_id)
             if in_target:
                 target_total_findings += 1
+                target_asset_by_fid[finding_id] = asset_id
 
             # Category 3: verified_remediated (in base, absent in target)
             if in_base and not in_target:
@@ -2322,6 +2711,9 @@ class DiffEngine:
                 t_cvss=eval_t_cvss,
                 t_facing=t_facing,
                 now_dt=now_dt,
+                run_profile=r.get("t_run_profile") or target_run_profile,
+                triage_runs_by_id=target_triage_runs_by_id,
+                run_id_label=resolved_target,
             )
 
             target_state_by_fid[finding_id] = (
@@ -2329,6 +2721,8 @@ class DiffEngine:
                 effective_decision_status,
                 is_explicit_invalidated,
             )
+            if in_target and _is_3day_sla_bucket(r["t_sla_bucket"]):
+                target_3day_fids.add(finding_id)
 
             # Category 1: newly_introduced_high_risk (absent in base)
             if not in_base and in_target:
@@ -2652,6 +3046,19 @@ class DiffEngine:
             ).fetchall()
             if r and r[0]
         }
+        (
+            base_clean_fids,
+            base_susp_fids,
+            _base_non_clean_fids,
+            target_clean_fids,
+            target_susp_fids,
+            target_non_clean_fids,
+        ) = self._load_forensic_triage_coverage(
+            resolved_base,
+            resolved_target,
+            base_asset_by_fid=base_asset_by_fid,
+            target_asset_by_fid=target_asset_by_fid,
+        )
         handoff_verifications = self._evaluate_handoff_verifications(
             loaded_handoffs=loaded_handoffs,
             base_run_id=resolved_base,
@@ -2661,12 +3068,40 @@ class DiffEngine:
             target_asset_ids=target_asset_ids,
             target_state_by_fid=target_state_by_fid,
             new_p1_or_kev_by_asset=new_p1_or_kev_by_asset,
+            base_3day_fids=base_3day_fids,
+            target_3day_fids=target_3day_fids,
+            base_clean_triage_fids=base_clean_fids,
+            base_suspicious_triage_fids=base_susp_fids,
+            target_clean_triage_fids=target_clean_fids,
+            target_suspicious_triage_fids=target_susp_fids,
+            target_non_clean_triage_fids=target_non_clean_fids,
         )
         handoffs_verified_count = len(handoff_verifications)
         handoffs_closed_count = sum(
             1 for item in handoff_verifications if item.status == "VERIFIED_CLOSED"
         )
         handoffs_unverified_count = handoffs_verified_count - handoffs_closed_count
+
+        closed_3day_fids: Set[str] = {
+            item.finding_id
+            for item in verified_remediated
+            if _is_3day_sla_bucket(item.base_sla_bucket)
+        }
+        unverified_3day_set: Set[str] = set()
+        for fid in target_3day_fids:
+            if (fid not in target_clean_fids) or (fid in target_susp_fids) or (fid in base_susp_fids):
+                unverified_3day_set.add(fid)
+        for fid in closed_3day_fids:
+            if (
+                (fid in base_susp_fids)
+                or (fid in target_susp_fids)
+                or (fid in target_non_clean_fids)
+                or ((fid not in base_clean_fids) and (fid not in target_clean_fids))
+            ):
+                unverified_3day_set.add(fid)
+        for hv in handoff_verifications:
+            unverified_3day_set.update(hv.unverified_3day_finding_ids)
+        unverified_3day_finding_ids = sorted(unverified_3day_set)
 
         diff_id = compute_diff_id(resolved_base, resolved_target)
         new_pre_kev_count = len(pre_kev_breakouts)
@@ -2691,6 +3126,7 @@ class DiffEngine:
             handoffs_verified=handoffs_verified_count,
             handoffs_closed=handoffs_closed_count,
             handoffs_unverified=handoffs_unverified_count,
+            unverified_3day_triage_count=len(unverified_3day_finding_ids),
         )
 
         persisted_count = 0
@@ -2726,6 +3162,7 @@ class DiffEngine:
             pre_kev_breakouts=pre_kev_breakouts,
             new_pre_kev_count=new_pre_kev_count,
             handoff_verifications=handoff_verifications,
+            unverified_3day_finding_ids=unverified_3day_finding_ids,
         )
 
     def _compute_shadow_assets_delta(self, base_run_id: str, target_run_id: str) -> ShadowAssetsDelta:

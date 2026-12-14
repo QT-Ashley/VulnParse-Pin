@@ -79,8 +79,9 @@ vpp diff --db .vpp.db --base wave1 --target wave2 \
 
 ### Creating Handoffs via MCP (`vpp_create_handoff`) or Browser GUI
 
-- **MCP (`vpp mcp --allow-write --mcp-scopes read,handoff`):** Agents can call `vpp_create_handoff` (11 total MCP tools: 7 read-only + 4 write-gated) with `goal`, `top_n`, `action_ids`, `output_path`, `bundle_dir`, `hmac_env`, and `record_in_db`, and verify later using the read-only `vpp_diff_and_drift` tool (`verify_handoffs`, `fail_on="handoff-unverified"`).
-- **Scoped Least Privilege:** Use `--mcp-scopes` (`read,export,handoff,defer,scan`) when launching `vpp mcp --allow-write` so an agent that only needs to create handoffs cannot trigger scans or modify deferrals.
+- **MCP (`vpp mcp --allow-write --mcp-scopes read,handoff`):** Agents can call `vpp_create_handoff` (13 total MCP tools: 8 read-only + 5 write-gated) with `goal`, `top_n`, `action_ids`, `output_path`, `bundle_dir`, `hmac_env`, and `record_in_db`, and verify later using the read-only `vpp_diff_and_drift` tool (`verify_handoffs`, `fail_on="handoff-unverified"` or `"triage-unverified"`).
+- **Scoped Least Privilege:** Use `--mcp-scopes` (`read,export,handoff,defer,scan,triage`) when launching `vpp mcp --allow-write` so an agent that only needs to create handoffs cannot trigger scans, build triage kits, or modify deferrals.
+- **BOD 26-04 3-Day Forensic Triage Integration:** Scope a pre-patch collection kit directly to a handoff (`vpp triage plan --handoff hof_v1_...` or `vpp_create_triage_plan` with `handoff_id`), seal collected evidence (`vpp triage pack --db .vpp.db`), and emit clean-verdict GitOps decision fragments (`--emit-decision-fragment decisions.d/`, refused unless verdict is `CLEAN_NO_IOC_DETECTED`) or attach `--triage-manifest` + `--asset-id` on `vpp defer` so `Triage@2.0` verifies `forensic_evidence` against `triage_runs`. Check 3-day triage coverage in CI with `vpp diff --fail-on triage-unverified`.
 - **Browser GUI (`vpp gui`):** Open the **What-If Simulator** or **Exports & Proof** view to use the **Handoff Builder** modal—preview projected impact read-only, download `handoff.json` or `PR_BRIEF.md` in memory, or persist a recorded handoff when launched with `--allow-write`.
 
 > [!NOTE]
@@ -148,6 +149,7 @@ When teams or agents update shared `decisions.yaml` / `decisions.d/` or `assets.
 
 ## Related Documentation
 
+- [BOD 26-04 Forensic Triage Tutorial](BOD%2026-04%20Forensic%20Triage%20Tutorial.md)
 - [ADR-0005: Remediation Handoff (`RemediationHandoff@1.0`) & Zero-Server GitOps Seam](adr/ADR-0005-remediation-handoff-and-gitops.md)
 - [GitHub Actions Closed-Loop GitOps CI Template](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/examples/ci/github-actions-vpp-closed-loop-gitops.yml)
 - [GitLab CI Closed-Loop GitOps CI Template](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/examples/ci/gitlab-ci-vpp-closed-loop-gitops.yml)

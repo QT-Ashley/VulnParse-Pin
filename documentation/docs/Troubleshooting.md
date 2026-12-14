@@ -100,7 +100,7 @@ vpp intel status --json
 - `vpp assets audit` prints coverage and shadow/stale-rule counts and exits with code `2`.
 
 - **Cause:**
-  - Exit code `2` from `vpp diff --fail-on <p1|p2|kev|pre-kev|stale-assumption|handoff-unverified>` or `vpp assets audit --fail-on <shadow|stale-rules|any>` is an intentional **policy/drift gate trigger** (for example, a deferred CVE entered CISA KEV, crossed EPSS thresholds, triggered a Pre-KEV breakout alert, a remediation handoff failed closed-loop verification, or an unmatched shadow asset / stale `assets.yaml` rule appeared), whereas exit code `1` indicates a runtime, missing-DB, or invalid-run error.
+  - Exit code `2` from `vpp diff --fail-on <p1|p2|kev|pre-kev|stale-assumption|handoff-unverified|triage-unverified>` or `vpp assets audit --fail-on <shadow|stale-rules|any>` is an intentional **policy/drift gate trigger** (for example, a deferred CVE entered CISA KEV, crossed EPSS thresholds, triggered a Pre-KEV breakout alert, a remediation handoff failed closed-loop verification, a BOD 26-04 3-day finding lacks verified `CLEAN_NO_IOC_DETECTED` forensic triage, or an unmatched shadow asset / stale `assets.yaml` rule appeared), whereas exit code `1` indicates a runtime, missing-DB, or invalid-run error.
 
 **Fix:**
 - Inspect `--output-pr-comment` / `--output-json` (for `vpp diff`) or `--output-md` / `--json` (for `vpp assets audit`) to review invalidated deferrals, Pre-KEV breakouts, or unmatched shadow assets.
@@ -187,7 +187,7 @@ vpp intel status --json
   - Missing or mismatched `X-VPP-CSRF` header on mutating `vpp gui` `POST` endpoints.
   - Write-gated operation (`gui_propose_deferral`, `gui_promote_shadow_asset`, or `gui_create_handoff`) invoked without `--allow-write` on `vpp gui`.
 - **`409 Conflict` (Optimistic Concurrency Control):** Another user, tab, or CI run modified `assets.yaml`/`assets.d/` or `decisions.yaml`/`decisions.d/` after you loaded it, so your `If-Match` header or `expected_*_sha256` digest no longer matches the file(s) on disk. Inspect the `ETag` / `current_sha256` field returned in the `409` response, reload the latest state in the GUI (or re-read the file SHA-256 before passing `vpp defer --expected-sha256`), and retry cleanly.
-- **`--mcp-scopes` denied errors:** Passing `--mcp-scopes` restricts which MCP tools are exposed (`read,export,handoff,defer,scan`). Any write scope (`export`, `handoff`, `defer`, `scan`) fails closed at startup if `--allow-write` is omitted, and invoking a tool outside the active scope set (for example calling `vpp_create_handoff` when only `--mcp-scopes read,defer` is active) returns tool-disabled (`-32601`). Add the required scope alongside `--allow-write` only when needed.
+- **`--mcp-scopes` denied errors:** Passing `--mcp-scopes` restricts which MCP tools are exposed (`read,export,handoff,defer,scan,triage`). Any write scope (`export`, `handoff`, `defer`, `scan`, `triage`) fails closed at startup if `--allow-write` is omitted, and invoking a tool outside the active scope set (for example calling `vpp_create_handoff` or `vpp_create_triage_plan` when only `--mcp-scopes read,defer` is active) returns tool-disabled (`-32601`). Add the required scope alongside `--allow-write` only when needed.
 - **`415 Unsupported Media Type`:** `POST /api/rpc`, `/api/handoff/create`, `/api/assets/promote` (`vpp gui`), or `POST /mcp` (`vpp mcp`) received a `Content-Type` other than `application/json`.
 - **`501 Not Implemented`:** Request included `Transfer-Encoding` (chunked/encoded request bodies are intentionally rejected; send a fixed `Content-Length` instead).
 
@@ -223,6 +223,13 @@ vpp intel status --json
 **Cause & Fixes:**
 - **Statutory & exploit conflict (`VEX_CONFLICT_OVERRIDE`):** By design, a vendor `not_affected` claim never suppresses a CVE that is active in CISA KEV, triggers `BOD 26-04` statutory `P1` conditions, or has corroborating `active_dast` / verified exploit evidence. The claim is preserved in the audit trail while keeping the finding active for remediation.
 - **Incomplete `not_affected` statement (`advisory_incomplete`):** OpenVEX and CycloneDX `not_affected` statements must include both a valid `justification` and an `impact_statement` to suppress non-conflicting findings; otherwise they are recorded as non-suppressing advisories.
+
+### 17. BOD 26-04 3-Day Waiver Invalidated (`forensic_triage_*`) or `--collection-workspace` / `--require-hmac` Errors
+
+**Symptoms & Fixes:**
+- **`forensic_triage_missing` / `forensic_triage_unregistered` / `forensic_triage_not_clean` / `forensic_triage_digest_mismatch` / `forensic_triage_scope_mismatch`:** Under `--profile bod-26-04`, `3-day + Forensic Triage` waivers require `forensic_evidence` backed by a verified `CLEAN_NO_IOC_DETECTED` record in DuckDB `triage_runs` for the current `run_id`. Run `vpp triage plan --db .vpp.db`, collect artifacts pre-patch, run `vpp triage pack --db .vpp.db` (and `vpp triage verify --db .vpp.db`), and attach the verified bundle via `vpp defer --triage-manifest <path> --asset-id <asset_id>` or `vpp triage pack --emit-decision-fragment decisions.d/`.
+- **`--collection-workspace` / `-WorkspaceDir` / `--workspace-dir` rejected:** Collector workspaces must be absolute, non-symlink/non-reparse paths outside OS system directories (`/`, `/bin`, `/etc`, `/usr`, `\windows`, `\system32`, etc.) with sufficient disk headroom (`--min-free-mb`, default `512`).
+- **`--require-hmac` verification failure:** Ensure `VP_TRIAGE_HMAC_KEY` (or the variable named by `--triage-hmac-env`) is exported during both `vpp triage pack` and `vpp triage verify` / `vpp verify` / `vpp defer`.
 
 ---
 

@@ -2266,8 +2266,8 @@ def test_r2_23_handoff_missing_touched_asset_unverified_and_mitigated_closes(
             created_at_utc="2026-09-10T00:00:00Z",
             records=[],
         )
-        # Validly mitigated target scan
-        _seed_run(
+        # Validly mitigated target scan (with BOD 26-04 3-day CLEAN_NO_IOC_DETECTED forensic attestation)
+        mit_map = _seed_run(
             db,
             "run-target-mitigated",
             created_at_utc="2026-09-11T00:00:00Z",
@@ -2275,6 +2275,57 @@ def test_r2_23_handoff_missing_touched_asset_unverified_and_mitigated_closes(
             snapshots=[snap],
             score_specs={"OpenSSL Critical RCE": (9.8, 9.6, "Critical", True)},
             triage_specs={"OpenSSL Critical RCE": ("P1", "3-day", 3, "Act", "mitigated")},
+        )
+        rce_mit = mit_map["OpenSSL Critical RCE"]
+        db.execute(
+            """
+            INSERT OR REPLACE INTO triage_runs (
+                triage_id, run_id, handoff_id, created_at_utc, updated_at_utc,
+                schema_version, status, verdict, selector_json,
+                target_asset_ids_json, target_finding_ids_json, playbook_ids_json,
+                routing_trace_json, plan_sha256, manifest_sha256, plan_json,
+                manifest_json, bundle_path, ioc_hit_count, metadata_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                "trg_v1_2223c0ffee123456",
+                "run-target-mitigated",
+                None,
+                "2026-09-11T00:00:00Z",
+                "2026-09-11T00:00:00Z",
+                "TriagePlan@1.0",
+                "VERIFIED",
+                "CLEAN_NO_IOC_DETECTED",
+                "{}",
+                json.dumps([rce_mit["asset_id"]]),
+                json.dumps([rce_mit["finding_id"]]),
+                json.dumps(["linux_os_baseline"]),
+                "{}",
+                "sha256:" + "0" * 64,
+                "sha256:" + "e" * 64,
+                json.dumps({"triage_id": "trg_v1_2223c0ffee123456", "run_id": "run-target-mitigated"}),
+                json.dumps({"triage_id": "trg_v1_2223c0ffee123456", "run_id": "run-target-mitigated"}),
+                None,
+                0,
+                "{}",
+            ],
+        )
+        db.execute(
+            "UPDATE triage_decisions SET assumed_state_json = ? "
+            "WHERE run_id = 'run-target-mitigated' AND finding_id = ?",
+            [
+                json.dumps(
+                    {
+                        "decision_id": "dec-r2-23-mit",
+                        "forensic_evidence": {
+                            "triage_id": "trg_v1_2223c0ffee123456",
+                            "manifest_sha256": "sha256:" + "e" * 64,
+                            "verdict": "CLEAN_NO_IOC_DETECTED",
+                        },
+                    }
+                ),
+                rce_mit["finding_id"],
+            ],
         )
 
         engine = DiffEngine(db)

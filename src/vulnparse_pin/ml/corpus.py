@@ -22,6 +22,10 @@ from vulnparse_pin.io.pfhandler import _is_trusted_darwin_root_symlink
 from vulnparse_pin.ml.aci_model import ACI_ML_LABELS
 from vulnparse_pin.ml.calibration import _require_finite_float
 from vulnparse_pin.ml.distilled import _coerce_binary_label
+from vulnparse_pin.ml.triage_archetype import (
+    TRIAGE_ARCHETYPE_LABELS,
+    build_triage_archetype_text_and_features,
+)
 
 
 def _check_no_symlinks_or_loops(target: Path, *, label: str) -> None:
@@ -64,6 +68,9 @@ SHIPPED_CORPUS_FILES: Dict[str, str] = {
     "aci": "aci_reference.jsonl",
     "pre_kev": "pre_kev_reference.jsonl",
 }
+OPTIONAL_SHIPPED_CORPUS_FILES: Dict[str, str] = {
+    "triage_archetype": "triage_archetype_reference.jsonl",
+}
 
 _TASK_ALIASES: Dict[str, str] = {
     "aci": "aci",
@@ -77,6 +84,11 @@ _TASK_ALIASES: Dict[str, str] = {
     "pre_kev_v1_core": "pre_kev",
     "pre_kev@1.0": "pre_kev",
     "pre_kev_breakout": "pre_kev",
+    "triage_archetype": "triage_archetype",
+    "triage-archetype": "triage_archetype",
+    "triage_archetype_v1": "triage_archetype",
+    "triage_archetype_v1_core": "triage_archetype",
+    "triage_archetype@1.0": "triage_archetype",
 }
 
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -93,9 +105,11 @@ def _reject_nan_constant(val: str) -> Any:
 
 
 def normalize_corpus_task(task: str) -> str:
-    """Normalize an ML task or model alias to canonical corpus task ('aci' or 'pre_kev')."""
+    """Normalize an ML task or model alias to canonical corpus task ('aci', 'pre_kev', or 'triage_archetype')."""
     if not isinstance(task, str) or not task.strip():
-        raise ValueError(f"Invalid ML corpus task {task!r}; expected 'aci' or 'pre_kev'.")
+        raise ValueError(
+            f"Invalid ML corpus task {task!r}; expected 'aci', 'pre_kev', or 'triage_archetype'."
+        )
     norm = _TASK_ALIASES.get(task.strip().lower())
     if norm is None:
         raise ValueError(
@@ -188,10 +202,7 @@ def _read_verified_regular_bytes(
 
 
 def _get_shipped_corpus_traversable() -> Any:
-    try:
-        return resources.files("vulnparse_pin.resources.models.corpus")
-    except (ModuleNotFoundError, TypeError):
-        return resources.files("vulnparse_pin.resources.models").joinpath("corpus")
+    return resources.files("vulnparse_pin.resources.models").joinpath("corpus")
 
 
 def _read_corpus_resource_bytes(
@@ -301,16 +312,37 @@ def validate_corpus_record(
     rec = dict(record)
 
     # Validate prose strings
-    for prose_key in ("title", "description", "plugin_output", "text", "cve_id", "source"):
+    for prose_key in (
+        "title",
+        "description",
+        "plugin_output",
+        "text",
+        "cve_id",
+        "source",
+        "service_name",
+        "os_hint",
+        "archetype",
+    ):
         if prose_key in rec and rec[prose_key] is not None:
             _validate_prose_string(
                 rec[prose_key],
                 field_name=f"record[{index}].{prose_key}",
-                strict_prose=(strict_prose and prose_key in ("title", "description", "plugin_output", "text")),
+                strict_prose=(
+                    strict_prose
+                    and prose_key in ("title", "description", "plugin_output", "text", "service_name", "os_hint")
+                ),
             )
 
     # Validate list-of-string metadata fields
-    for seq_key in ("tags", "cwes", "scanner_sigs", "references", "structured_tokens"):
+    for seq_key in (
+        "tags",
+        "cves",
+        "cwes",
+        "aci_capabilities",
+        "scanner_sigs",
+        "references",
+        "structured_tokens",
+    ):
         if seq_key in rec and rec[seq_key] is not None:
             _validate_string_list(rec[seq_key], field_name=f"record[{index}].{seq_key}")
 
@@ -358,6 +390,68 @@ def validate_corpus_record(
                 raise ValueError(
                     f"Shipped ACI corpus record #{index} is missing required label keys: {missing_lbls}."
                 )
+    elif norm_task == "triage_archetype":
+        if "affected_port" in rec and rec["affected_port"] is not None:
+            port_v = rec["affected_port"]
+            if isinstance(port_v, bool) or not isinstance(port_v, int) or port_v < 1 or port_v > 65535:
+                raise ValueError(
+                    f"Corpus record #{index} 'affected_port' must be an int in 1..65535, got {port_v!r}."
+                )
+        raw_labels = rec.get("labels")
+        raw_arch = rec.get("archetype")
+        if raw_arch is not None:
+            if not isinstance(raw_arch, str) or raw_arch not in TRIAGE_ARCHETYPE_LABELS:
+                raise ValueError(
+                    f"Triage archetype corpus record #{index} has invalid 'archetype': {raw_arch!r}."
+                )
+        if raw_labels is not None:
+            if not isinstance(raw_labels, Mapping) or not raw_labels:
+                raise ValueError(
+                    f"Triage archetype corpus record #{index} requires a non-empty 'labels' object."
+                )
+            pos_labels: List[str] = []
+            for lk, lv in raw_labels.items():
+                if not isinstance(lk, str) or not lk.strip():
+                    raise ValueError(
+                        f"Triage archetype corpus record #{index} has invalid label key {lk!r}."
+                    )
+                if strict_prose and lk not in TRIAGE_ARCHETYPE_LABELS:
+                    raise ValueError(
+                        f"Shipped triage_archetype corpus record #{index} has unknown label key {lk!r}."
+                    )
+                if _coerce_binary_label(lv, label_name=f"record[{index}].labels[{lk!r}]") == 1:
+                    pos_labels.append(lk)
+            if strict_prose:
+                if len(pos_labels) != 1:
+                    raise ValueError(
+                        f"Shipped triage_archetype corpus record #{index} must have exactly 1 positive archetype label, got {pos_labels!r}."
+                    )
+                if raw_arch is not None and raw_arch != pos_labels[0]:
+                    raise ValueError(
+                        f"Triage archetype corpus record #{index} 'archetype' ({raw_arch!r}) disagrees with labels ({pos_labels[0]!r})."
+                    )
+        elif raw_arch is None:
+            raise ValueError(
+                f"Triage archetype corpus record #{index} requires 'labels' object or 'archetype' string."
+            )
+        if "text" not in rec or "numeric_features" not in rec or "structured_tokens" not in rec:
+            hyd_text, hyd_num, hyd_struct = build_triage_archetype_text_and_features(
+                title=str(rec.get("title") or ""),
+                description=str(rec.get("description") or ""),
+                plugin_output=str(rec.get("plugin_output") or ""),
+                service_name=str(rec.get("service_name") or ""),
+                os_hint=str(rec.get("os_hint") or ""),
+                cves=tuple(rec.get("cves") or ()),
+                cwes=tuple(rec.get("cwes") or ()),
+                aci_capabilities=tuple(rec.get("aci_capabilities") or ()),
+                tags=tuple(rec.get("tags") or ()),
+                affected_port=rec.get("affected_port"),
+            )
+            rec.setdefault("text", hyd_text)
+            rec.setdefault("numeric_features", hyd_num)
+            rec.setdefault("structured_tokens", list(hyd_struct))
+        if raw_labels is None and raw_arch is not None:
+            rec["labels"] = {str(raw_arch): True}
     else:
         for prob_key in ("epss_score", "epss_percentile"):
             if prob_key in rec and rec[prob_key] is not None:
@@ -517,14 +611,17 @@ def load_shipped_corpus(
     corpus_dir: Optional[Union[str, Path]] = None,
 ) -> List[Dict[str, Any]]:
     """
-    Load and verify the shipped reference JSONL corpus for `task` ('aci' or 'pre_kev'),
+    Load and verify the shipped reference JSONL corpus for `task` ('aci', 'pre_kev', or 'triage_archetype'),
     enforcing SHA-256 manifest verification, total size cap, finite numbers, and record schemas.
     """
     norm_task = normalize_corpus_task(task)
     manifest = get_shipped_corpus_manifest(corpus_dir=corpus_dir)
-    filename = SHIPPED_CORPUS_FILES[norm_task]
-    entry = manifest["files"][filename]
-    expected_sha = str(entry["sha256"]).lower()
+    if norm_task in SHIPPED_CORPUS_FILES:
+        filename = SHIPPED_CORPUS_FILES[norm_task]
+        entry: Optional[Mapping[str, Any]] = manifest["files"][filename]
+    else:
+        filename = OPTIONAL_SHIPPED_CORPUS_FILES[norm_task]
+        entry = manifest["files"].get(filename)
 
     raw_bytes = _read_corpus_resource_bytes(
         filename,
@@ -532,12 +629,14 @@ def load_shipped_corpus(
         max_bytes=MAX_SHIPPED_CORPUS_BYTES,
         label=f"Shipped ML Corpus ({filename})",
     )
-    actual_sha = hashlib.sha256(raw_bytes).hexdigest()
-    if not hmac.compare_digest(expected_sha, actual_sha):
-        raise ValueError(
-            f"Shipped ML corpus SHA-256 mismatch for '{filename}': "
-            f"expected={expected_sha}, actual={actual_sha}."
-        )
+    if entry is not None:
+        expected_sha = str(entry["sha256"]).lower()
+        actual_sha = hashlib.sha256(raw_bytes).hexdigest()
+        if not hmac.compare_digest(expected_sha, actual_sha):
+            raise ValueError(
+                f"Shipped ML corpus SHA-256 mismatch for '{filename}': "
+                f"expected={expected_sha}, actual={actual_sha}."
+            )
 
     try:
         text = raw_bytes.decode("utf-8")
@@ -566,7 +665,7 @@ def load_shipped_corpus(
     if not records:
         raise ValueError(f"Shipped ML corpus '{filename}' contains no records.")
 
-    expected_count = entry.get("record_count")
+    expected_count = entry.get("record_count") if entry is not None else None
     if expected_count is not None:
         if isinstance(expected_count, bool) or not isinstance(expected_count, int) or expected_count != len(records):
             raise ValueError(
@@ -700,6 +799,7 @@ __all__ = [
     "CORPUS_SCHEMA_VERSION",
     "MAX_EXTERNAL_CORPUS_BYTES",
     "MAX_SHIPPED_CORPUS_BYTES",
+    "OPTIONAL_SHIPPED_CORPUS_FILES",
     "SHIPPED_CORPUS_FILES",
     "SHIPPED_CORPUS_MANIFEST_NAME",
     "get_shipped_corpus_manifest",

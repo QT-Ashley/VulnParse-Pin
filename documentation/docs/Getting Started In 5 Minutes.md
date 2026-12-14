@@ -2,9 +2,17 @@
 
 This guide gets you from zero to a persisted `.vpp.db` workspace, an audit-ready Decision Defense Dossier, an Executive Client Roadmap, an interactive Remediation Simulator, a browser or terminal workbench, and a verified `RunManifest` in VulnParse-Pin **v2.2.0** (`Apache-2.0`).
 
+> [!TIP]
+> **Pick Your 5-Minute Role Profile:** Want a tailored copy-paste workflow for your exact job function? Jump straight to:
+>
+> - [Solo SysAdmin & Power Users](Quickstart%20-%20Solo%20SysAdmin%20and%20Power%20Users.md) — Single-workstation multi-scanner fusion, shortest patch shortlist, local browser GUI, and guarded waivers
+> - [MSP & Pentester](Quickstart%20-%20MSP%20and%20Pentester.md) — Per-client `.vpp.db` isolation, Shadow-IT audit, zero-CDN QBR deliverables, and retest verification
+> - [DevSecOps, CI & SRE](Quickstart%20-%20DevSecOps%20CI%20and%20SRE.md) — GitOps `assets.d/` & `decisions.d/`, VEX governance, prompt-sanitized PR handoffs, scoped `vpp mcp`, and CI gates
+> - [FCEB Operators](Quickstart%20-%20FCEB%20Operators.md) — Air-gapped `--profile bod-26-04`, pre-patch 3-day forensic triage kits, HMAC-sealed evidence bundles, and waiver gates
+
 ## 1) Install
 
-The core install already includes the **zero-dependency browser workbench (`vpp gui`)**, offline ML inference (`ACI@3.0` and `Pre-KEV`), `Remediation@1.0`, and the stdlib MCP server (`vpp mcp`). Install with optional `[ui]` only if you also want the Textual terminal UI (`vpp ui`):
+The core install already includes the **zero-dependency browser workbench (`vpp gui`)**, offline ML inference (`ACI@3.0`, `Pre-KEV`, and `triage_archetype@1.0` / `triage_archetype_v1_core`), `Remediation@1.0`, CISA BOD 26-04 3-day forensic triage (`vpp triage`), and the stdlib MCP server (`vpp mcp`). Install with optional `[ui]` only if you also want the Textual terminal UI (`vpp ui`):
 
 ```bash
 pipx install "vulnparse-pin[ui]"
@@ -98,13 +106,15 @@ This writes `.vpp.db` (owner-only `0o600` POSIX permissions) alongside `out/tria
 Launch the built-in **browser GUI workbench** (`127.0.0.1:8787`, read-only by default — works with the core install, no `[ui]` extra required):
 
 ```bash
-vpp gui --db .vpp.db --decisions decisions.yaml
+# Add --decisions decisions.yaml once you have a decisions file (read-only mode requires it to exist)
+vpp gui --db .vpp.db
 ```
 
 Or launch the **Textual terminal TUI** (`vpp ui`, requires `[ui]` extra) over your `.vpp.db` workspace:
 
 ```bash
-vpp ui --db .vpp.db --decisions decisions.yaml
+# Add --decisions decisions.yaml once you have a decisions file
+vpp ui --db .vpp.db
 ```
 
 Key TUI shortcuts (`vpp ui`):
@@ -150,18 +160,21 @@ vpp verify out/runmanifest.json
 
 ## 6) Understand What Just Happened
 
-The v2.2.0 DuckDB pipeline runs end-to-end:
+Behind the scenes, VulnParse-Pin ran five local, offline-capable steps to turn raw scanner exports into an audit-ready patch plan:
 
-1. **Validate & Sniff**: Enforce path/symlink policy (`PermFileHandler`) and classify input formats (including OCSF `.json`/`.jsonl`/`.gz`) via bounded 64 KB sniffing (`SchemaDetector`).
-2. **Stream & Normalize**: Stream findings in 10,000-row batches (`iter_batches`) into `.vpp.db` with canonical `aid_v2_` / `fid_v2_` identity and cross-scanner deduplication.
-3. **Hydrate Threat Intel, VEX & Pre-KEV**: Populate `enrichment_snapshots` and `vex_statements` for scan-matched CVEs and PURLs from NVD (CVSS v4.0/v3.x/v2.0), EPSS v5 (plus 90-day velocity slopes), CISA KEV, Exploit-DB, optional GHSA/OSV/VulnCheck KEV++/ENISA EUVD, offline OpenVEX/CycloneDX VEX (`--vex`), and offline Pre-KEV breakout scoring.
-4. **Execute Pass DAG**: Run `NmapAdapter@1.0` (if `--nmap` supplied) → `ACI@2.0` + explainable offline `ACI@3.0` ML (`ml.mode: shadow` by default, recording signed attributions in `score_trace["ml_aci"]` without altering v2.0 baseline scores) → `Scoring@3.0` (dual-track `cve_threat` + `exposure_weakness`) → `Triage@2.0` (`default` or `bod-26-04` SSVC) → `Remediation@1.0` (minimum-patch-set set-cover optimizer) → `TopN@2.0` → `Summary@2.0`.
-5. **Persist, Diff & Export**: Store results in `.vpp.db`, compute scan-over-scan diffs (`--baseline-run-id`), and export Decision Defense Dossiers, Executive Roadmaps, Remediation Plans, Interactive What-If Simulators, JSON (`derived["Scoring@3.0"]`, `derived["ACI@2.0"]`, `derived["Triage@2.0"]`), CSV, and `RunManifest`.
+1. **Validate & Detect Formats:** Checked file paths and symlink safety rules, then automatically identified each scanner report format (infrastructure, container, SAST, DAST, Nmap, or cloud OCSF).
+2. **Stream & Deduplicate:** Streamed findings into your local `.vpp.db` workspace in bounded batches, merging duplicate alerts for the same vulnerability on the same asset while keeping every scanner's original evidence intact.
+3. **Layer Threat Intel & VEX Context:** Enriched matched CVEs from local caches (NVD CVSS, FIRST EPSS v5 with 90-day velocity and Pre-KEV early warnings, CISA KEV, Exploit-DB, and optional GHSA/OSV/VulnCheck/EUVD feeds) and applied any OpenVEX or CycloneDX VEX statements safely.
+4. **Score, Prioritize & Group Patch Actions:** Combined threat intelligence, confirmed network exposure, asset criticality, and explainable ML signals (shadow mode by default so baseline scores stay untouched) to rank findings under the default or CISA BOD 26-04 profile and compress them into the smallest set of concrete patch actions.
+5. **Save History & Export Evidence:** Stored the full run in `.vpp.db` for future scan-over-scan diffs and exported your offline HTML/Markdown Decision Defense Dossier, Executive Roadmap, What-If Simulator, and tamper-evident `runmanifest.json`.
+
+For the underlying pass DAG, database tables, and schema contracts, see [Architecture](Architecture.md) and [Pipeline System](Pipeline%20System.md).
 
 ## Next Steps
 
+- [BOD 26-04 Forensic Triage Tutorial](BOD%2026-04%20Forensic%20Triage%20Tutorial.md) — Step-by-step CISA BOD 26-04 3-day pre-patch forensic collection, IOC analysis, bundle verification, and waiver gating (`vpp triage plan|pack|verify`)
 - [Operator Tutorial](Operator%20Tutorial.md) — End-to-end engineering walkthrough (multi-scanner fusion, 5-tier `assets.yaml`, `vpp assets`, `Scoring@3.0` + `BOD 26-04`, `Remediation@1.0` / `vpp simulate`, `vpp gui` & `vpp ui`, drift gates, dossiers, and air-gapped/container ops)
-- [Usage](Usage.md) — Authoritative reference for all 13 subcommands, flags, and exit codes
+- [Usage](Usage.md) — Authoritative reference for all 14 subcommands, flags, and exit codes
 - [Workflow Examples](Workflow%20Examples.md) — End-to-end MSSP, air-gapped, CI, `vpp assets`, `vpp simulate`, and scheduled drift workflows
 - [Deployment Options](Deployment%20Options.md) — `vpp gui`, Docker, Docker Compose, Kubernetes CronJob, and systemd units
 - [Output Interpretation](Output%20Interpretation.md) — Reading Dossiers, Roadmaps, Remediation Plans, Simulator HTML, `score_trace`, SSVC paths, and `RunManifest`
@@ -175,3 +188,6 @@ The v2.2.0 DuckDB pipeline runs end-to-end:
 - [ ] Run `vpp scan` on a real report to generate `.vpp.db`, a Decision Defense Dossier, and `runmanifest.json`
 - [ ] Run `vpp simulate` or `vpp export --format remediation-md` to inspect minimum-patch remediation actions
 - [ ] Run `vpp verify` on your `runmanifest.json` and `vpp diff` between two runs
+
+> [!IMPORTANT]
+> **Assistive Guide Only — Independent Validation & Customization:** VulnParse-Pin ships with practical defaults (`assets.yaml`, `config.yaml`, `scoring.json`, `decisions.yaml`, `--ml-mode`, and `--playbook-dir`), but it is an **assistive decision-support guide**—never a guarantee of security, non-compromise, or regulatory compliance. Tailor the configuration to match your organization's priorities and always validate scanner findings, patch plans, and forensic triage verdicts independently before taking production action.

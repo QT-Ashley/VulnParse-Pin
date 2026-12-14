@@ -126,7 +126,7 @@ These suites assert positive/negative phrase separation, capability confidence b
 ### Documentation changes
 
 - Write general documentation (READMEs, usage guides, troubleshooting, changelogs, and runbooks) in clear, plain English explaining *what* a feature does, *why* it matters, and *how* to use it.
-- Keep command examples aligned with the 13 `v2.2` CLI subcommands (`vpp scan`, `vpp demo`, `vpp diff`, `vpp ui`, `vpp gui`, `vpp export`, `vpp verify`, `vpp defer`, `vpp intel`, `vpp ml`, `vpp mcp`, `vpp assets`, `vpp simulate`) and `src/vulnparse_pin/cli/args.py`.
+- Keep command examples aligned with the 14 `v2.2` CLI subcommands (`vpp scan`, `vpp demo`, `vpp diff`, `vpp ui`, `vpp gui`, `vpp export`, `vpp verify`, `vpp defer`, `vpp intel`, `vpp ml`, `vpp mcp`, `vpp assets`, `vpp simulate`, `vpp triage`) and `src/vulnparse_pin/cli/args.py`.
 - Link related docs when introducing new concepts and ensure all relative links resolve cleanly (`scripts/check_release_drift.py`).
 - If behavior changes, update docs and `CHANGELOG.md` in the same PR/MR.
 
@@ -139,7 +139,7 @@ These suites assert positive/negative phrase separation, capability confidence b
 
 ### DuckDB storage & pass pipeline changes
 
-- Preserve the 16-table DuckDB schema contract (`src/vulnparse_pin/storage/schema.sql`), canonical v2 identity (`aid_v2_` / `fid_v2_`), `0o600` creation/commit umask handling, and deterministic ordering.
+- Preserve the 17-table DuckDB schema contract (including `triage_runs` in `src/vulnparse_pin/storage/schema.sql`), canonical v2 identity (`aid_v2_` / `fid_v2_`), `0o600` creation/commit umask handling, and deterministic ordering.
 - Keep `ACI@2.0` / `ACI@3.0`, `Scoring@3.0`, `Triage@2.0` (`default` and `bod-26-04`), `Remediation@1.0`, `TopN@2.0`, and `Summary@2.0` pass contracts and `derived` output structure intact.
 - Add or update pass and storage contract tests.
 

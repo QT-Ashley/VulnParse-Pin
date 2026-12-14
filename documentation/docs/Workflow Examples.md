@@ -2,7 +2,7 @@
 
 This guide provides plain-English, end-to-end recipes for **VulnParse-Pin v2.2.0 (`vpp`)** across all six operational workflows—from a 60-second solo triage demo to scoped AI coding agents, VEX-enforced CI gates, zero-server GitOps teams, Cloud OCSF + 11-source CMDB pipelines, and federal/air-gapped enclaves.
 
-All 13 CLI subcommands (`scan`, `demo`, `diff`, `ui`, `gui`, `export`, `verify`, `defer`, `intel`, `ml`, `mcp`, `assets`, `simulate`) pair directly with the runnable configs, CI templates, and shell scripts in [`examples/`](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/examples/README.md).
+All 14 CLI subcommands (`scan`, `demo`, `diff`, `ui`, `gui`, `export`, `verify`, `defer`, `intel`, `ml`, `mcp`, `simulate`, `assets`, `triage`) pair directly with the runnable configs, CI templates, and shell scripts in [`examples/`](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/examples/README.md).
 
 > **Honest Reachability Boundary:** `vpp` evaluates **Network & Operational Reachability** using confirmed Nmap open ports (`--nmap`), declarative `assets.yaml` / `assets.d/` exposure rules, OpenVEX/CycloneDX VEX claims (`--vex`), `ACI@2.0` / `ACI@3.0` capability inference, and `detection_mode` Signal Reliability weighting. It does **not** perform AST source-code call-graph reachability or eBPF kernel execution tracing.
 
@@ -15,7 +15,7 @@ All 13 CLI subcommands (`scan`, `demo`, `diff`, `ui`, `gui`, `export`, `verify`,
 | **3. CI/CD & DevSecOps Pipelines (GitHub Actions & GitLab CI)** | Gate PRs/MRs on SARIF, Cloud OCSF, OpenVEX/CycloneDX (`VEX_CONFLICT_OVERRIDE`), and stale waivers without blocking on noise | `vpp scan`, `vpp verify`, `vpp diff --fail-on ... --output-pr-comment` |
 | **4. Multi-User Team GitOps Collaboration (`assets.d/` & `decisions.d/`)** | Eliminate YAML merge conflicts by reviewing small per-asset and per-waiver fragments in Git PRs with fail-closed safety | `vpp defer --fragment-dir`, `vpp gui`, `vpp scan --assets ... --decisions ...` |
 | **5. Cloud CSPM (OCSF `2002`/`2003`) & Enterprise CMDB Pipelines** | Fuse AWS/GCP/Azure OCSF streams with 11 CMDB/cloud inventory compilers and catch Shadow IT automatically | `pull_cmdb_snapshot.py`, `vpp assets compile\|audit\|bootstrap`, `vpp scan` |
-| **6. Production, Federal (`--profile bod-26-04`) & Air-Gapped Enclaves** | Enforce BOD 26-04 SLAs, transfer signed threat-intel bundles across air gaps, tune 1M-scale DuckDB jobs, and monitor drift | `vpp intel sync`, `vpp scan --profile bod-26-04 --offline`, `vpp diff --re-enrich`, `vpp verify` |
+| **6. Production, Federal (`--profile bod-26-04`) & Air-Gapped Enclaves** | Enforce BOD 26-04 SLAs, run 3-day pre-patch forensic triage, transfer signed threat-intel/triage bundles across air gaps, tune 1M-scale DuckDB jobs, and monitor drift | `vpp intel sync`, `vpp scan --profile bod-26-04 --offline`, `vpp triage`, `vpp diff --re-enrich`, `vpp verify` |
 
 ---
 
@@ -29,7 +29,7 @@ Use `vpp demo` to try VulnParse-Pin **100% offline** with bundled Nessus XML, Tr
 # Core install already includes vpp gui (browser workbench); add [ui] for the Textual TUI
 pipx install "vulnparse-pin[ui]"
 
-# Run the offline walkthrough and open the built-in 7-tab browser GUI (127.0.0.1:8787, read-only)
+# Run the offline walkthrough and open the built-in 8-tab browser GUI (127.0.0.1:8787, read-only)
 vpp demo --gui --profile bod-26-04 --output-dir vpp_demo_output --db .vpp-demo.db
 
 # Or open the Textual terminal TUI instead
@@ -45,7 +45,7 @@ vpp verify vpp_demo_output/runmanifest.json
 
 `vpp demo` writes `dossier.md`, `dossier.html`, `executive_roadmap.html`, `remediation_simulator.html` (offline What-If Remediation Simulator), and `runmanifest.json` inside `vpp_demo_output/`.
 
-#### Exploring Workspaces in `vpp gui` (7-Tab Browser Workbench)
+#### Exploring Workspaces in `vpp gui` (8-Tab Browser Workbench)
 
 Re-open any workspace database directly in your local browser (`vpp gui` works out of the box with zero Node, Electron, or CDN dependencies, and opens **read-only by default**):
 
@@ -57,7 +57,7 @@ vpp gui --db .vpp-demo.db --assets assets.yaml --decisions decisions.yaml
 vpp gui --db .vpp-demo.db --assets assets.yaml --decisions decisions.yaml --allow-write
 ```
 
-Inside the 7-tab workbench you can inspect score traces and CVSS provenance, test patch priorities in the **What-If Simulator**, build or persist contracts with the **Handoff Builder**, promote unmanaged nodes with **Shadow-IT Quick-Tag**, and generate clean waiver YAML via the read-only **Copy GitOps Fragment YAML** modal without touching disk or DuckDB.
+Inside the 8-tab workbench you can inspect score traces and CVSS provenance, test patch priorities in the **What-If Simulator**, build or persist contracts with the **Handoff Builder**, promote unmanaged nodes with **Shadow-IT Quick-Tag**, generate clean waiver YAML via the read-only **Copy GitOps Fragment YAML** modal, and preview, inspect, compile, pack, or verify BOD 26-04 3-day forensic triage kits in **8. Forensic Triage** (complete with a live **Copy CLI** command bar).
 
 #### Exploring Workspaces in `vpp ui` (Keyboard-Driven Terminal TUI)
 
@@ -156,11 +156,11 @@ AI coding assistants and IDE agents work best when they can inspect prioritized 
 
 ### Read-Only IDE Guardrail & Least-Privilege `--mcp-scopes`
 
-By default, `vpp mcp` opens DuckDB strictly read-only and exposes only the **7 read-only inspection, simulation, diff, and verification tools**:
+By default, `vpp mcp` opens DuckDB strictly read-only and exposes only the **8 read-only inspection, simulation, diff, triage-readiness, and verification tools**:
 
-- `vpp_run_overview`, `vpp_query_findings`, `vpp_explain_finding`, `vpp_remediation_plan`, `vpp_simulate_remediation`, `vpp_diff_and_drift` (supports `re_enrich=True`), and `vpp_verify_manifest`.
+- `vpp_run_overview`, `vpp_query_findings`, `vpp_explain_finding`, `vpp_remediation_plan`, `vpp_simulate_remediation`, `vpp_diff_and_drift` (supports `re_enrich=True` and `fail_on="triage-unverified"`), `vpp_verify_manifest`, and `vpp_list_triage_runs`.
 
-When you opt in to writes with `--allow-write`, use `--mcp-scopes` to grant only the write capabilities the agent actually needs (`export`, `handoff`, `defer`, `scan`, making **11 total tools** across the 5 valid scopes `read,export,handoff,defer,scan`):
+When you opt in to writes with `--allow-write`, use `--mcp-scopes` to grant only the write capabilities the agent actually needs (`export`, `handoff`, `defer`, `scan`, `triage`, making **13 total tools** across the 6 valid scopes `read,export,handoff,defer,scan,triage`):
 
 ```bash
 # Default read-only stdio guardrail for IDEs (zero writes allowed)
@@ -287,6 +287,7 @@ Vendors and upstream images sometimes ship OpenVEX (`0.2.0`) or CycloneDX VEX (`
 | `pre-kev` | A high-velocity Pre-KEV breakout warning triggers |
 | `stale-assumption` | Any deferral/acceptance violates its `assumptions` predicates or expiration date |
 | `handoff-unverified` | A `--verify-handoff` contract is `UNRESOLVED`, `PARTIALLY_CLOSED`, `REGRESSED_OR_NEW_EXPOSURE`, or missing touched assets |
+| `triage-unverified` | Any BOD 26-04 `3-day + Forensic Triage` finding (in the target run or a `--verify-handoff` contract) lacks a verified `CLEAN_NO_IOC_DETECTED` `triage_runs` record |
 | `none` (default) | Report differences without failing the pipeline (`exit 0`) |
 
 ---
@@ -442,6 +443,31 @@ vpp verify out/federal/bod_26_04_runmanifest.json
 
 > **Static SAST Guardrail:** Under `config.yaml` (`triage.static_sast_p1_cap: true`), findings detected solely by `static_sast` (`signal_reliability = 0.55`) are capped below `P1` unless confirmed by higher-reliability runtime/host evidence or active exploitation context.
 
+### BOD 26-04 3-Day Pre-Patch Forensic Triage (`vpp triage`)
+
+For findings landing in the `3-day + Forensic Triage` bucket (per CISA BOD 26-04, issued June 10, 2026; FCEB compliance deadline December 7, 2026), preserve and analyze host evidence **before** patching:
+
+```bash
+# 1. Generate offline 6-step collection kit (Windows .ps1 / Linux .sh / vendor DFIR guides)
+vpp triage plan --db federal.vpp.db --output-dir out/federal/triage_plan
+
+# 2. Run the generated collector on each target host before patching, then analyze and seal
+export VP_TRIAGE_HMAC_KEY="replace-with-triage-hmac-secret"
+vpp triage pack \
+  --plan out/federal/triage_plan/triage_plan.json \
+  --artifacts-dir collected_artifacts/ \
+  --db federal.vpp.db \
+  --output-dir out/federal/triage_evidence \
+  --archive out/federal/triage_evidence.tar.gz \
+  --fail-on suspicious
+
+# 3. Verify bundle integrity & check 3-day triage coverage in CI
+vpp verify out/federal/triage_evidence.tar.gz --require-hmac
+vpp diff --db federal.vpp.db --fail-on triage-unverified
+```
+
+See [BOD 26-04 Forensic Triage Tutorial](BOD%2026-04%20Forensic%20Triage%20Tutorial.md) for attaching clean `TriageEvidenceManifest@1.0` bundles to 3-day waivers (`vpp defer --triage-manifest ... --asset-id ...`).
+
 ### Air-Gapped Intel Transfer, Read-Only Cache Mounts & `vpp verify`
 
 Prepare HMAC-signed threat-intelligence caches on a connected staging host, verify integrity metadata, transfer the bundle across the air gap (or mount the cache directory read-only inside containers), and scan strictly offline with `--portable --enforce-root-read`:
@@ -528,6 +554,7 @@ See [Deployment Options — Signed Webhook Receiver Verification](Deployment%20O
 
 ## Related Documentation
 
+- [BOD 26-04 Forensic Triage Tutorial](BOD%2026-04%20Forensic%20Triage%20Tutorial.md)
 - [Remediation Handoff and GitOps Workflows](Remediation%20Handoff%20and%20GitOps%20Workflows.md)
 - [Accuracy and Validation Benchmarks](Accuracy%20and%20Validation%20Benchmarks.md)
 - [Deployment Options](Deployment%20Options.md)

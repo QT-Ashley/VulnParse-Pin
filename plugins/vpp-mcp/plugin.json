@@ -2,13 +2,13 @@
   "name": "vpp-mcp",
   "displayName": "VulnParse-Pin MCP",
   "version": "2.2.0",
-  "description": "Local-first vulnerability intelligence, Pre-KEV early-warning, ACI@3.0 attribution, and Remediation@1.0 counterfactual simulation via MCP and SEP-1865 Workbench UI.",
+  "description": "Local-first vulnerability intelligence, Pre-KEV early-warning, ACI@3.0 attribution, Remediation@1.0 counterfactual simulation, and CISA BOD 26-04 3-day forensic triage planning via MCP and SEP-1865 Workbench UI.",
   "author": {
     "name": "Quashawn Ashley"
   },
   "suggestedPrompts": [
     "Show the VulnParse-Pin run overview and top remediation actions",
-    "Find Pre-KEV emerging threats and unmatched shadow assets in the latest scan",
+    "Find Pre-KEV emerging threats, unmatched shadow assets, and BOD 26-04 3-day forensic triage readiness",
     "Simulate the top 3 remediation actions and explain how they reduce operational risk"
   ]
 }

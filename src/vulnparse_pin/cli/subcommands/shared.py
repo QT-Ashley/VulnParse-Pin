@@ -39,7 +39,7 @@ _ENV_VAR_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
 _HANDOFF_ID_RE = re.compile(r"^hof_v1_[0-9a-f]{16}$")
 DEFAULT_HANDOFF_HMAC_ENV = "VP_HANDOFF_HMAC_KEY"
 _ALLOWED_FAIL_ON = frozenset(
-    {"none", "p1", "p2", "kev", "pre-kev", "stale-assumption", "handoff-unverified"}
+    {"none", "p1", "p2", "kev", "pre-kev", "stale-assumption", "handoff-unverified", "triage-unverified"}
 )
 
 __all__ = [

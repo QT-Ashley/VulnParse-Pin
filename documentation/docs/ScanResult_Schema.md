@@ -1,13 +1,13 @@
 # ScanResult, DuckDB, and Context Schemas
 
-VulnParse-Pin **v2.2.0** (`Apache-2.0`) persists every scan run in a **16-table DuckDB workspace (`.vpp.db`)** and validates JSON exports, asset inventories, triage decisions, remediation handoffs, and manifests with **JSON Schema Draft 2020-12** contracts under `src/vulnparse_pin/core/schemas/`.
+VulnParse-Pin **v2.2.0** (`Apache-2.0`) persists every scan run in a **17-table DuckDB workspace (`.vpp.db`)** and validates JSON exports, asset inventories, triage decisions, remediation handoffs, BOD 26-04 triage playbooks/evidence manifests, and manifests with **JSON Schema Draft 2020-12** contracts under `src/vulnparse_pin/core/schemas/`.
 
 > [!NOTE]
 > This page documents `vpp`'s **output** `ScanResult` JSON schema, DuckDB workspace tables, and context/handoff contracts (`assets.yaml`/`assets.d/`, `decisions.yaml`/`decisions.d/`, `RemediationHandoff@1.0`). For supported **input** scanner formats, XML tags, OCSF events, VEX inputs, and CSV columns accepted by `vpp scan`, see [Input Scan Schemas](Input_Scan_Schemas.md).
 
 ---
 
-## 1. DuckDB Workspace Schema (`.vpp.db` — 16 Tables)
+## 1. DuckDB Workspace Schema (`.vpp.db` — 17 Tables)
 
 Defined in `src/vulnparse_pin/storage/schema.sql` and managed by `VppDatabase` (`src/vulnparse_pin/storage/db.py`) and `src/vulnparse_pin/storage/repositories.py` (with automatic idempotent `ensure_v21_schema()` migration for existing `v2.0.x` / `v2.1.x` workspaces):
 
@@ -29,6 +29,7 @@ Defined in `src/vulnparse_pin/storage/schema.sql` and managed by `VppDatabase` (
 | `remediation_action_findings` | `(run_id, action_id, finding_id)` | Many-to-many links between remediation actions and covered active findings (`is_primary_action`) |
 | `remediation_handoffs` | `(run_id, handoff_id)` | Sealed `RemediationHandoff@1.0` contracts (`created_at_utc`, `schema_version`, `selector_json`, `action_ids_json`, `target_finding_ids_json`, `target_asset_ids_json`, `projected_findings_closed`, `projected_risk_reduced`, `payload_sha256`, `handoff_json`, `bundle_path`, `metadata_json`) |
 | `vex_statements` | `(run_id, statement_id)` | Validated OpenVEX v0.2.0 / CycloneDX 1.5/1.6 VEX statements (`source_format`, `document_id`, `document_sha256`, `source_file`, `vuln_id`, `status`, `justification`, `impact_statement`, `action_statement`, `timestamp`, `product_purls_json`, `product_refs_json`, `asset_selectors_json`, `author`, `valid_for_suppression`, `validation_note`, `requires_subcomponent_purl`) |
+| `triage_runs` | `(run_id, triage_id)` | BOD 26-04 3-day forensic triage runs (`triage_id`, `run_id`, `handoff_id`, `created_at_utc`, `updated_at_utc`, `schema_version`, `status`, `verdict`, `selector_json`, `target_asset_ids_json`, `target_finding_ids_json`, `playbook_ids_json`, `routing_trace_json`, `plan_sha256`, `manifest_sha256`, `plan_json`, `manifest_json`, `bundle_path`, `ioc_hit_count`, `metadata_json`) |
 
 ---
 
@@ -146,8 +147,14 @@ Defines explicit risk-acceptance, deferral, and mitigation records (`--decisions
     - `max_epss_percentile` (`0.0–1.0`)
     - `internet_facing` (`boolean|null`)
     - `max_cvss` (`0.0–10.0`)
+  - **`forensic_evidence`** *(optional object, `additionalProperties: false`)*:
+    - `triage_id` (`^trg_v1_[0-9a-f]{16}$`, required)
+    - `manifest_sha256` (`(?:sha256:)?[0-9a-fA-F]{64}`, required)
+    - `verdict` (`CLEAN_NO_IOC_DETECTED` | `SUSPICIOUS_ESCALATE_IR` | `INCONCLUSIVE_MISSING_ARTIFACTS`, required)
+    - `verified_at_utc` (optional ISO-8601 UTC timestamp)
+    - `bundle_ref` (optional path/archive reference)
 
-During `TriageDecisionPass` (`Triage@2.0`), violated assumptions flip `deferred` to `deferred_invalidated` and `accepted` to `accepted_invalidated` (while `mitigated` remains `"mitigated"`). During stored-assumption re-evaluation in `vpp diff`, any violated assumption (including `mitigated`) emits `<status>_invalidated` (`deferred_invalidated`, `accepted_invalidated`, `mitigated_invalidated`) and triggers `DiffEngine` (`--fail-on stale-assumption`).
+During `TriageDecisionPass` (`Triage@2.0`), violated assumptions flip `deferred` to `deferred_invalidated` and `accepted` to `accepted_invalidated` (while `mitigated` remains `"mitigated"`). Under `--profile bod-26-04`, any `deferred`, `accepted`, or `mitigated` waiver on a `3-day + Forensic Triage` finding additionally enforces a DB-backed `forensic_evidence` gate against `triage_runs` for the active `run_id`, invalidating the waiver on `forensic_triage_missing`, `forensic_triage_unregistered`, `forensic_triage_not_clean` (must be `CLEAN_NO_IOC_DETECTED`), `forensic_triage_digest_mismatch`, or `forensic_triage_scope_mismatch`. During stored-assumption re-evaluation in `vpp diff`, any violated assumption (including `mitigated`) emits `<status>_invalidated` (`deferred_invalidated`, `accepted_invalidated`, `mitigated_invalidated`) and triggers `DiffEngine` (`--fail-on stale-assumption`).
 
 ## 6. `remediation_handoff.schema.json` (`RemediationHandoff@1.0`)
 
@@ -155,8 +162,16 @@ Location: `src/vulnparse_pin/core/schemas/remediation_handoff.schema.json` (Draf
 
 Validates cryptographically sealed handoff payloads (`handoff_id: "hof_v1_<16-hex>"`, `schema_version: "RemediationHandoff@1.0"`) generated by `vpp export --format handoff-json|agent-pr-bundle`, `vpp_create_handoff`, and the `vpp gui` Handoff Builder, capturing `selector`, `actions[]`, `target_finding_ids[]`, `target_asset_ids[]`, `projected_impact`, `verification_contract`, and `integrity` (`payload_sha256` and optional HMAC-SHA256 signature).
 
+## 7. `triage_playbook.schema.json` & `triage_evidence_manifest.schema.json` (`TriagePlaybook@1.0` / `TriageEvidenceManifest@1.0`)
+
+Locations: `src/vulnparse_pin/core/schemas/triage_playbook.schema.json` and `src/vulnparse_pin/core/schemas/triage_evidence_manifest.schema.json` (Draft 2020-12).
+
+- **`triage_playbook.schema.json` (`TriagePlaybook@1.0`):** Validates the `7` shipped CISA 6-step BOD 26-04 YAML playbooks (`src/vulnparse_pin/resources/playbooks/*.yaml`) and custom `--playbook-dir` definitions (`execution_mode`, `target_platform`, `archetype_id`, `match_criteria`, and `step_1_scoping` through `step_6_escalation_decision`).
+- **`triage_evidence_manifest.schema.json` (`TriageEvidenceManifest@1.0`):** Validates sealed forensic evidence manifests (`triage_id: "trg_v1_<16-hex>"`, `run_id`, `handoff_id`, `scope`, `collection_provenance`, `artifacts[]`, `analysis`, `integrity` with `payload_sha256` and optional HMAC-SHA256 signature).
+
 ## Related Docs
 
+- [Forensic Triage Technical Deep Dive](Forensic%20Triage%20Technical%20Deep%20Dive.md)
 - [Identity Contract](Identity%20Contract.md)
 - [Output Interpretation](Output%20Interpretation.md)
 - [Presentation Overlays](Presentation%20Overlays.md)

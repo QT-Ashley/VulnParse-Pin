@@ -23,13 +23,13 @@ from vulnparse_pin.storage.db import VppDatabase, _check_no_symlinks_or_loops
 from vulnparse_pin.storage.repositories import list_runs
 from vulnparse_pin.utils.http_hardening import safe_finite_nonneg
 
-VALID_MCP_SCOPES: FrozenSet[str] = frozenset({"read", "export", "handoff", "defer", "scan"})
-WRITE_MCP_SCOPES: FrozenSet[str] = frozenset({"export", "handoff", "defer", "scan"})
+VALID_MCP_SCOPES: FrozenSet[str] = frozenset({"read", "export", "handoff", "defer", "scan", "triage"})
+WRITE_MCP_SCOPES: FrozenSet[str] = frozenset({"export", "handoff", "defer", "scan", "triage"})
 
 _ALLOWED_STATUSES = frozenset({"deferred", "accepted", "mitigated"})
 _ALLOWED_PROFILES = frozenset({"default", "bod-26-04"})
 _ALLOWED_FAIL_ON = frozenset(
-    {"none", "p1", "p2", "kev", "pre-kev", "stale-assumption", "handoff-unverified"}
+    {"none", "p1", "p2", "kev", "pre-kev", "stale-assumption", "handoff-unverified", "triage-unverified"}
 )
 _ALLOWED_EXPORT_FORMATS = frozenset({
     "dossier-md",
@@ -614,6 +614,77 @@ def _read_bounded_bytes(
             )
         chunks.append(chunk)
     return b"".join(chunks)
+
+
+_TRIAGE_ID_RE = re.compile(r"^trg_v1_[0-9a-f]{16}$")
+_VALID_FORENSIC_VERDICTS = frozenset(
+    {"CLEAN_NO_IOC_DETECTED", "SUSPICIOUS_ESCALATE_IR", "INCONCLUSIVE_MISSING_ARTIFACTS"}
+)
+
+
+def _normalize_forensic_evidence_input(raw: Any) -> Optional[Dict[str, Any]]:
+    """Validate optional `forensic_evidence` attestation payload fail-closed."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("'forensic_evidence' must be an object when provided.")
+    allowed_keys = {"triage_id", "manifest_sha256", "verdict", "verified_at_utc", "bundle_ref"}
+    extra = set(raw.keys()) - allowed_keys
+    if extra:
+        raise ValueError(
+            f"'forensic_evidence' contains unsupported field(s): {', '.join(sorted(extra))}."
+        )
+
+    raw_tid = raw.get("triage_id")
+    if not isinstance(raw_tid, str) or not _TRIAGE_ID_RE.fullmatch(raw_tid.strip()):
+        raise ValueError("'forensic_evidence.triage_id' must match '^trg_v1_[0-9a-f]{16}$'.")
+    clean_tid = raw_tid.strip()
+
+    raw_sha = raw.get("manifest_sha256")
+    if not isinstance(raw_sha, str) or not raw_sha.strip():
+        raise ValueError("'forensic_evidence.manifest_sha256' must be a 64-character hex SHA-256 string.")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_sha):
+        raise ValueError("'forensic_evidence.manifest_sha256' contains forbidden control characters.")
+    cleaned_sha = raw_sha.strip()
+    if cleaned_sha.lower().startswith("sha256:"):
+        cleaned_sha = cleaned_sha[7:]
+    cleaned_sha_low = cleaned_sha.lower()
+    if not _OCC_SHA256_HEX_RE.fullmatch(cleaned_sha_low):
+        raise ValueError("'forensic_evidence.manifest_sha256' must be a 64-character hex SHA-256 string.")
+
+    raw_verdict = raw.get("verdict")
+    if not isinstance(raw_verdict, str) or raw_verdict.strip() not in _VALID_FORENSIC_VERDICTS:
+        raise ValueError(
+            "'forensic_evidence.verdict' must be one of: "
+            + ", ".join(sorted(_VALID_FORENSIC_VERDICTS))
+            + "."
+        )
+
+    out: Dict[str, Any] = {
+        "triage_id": clean_tid,
+        "manifest_sha256": f"sha256:{cleaned_sha_low}",
+        "verdict": raw_verdict.strip(),
+    }
+
+    raw_verified = raw.get("verified_at_utc")
+    if raw_verified is not None:
+        if not isinstance(raw_verified, str) or not raw_verified.strip():
+            raise ValueError("'forensic_evidence.verified_at_utc' must be a non-empty string when provided.")
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_verified):
+            raise ValueError("'forensic_evidence.verified_at_utc' contains forbidden control characters.")
+        out["verified_at_utc"] = raw_verified.strip()
+
+    raw_ref = raw.get("bundle_ref")
+    if raw_ref is not None:
+        if not isinstance(raw_ref, str) or not raw_ref.strip():
+            raise ValueError("'forensic_evidence.bundle_ref' must be a non-empty string when provided.")
+        if len(raw_ref.strip()) > 512:
+            raise ValueError("'forensic_evidence.bundle_ref' exceeds 512 characters.")
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_ref):
+            raise ValueError("'forensic_evidence.bundle_ref' contains forbidden control characters.")
+        out["bundle_ref"] = raw_ref.strip()
+
+    return out
 
 
 def _tool_result(text: str, structured: Dict[str, Any], *, is_error: bool = False) -> Dict[str, Any]:

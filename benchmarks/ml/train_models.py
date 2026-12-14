@@ -52,11 +52,16 @@ from vulnparse_pin.ml import (
     get_shipped_corpus_manifest,
     load_shipped_corpus,
     train_ml_model,
+    validate_corpus_record,
 )
 from vulnparse_pin.ml.aci_model import build_aci_text_and_features
 from vulnparse_pin.ml.calibration import _require_finite_float
 from vulnparse_pin.ml.corpus import _check_no_symlinks_or_loops
 from vulnparse_pin.ml.pre_kev import build_pre_kev_features, compute_epss_velocity
+from vulnparse_pin.ml.triage_archetype import (
+    TRIAGE_ARCHETYPE_LABELS,
+    evaluate_triage_archetype_corpus,
+)
 from vulnparse_pin.storage.db import open_for_write_non_pfh
 
 _MODELS_DIR = _REPO_ROOT / "src" / "vulnparse_pin" / "resources" / "models"
@@ -686,6 +691,149 @@ def _verify_model_weight_namespaces(payload: Mapping[str, Any], *, model_label: 
                     )
 
 
+def _load_triage_archetype_train_eval_split(
+    shipped_corpus_dir: Optional[Path] = None,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """
+    Load `triage_archetype_reference.jsonl` and perform a deterministic stratified 80/20
+    train/eval split with round-robin class interleaving so both training and Platt calibration
+    folds contain balanced coverage across all 7 archetypes.
+    """
+    candidates: List[Path] = []
+    if shipped_corpus_dir is not None:
+        candidates.append(shipped_corpus_dir / "triage_archetype_reference.jsonl")
+    candidates.append(_DEFAULT_SHIPPED_CORPUS_DIR / "triage_archetype_reference.jsonl")
+
+    source_path: Optional[Path] = None
+    for cand in candidates:
+        if os.path.lexists(str(cand)):
+            source_path = cand
+            break
+    if source_path is None:
+        raise FileNotFoundError(
+            "triage_archetype_reference.jsonl was not found in shipped corpus directories."
+        )
+
+    _check_no_symlinks_or_loops(source_path, label="Triage Archetype Reference Corpus")
+    lst = os.lstat(str(source_path))
+    if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+        raise ValueError(f"Refusing symlink or non-regular triage archetype corpus: {source_path}")
+    raw_text = source_path.read_bytes().decode("utf-8")
+
+    buckets: Dict[str, List[Dict[str, Any]]] = {lbl: [] for lbl in TRIAGE_ARCHETYPE_LABELS}
+    for line_no, raw_ln in enumerate(raw_text.splitlines(), start=1):
+        stripped = raw_ln.strip()
+        if not stripped:
+            continue
+        obj = json.loads(stripped, parse_constant=_reject_nan_constant)
+        rec = validate_corpus_record(obj, task="triage_archetype", index=line_no - 1, strict_prose=True)
+        arch = str(rec.get("archetype") or "").strip()
+        if arch not in buckets:
+            lbls = rec.get("labels") or {}
+            arch = next((lbl for lbl in TRIAGE_ARCHETYPE_LABELS if lbls.get(lbl)), "")
+        if arch not in buckets:
+            raise ValueError(f"Triage archetype record at line {line_no} has no valid positive archetype.")
+        buckets[arch].append(rec)
+
+    train_buckets: Dict[str, List[Dict[str, Any]]] = {}
+    eval_buckets: Dict[str, List[Dict[str, Any]]] = {}
+    for lbl in TRIAGE_ARCHETYPE_LABELS:
+        rows = buckets[lbl]
+        if len(rows) < 5:
+            raise ValueError(
+                f"Triage archetype '{lbl}' requires at least 5 labeled records, found {len(rows)}."
+            )
+        t_rows: List[Dict[str, Any]] = []
+        e_rows: List[Dict[str, Any]] = []
+        for idx, row in enumerate(rows):
+            if idx % 5 == 4:
+                e_rows.append(row)
+            else:
+                t_rows.append(row)
+        train_buckets[lbl] = t_rows
+        eval_buckets[lbl] = e_rows
+
+    def _interleave(grouped: Mapping[str, List[Dict[str, Any]]]) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        max_len = max((len(v) for v in grouped.values()), default=0)
+        for i in range(max_len):
+            for lbl in TRIAGE_ARCHETYPE_LABELS:
+                rows = grouped[lbl]
+                if i < len(rows):
+                    out.append(rows[i])
+        return out
+
+    return _interleave(train_buckets), _interleave(eval_buckets)
+
+
+def _check_triage_archetype_scorecard_block(
+    ta: Mapping[str, Any],
+    *,
+    failures: List[str],
+    min_roc_auc: float = 0.90,
+    min_pr_auc: float = 0.80,
+    max_ece: float = 0.12,
+    max_brier: float = 0.15,
+    min_accuracy: float = 0.90,
+    max_model_bytes: int = _MAX_CORE_MODEL_BYTES,
+) -> None:
+    ta_size = ta.get("size_bytes")
+    if isinstance(ta_size, bool) or not isinstance(ta_size, int) or ta_size <= 0 or ta_size >= max_model_bytes:
+        failures.append(f"triage_archetype_v1_core size_bytes={ta_size!r} violates 0 < size < {max_model_bytes}.")
+
+    try:
+        ta_roc = _require_finite_float(ta.get("macro_roc_auc"), name="triage_archetype.macro_roc_auc")
+        ta_pr = _require_finite_float(ta.get("macro_pr_auc"), name="triage_archetype.macro_pr_auc")
+        ta_ece = _require_finite_float(ta.get("macro_ece"), name="triage_archetype.macro_ece")
+        ta_brier = _require_finite_float(ta.get("macro_brier_score"), name="triage_archetype.macro_brier_score")
+        ta_acc = _require_finite_float(ta.get("accuracy"), name="triage_archetype.accuracy")
+    except ValueError as exc:
+        failures.append(str(exc))
+    else:
+        if ta_roc < min_roc_auc:
+            failures.append(f"triage_archetype_v1_core macro_roc_auc={ta_roc:.6f} < {min_roc_auc:.2f}.")
+        if ta_pr < min_pr_auc:
+            failures.append(f"triage_archetype_v1_core macro_pr_auc={ta_pr:.6f} < {min_pr_auc:.2f}.")
+        if ta_ece > max_ece:
+            failures.append(f"triage_archetype_v1_core macro_ece={ta_ece:.6f} > {max_ece:.2f}.")
+        if ta_brier > max_brier:
+            failures.append(f"triage_archetype_v1_core macro_brier_score={ta_brier:.6f} > {max_brier:.2f}.")
+        if ta_acc < min_accuracy:
+            failures.append(f"triage_archetype_v1_core accuracy={ta_acc:.6f} < {min_accuracy:.2f}.")
+
+    per_label = ta.get("per_label")
+    if not isinstance(per_label, Mapping) or not per_label:
+        failures.append("triage_archetype_v1_core missing 'per_label' metrics.")
+    else:
+        for lbl in TRIAGE_ARCHETYPE_LABELS:
+            lmetrics = per_label.get(lbl)
+            if not isinstance(lmetrics, Mapping):
+                failures.append(f"triage_archetype_v1_core per_label missing '{lbl}'.")
+                continue
+            pos_c = lmetrics.get("positive_count")
+            neg_c = lmetrics.get("negative_count")
+            if isinstance(pos_c, bool) or not isinstance(pos_c, int) or pos_c < 1:
+                failures.append(
+                    f"triage_archetype_v1_core label '{lbl}' degenerate positive_count={pos_c!r} (must be >= 1)."
+                )
+            if isinstance(neg_c, bool) or not isinstance(neg_c, int) or neg_c < 1:
+                failures.append(
+                    f"triage_archetype_v1_core label '{lbl}' degenerate negative_count={neg_c!r} (must be >= 1)."
+                )
+            try:
+                l_roc = _require_finite_float(
+                    lmetrics.get("roc_auc"),
+                    name=f"triage_archetype.per_label[{lbl!r}].roc_auc",
+                )
+            except ValueError as exc:
+                failures.append(str(exc))
+            else:
+                if l_roc <= 0.5:
+                    failures.append(
+                        f"triage_archetype_v1_core label '{lbl}' degenerate roc_auc={l_roc:.6f} (must be > 0.5)."
+                    )
+
+
 def enforce_scorecard_quality_gates(
     scorecard: Mapping[str, Any],
     *,
@@ -796,6 +944,18 @@ def enforce_scorecard_quality_gates(
             if pk_brier > max_pre_kev_brier:
                 failures.append(f"pre_kev_v1_core brier_score={pk_brier:.6f} > {max_pre_kev_brier:.2f}.")
 
+    # --- Triage Archetype v1 Core Quality Gates (when present in scorecard) ---
+    ta = models.get("triage_archetype_v1_core")
+    if ta is not None:
+        if not isinstance(ta, Mapping):
+            failures.append("Scorecard 'models.triage_archetype_v1_core' must be a mapping.")
+        else:
+            _check_triage_archetype_scorecard_block(
+                ta,
+                failures=failures,
+                max_model_bytes=max_model_bytes,
+            )
+
     # --- Shipped Reference Corpus Integrity, Budget & Mode Gates ---
     if shipped_corpus_dir is not None:
         sc_dir = Path(shipped_corpus_dir)
@@ -809,8 +969,14 @@ def enforce_scorecard_quality_gates(
                     )
                 load_shipped_corpus("aci", corpus_dir=sc_dir)
                 load_shipped_corpus("pre_kev", corpus_dir=sc_dir)
+                ta_corpus_path = sc_dir / "triage_archetype_reference.jsonl"
+                has_ta_corpus = os.path.lexists(str(ta_corpus_path))
+                if has_ta_corpus:
+                    load_shipped_corpus("triage_archetype", corpus_dir=sc_dir)
                 if os.name != "nt":
                     check_names = ["corpus_manifest.json", *sorted(manifest["files"].keys())]
+                    if has_ta_corpus and "triage_archetype_reference.jsonl" not in check_names:
+                        check_names.append("triage_archetype_reference.jsonl")
                     for fname in check_names:
                         fp = sc_dir / fname
                         st = os.lstat(fp)
@@ -829,6 +995,85 @@ def enforce_scorecard_quality_gates(
         raise ValueError("ML quality gates failed:\n  - " + "\n  - ".join(failures))
 
 
+def train_and_export_triage_archetype(
+    *,
+    models_dir: Union[Path, str] = _MODELS_DIR,
+    backend: str = "pure_python",
+    shipped_corpus_dir: Optional[Union[Path, str]] = _DEFAULT_SHIPPED_CORPUS_DIR,
+) -> Dict[str, Any]:
+    """Train, calibrate, sign, quality-gate, and atomically export `triage_archetype_v1_core.json`."""
+    models_dir_p = Path(models_dir)
+    _check_no_symlinks_or_loops(models_dir_p, label="ML Models Directory")
+    _mkdir_with_mode(models_dir_p, 0o755, label="ML Models Directory")
+
+    resolved_ship_dir = Path(shipped_corpus_dir) if shipped_corpus_dir is not None else None
+    ta_train, ta_eval = _load_triage_archetype_train_eval_split(resolved_ship_dir)
+    ta_path = models_dir_p / "triage_archetype_v1_core.json"
+
+    with tempfile.TemporaryDirectory(prefix=".vpp-train-triage-", dir=models_dir_p) as stage_raw:
+        stage_dir = Path(stage_raw)
+        staged_ta = stage_dir / "triage_archetype_v1_core.json"
+        ta_res = train_ml_model(
+            ta_train,
+            task="triage_archetype",
+            model_id="triage_archetype_v1_core",
+            labels=TRIAGE_ARCHETYPE_LABELS,
+            version="1.0.0",
+            l2_reg=0.004,
+            max_iter=350,
+            max_features_per_label=300,
+            backend=backend,
+            output_path=staged_ta,
+        )
+        _verify_model_weight_namespaces(ta_res["payload"], model_label="triage_archetype_v1_core")
+        ta_size = staged_ta.stat().st_size
+        if ta_size >= _MAX_CORE_MODEL_BYTES:
+            raise RuntimeError(
+                f"triage_archetype_v1_core.json size {ta_size} >= {_MAX_CORE_MODEL_BYTES} bytes."
+            )
+        ta_eval_metrics = evaluate_triage_archetype_corpus(
+            ta_eval,
+            model_path=staged_ta,
+            provider="core",
+        )
+        ta_entry: Dict[str, Any] = {
+            "model_id": "triage_archetype_v1_core",
+            "version": "1.0.0",
+            "artifact_path": "src/vulnparse_pin/resources/models/triage_archetype_v1_core.json",
+            "size_bytes": ta_size,
+            "sha256": ta_eval_metrics["model_sha256"],
+            "train_samples": ta_res["train_samples"],
+            "calibration_samples": ta_res["calibration_samples"],
+            "eval_samples": ta_eval_metrics["sample_count"],
+            "accuracy": ta_eval_metrics["accuracy"],
+            "macro_roc_auc": ta_eval_metrics["macro_roc_auc"],
+            "macro_pr_auc": ta_eval_metrics["macro_pr_auc"],
+            "macro_brier_score": ta_eval_metrics["macro_brier_score"],
+            "macro_ece": ta_eval_metrics["macro_ece"],
+            "per_label": ta_eval_metrics["per_label"],
+        }
+        gate_failures: List[str] = []
+        _check_triage_archetype_scorecard_block(
+            ta_entry,
+            failures=gate_failures,
+            max_model_bytes=_MAX_CORE_MODEL_BYTES,
+        )
+        if gate_failures:
+            raise ValueError("Triage archetype ML quality gates failed:\n  - " + "\n  - ".join(gate_failures))
+
+        staged_pairs = (
+            (staged_ta, ta_path),
+            (Path(f"{staged_ta}.sig.json"), Path(f"{ta_path}.sig.json")),
+        )
+        _snapshot_and_promote_pairs(
+            staged_pairs,
+            stage_dir=stage_dir,
+            file_mode=0o644,
+            label_prefix="ML Model Artifact",
+        )
+    return ta_entry
+
+
 def train_and_export_all(
     *,
     models_dir: Union[Path, str] = _MODELS_DIR,
@@ -837,7 +1082,7 @@ def train_and_export_all(
     corpus_dir: Optional[Union[Path, str]] = _DEFAULT_CORPUS_DIR,
     shipped_corpus_dir: Optional[Union[Path, str]] = _DEFAULT_SHIPPED_CORPUS_DIR,
 ) -> Dict[str, Any]:
-    """Train, calibrate, sign, quality-gate, and atomically export bundled ACI@3.0 and Pre-KEV v1 models."""
+    """Train, calibrate, sign, quality-gate, and atomically export bundled ACI@3.0, Pre-KEV v1, and Triage Archetype v1 models."""
     models_dir_p = Path(models_dir)
     scorecard_path_p = Path(scorecard_path)
     _check_no_symlinks_or_loops(models_dir_p, label="ML Models Directory")
@@ -872,15 +1117,19 @@ def train_and_export_all(
         shipped_corpus_bytes = int(ship_manifest["total_bytes"])
         shipped_corpus_manifest_sha256 = str(ship_manifest["manifest_sha256"])
 
+    ta_train, ta_eval = _load_triage_archetype_train_eval_split(resolved_ship_dir)
+
     aci_path = models_dir_p / "aci_v3_core.json"
     pre_kev_path = models_dir_p / "pre_kev_v1_core.json"
+    ta_path = models_dir_p / "triage_archetype_v1_core.json"
 
-    # Stage both model artifacts & signatures inside an ephemeral directory so mid-way
+    # Stage all model artifacts & signatures inside an ephemeral directory so mid-way
     # training/size-cap/eval/quality-gate failures never leave partial or 0o600 files in models_dir.
     with tempfile.TemporaryDirectory(prefix=".vpp-train-stage-", dir=models_dir_p) as stage_raw:
         stage_dir = Path(stage_raw)
         staged_aci = stage_dir / "aci_v3_core.json"
         staged_pre_kev = stage_dir / "pre_kev_v1_core.json"
+        staged_ta = stage_dir / "triage_archetype_v1_core.json"
 
         aci_res = train_ml_model(
             aci_train,
@@ -906,19 +1155,38 @@ def train_and_export_all(
             backend=backend,
             output_path=staged_pre_kev,
         )
+        ta_res = train_ml_model(
+            ta_train,
+            task="triage_archetype",
+            model_id="triage_archetype_v1_core",
+            labels=TRIAGE_ARCHETYPE_LABELS,
+            version="1.0.0",
+            l2_reg=0.004,
+            max_iter=350,
+            max_features_per_label=300,
+            backend=backend,
+            output_path=staged_ta,
+        )
 
         _verify_model_weight_namespaces(aci_res["payload"], model_label="aci_v3_core")
         _verify_model_weight_namespaces(pre_kev_res["payload"], model_label="pre_kev_v1_core")
+        _verify_model_weight_namespaces(ta_res["payload"], model_label="triage_archetype_v1_core")
 
         aci_size = staged_aci.stat().st_size
         pk_size = staged_pre_kev.stat().st_size
+        ta_size = staged_ta.stat().st_size
         if aci_size >= _MAX_CORE_MODEL_BYTES:
             raise RuntimeError(f"aci_v3_core.json size {aci_size} >= {_MAX_CORE_MODEL_BYTES} bytes.")
         if pk_size >= _MAX_CORE_MODEL_BYTES:
             raise RuntimeError(f"pre_kev_v1_core.json size {pk_size} >= {_MAX_CORE_MODEL_BYTES} bytes.")
+        if ta_size >= _MAX_CORE_MODEL_BYTES:
+            raise RuntimeError(
+                f"triage_archetype_v1_core.json size {ta_size} >= {_MAX_CORE_MODEL_BYTES} bytes."
+            )
 
         aci_eval_metrics = evaluate_ml_corpus(aci_eval, model="aci", model_path=staged_aci, provider="core")
         pk_eval_metrics = evaluate_ml_corpus(pre_kev_eval, model="pre_kev", model_path=staged_pre_kev, provider="core")
+        ta_eval_metrics = evaluate_triage_archetype_corpus(ta_eval, model_path=staged_ta, provider="core")
 
         scorecard: Dict[str, Any] = {
             "schema_version": 1,
@@ -960,6 +1228,22 @@ def train_and_export_all(
                     "positive_count": pk_eval_metrics["positive_count"],
                     "negative_count": pk_eval_metrics["negative_count"],
                 },
+                "triage_archetype_v1_core": {
+                    "model_id": "triage_archetype_v1_core",
+                    "version": "1.0.0",
+                    "artifact_path": "src/vulnparse_pin/resources/models/triage_archetype_v1_core.json",
+                    "size_bytes": ta_size,
+                    "sha256": ta_eval_metrics["model_sha256"],
+                    "train_samples": ta_res["train_samples"],
+                    "calibration_samples": ta_res["calibration_samples"],
+                    "eval_samples": ta_eval_metrics["sample_count"],
+                    "accuracy": ta_eval_metrics["accuracy"],
+                    "macro_roc_auc": ta_eval_metrics["macro_roc_auc"],
+                    "macro_pr_auc": ta_eval_metrics["macro_pr_auc"],
+                    "macro_brier_score": ta_eval_metrics["macro_brier_score"],
+                    "macro_ece": ta_eval_metrics["macro_ece"],
+                    "per_label": ta_eval_metrics["per_label"],
+                },
             },
         }
 
@@ -972,13 +1256,15 @@ def train_and_export_all(
         # Bundled repository model assets must be world-readable (0o644, never world-writable)
         # so non-root container builds (e.g. USER 10001:10001) can read packaged model files,
         # while runtime write_signed_model_artifact() keeps 0o600 for user-trained custom models.
-        # Promote all 4 model files + scorecard transactionally: any mid-loop os.replace() or
+        # Promote all 6 model files + scorecard transactionally: any mid-loop os.replace() or
         # scorecard write failure rolls back overwritten artifacts and removes newly created ones.
         staged_pairs = (
             (staged_aci, aci_path),
             (Path(f"{staged_aci}.sig.json"), Path(f"{aci_path}.sig.json")),
             (staged_pre_kev, pre_kev_path),
             (Path(f"{staged_pre_kev}.sig.json"), Path(f"{pre_kev_path}.sig.json")),
+            (staged_ta, ta_path),
+            (Path(f"{staged_ta}.sig.json"), Path(f"{ta_path}.sig.json")),
         )
         snapshots, promoted_indices = _snapshot_and_promote_pairs(
             staged_pairs,
@@ -1025,16 +1311,28 @@ def _parse_cli_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         choices=("pure_python", "auto", "sklearn"),
         help="Training backend (default: pure_python for deterministic builds).",
     )
+    parser.add_argument(
+        "--only-triage-archetype",
+        action="store_true",
+        help="Train and export only triage_archetype_v1_core.json without rewriting other core models.",
+    )
     return parser.parse_args(argv)
 
 
 if __name__ == "__main__":
     cli_args = _parse_cli_args()
-    result = train_and_export_all(
-        models_dir=Path(cli_args.models_dir),
-        scorecard_path=Path(cli_args.scorecard_path),
-        backend=cli_args.backend,
-        corpus_dir=Path(cli_args.corpus_dir) if cli_args.corpus_dir else None,
-        shipped_corpus_dir=Path(cli_args.shipped_corpus_dir) if cli_args.shipped_corpus_dir else None,
-    )
+    if cli_args.only_triage_archetype:
+        result = train_and_export_triage_archetype(
+            models_dir=Path(cli_args.models_dir),
+            backend=cli_args.backend,
+            shipped_corpus_dir=Path(cli_args.shipped_corpus_dir) if cli_args.shipped_corpus_dir else None,
+        )
+    else:
+        result = train_and_export_all(
+            models_dir=Path(cli_args.models_dir),
+            scorecard_path=Path(cli_args.scorecard_path),
+            backend=cli_args.backend,
+            corpus_dir=Path(cli_args.corpus_dir) if cli_args.corpus_dir else None,
+            shipped_corpus_dir=Path(cli_args.shipped_corpus_dir) if cli_args.shipped_corpus_dir else None,
+        )
     print(json.dumps(result, indent=2, sort_keys=True))
