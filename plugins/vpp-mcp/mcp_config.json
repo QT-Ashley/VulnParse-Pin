@@ -1,6 +1,7 @@
 {
   "mcpServers": {
     "vpp-mcp": {
+      "type": "stdio",
       "command": "vpp",
       "args": [
         "mcp",
@@ -8,7 +9,28 @@
         "stdio",
         "--db",
         ".vpp.db"
-      ]
+      ],
+      "env": {},
+      "tools": {
+        "vpp_run_overview": {
+          "eager": true
+        },
+        "vpp_query_findings": {
+          "eager": true
+        },
+        "vpp_explain_finding": {
+          "eager": true
+        },
+        "vpp_remediation_plan": {
+          "eager": true
+        },
+        "vpp_simulate_remediation": {
+          "eager": true
+        },
+        "vpp_list_triage_runs": {
+          "eager": true
+        }
+      }
     }
   }
 }

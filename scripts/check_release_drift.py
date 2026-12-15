@@ -191,9 +191,15 @@ REQUIRED_TRACKED_FILES = (
     "packaging/generate_cli_assets.py",
     "packaging/r2_sync.py",
     "packaging/python_standalone.json",
+    "glama.json",
+    "server.json",
+    "mcp.json",
+    ".mcp.json",
     "plugins/vpp-mcp/plugin.json",
+    "plugins/vpp-mcp/mcp.json",
     "plugins/vpp-mcp/mcp_config.json",
     "plugins/vpp-mcp/.mcp.json",
+    "plugins/vpp-mcp/assets/logo.svg",
     "benchmarks/ml/harvest_corpus.py",
     "benchmarks/ml/scorecard.json",
     "benchmarks/ml/corpus/dataset_manifest.json",
@@ -249,9 +255,15 @@ STATIC_0644_ASSETS = (
     "packaging/requirements-sbom.txt",
     "packaging/requirements-ci.txt",
     "packaging/requirements-docs.txt",
+    "glama.json",
+    "server.json",
+    "mcp.json",
+    ".mcp.json",
     "plugins/vpp-mcp/plugin.json",
+    "plugins/vpp-mcp/mcp.json",
     "plugins/vpp-mcp/mcp_config.json",
     "plugins/vpp-mcp/.mcp.json",
+    "plugins/vpp-mcp/assets/logo.svg",
     "benchmarks/ml/scorecard.json",
     "benchmarks/ml/corpus/dataset_manifest.json",
     "benchmarks/ml/corpus/aci_train.jsonl",
@@ -558,6 +570,27 @@ def _check_gate1_version_manifests_and_tests(
             issues.append(
                 f"Gate 1: plugins/vpp-mcp/plugin.json version={plugin_meta.get('version')!r} != {version!r}"
             )
+
+    server_json_path = repo_root / "server.json"
+    if not server_json_path.is_file():
+        issues.append("Gate 1: missing server.json")
+    else:
+        server_meta = json.loads(server_json_path.read_text(encoding="utf-8"))
+        if server_meta.get("version") != version:
+            issues.append(f"Gate 1: server.json version={server_meta.get('version')!r} != {version!r}")
+        for pkg_entry in server_meta.get("packages") or []:
+            if not isinstance(pkg_entry, dict):
+                continue
+            reg_type = pkg_entry.get("registryType")
+            if reg_type == "pypi" and pkg_entry.get("version") != version:
+                issues.append(
+                    f"Gate 1: server.json pypi package version={pkg_entry.get('version')!r} != {version!r}"
+                )
+            elif reg_type == "oci" and pkg_entry.get("identifier") != f"ghcr.io/qt-ashley/vulnparse-pin:{version}":
+                issues.append(
+                    f"Gate 1: server.json oci identifier={pkg_entry.get('identifier')!r} "
+                    f"!= 'ghcr.io/qt-ashley/vulnparse-pin:{version}'"
+                )
 
     root_df = (repo_root / "Dockerfile").read_text(encoding="utf-8")
     deploy_df = (repo_root / "examples" / "deploy" / "Dockerfile").read_text(encoding="utf-8")

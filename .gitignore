@@ -60,9 +60,16 @@ FINDINGS_BOARD.md
 !packaging/**
 
 # Tracked MCP plugin manifests & reproducible ML benchmark scorecard (exact-file negations)
+!glama.json
+!server.json
+!mcp.json
+!.mcp.json
 !plugins/vpp-mcp/plugin.json
+!plugins/vpp-mcp/mcp.json
 !plugins/vpp-mcp/mcp_config.json
 !plugins/vpp-mcp/.mcp.json
+!plugins/vpp-mcp/assets/
+!plugins/vpp-mcp/assets/logo.svg
 !benchmarks/ml/scorecard.json
 !benchmarks/ml/corpus/
 !benchmarks/ml/corpus/**

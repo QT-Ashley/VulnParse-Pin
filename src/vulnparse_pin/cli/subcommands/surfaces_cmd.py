@@ -293,19 +293,80 @@ def run_mcp_command(args: Any) -> int:
 
     db_str_mcp = _validate_cli_path(getattr(args, "db", None), "--db", required=True)
     assert db_str_mcp is not None
-    needs_db_write = allow_write and bool(active_scopes & frozenset({"scan", "defer", "handoff"}))
-    if needs_db_write:
-        raw_db = Path(db_str_mcp)
+    needs_db_write = allow_write and bool(active_scopes & frozenset({"scan", "defer", "handoff", "triage"}))
+    raw_db = Path(db_str_mcp).expanduser()
+    try:
+        validate_db_fn(raw_db)
+    except ValueError as exc:
+        raise VppError(str(exc), exit_code=1) from exc
+
+    # Operator-supplied *existing* --db targets without --enforce-root-read remain authorized
+    # as exact startup targets (matching run_gui_command while mcp_pfh.allowed_roots stays
+    # confined to [ws_root]); non-existent (cold / uncreated write) --db paths or
+    # --enforce-root-read runs must reside strictly inside ws_root before write authorization.
+    if ws_root is not None and (
+        not os.path.lexists(str(raw_db)) or bool(getattr(args, "enforce_root_read", False))
+    ):
+        ws_root_res = ws_root.resolve()
         try:
-            validate_db_fn(raw_db)
-        except ValueError as exc:
-            raise VppError(str(exc), exit_code=1) from exc
+            check_sym_fn(raw_db, label="DuckDB Workspace")
+            if hasattr(pfh, "_assert_not_forbidden_symlink"):
+                pfh._assert_not_forbidden_symlink(
+                    raw_db, "DuckDB Workspace", op="write" if needs_db_write else "read"
+                )
+            raw_ws_abs = raw_db if raw_db.is_absolute() else (Path(os.getcwd()) / raw_db)
+            raw_ws_abs.resolve(strict=False).relative_to(ws_root_res)
+        except VppError:
+            raise
+        except Exception as exc:
+            raise VppError(
+                f"DuckDB workspace path '{raw_db}' escapes --workspace-root '{ws_root_res}': {exc}",
+                exit_code=1,
+            ) from exc
+
+    if needs_db_write:
         if os.path.lexists(str(raw_db)):
             db_path = auth_db_fn(pfh, raw_db, read_only=False)
         else:
             db_path = auth_out_fn(pfh, raw_db, label="DuckDB Workspace")
+    elif os.path.lexists(str(raw_db)):
+        db_path = auth_db_fn(pfh, raw_db, read_only=True)
     else:
-        db_path = auth_db_fn(pfh, db_str_mcp, read_only=True)
+        # Cold-workspace MCP introspection (e.g., Glama sandbox or fresh IDE workspace):
+        # allow startup for initialize, tools/list, resources/list, and prompts/list
+        # while enforcing fail-closed symlink, ancestor readability, and root confinement checks.
+        try:
+            check_sym_fn(raw_db, label="DuckDB Workspace")
+            if hasattr(pfh, "_assert_not_forbidden_symlink"):
+                pfh._assert_not_forbidden_symlink(raw_db, "DuckDB Workspace", op="read")
+            raw_abs = raw_db if raw_db.is_absolute() else (Path(os.getcwd()) / raw_db)
+            norm_abs = Path(os.path.normpath(str(raw_abs)))
+            anc = norm_abs.parent
+            while not os.path.lexists(str(anc)) and anc.parent != anc:
+                anc = anc.parent
+            if anc.parent == anc:
+                raise FilePathError(f"DuckDB Workspace cannot be authorized at filesystem root: {norm_abs}")
+            if not os.path.lexists(str(anc)):
+                raise FilePathError(f"Parent directory does not exist for DuckDB Workspace: {norm_abs.parent}")
+            st_anc = os.lstat(anc)
+            if stat.S_ISLNK(st_anc.st_mode):
+                raise FilePathError(f"Parent directory is a forbidden symlink for DuckDB Workspace: {anc}")
+            if not stat.S_ISDIR(st_anc.st_mode):
+                raise FilePathError(f"Parent path for DuckDB Workspace is not a directory: {anc}")
+            if not os.access(anc, os.R_OK | os.X_OK):
+                raise FilePermissionError(f"Parent directory is not readable for DuckDB Workspace: {anc}")
+            if allow_write and not os.access(anc, os.W_OK | os.X_OK):
+                raise FilePermissionError(f"Parent directory is not writable for DuckDB Workspace: {anc}")
+            candidate = raw_abs.resolve(strict=False)
+            if getattr(pfh, "enforce_roots_on_read", False):
+                if hasattr(pfh, "_assert_within_roots"):
+                    pfh._assert_within_roots(candidate, "DuckDB Workspace")
+                pfh.ensure_readable_dir(anc, label="DuckDB Workspace")
+        except VppError:
+            raise
+        except Exception as exc:
+            raise VppError(f"Invalid DuckDB workspace path '{raw_db}': {exc}", exit_code=1) from exc
+        db_path = candidate
 
     assets_arg = _validate_cli_path(getattr(args, "assets", None), "--assets", required=False)
     assets_path: Optional[Path] = None

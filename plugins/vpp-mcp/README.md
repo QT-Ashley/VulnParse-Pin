@@ -6,7 +6,8 @@ Local-first MCP server and interactive browser workbench (`ui://vpp/workbench.ht
 
 ## Security Model
 
-- **Read-only by default**: Opens `.vpp.db` with `read_only=True` and exposes 8 inspection, explanation, simulation, diff, forensic triage readiness, and RunManifest verification tools.
+- **Read-only by default & cold-workspace introspection**: Opens `.vpp.db` with `read_only=True` and exposes 8 inspection, explanation, simulation, diff, forensic triage readiness, and RunManifest verification tools. In a fresh workspace where `.vpp.db` does not exist yet (such as Glama sandboxes or newly opened IDEs), `vpp mcp` starts cleanly for `initialize`, `ping`, `tools/list`, `resources/list`, `resources/templates/list`, `prompts/list`, and `prompts/get` while still enforcing fail-closed symlink and `--enforce-root-read` / `--workspace-root` confinement (`tools/call` returns `isError: true` until `vpp scan` or `vpp demo` populates `.vpp.db`).
+- **Tier-A TDQS tool definitions**: All 13 tools declare human-readable `title`, truthful `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint: false`), Draft 2020-12 `outputSchema`, disambiguated behavioral descriptions, and 100% parameter description coverage.
 - **Scoped opt-in write tools**: Pass `--allow-write` to unlock up to 5 mutating tools (`vpp_scan_and_diff`, `vpp_propose_deferral`, `vpp_export_dossier`, `vpp_create_handoff`, and `vpp_create_triage_plan`), and restrict capabilities further with `--mcp-scopes` (`read`, `export`, `handoff`, `defer`, `scan`, `triage`; write scopes strictly require `--allow-write`).
 - **Prompt-injection framing**: Scanner-derived titles, descriptions, remediation strings, and VEX prose returned by MCP tools and `RemediationHandoff@1.0` payloads are sanitized (ANSI, control, and bidirectional override stripping plus Markdown fence escaping) and tagged (`untrusted_scanner_fields_sanitized`).
 - **Workspace confinement**: Use `--assets` and `--decisions` (single YAML file or `assets.d/` / `decisions.d/` overlay directories) to bind policy files, and pass `--workspace-root` to confine RPC file reads and writes strictly to `[workspace_root]` (`enforce_root_read=True` by default whenever `--workspace-root` is set) with `PermFileHandler` symlink and directory checks.
@@ -49,6 +50,23 @@ vpp mcp --db .vpp.db --allow-write --assets assets.d/ --decisions decisions.d/ -
   - `vpp_export_dossier` (`export` scope) — Export one of 9 confined workspace artifacts: `dossier-md`, `dossier-html`, `roadmap-md`, `roadmap-html`, `remediation-json`, `remediation-md`, `handoff-json`, `csv`, or `json`.
   - `vpp_create_handoff` (`handoff` scope) — Generate a cryptographically sealed `RemediationHandoff@1.0` contract (and optional `handoff.json` / `Agent-PR` bundle directory with `PR_BRIEF.md`, `CHECKLIST.md`, and `SHA256SUMS`), persisting into DuckDB with a hash-chained `REMEDIATION_HANDOFF_CREATED` ledger event unless `record_in_db=false`.
   - `vpp_create_triage_plan` (`triage` scope) — Build a deterministic BOD 26-04 3-day forensic `TriagePlan@1.0` (`trg_v1_...`) and optional confined offline collection kit inside `--workspace-root`, persisting into DuckDB `triage_runs` with a hash-chained `MCP_TRIAGE_PLAN_CREATED` ledger event and atomic filesystem/DB rollback on error.
+
+## Built-In MCP Prompts (4 Guided Workflows)
+
+The server exposes `prompts/list` and `prompts/get` (with fail-closed argument validation rejecting control characters, NUL bytes, unknown keys, or out-of-range values) plus `resources/templates/list`:
+
+- `vpp_triage_overview` (`run_id`, `focus_tier`) — Executive vulnerability triage briefing across KEV, Pre-KEV, shadow assets, and top Remediation@1.0 actions.
+- `vpp_bod_26_04_forensic_readiness` (`run_id`, `strict_4factor`) — Audit CISA BOD 26-04 3-day forensic triage coverage and plan assistive read-only collection kits.
+- `vpp_simulate_and_handoff` (`run_id`, `goal`, `target_risk_pct`) — Run read-only counterfactual risk modeling before preparing a sealed `RemediationHandoff@1.0` contract.
+- `vpp_audit_drift_and_waivers` (`base_run_id`, `target_run_id`, `fail_on`) — Compare baseline and target runs, inspect invalidated deferral assumptions, and verify `RunManifest` integrity.
+
+## Registry & Client Manifests
+
+This repository ships ready-to-use manifests for MCP registries and desktop/IDE clients:
+
+- `glama.json` — Strict Glama directory manifest (`https://glama.ai/mcp/schemas/server.json`).
+- `server.json` — Official MCP Registry `2025-12-11` manifest (`io.github.QT-Ashley/vulnparse-pin`) covering both PyPI (`uvx`) and OCI (`ghcr.io/qt-ashley/vulnparse-pin`) distributions.
+- `mcp.json`, `.mcp.json`, and `plugins/vpp-mcp/{plugin.json,mcp.json,.mcp.json,mcp_config.json,assets/logo.svg}` — Preconfigured `stdio` client and plugin descriptors.
 
 ## Interactive 8-Tab Workbench (`ui://vpp/workbench.html`)
 

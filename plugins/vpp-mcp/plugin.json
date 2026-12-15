@@ -1,14 +1,39 @@
 {
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "vpp-mcp",
   "displayName": "VulnParse-Pin MCP",
   "version": "2.2.0",
-  "description": "Local-first vulnerability intelligence, Pre-KEV early-warning, ACI@3.0 attribution, Remediation@1.0 counterfactual simulation, and CISA BOD 26-04 3-day forensic triage planning via MCP and SEP-1865 Workbench UI.",
-  "author": {
-    "name": "Quashawn Ashley"
-  },
+  "description": "Local-first vulnerability intelligence, Pre-KEV early-warning, ACI@3.0 attribution, Remediation@1.0 counterfactual simulation, closed-loop RemediationHandoff@1.0 contracts, and CISA BOD 26-04 3-day forensic triage planning via MCP and SEP-1865 Workbench UI.",
+  "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "Show the VulnParse-Pin run overview and top remediation actions",
     "Find Pre-KEV emerging threats, unmatched shadow assets, and BOD 26-04 3-day forensic triage readiness",
     "Simulate the top 3 remediation actions and explain how they reduce operational risk"
+  ],
+  "category": [
+    "Security",
+    "Developer Tools"
+  ],
+  "author": {
+    "name": "Quashawn Ashley",
+    "email": "support@vulnparse-pin.com",
+    "url": "https://vulnparse-pin.com"
+  },
+  "homepage": "https://vulnparse-pin.com/docs",
+  "repository": "https://github.com/QT-Ashley/VulnParse-Pin",
+  "license": "Apache-2.0",
+  "keywords": [
+    "mcp",
+    "vulnerability-management",
+    "devsecops",
+    "cisa-kev",
+    "bod-26-04",
+    "ssvc",
+    "epss",
+    "vex",
+    "ocsf",
+    "sarif",
+    "forensic-triage",
+    "remediation"
   ]
 }

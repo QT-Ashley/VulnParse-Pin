@@ -12,6 +12,7 @@ import sys
 from typing import Any, BinaryIO, Dict, FrozenSet, List, Optional, Sequence, Tuple
 
 from vulnparse_pin import __version__
+from vulnparse_pin.mcp.prompts import get_mcp_prompt, list_mcp_prompts
 from vulnparse_pin.mcp.tools import (
     VALID_MCP_SCOPES,
     WRITE_MCP_SCOPES,
@@ -127,9 +128,11 @@ class VppMcpServer:
                     "capabilities": {
                         "tools": {"listChanged": False},
                         "resources": {"subscribe": False, "listChanged": False},
+                        "prompts": {"listChanged": False},
                     },
                     "serverInfo": {
                         "name": "vulnparse-pin",
+                        "title": "VulnParse-Pin MCP Server",
                         "version": __version__,
                     },
                     "instructions": (
@@ -208,6 +211,21 @@ class VppMcpServer:
                     ]
                 },
             )
+
+        if method == "resources/templates/list":
+            return _jsonrpc_result(req_id, {"resourceTemplates": []})
+
+        if method == "prompts/list":
+            return _jsonrpc_result(req_id, {"prompts": list_mcp_prompts()})
+
+        if method == "prompts/get":
+            prompt_name = params_dict.get("name")
+            prompt_args = params_dict.get("arguments")
+            try:
+                prompt_res = get_mcp_prompt(prompt_name, prompt_args)
+                return _jsonrpc_result(req_id, prompt_res)
+            except ValueError as exc:
+                return _jsonrpc_error(req_id, -32602, str(exc))
 
         return _jsonrpc_error(req_id, -32601, f"Method not found: {method}")
 

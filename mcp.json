@@ -1,0 +1,18 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+  "mcpServers": {
+    "vpp-mcp": {
+      "type": "stdio",
+      "command": "vpp",
+      "args": [
+        "mcp",
+        "--transport",
+        "stdio",
+        "--db",
+        ".vpp.db"
+      ],
+      "description": "Read-only-by-default local VulnParse-Pin MCP server for multi-scanner vulnerability triage, Pre-KEV early warnings, ACI@3.0 ML attributions, Remediation@1.0 counterfactual simulation, closed-loop RemediationHandoff@1.0 verification, and CISA BOD 26-04 3-day forensic triage readiness.",
+      "env": {}
+    }
+  }
+}

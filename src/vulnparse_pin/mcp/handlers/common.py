@@ -161,6 +161,9 @@ class McpToolSpec:
     handler: Callable[[Dict[str, Any]], Dict[str, Any]]
     write_required: bool = False
     required_scope: str = "read"
+    title: Optional[str] = None
+    output_schema: Optional[Dict[str, Any]] = None
+    annotations: Optional[Dict[str, Any]] = None
     meta: Optional[Dict[str, Any]] = None
 
     def __post_init__(self) -> None:
@@ -170,6 +173,18 @@ class McpToolSpec:
             raise ValueError(
                 f"Tool '{self.name}' with write scope '{self.required_scope}' must set write_required=True."
             )
+        if self.annotations is not None:
+            for hint_key in ("readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"):
+                if hint_key in self.annotations and not isinstance(self.annotations[hint_key], bool):
+                    raise ValueError(
+                        f"Tool '{self.name}' annotations.{hint_key} must be a boolean, "
+                        f"got {type(self.annotations[hint_key]).__name__}."
+                    )
+            if "readOnlyHint" in self.annotations and self.annotations["readOnlyHint"] is not (not self.write_required):
+                raise ValueError(
+                    f"Tool '{self.name}' annotations.readOnlyHint ({self.annotations['readOnlyHint']}) "
+                    f"contradicts write_required={self.write_required}."
+                )
 
     def to_mcp_dict(self) -> Dict[str, Any]:
         payload: Dict[str, Any] = {
@@ -177,6 +192,12 @@ class McpToolSpec:
             "description": self.description,
             "inputSchema": self.input_schema,
         }
+        if self.title is not None:
+            payload["title"] = self.title
+        if self.output_schema is not None:
+            payload["outputSchema"] = self.output_schema
+        if self.annotations is not None:
+            payload["annotations"] = self.annotations
         if self.meta is not None:
             payload["_meta"] = self.meta
         return payload

@@ -1,4 +1,5 @@
 <!-- markdownlint-disable MD009 MD026 MD032 MD033 MD041 MD045 -->
+<!-- mcp-name: io.github.QT-Ashley/vulnparse-pin -->
 
 <p align="center">
   <picture>

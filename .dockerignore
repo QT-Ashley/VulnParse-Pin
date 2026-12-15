@@ -23,6 +23,11 @@ documentation/
 examples/
 fuzz/
 scripts/
+glama.json
+server.json
+mcp.json
+.mcp.json
+plugins/
 out/
 vpp_demo_output/
 data/

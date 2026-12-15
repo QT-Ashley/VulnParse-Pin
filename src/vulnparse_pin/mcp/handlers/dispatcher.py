@@ -236,6 +236,16 @@ class McpToolDispatcher(
         validate_fn = _tools_attr("_validate_duckdb_paths", _validate_duckdb_paths)
         db_cls = _tools_attr("VppDatabase", VppDatabase)
         validate_fn(db_path)
+        if not os.path.lexists(str(db_path)):
+            self._db_pfh._assert_not_forbidden_symlink(db_path, "DuckDB Workspace", op="read")
+            norm_db = self._db_pfh.normalize(db_path)
+            if isinstance(self._db_pfh, _ExactTargetPermFileHandler):
+                self._db_pfh._assert_exact_read_file(norm_db, "DuckDB Workspace")
+            if getattr(self._db_pfh, "enforce_roots_on_read", False):
+                self._db_pfh._assert_within_roots(norm_db, "DuckDB Workspace")
+            raise FileNotFoundError(
+                f"DuckDB workspace not found: {db_path}. Run 'vpp scan' or 'vpp demo' first."
+            )
         checked = self._db_pfh.ensure_readable_file(db_path, label="DuckDB Workspace", log=False)
         return db_cls(checked, read_only=True)
 

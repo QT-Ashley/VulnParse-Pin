@@ -470,10 +470,14 @@ vpp mcp [OPTIONS]
 | `--decisions PATH` | `None` | Optional `decisions.yaml` file or `decisions.d/` directory for MCP deferral/scan operations. |
 | `--workspace-root DIR` | `None` | Explicit workspace root directory for path confinement. |
 
-**MCP Tool Inventory (13 Tools: 8 Read + 5 Write):**
+**MCP Tool Inventory (13 Tools: 8 Read + 5 Write) & Prompt Workflows:**
+
+Every tool exposes human-readable `title`, truthful MCP `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint: false`), Draft 2020-12 `outputSchema`, and full parameter descriptions. In a fresh workspace where `.vpp.db` does not exist yet, `vpp mcp` still starts cleanly for `initialize`, `ping`, `tools/list`, `resources/list`, `resources/templates/list`, `prompts/list`, and `prompts/get` while preserving symlink and `--enforce-root-read` / `--workspace-root` confinement (`tools/call` returns `isError: true` until `vpp scan` or `vpp demo` creates the workspace database).
 
 - **Read-only (`read` scope):** `vpp_run_overview`, `vpp_query_findings`, `vpp_explain_finding`, `vpp_remediation_plan`, `vpp_simulate_remediation`, `vpp_diff_and_drift` (supports `verify_handoffs`, `auto_verify_recorded_handoffs`, `hmac_env`, and `fail_on` including `handoff-unverified` and `triage-unverified`), `vpp_verify_manifest`, `vpp_list_triage_runs`.
 - **Write-gated (`--allow-write` + matching scope):** `vpp_scan_and_diff` (`scan`), `vpp_propose_deferral` (`defer`; supports `output_fragment`, `fragment_dir`, `expected_decisions_sha256`, `expected_sha256`, and optional `forensic_evidence`), `vpp_export_dossier` (`export`), `vpp_create_handoff` (`handoff`; generates a sealed `RemediationHandoff@1.0` and optional `handoff.json` / Agent-PR bundle, persisted with a hash-chained ledger event), `vpp_create_triage_plan` (`triage`; builds a deterministic BOD 26-04 3-day `TriagePlan@1.0` and optional offline collection kit inside `--workspace-root`, persisted in `triage_runs` with a hash-chained ledger event).
+- **Built-in MCP prompts (`prompts/list`, `prompts/get`) & resource templates (`resources/templates/list`):** `vpp_triage_overview` (`run_id`, `focus_tier`), `vpp_bod_26_04_forensic_readiness` (`run_id`, `strict_4factor`), `vpp_simulate_and_handoff` (`run_id`, `goal`, `target_risk_pct`), and `vpp_audit_drift_and_waivers` (`base_run_id`, `target_run_id`, `fail_on`).
+- **Registry & IDE manifests:** Shipped at repository root (`glama.json`, `server.json`, `mcp.json`, `.mcp.json`) and under `plugins/vpp-mcp/` (`plugin.json`, `mcp.json`, `.mcp.json`, `mcp_config.json`, `assets/logo.svg`).
 
 **Upgraded `vpp_simulate_remediation` MCP Tool Parameters (read-only):**
 

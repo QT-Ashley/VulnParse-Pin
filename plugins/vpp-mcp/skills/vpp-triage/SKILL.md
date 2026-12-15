@@ -10,7 +10,7 @@ description: >-
 
 # VulnParse-Pin Triage Workflow
 
-Use the `vpp-mcp` tools in sequence to produce evidence-backed, audit-defensible triage, forensic readiness, and remediation handoff decisions:
+The `vpp-mcp` server ships 4 built-in MCP prompts (`prompts/list` and `prompts/get`) as guided entrypoints—`vpp_triage_overview`, `vpp_bod_26_04_forensic_readiness`, `vpp_simulate_and_handoff`, and `vpp_audit_drift_and_waivers`—backed by 13 schema-validated tools (with `title`, `annotations`, and Draft 2020-12 `outputSchema`). Use the tools in sequence to produce evidence-backed, audit-defensible triage, forensic readiness, and remediation handoff decisions:
 
 1. **Inspect Run Overview & BOD 26-04 Readiness (`vpp_run_overview`, `vpp_list_triage_runs`)**:
    - Call `vpp_run_overview` (with `{}` for the latest populated run or an explicit `run_id`) to load KPI counts, priority lane distribution (`P1`, `P1B`, `P2`, `P3`, `P4`), KEV/Pre-KEV counts, VEX statement/conflict-override counts, VulnCheck KEV++ / EUVD counts, unmatched shadow assets, and top `Remediation@1.0` actions.
