@@ -665,7 +665,16 @@ def _run_diff_re_enrich(
                 ml_mode=eff_ml_mode,
             )
             if decisions_reg is None:
-                re_eval_fn(db, target_source_id, re_enriched_id)
+                v2_ledger = getattr(getattr(v2_ctx, "services", None), "ledger", None)
+                try:
+                    import inspect as _inspect
+                    re_params = _inspect.signature(re_eval_fn).parameters
+                    if "ledger" in re_params:
+                        re_eval_fn(db, target_source_id, re_enriched_id, ledger=v2_ledger)
+                    else:
+                        re_eval_fn(db, target_source_id, re_enriched_id)
+                except (TypeError, ValueError):
+                    re_eval_fn(db, target_source_id, re_enriched_id)
 
             try:
                 return diff_engine_cls(db, decisions_registry=decisions_reg).compare(

@@ -16,12 +16,15 @@ from typing import Any, Dict, List, Optional
 
 from vulnparse_pin import __version__
 from vulnparse_pin.app.output import _append_rechained_ledger_events_to_db
+from vulnparse_pin.app.runtime_helpers import validate_uncreated_ancestor
 from vulnparse_pin.core.apppaths import AppPaths
 from vulnparse_pin.core.assets_context import (
     AssetContextMatcher,
     DecisionsRegistry,
+    assert_decision_target_not_protected,
     assert_fragment_target_not_protected,
     discover_yaml_overlay_files,
+    load_cfg_yaml_protected_targets_from_dir,
     make_deterministic_decision_id,
     write_decision_fragment,
 )
@@ -91,59 +94,17 @@ class McpDeferExportHandlersMixin:
         )
         _check_no_symlinks_or_loops(authorized, label=label)
         self._assert_export_target_not_protected(authorized)
-        if os.path.lexists(str(authorized)):
-            st_existing = os.lstat(str(authorized))
-            if stat.S_ISLNK(st_existing.st_mode) or not stat.S_ISREG(st_existing.st_mode):
-                raise FilePathError(f"Refusing non-regular or symlink {label}: {authorized.name}")
-            _reject_hardlinked_regular_stat(st_existing, label=label, name=authorized.name)
+        from vulnparse_pin.core.handoff import atomic_write_bytes_pinned
 
-        encoded = content.encode("utf-8")
         fmode = int(self.pfh.file_mode) if self.pfh.file_mode is not None else 0o600
-        tmp_path = authorized.with_name(f".{authorized.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp")
-        open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-        fd = -1
-        tmp_path_unlink = True
-        try:
-            if os.name == "posix":
-                with _UMASK_LOCK:
-                    prev_umask = os.umask(0o777 & ~fmode)
-                    try:
-                        fd = os.open(str(tmp_path), open_flags, fmode)
-                    finally:
-                        os.umask(prev_umask)
-            else:
-                fd = os.open(str(tmp_path), open_flags, fmode)
-            st_tmp = os.fstat(fd)
-            if not stat.S_ISREG(st_tmp.st_mode):
-                raise FilePathError(f"Refusing non-regular staging file for {label}: {tmp_path.name}")
-            _reject_hardlinked_regular_stat(st_tmp, label=label, name=tmp_path.name)
-            if os.name == "posix" and hasattr(os, "fchmod"):
-                os.fchmod(fd, fmode)
-            with os.fdopen(fd, "wb") as fh:
-                fd = -1
-                fh.write(encoded)
-                fh.flush()
-            _check_no_symlinks_or_loops(authorized, label=label)
-            if os.path.lexists(str(authorized)):
-                st_pre = os.lstat(str(authorized))
-                if stat.S_ISLNK(st_pre.st_mode) or not stat.S_ISREG(st_pre.st_mode):
-                    raise FilePathError(f"Refusing non-regular or symlink {label}: {authorized.name}")
-                _reject_hardlinked_regular_stat(st_pre, label=label, name=authorized.name)
-            os.replace(str(tmp_path), str(authorized))
-            tmp_path_unlink = False
-        finally:
-            if fd >= 0:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
-            if tmp_path_unlink:
-                try:
-                    if os.path.lexists(str(tmp_path)):
-                        os.unlink(str(tmp_path))
-                except OSError:
-                    pass
-        return authorized
+        return atomic_write_bytes_pinned(
+            authorized,
+            content.encode("utf-8"),
+            file_mode=fmode,
+            label=label,
+            pfh=self.pfh,
+            error_cls=FilePathError,
+        )
 
     def _assert_fragment_target_not_protected(
         self,
@@ -189,6 +150,12 @@ class McpDeferExportHandlersMixin:
             dp_res = self.config.decisions_path.expanduser().resolve()
             if not dp_res.is_dir():
                 protected_paths.append(dp_res)
+        cfg_p_paths, cfg_p_dirs, _ = load_cfg_yaml_protected_targets_from_dir(
+            search_dirs=(db_res.parent, self.config.workspace_root, self._default_config_dir(), *protected_cfg_dirs),
+            anchor_bases=(db_res.parent, self.config.workspace_root, self._default_config_dir(), *protected_cfg_dirs),
+        )
+        protected_paths.extend(cfg_p_paths)
+        protected_dirs.extend(cfg_p_dirs)
 
         abs_probe = target.expanduser().resolve(strict=False)
         for anc in (abs_probe, *abs_probe.parents):
@@ -360,8 +327,19 @@ class McpDeferExportHandlersMixin:
 
         decisions_raw = self._resolve_default_decisions_path()
         _check_no_symlinks_or_loops(decisions_raw, label="Decisions Config")
+        assert_decision_target_not_protected(
+            decisions_raw,
+            label="Decisions Config",
+            allow_dir_target=True,
+            db_path=self.config.db_path,
+            workspace_root=self.config.workspace_root,
+            assets_path=self.config.assets_path,
+            config_dirs=(self._default_config_dir(), self._resolve_active_app_paths().config_dir),
+        )
         dec_pfh = self._pfh_for_decisions(decisions_raw)
-        if os.path.lexists(str(decisions_raw)) and stat.S_ISDIR(os.lstat(decisions_raw).st_mode):
+        is_existing_dir = os.path.lexists(str(decisions_raw)) and stat.S_ISDIR(os.lstat(decisions_raw).st_mode)
+        is_uncreated_overlay = (not os.path.lexists(str(decisions_raw))) and decisions_raw.name.endswith(".d")
+        if is_existing_dir:
             decisions_target = dec_pfh.ensure_readable_dir(decisions_raw, label="Decisions Config", log=False)
             _assert_not_hardlinked_regular_path(decisions_target / ".vpp.lock", label="Decisions Config lock file")
             _assert_not_hardlinked_regular_path(decisions_target / f"{entry['id']}.yaml", label="Decisions Config")
@@ -375,26 +353,47 @@ class McpDeferExportHandlersMixin:
                 overwrite=True,
                 log=False,
             )
-        elif not os.path.lexists(str(decisions_raw)) and decisions_raw.name.endswith(".d"):
+        elif is_uncreated_overlay:
             dec_pfh._assert_not_forbidden_symlink(decisions_raw, "Decisions Config", op="write")
             decisions_target = dec_pfh.normalize(decisions_raw)
             if isinstance(dec_pfh, _ExactTargetPermFileHandler):
                 dec_pfh._assert_exact_dir(decisions_target, "Decisions Config")
             elif dec_pfh.enforce_roots_on_write:
                 dec_pfh._assert_within_roots(decisions_target, "Decisions Config")
+            validate_uncreated_ancestor(
+                decisions_target,
+                label="Decisions Config",
+                require_write=True,
+                forbid_symlinks=dec_pfh.forbid_symlinks_write,
+                is_dir_target=True,
+            )
         else:
-            _assert_not_hardlinked_regular_path(decisions_raw, label="Decisions Config")
-            decisions_target = dec_pfh.ensure_writable_file(
+            decisions_target = self._prevalidate_writable_target_no_mkdir(
                 decisions_raw,
                 label="Decisions Config",
-                create_parents=True,
-                overwrite=True,
+                target_pfh=dec_pfh,
             )
-            _assert_not_hardlinked_regular_path(decisions_target, label="Decisions Config")
 
-        # Pre-resolve active config + writable DuckDB workspace BEFORE mutating decisions
-        bundle, paths = self._resolve_active_config_bundle_and_paths()
+        # Pre-validate DuckDB workspace/run_id and OCC BEFORE creating parent dirs or lockfiles
         requested_run = args.get("run_id")
+        self._prevalidate_db_run(requested_run, require_runs=False)
+        if expected_occ_sha is not None and not os.path.lexists(str(decisions_target)):
+            conflict_msg = (
+                f"Optimistic concurrency conflict on Decisions Config: expected {expected_occ_sha}, "
+                "current on-disk digest is absent."
+            )
+            return _tool_result(
+                f"Conflict (409): {conflict_msg}",
+                {
+                    "error": conflict_msg,
+                    "status": "conflict",
+                    "http_status": 409,
+                    "expected_sha256": expected_occ_sha,
+                    "current_sha256": None,
+                },
+                is_error=True,
+            )
+        bundle, paths = self._resolve_active_config_bundle_and_paths()
 
         discover_fn = _tools_attr("discover_yaml_overlay_files", discover_yaml_overlay_files)
         asset_matcher_cls = _tools_attr("AssetContextMatcher", AssetContextMatcher)
@@ -522,9 +521,19 @@ class McpDeferExportHandlersMixin:
             protected_paths.add(dp_res)
             if dp_res.is_dir() or dp_res.name.endswith(".d"):
                 protected_dirs.add(dp_res)
+        cfg_p_paths, cfg_p_dirs, cfg_dec_dirs = load_cfg_yaml_protected_targets_from_dir(
+            search_dirs=(db_res.parent, self.config.workspace_root, self._default_config_dir(), *protected_cfg_dirs),
+            anchor_bases=(db_res.parent, self.config.workspace_root, self._default_config_dir(), *protected_cfg_dirs),
+        )
+        protected_paths.update(cfg_p_paths)
+        protected_dirs.update(cfg_p_dirs)
+        protected_dirs.update(cfg_dec_dirs)
 
         if resolved in protected_paths:
             raise FilePathError(f"Refusing to overwrite protected workspace file: {resolved.name}")
+        for anc in (resolved, *resolved.parents):
+            if anc.name.lower() in ("assets.d", "decisions.d"):
+                raise FilePathError(f"Refusing to export inside protected overlay directory: {anc.name}")
         for pdir in protected_dirs:
             if resolved == pdir or pdir in resolved.parents:
                 raise FilePathError(f"Refusing to export inside protected overlay directory: {pdir.name}")
@@ -553,27 +562,21 @@ class McpDeferExportHandlersMixin:
         # Strict PFH confinement without widening allowed_roots on untrusted client path
         export_label = f"MCP Export ({fmt})"
         anchored_out = self._anchor_mcp_path(raw_out.strip())
-        _check_no_symlinks_or_loops(anchored_out, label=export_label)
-        self.pfh._assert_not_forbidden_symlink(anchored_out, export_label, op="write")
-        norm_out = self.pfh.normalize(anchored_out)
-        _check_no_symlinks_or_loops(norm_out, label=export_label)
-        if self.pfh.enforce_roots_on_write:
-            self.pfh._assert_within_roots(norm_out, export_label)
-            self.pfh._assert_parent_within_roots(norm_out, export_label)
+        norm_out = self._prevalidate_writable_target_no_mkdir(anchored_out, label=export_label)
         self._assert_export_target_not_protected(norm_out)
         _assert_not_hardlinked_regular_path(norm_out, label=export_label)
-        target = self.pfh.ensure_writable_file(
-            norm_out,
-            label=export_label,
-            create_parents=True,
-            overwrite=True,
-        )
-        _check_no_symlinks_or_loops(target, label=export_label)
-        self._assert_export_target_not_protected(target)
-        _assert_not_hardlinked_regular_path(target, label=export_label)
 
         diff_engine_cls = _tools_attr("DiffEngine", DiffEngine)
         build_handoff_fn = _tools_attr("build_remediation_handoff", build_remediation_handoff)
+
+        from vulnparse_pin.core.handoff import (
+            _atomic_restore_bytes,
+            _cleanup_missing_dirs,
+            _collect_missing_dirs,
+            _safe_unlink_regular_file,
+            _snapshot_existing_regular_bytes,
+            regular_file_matches_snapshot_strict,
+        )
 
         with self._open_db_ro() as db:
             run_id, _, runs = _resolve_run_id(db, args.get("run_id"))
@@ -587,43 +590,80 @@ class McpDeferExportHandlersMixin:
                 except NoBaselineRunError:
                     diff_report = None
 
+            rendered_text: Optional[str] = None
             if fmt in ("dossier-md", "dossier-html", "roadmap-md", "roadmap-html"):
                 from vulnparse_pin.reporting import renderer as _renderer
 
                 if fmt == "dossier-md":
-                    content = _renderer.render_dossier_markdown(db, run_id, finding_id=finding_id, diff_report=diff_report)
+                    rendered_text = _renderer.render_dossier_markdown(db, run_id, finding_id=finding_id, diff_report=diff_report)
                 elif fmt == "dossier-html":
-                    content = _renderer.render_dossier_html(db, run_id, finding_id=finding_id, diff_report=diff_report)
+                    rendered_text = _renderer.render_dossier_html(db, run_id, finding_id=finding_id, diff_report=diff_report)
                 elif fmt == "roadmap-md":
-                    content = _renderer.render_executive_roadmap_markdown(db, run_id, diff_report=diff_report)
+                    rendered_text = _renderer.render_executive_roadmap_markdown(db, run_id, diff_report=diff_report)
                 else:
-                    content = _renderer.render_executive_roadmap_html(db, run_id, diff_report=diff_report)
-                self._atomic_write_text_pfh(target, content, label=export_label)
+                    rendered_text = _renderer.render_executive_roadmap_html(db, run_id, diff_report=diff_report)
             elif fmt in ("remediation-json", "remediation-md"):
                 from vulnparse_pin.reporting.renderer import render_remediation_json, render_remediation_markdown
 
-                content = (
+                rendered_text = (
                     render_remediation_json(db, run_id)
                     if fmt == "remediation-json"
                     else render_remediation_markdown(db, run_id)
                 )
-                self._atomic_write_text_pfh(target, content, label=export_label)
             elif fmt == "handoff-json":
                 handoff = build_handoff_fn(db, run_id=run_id)
-                handoff_text = (
+                rendered_text = (
                     json.dumps(handoff, indent=2, sort_keys=True, ensure_ascii=True, allow_nan=False) + "\n"
                 )
-                self._atomic_write_text_pfh(target, handoff_text, label=export_label)
-            elif fmt == "csv":
-                from vulnparse_pin.utils import csv_exporter as _csv_exp
 
+            missing_dirs = _collect_missing_dirs(norm_out.parent)
+            pre_existed, pre_bytes = (
+                _snapshot_existing_regular_bytes(norm_out)
+                if os.path.lexists(str(norm_out))
+                else (False, None)
+            )
+            fmode = int(self.pfh.file_mode) if self.pfh.file_mode is not None else 0o600
+            try:
+                target = self.pfh.ensure_writable_file(
+                    norm_out,
+                    label=export_label,
+                    create_parents=True,
+                    overwrite=True,
+                )
+                _check_no_symlinks_or_loops(target, label=export_label)
+                self._assert_export_target_not_protected(target)
                 _assert_not_hardlinked_regular_path(target, label=export_label)
-                _csv_exp.export_duckdb_csv(db, run_id, target, profile="full", pfh=self.pfh, csv_sanitization=True)
-            else:
-                from vulnparse_pin.utils import reportgen as _reportgen
+                if rendered_text is not None:
+                    self._atomic_write_text_pfh(target, rendered_text, label=export_label)
+                elif fmt == "csv":
+                    from vulnparse_pin.utils import csv_exporter as _csv_exp
 
-                _assert_not_hardlinked_regular_path(target, label=export_label)
-                _reportgen.export_duckdb_json(db, run_id, target, presentation="namespace", pfh=self.pfh, pretty_print=True)
+                    _csv_exp.export_duckdb_csv(db, run_id, target, profile="full", pfh=self.pfh, csv_sanitization=True)
+                else:
+                    from vulnparse_pin.utils import reportgen as _reportgen
+
+                    _reportgen.export_duckdb_json(db, run_id, target, presentation="namespace", pfh=self.pfh, pretty_print=True)
+            except BaseException as orig_exc:
+                rb_errs: List[tuple[Exception, str]] = []
+                try:
+                    if pre_existed and pre_bytes is not None:
+                        if not regular_file_matches_snapshot_strict(norm_out, pre_bytes, label=export_label):
+                            _atomic_restore_bytes(norm_out, pre_bytes, fmode=fmode, label=export_label)
+                    elif (not pre_existed) and os.path.lexists(str(norm_out)):
+                        _safe_unlink_regular_file(norm_out, label=export_label)
+                except Exception as file_rb_exc:
+                    rb_errs.append((file_rb_exc, f"file rollback failed: {file_rb_exc}"))
+                if missing_dirs:
+                    try:
+                        _cleanup_missing_dirs(missing_dirs)
+                    except Exception as dir_rb_exc:
+                        rb_errs.append((dir_rb_exc, f"dir rollback failed: {dir_rb_exc}"))
+                if rb_errs:
+                    if len(rb_errs) == 1 and isinstance(rb_errs[0][0], FilePathError):
+                        raise rb_errs[0][0] from orig_exc
+                    msg = f"Export failed ({orig_exc}); rollback errors: {'; '.join(m for _, m in rb_errs)}"
+                    raise (FilePathError(msg) if any(isinstance(e, FilePathError) for e, _ in rb_errs) else RuntimeError(msg)) from orig_exc
+                raise
 
         size_bytes = target.stat().st_size if target.exists() else 0
         structured = {

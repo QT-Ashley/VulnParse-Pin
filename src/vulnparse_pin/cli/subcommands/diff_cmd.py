@@ -349,29 +349,41 @@ def run_diff_command(args: Any) -> int:
                 f"  Unverified 3-Day Triage    : {int(getattr(sm, 'unverified_3day_triage_count', 0) or 0)}"
             )
 
-    if output_pr_comment_arg is not None:
-        from vulnparse_pin.reporting import renderer as _renderer
+    if output_pr_comment_arg is not None or output_md_arg is not None or output_json_arg is not None:
+        from vulnparse_pin.app.output import (
+            rollback_safe_export_target,
+            rollback_safe_multi_export_session,
+        )
 
-        try:
-            pr_md = _renderer.render_diff_pr_comment(report, template_dir=template_dir)
-        except (TemplateError, FileNotFoundError, OSError, ValueError) as exc:
-            raise VppError(f"Failed to render PR diff comment: {exc}", exit_code=1) from exc
-        write_text_fn(pfh, Path(output_pr_comment_arg), pr_md, label="PR Diff Comment")
+        with rollback_safe_multi_export_session(pfh) as exp_session:
+            if output_pr_comment_arg is not None:
+                from vulnparse_pin.reporting import renderer as _renderer
 
-    if output_md_arg is not None:
-        from vulnparse_pin.reporting import renderer as _renderer
+                exp_session.prepare_file(output_pr_comment_arg, label="PR Diff Comment")
+                try:
+                    pr_md = _renderer.render_diff_pr_comment(report, template_dir=template_dir)
+                except (TemplateError, FileNotFoundError, OSError, ValueError) as exc:
+                    raise VppError(f"Failed to render PR diff comment: {exc}", exit_code=1) from exc
+                write_text_fn(pfh, Path(output_pr_comment_arg), pr_md, label="PR Diff Comment")
 
-        try:
-            diff_md = _renderer.render_diff_pr_comment(report, template_dir=template_dir)
-        except (TemplateError, FileNotFoundError, OSError, ValueError) as exc:
-            raise VppError(f"Failed to render Markdown diff report: {exc}", exit_code=1) from exc
-        write_text_fn(pfh, Path(output_md_arg), diff_md, label="Markdown Diff Report")
+            if output_md_arg is not None:
+                from vulnparse_pin.reporting import renderer as _renderer
 
-    if output_json_arg is not None:
-        out_json = auth_out_fn(pfh, output_json_arg, label="JSON Diff Report")
-        with pfh.open_for_write(out_json, mode="w", encoding="utf-8", label="JSON Diff Report") as fh:
-            json.dump(report.to_dict(), fh, indent=2, allow_nan=False)
-            fh.write("\n")
+                exp_session.prepare_file(output_md_arg, label="Markdown Diff Report")
+                try:
+                    diff_md = _renderer.render_diff_pr_comment(report, template_dir=template_dir)
+                except (TemplateError, FileNotFoundError, OSError, ValueError) as exc:
+                    raise VppError(f"Failed to render Markdown diff report: {exc}", exit_code=1) from exc
+                write_text_fn(pfh, Path(output_md_arg), diff_md, label="Markdown Diff Report")
+
+            if output_json_arg is not None:
+                exp_session.prepare_file(output_json_arg, label="JSON Diff Report")
+                diff_json_text = json.dumps(report.to_dict(), indent=2, allow_nan=False) + "\n"
+                with rollback_safe_export_target(
+                    pfh, output_json_arg, label="JSON Diff Report", auth_out_fn=auth_out_fn
+                ) as out_json:
+                    with pfh.open_for_write(out_json, mode="w", encoding="utf-8", label="JSON Diff Report") as fh:
+                        fh.write(diff_json_text)
 
     fail_on_val = getattr(args, "fail_on", "none")
     try:

@@ -15,14 +15,23 @@ import duckdb
 
 from vulnparse_pin.app.bootstrap import initialize_runtime
 from vulnparse_pin.app.output import record_deferral_db_update as _record_deferral_db_update
-from vulnparse_pin.app.runtime_helpers import authorize_output_dir, authorize_output_path
+from vulnparse_pin.app.runtime_helpers import (
+    authorize_output_dir,
+    authorize_output_path,
+    authorize_uncreated_output_path,
+    authorize_uncreated_overlay_dir,
+    validate_uncreated_ancestor,
+)
 from vulnparse_pin.cli.errors import VppError
 from vulnparse_pin.cli.subcommands import _cmd_attr
 from vulnparse_pin.cli.subcommands.intel_health import _verify_sqlite_caches_fail_closed
 from vulnparse_pin.cli.subcommands.shared import _authorize_existing_db_path
 from vulnparse_pin.core.apppaths import AppPaths
 from vulnparse_pin.core.assets_context import (
+    assert_decision_target_not_protected,
     assert_fragment_target_not_protected,
+    collect_cfg_yaml_protected_targets,
+    load_cfg_yaml_protected_targets_from_dir,
     locked_yaml_file,
     make_deterministic_decision_id,
     render_decision_fragment_yaml,
@@ -38,7 +47,7 @@ from vulnparse_pin.core.deferral_tx import (
 from vulnparse_pin.core.passes.Remediation.remediation_pass import RemediationPass
 from vulnparse_pin.core.passes.Triage.triage_pass import TriageDecisionPass
 from vulnparse_pin.storage.db import VppDatabase, _check_no_symlinks_or_loops
-from vulnparse_pin.storage.repositories import _table_exists
+from vulnparse_pin.storage.repositories import _table_exists, list_runs
 from vulnparse_pin.triage import (
     TRIAGE_HMAC_ENV,
     VERDICT_CLEAN,
@@ -159,23 +168,16 @@ def _validate_uncreated_target_before_occ(
     )
     if getattr(pfh, "forbid_symlinks_write", True) and hasattr(pfh, "_inspect_raw_symlinks"):
         pfh._inspect_raw_symlinks(unresolved, label=label, op="write", raise_on_error=True)
-    anc = Path(os.path.normpath(str(unresolved if is_dir else unresolved.parent)))
-    while not os.path.lexists(str(anc)):
-        parent = anc.parent
-        if parent == anc:
-            break
-        anc = parent
-    if anc.parent == anc:
-        raise ValueError(f"{label} cannot be authorized at filesystem root: {unresolved}")
-    if not os.path.lexists(str(anc)):
-        raise ValueError(f"Parent directory does not exist for {label}: {unresolved.parent}")
-    st_anc = os.lstat(anc)
-    if getattr(pfh, "forbid_symlinks_write", True) and stat.S_ISLNK(st_anc.st_mode):
-        raise ValueError(f"Parent directory is a forbidden symlink for {label}: {anc}")
-    if not stat.S_ISDIR(st_anc.st_mode):
-        raise ValueError(f"Parent path for {label} is not a directory: {anc}")
-    if not os.access(anc, os.W_OK | os.X_OK):
-        raise ValueError(f"Parent directory is not writable for {label}: {anc}")
+    try:
+        validate_uncreated_ancestor(
+            unresolved,
+            label=label,
+            require_write=True,
+            forbid_symlinks=getattr(pfh, "forbid_symlinks_write", True),
+            is_dir_target=is_dir,
+        )
+    except Exception as exc:
+        raise ValueError(str(exc)) from exc
 
 
 def run_defer_command(args: Any) -> int:
@@ -185,6 +187,8 @@ def run_defer_command(args: Any) -> int:
     auth_db_fn = _cmd_attr("_authorize_existing_db_path", _authorize_existing_db_path)
     auth_out_fn = _cmd_attr("authorize_output_path", authorize_output_path)
     auth_dir_fn = _cmd_attr("authorize_output_dir", authorize_output_dir)
+    auth_uncreated_out_fn = _cmd_attr("authorize_uncreated_output_path", authorize_uncreated_output_path)
+    auth_uncreated_dir_fn = _cmd_attr("authorize_uncreated_overlay_dir", authorize_uncreated_overlay_dir)
     check_sym_fn = _cmd_attr("_check_no_symlinks_or_loops", _check_no_symlinks_or_loops)
     assert_frag_fn = _cmd_attr("assert_fragment_target_not_protected", assert_fragment_target_not_protected)
     make_dec_id_fn = _cmd_attr("make_deterministic_decision_id", make_deterministic_decision_id)
@@ -495,6 +499,29 @@ def run_defer_command(args: Any) -> int:
                     protected_dirs.append(ap_probe)
             if dec_arg_opt is not None:
                 protected_dirs.append(Path(dec_arg_opt).expanduser().parent / "assets.d")
+            cfg_yaml_p = getattr(runtime, "cfg_yaml_path", None)
+            cfg_anchors = (
+                Path.cwd(),
+                Path(cfg_yaml_p).expanduser().resolve(strict=False).parent if cfg_yaml_p is not None else None,
+                runtime.paths.config_dir,
+                getattr(pfh, "root_dir", None),
+            )
+            cfg_p_paths, cfg_p_dirs, _ = collect_cfg_yaml_protected_targets(
+                getattr(runtime, "cfg_yaml", None), anchor_bases=cfg_anchors
+            )
+            protected_paths.extend(cfg_p_paths)
+            protected_dirs.extend(cfg_p_dirs)
+            disk_p_paths, disk_p_dirs, _ = load_cfg_yaml_protected_targets_from_dir(
+                search_dirs=(
+                    Path.cwd(),
+                    Path(db_arg).expanduser().parent if db_arg else None,
+                    getattr(pfh, "root_dir", None),
+                ),
+                anchor_bases=cfg_anchors,
+                skip_paths=(cfg_yaml_p,) if isinstance(getattr(runtime, "cfg_yaml", None), dict) and cfg_yaml_p else (),
+            )
+            protected_paths.extend(disk_p_paths)
+            protected_dirs.extend(disk_p_dirs)
 
             def _cli_fragment_base_dir(cand: Path) -> Optional[Path]:
                 cand_abs = cand.expanduser().resolve(strict=False)
@@ -537,7 +564,11 @@ def run_defer_command(args: Any) -> int:
                     base_dir=_cli_fragment_base_dir(raw_frag),
                     allow_dir_target=False,
                 )
-                frag_target = auth_out_fn(pfh, raw_frag, label="Decision Fragment")
+                frag_target = (
+                    auth_out_fn(pfh, raw_frag, label="Decision Fragment")
+                    if os.path.lexists(str(raw_frag))
+                    else auth_uncreated_out_fn(pfh, raw_frag, label="Decision Fragment")
+                )
                 written_path, saved, frag_hex = write_frag_fn(
                     frag_target,
                     entry,
@@ -568,7 +599,11 @@ def run_defer_command(args: Any) -> int:
                     base_dir=_cli_fragment_base_dir(planned_frag),
                     allow_dir_target=False,
                 )
-                auth_dir = auth_dir_fn(pfh, raw_dir, label="Decision Fragment Directory")
+                auth_dir = (
+                    auth_dir_fn(pfh, raw_dir, label="Decision Fragment Directory")
+                    if os.path.lexists(str(raw_dir))
+                    else auth_uncreated_dir_fn(pfh, raw_dir, label="Decision Fragment Directory")
+                )
                 written_path, saved, frag_hex = write_frag_fn(
                     None,
                     entry,
@@ -590,18 +625,32 @@ def run_defer_command(args: Any) -> int:
     dec_str = _validate_cli_path(getattr(args, "decisions", None), "--decisions", required=True)
     assert dec_str is not None
 
+    requested_run_id = getattr(args, "run_id", None)
+    list_runs_fn = _cmd_attr("list_runs", list_runs)
     db_path: Optional[Path] = None
     if db_arg is not None:
         db_path = auth_db_fn(pfh, db_arg, read_only=False)
         try:
-            with db_cls(db_path) as _probe_db:
-                pass
+            with db_cls(db_path, read_only=True) as _probe_db:
+                req_run_clean = str(requested_run_id).strip() if requested_run_id is not None else ""
+                if req_run_clean:
+                    probe_runs = list_runs_fn(_probe_db)
+                    if not any(r.get("run_id") == req_run_clean for r in probe_runs):
+                        raise VppError(
+                            f"Run '{req_run_clean}' does not exist in workspace.",
+                            exit_code=1,
+                        )
+        except VppError:
+            raise
         except (duckdb.Error, OSError, ValueError) as exc:
             raise VppError(f"Failed to open DuckDB workspace '{db_path}': {exc}", exit_code=1) from exc
 
     raw_decisions = Path(dec_str).expanduser()
     try:
         check_sym_fn(raw_decisions, label="Decisions Config")
+        assert_decision_target_not_protected(
+            raw_decisions, label="Decisions Config", allow_dir_target=True, db_path=db_path, config_dirs=(runtime.paths.config_dir,)
+        )
         if os.path.lexists(str(raw_decisions)):
             st_dec = os.lstat(raw_decisions)
             if stat.S_ISDIR(st_dec.st_mode):
@@ -620,7 +669,7 @@ def run_defer_command(args: Any) -> int:
                     "current on-disk digest is absent.",
                     exit_code=1,
                 )
-            decisions_target = auth_dir_fn(pfh, raw_decisions, label="Decisions Config")
+            decisions_target = auth_uncreated_dir_fn(pfh, raw_decisions, label="Decisions Config")
         else:
             if expected_sha256 is not None:
                 _validate_uncreated_target_before_occ(
@@ -631,13 +680,12 @@ def run_defer_command(args: Any) -> int:
                     "current on-disk digest is absent.",
                     exit_code=1,
                 )
-            decisions_target = auth_out_fn(pfh, raw_decisions, label="Decisions Config")
+            decisions_target = auth_uncreated_out_fn(pfh, raw_decisions, label="Decisions Config")
     except VppError:
         raise
     except Exception as exc:
         raise VppError(f"Invalid decisions config '{args.decisions}': {exc}", exit_code=1) from exc
 
-    requested_run_id = getattr(args, "run_id", None)
     try:
         tx_result = exec_tx_fn(
             DeferralTxRequest(

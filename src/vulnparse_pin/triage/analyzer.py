@@ -18,6 +18,7 @@ from vulnparse_pin.triage.playbook_loader import (
     validate_playbook,
     validate_safe_regex_pattern,
 )
+from vulnparse_pin.utils.http_hardening import exceeds_json_depth
 from vulnparse_pin.utils.prompt_sanitization import sanitize_untrusted_text
 
 
@@ -63,7 +64,10 @@ def _normalize_proc_name(raw: Any) -> str:
 
 
 def _parse_structured_records_with_status(
-    filename: str, text: str
+    filename: str,
+    text: str,
+    *,
+    expected_format: str = "",
 ) -> Tuple[List[Tuple[int, Dict[str, Any]]], bool]:
     """
     Parse JSON, JSONL, CSV, W3C IIS log, or key=value syslog lines into
@@ -76,39 +80,41 @@ def _parse_structured_records_with_status(
     ``corrupt_or_truncated_json=True`` for fail-closed verdict handling.
     """
     low_name = filename.lower()
-    is_declared_json = low_name.endswith(".json")
-    is_declared_jsonl = low_name.endswith((".jsonl", ".ndjson"))
+    fmt_l = (expected_format or "").strip().lower()
+    is_declared_json = low_name.endswith(".json") or fmt_l in ("json", "evtx_json")
+    is_declared_jsonl = low_name.endswith((".jsonl", ".ndjson")) or fmt_l in ("jsonl", "ndjson")
     stripped = text.strip()
     if not stripped:
         return [], is_declared_json
 
     if is_declared_json or is_declared_jsonl or stripped.startswith("[") or stripped.startswith("{"):
+        whole_file_depth_exceeded = exceeds_json_depth(stripped, max_depth=64)
         try:
+            if whole_file_depth_exceeded:
+                raise ValueError("JSON nesting depth exceeds limit (64).")
             loaded = json.loads(stripped, parse_constant=_reject_non_finite_json)
             if isinstance(loaded, list):
-                return (
-                    [
-                        (idx, item)
-                        for idx, item in enumerate(loaded[:MAX_LINES_PER_ARTIFACT], start=1)
-                        if isinstance(item, dict)
-                    ],
-                    False,
-                )
+                valid_dicts = [
+                    (idx, item)
+                    for idx, item in enumerate(loaded[:MAX_LINES_PER_ARTIFACT], start=1)
+                    if isinstance(item, dict)
+                ]
+                has_corrupt = any(not isinstance(item, dict) for item in loaded)
+                return valid_dicts, has_corrupt
             if isinstance(loaded, dict):
                 for list_key in ("records", "events", "processes", "items", "files", "artifacts"):
                     sub = loaded.get(list_key)
                     if isinstance(sub, list):
-                        return (
-                            [
-                                (idx, item)
-                                for idx, item in enumerate(sub[:MAX_LINES_PER_ARTIFACT], start=1)
-                                if isinstance(item, dict)
-                            ],
-                            False,
-                        )
+                        valid_dicts = [
+                            (idx, item)
+                            for idx, item in enumerate(sub[:MAX_LINES_PER_ARTIFACT], start=1)
+                            if isinstance(item, dict)
+                        ]
+                        has_corrupt = any(not isinstance(item, dict) for item in sub)
+                        return valid_dicts, has_corrupt
                 return [(1, loaded)], False
-            return [], is_declared_json
-        except ValueError:
+            return [], (is_declared_json or is_declared_jsonl)
+        except (ValueError, RecursionError):
             jsonl_rows: List[Tuple[int, Dict[str, Any]]] = []
             failed_lines = 0
             stripped_array_syntax = stripped.startswith("[")
@@ -127,18 +133,21 @@ def _parse_structured_records_with_status(
                     ln_clean = ln_clean[:-1].rstrip(",").strip()
                 if not ln_clean or ln_clean in ("[", "]"):
                     continue
+                if exceeds_json_depth(ln_clean, max_depth=64):
+                    failed_lines += 1
+                    continue
                 try:
                     obj = json.loads(ln_clean, parse_constant=_reject_non_finite_json)
                     if isinstance(obj, dict):
                         jsonl_rows.append((lineno, obj))
                     else:
                         failed_lines += 1
-                except ValueError:
+                except (ValueError, RecursionError):
                     failed_lines += 1
                     continue
 
             # Recover complete elements from compact single-line truncated JSON arrays
-            if not jsonl_rows and stripped.startswith("["):
+            if not jsonl_rows and stripped.startswith("[") and not whole_file_depth_exceeded:
                 decoder = json.JSONDecoder(parse_constant=_reject_non_finite_json)
                 pos = 1
                 n_len = len(stripped)
@@ -149,7 +158,7 @@ def _parse_structured_records_with_status(
                         break
                     try:
                         obj, end_pos = decoder.raw_decode(stripped, pos)
-                    except ValueError:
+                    except (ValueError, RecursionError):
                         break
                     if end_pos <= pos:
                         break
@@ -160,11 +169,13 @@ def _parse_structured_records_with_status(
             if is_declared_json:
                 return jsonl_rows, True
             if is_declared_jsonl:
-                corrupt = stripped_array_syntax or failed_lines > 0 or not jsonl_rows
+                corrupt = whole_file_depth_exceeded or stripped_array_syntax or failed_lines > 0 or not jsonl_rows
                 return jsonl_rows, corrupt
             if jsonl_rows:
-                corrupt = stripped_array_syntax or failed_lines > 0
+                corrupt = whole_file_depth_exceeded or stripped_array_syntax or failed_lines > 0
                 return jsonl_rows, corrupt
+            if whole_file_depth_exceeded:
+                return [], True
 
     if low_name.endswith(".csv"):
         rows: List[Tuple[int, Dict[str, Any]]] = []
@@ -625,11 +636,16 @@ def analyze_target_artifacts(
 
     # Map artifact_id -> filename/spec and identify required + rule-referenced artifacts
     id_to_filename: Dict[str, str] = {}
+    filename_to_expected_format: Dict[str, str] = {}
     required_artifacts: List[Tuple[str, str]] = []
     for spec in pb["step_2_preserve_and_collect"]:
         art_id = str(spec["artifact_id"])
         fname = resolve_collector_filename(spec)
         id_to_filename[art_id] = fname
+        src_spec_map = spec.get("source_spec") if isinstance(spec.get("source_spec"), dict) else {}
+        expected_fmt_map = str(src_spec_map.get("expected_format") or "").strip().lower()
+        if expected_fmt_map and fname not in filename_to_expected_format:
+            filename_to_expected_format[fname] = expected_fmt_map
         if spec["required"]:
             required_artifacts.append((art_id, fname))
 
@@ -653,7 +669,9 @@ def analyze_target_artifacts(
     def _get_structured(fname: str) -> Tuple[List[Tuple[int, Dict[str, Any]]], bool]:
         if fname not in structured_cache:
             structured_cache[fname] = _parse_structured_records_with_status(
-                fname, decoded_cache.get(fname, "")
+                fname,
+                decoded_cache.get(fname, ""),
+                expected_format=filename_to_expected_format.get(fname, ""),
             )
         return structured_cache[fname]
 
@@ -750,7 +768,12 @@ def analyze_target_artifacts(
 
         src_spec = spec.get("source_spec") if isinstance(spec.get("source_spec"), dict) else {}
         expected_fmt = str(src_spec.get("expected_format") or "").strip().lower()
-        if fname.lower().endswith(".json") or expected_fmt == "json":
+        if fname.lower().endswith((".json", ".jsonl", ".ndjson")) or expected_fmt in {
+            "json",
+            "jsonl",
+            "ndjson",
+            "evtx_json",
+        }:
             _get_structured(fname)
 
         collector_status = str(info.get("collector_status") or "collected").strip().lower()

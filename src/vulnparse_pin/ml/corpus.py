@@ -186,7 +186,7 @@ def _read_verified_regular_bytes(
         fd_owned = False
         with fh:
             data = fh.read(max_bytes + 1)
-    except Exception:
+    except BaseException:
         if fd_owned:
             try:
                 os.close(fd)

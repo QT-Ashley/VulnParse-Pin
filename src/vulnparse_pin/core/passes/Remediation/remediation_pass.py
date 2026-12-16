@@ -14,6 +14,7 @@ import json
 import math
 import re
 from typing import Any, Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tuple, TYPE_CHECKING
+import unicodedata
 
 from vulnparse_pin.core.classes.pass_classes import DerivedPassResult, Pass, PassMeta
 from vulnparse_pin.core.id import normalize_image_or_repo, normalize_target_uri
@@ -205,7 +206,7 @@ def _normalize_cwe(val: Any) -> Optional[str]:
 
 
 def _strip_ansi_and_control(value: Any) -> str:
-    """Strip ANSI/OSC escape sequences and C0/C1 control characters from cluster strings."""
+    """Strip ANSI/OSC escape sequences, C0/C1 controls, and Unicode Cf/BiDi format chars."""
     if value is None:
         return ""
     s = str(value)
@@ -221,7 +222,8 @@ def _strip_ansi_and_control(value: Any) -> str:
         .replace("\u2028", " ")
         .replace("\u2029", " ")
     )
-    return _CTRL_ALL_RE.sub("", s).strip()
+    s = _CTRL_ALL_RE.sub("", s)
+    return "".join(ch for ch in s if unicodedata.category(ch) != "Cf").strip()
 
 
 def _normalize_purl_base(raw_purl: Optional[str]) -> Optional[Tuple[str, str, str]]:

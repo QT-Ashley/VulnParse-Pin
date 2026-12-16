@@ -373,31 +373,50 @@ def run_simulate_command(args: Any) -> int:
                 target_risk_pct=target_risk_pct,
             )
 
+            sim_html: Optional[str] = None
             if out_html_arg is not None:
                 sim_html = render_simulator_html(db, run_id)
-                written_html = write_text_fn(
-                    pfh, Path(out_html_arg), sim_html, label="Interactive Simulator HTML"
-                )
-                if not getattr(args, "json_output", False):
-                    print(f"[OK] Exported simulator-html: {written_html}")
     except VppError:
         raise
     except Exception as exc:
         raise VppError(f"Remediation simulation failed: {exc}", exit_code=1) from exc
 
-    if out_md_arg is not None:
-        md_text = render_simulation_markdown(sim)
-        written_md = write_text_fn(pfh, Path(out_md_arg), md_text, label="Simulation QBR Markdown")
-        if not getattr(args, "json_output", False):
-            print(f"[OK] Exported simulation Markdown: {written_md}")
+    if out_html_arg is not None or out_md_arg is not None or out_json_arg is not None:
+        from vulnparse_pin.app.output import (
+            rollback_safe_export_target,
+            rollback_safe_multi_export_session,
+        )
 
-    if out_json_arg is not None:
-        out_json = auth_out_fn(pfh, out_json_arg, label="Simulation JSON")
-        with pfh.open_for_write(out_json, mode="w", encoding="utf-8", label="Simulation JSON") as fh:
-            json.dump(sim, fh, indent=2, sort_keys=True, allow_nan=False)
-            fh.write("\n")
+        written_html: Optional[Path] = None
+        written_md: Optional[Path] = None
+        written_json: Optional[Path] = None
+        with rollback_safe_multi_export_session(pfh) as exp_session:
+            if out_html_arg is not None:
+                assert sim_html is not None
+                exp_session.prepare_file(out_html_arg, label="Interactive Simulator HTML")
+                written_html = write_text_fn(
+                    pfh, Path(out_html_arg), sim_html, label="Interactive Simulator HTML"
+                )
+            if out_md_arg is not None:
+                exp_session.prepare_file(out_md_arg, label="Simulation QBR Markdown")
+                md_text = render_simulation_markdown(sim)
+                written_md = write_text_fn(pfh, Path(out_md_arg), md_text, label="Simulation QBR Markdown")
+            if out_json_arg is not None:
+                exp_session.prepare_file(out_json_arg, label="Simulation JSON")
+                sim_json_text = json.dumps(sim, indent=2, sort_keys=True, allow_nan=False) + "\n"
+                with rollback_safe_export_target(
+                    pfh, out_json_arg, label="Simulation JSON", auth_out_fn=auth_out_fn
+                ) as out_json:
+                    with pfh.open_for_write(out_json, mode="w", encoding="utf-8", label="Simulation JSON") as fh:
+                        fh.write(sim_json_text)
+                written_json = out_json
         if not getattr(args, "json_output", False):
-            print(f"[OK] Exported simulation JSON: {out_json}")
+            if written_html is not None:
+                print(f"[OK] Exported simulator-html: {written_html}")
+            if written_md is not None:
+                print(f"[OK] Exported simulation Markdown: {written_md}")
+            if written_json is not None:
+                print(f"[OK] Exported simulation JSON: {written_json}")
 
     if getattr(args, "json_output", False):
         print(json.dumps(sim, indent=2, sort_keys=True, allow_nan=False))

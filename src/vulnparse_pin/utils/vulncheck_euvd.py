@@ -520,7 +520,7 @@ def _read_verified_snapshot_bytes(
             raise ValueError(
                 f"{label} size ({fst.st_size} bytes) exceeds maximum allowed limit ({max_bytes} bytes)."
             )
-    except Exception:
+    except BaseException:
         os.close(fd)
         raise
 
@@ -1248,7 +1248,7 @@ class VulnCheckEuvdCache:
                 if tighten_mode and os.name == "posix" and hasattr(os, "fchmod"):
                     if (fst.st_mode & 0o077) != 0:
                         os.fchmod(fd_num, 0o600)
-            except Exception:
+            except BaseException:
                 try:
                     os.close(fd_num)
                 except OSError:
@@ -1397,7 +1397,7 @@ class VulnCheckEuvdCache:
                 if fd is not None:
                     lock_op = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
                     fcntl.flock(fd, lock_op)
-            except Exception:
+            except BaseException:
                 if fd is not None:
                     try:
                         os.close(fd)
@@ -1500,7 +1500,7 @@ class VulnCheckEuvdCache:
                 raise ValueError(
                     f"Refusing unreadable permissions ({oct(stat.S_IMODE(fst.st_mode))}) on {label}: {file_path}"
                 )
-        except Exception:
+        except BaseException:
             os.close(fd)
             raise
         return fd
@@ -1631,7 +1631,7 @@ class VulnCheckEuvdCache:
                 fh.flush()
                 os.fsync(fh.fileno())
             os.replace(str(tmp_path), str(self.sig_path))
-        except Exception:
+        except BaseException:
             if fd >= 0:
                 try:
                     os.close(fd)
@@ -1743,7 +1743,7 @@ class VulnCheckEuvdCache:
                 self._check_all_paths_no_symlinks(forbid_journal_sidecars=True)
                 self._assert_regular_owner_only_path(self.db_path, label="VulnCheck/EUVD SQLite cache")
                 self._write_signature_atomic()
-            except Exception as exc:
+            except BaseException as exc:
                 if created_db:
                     try:
                         if os.path.lexists(str(self.db_path)):
@@ -2344,7 +2344,7 @@ class _PinnedIntelHTTPSAdapter(HTTPAdapter):
                         raise ValueError(
                             f"Refusing socket connected to unexpected IP '{peer_ip}' (expected '{expected_ip}')."
                         )
-                except Exception:
+                except BaseException:
                     sock.close()
                     raise
                 return sock
@@ -2391,7 +2391,7 @@ def _get_pinned_https(
             stream=True,
             verify=True,
         )
-    except Exception:
+    except BaseException:
         session.close()
         raise
     orig_close = resp.close

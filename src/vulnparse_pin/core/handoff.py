@@ -11,6 +11,7 @@ from functools import lru_cache
 import hashlib
 import hmac
 from importlib import resources
+import inspect
 import json
 import math
 import os
@@ -19,17 +20,25 @@ import re
 import secrets
 import shlex
 import stat
-from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple, TYPE_CHECKING, Union
+from typing import Any, Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tuple, TYPE_CHECKING, Union
 
 import duckdb
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import ValidationError as JsonSchemaValidationError
 
 from vulnparse_pin import __version__
-from vulnparse_pin.io.pfhandler import _UMASK_LOCK, PermFileHandler
+from vulnparse_pin.io.pfhandler import (
+    _UMASK_LOCK,
+    FilePathError,
+    PermFileHandler,
+    _is_trusted_darwin_root_symlink,
+)
 from vulnparse_pin.storage.db import (
     _check_no_symlinks_or_loops,
+    _dir_fd_supported,
     ensure_safe_dir_non_pfh,
+    mkdir_parents_pinned,
+    open_dir_pinned_nofollow,
     open_for_write_non_pfh,
 )
 from vulnparse_pin.storage.repositories import _table_columns, _table_exists
@@ -646,28 +655,78 @@ def load_handoff_file(
                 st = os.fstat(fh.fileno())
                 if not stat.S_ISREG(st.st_mode):
                     raise ValueError(f"Refusing non-regular remediation handoff file: {target}")
+                if os.name == "posix" and int(getattr(st, "st_nlink", 1)) > 1:
+                    raise ValueError(
+                        f"Refusing hardlinked regular remediation handoff file "
+                        f"(st_nlink={st.st_nlink}): {target}"
+                    )
                 if st.st_size > MAX_HANDOFF_BYTES:
                     raise ValueError(
                         f"Remediation handoff file exceeds {MAX_HANDOFF_BYTES} byte limit: {target}"
                     )
             raw_bytes = fh.read(MAX_HANDOFF_BYTES + 1)
     else:
-        open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        open_flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_BINARY", 0)
+        )
+        parent_fd = -1
+        parent_st_pre: Optional[os.stat_result] = None
         try:
-            fd = os.open(str(target), open_flags)
-        except OSError as exc:
-            if exc.errno == errno.ELOOP:
-                raise ValueError(f"Refusing symlink remediation handoff file: {target}") from exc
-            raise
+            if os.name == "posix":
+                parent_fd = open_dir_pinned_nofollow(
+                    target.parent, label="remediation handoff parent", error_cls=ValueError
+                )
+                parent_st_pre = os.fstat(parent_fd)
+            try:
+                if parent_fd >= 0 and _dir_fd_supported(os.open):
+                    fd = os.open(target.name, open_flags, dir_fd=parent_fd)
+                else:
+                    fd = os.open(str(target), open_flags)
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    raise ValueError(f"Refusing symlink remediation handoff file: {target}") from exc
+                if exc.errno == getattr(errno, "ENXIO", -1):
+                    raise ValueError(f"Refusing non-regular remediation handoff file: {target}") from exc
+                raise
+        finally:
+            if parent_fd >= 0:
+                try:
+                    os.close(parent_fd)
+                except OSError:
+                    pass
         try:
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode):
                 raise ValueError(f"Refusing non-regular remediation handoff file: {target}")
+            if os.name == "posix" and int(getattr(st, "st_nlink", 1)) > 1:
+                raise ValueError(
+                    f"Refusing hardlinked regular remediation handoff file "
+                    f"(st_nlink={st.st_nlink}): {target}"
+                )
             if st.st_size > MAX_HANDOFF_BYTES:
                 raise ValueError(
                     f"Remediation handoff file exceeds {MAX_HANDOFF_BYTES} byte limit: {target}"
                 )
-        except Exception:
+            if parent_st_pre is not None:
+                chk_fd = open_dir_pinned_nofollow(
+                    target.parent, label="remediation handoff parent", error_cls=ValueError
+                )
+                try:
+                    parent_st_post = os.fstat(chk_fd)
+                finally:
+                    os.close(chk_fd)
+                if (parent_st_post.st_dev, parent_st_post.st_ino) != (
+                    parent_st_pre.st_dev,
+                    parent_st_pre.st_ino,
+                ):
+                    raise ValueError(
+                        f"Concurrent parent directory replacement detected while reading "
+                        f"remediation handoff file: {target}"
+                    )
+        except BaseException:
             os.close(fd)
             raise
         with os.fdopen(fd, "rb") as fh:
@@ -942,6 +1001,193 @@ def render_handoff_checklist(handoff: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _lstat_supports_dir_fd(lstat_fn: Any) -> bool:
+    if lstat_fn in os.supports_dir_fd:
+        return True
+    try:
+        params = inspect.signature(lstat_fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return "dir_fd" in params or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+
+
+def _replace_supports_dir_fd(replace_fn: Any) -> bool:
+    if replace_fn in os.supports_dir_fd:
+        return True
+    try:
+        params = inspect.signature(replace_fn).parameters
+    except (TypeError, ValueError):
+        return False
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return True
+    return "src_dir_fd" in params and "dst_dir_fd" in params
+
+
+def _resolve_open_parent_dir(
+    parent: Path,
+    *,
+    label: str,
+    error_cls: type[Exception],
+) -> Path:
+    st_p = os.lstat(str(parent))
+    if stat.S_ISLNK(st_p.st_mode):
+        darwin_p = _is_trusted_darwin_root_symlink(parent, st_p)
+        if darwin_p is None:
+            raise error_cls(f"Refusing symlink parent directory for {label}: {parent}")
+        return darwin_p
+    if not stat.S_ISDIR(st_p.st_mode):
+        raise error_cls(f"Refusing non-directory parent for {label}: {parent}")
+    return parent
+
+
+def atomic_write_bytes_pinned(
+    target: Path,
+    data: bytes,
+    *,
+    file_mode: int = 0o600,
+    label: str = "file",
+    pfh: Optional[PermFileHandler] = None,
+    error_cls: type[Exception] = ValueError,
+    fsync_file: bool = True,
+    fsync_parent: bool = True,
+) -> Path:
+    """
+    Atomically write ``data`` to ``target`` using a POSIX parent ``dir_fd`` pinned via
+    ``O_DIRECTORY | O_NOFOLLOW``, verifying ``(st_dev, st_ino)`` parent directory identity and
+    target non-symlink/regular/st_nlink==1 invariants via ``dir_fd`` before ``os.replace``,
+    and cleaning up open FDs and temp files via ``dir_fd`` on ``BaseException`` (including
+    ``KeyboardInterrupt``).
+    """
+    _check_no_symlinks_or_loops(target, label=label)
+    if pfh is not None:
+        pfh._assert_not_forbidden_symlink(target, label, op="write")
+    if os.path.lexists(str(target)):
+        st_existing = os.lstat(str(target))
+        if stat.S_ISLNK(st_existing.st_mode) or not stat.S_ISREG(st_existing.st_mode):
+            raise error_cls(f"Refusing non-regular or symlink {label}: {target}")
+        if os.name == "posix" and int(getattr(st_existing, "st_nlink", 1)) > 1:
+            raise error_cls(
+                f"Refusing hardlinked regular {label} (st_nlink={st_existing.st_nlink}): {target}"
+            )
+
+    open_parent = (
+        _resolve_open_parent_dir(target.parent, label=label, error_cls=error_cls)
+        if os.name == "posix"
+        else target.parent
+    )
+    tmp_name = f".{target.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+    tmp_path = open_parent / tmp_name
+    replace_target = open_parent / target.name
+    open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    parent_dir_fd = -1
+    if os.name == "posix":
+        parent_dir_fd = open_dir_pinned_nofollow(target.parent, label=label, error_cls=error_cls)
+
+    fd = -1
+    tmp_created = False
+    tmp_unlink = True
+    try:
+        parent_st_orig = os.fstat(parent_dir_fd) if parent_dir_fd >= 0 else None
+        if os.name == "posix":
+            init_mode = 0o600 if (file_mode & 0o077) else file_mode
+            with _UMASK_LOCK:
+                prev_umask = os.umask(0o077 | (0o777 & ~init_mode))
+                try:
+                    if parent_dir_fd >= 0 and _dir_fd_supported(os.open):
+                        fd = os.open(tmp_name, open_flags, init_mode, dir_fd=parent_dir_fd)
+                    else:
+                        fd = os.open(str(tmp_path), open_flags, init_mode)
+                finally:
+                    os.umask(prev_umask)
+        else:
+            fd = os.open(str(tmp_path), open_flags, file_mode)
+        tmp_created = True
+        st_tmp = os.fstat(fd)
+        if not stat.S_ISREG(st_tmp.st_mode):
+            raise error_cls(f"Refusing non-regular staging file for {label}: {tmp_path}")
+        if os.name == "posix" and int(getattr(st_tmp, "st_nlink", 1)) > 1:
+            raise error_cls(
+                f"Refusing hardlinked regular staging file for {label} (st_nlink={st_tmp.st_nlink}): {tmp_path}"
+            )
+        if os.name == "posix" and hasattr(os, "fchmod"):
+            os.fchmod(fd, file_mode)
+        with os.fdopen(fd, "wb") as fh:
+            fd = -1
+            fh.write(data)
+            fh.flush()
+            if fsync_file:
+                os.fsync(fh.fileno())
+
+        _check_no_symlinks_or_loops(target, label=label)
+        if pfh is not None:
+            pfh._assert_not_forbidden_symlink(target, label, op="write")
+        if parent_st_orig is not None:
+            chk_fd = open_dir_pinned_nofollow(target.parent, label=label, error_cls=error_cls)
+            try:
+                st_cur_parent = os.fstat(chk_fd)
+            finally:
+                os.close(chk_fd)
+            if not stat.S_ISDIR(st_cur_parent.st_mode):
+                raise error_cls(f"Refusing symlink or non-directory parent for {label}: {open_parent}")
+            if (st_cur_parent.st_dev, st_cur_parent.st_ino) != (parent_st_orig.st_dev, parent_st_orig.st_ino):
+                raise error_cls(
+                    f"Refusing atomic replace because parent directory changed mid-write for {label}: {open_parent}"
+                )
+        st_pre: Optional[os.stat_result] = None
+        if parent_dir_fd >= 0 and _lstat_supports_dir_fd(os.lstat):
+            try:
+                st_pre = os.lstat(target.name, dir_fd=parent_dir_fd)
+            except FileNotFoundError:
+                st_pre = None
+        elif os.path.lexists(str(replace_target)):
+            st_pre = os.lstat(str(replace_target))
+        if st_pre is not None:
+            if stat.S_ISLNK(st_pre.st_mode) or not stat.S_ISREG(st_pre.st_mode):
+                raise error_cls(f"Refusing non-regular or symlink {label} before replace: {target}")
+            if os.name == "posix" and int(getattr(st_pre, "st_nlink", 1)) > 1:
+                raise error_cls(
+                    f"Refusing hardlinked regular {label} before replace "
+                    f"(st_nlink={st_pre.st_nlink}): {target}"
+                )
+        if parent_dir_fd >= 0 and _replace_supports_dir_fd(os.replace):
+            os.replace(tmp_name, target.name, src_dir_fd=parent_dir_fd, dst_dir_fd=parent_dir_fd)
+        else:
+            os.replace(str(tmp_path), str(replace_target))
+        tmp_unlink = False
+        if fsync_parent and parent_dir_fd >= 0:
+            try:
+                os.fsync(parent_dir_fd)
+            except OSError:
+                pass
+    except BaseException:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if tmp_created and tmp_unlink:
+            if parent_dir_fd >= 0 and _dir_fd_supported(os.unlink):
+                try:
+                    os.unlink(tmp_name, dir_fd=parent_dir_fd)
+                except OSError:
+                    pass
+            elif os.path.lexists(str(tmp_path)):
+                try:
+                    os.unlink(str(tmp_path))
+                except OSError:
+                    pass
+        raise
+    finally:
+        if parent_dir_fd >= 0:
+            try:
+                os.close(parent_dir_fd)
+            except OSError:
+                pass
+    return target
+
+
 def _atomic_write_text(
     target_path: Path,
     content: str,
@@ -954,68 +1200,36 @@ def _atomic_write_text(
     _check_no_symlinks_or_loops(target_path, label=label)
 
     if pfh is None:
-        with open_for_write_non_pfh(
+        ensure_safe_dir_non_pfh(target_path.parent, label=f"{label} parent directory", dir_mode=0o700)
+        return atomic_write_bytes_pinned(
+            target_path,
+            content.encode("utf-8"),
+            file_mode=0o600,
+            label=label,
+            pfh=None,
+            error_cls=ValueError,
+        )
+
+    try:
+        authorized = pfh.ensure_writable_file(
             target_path,
             label=label,
-            encoding="utf-8",
-            newline="\n",
-        ) as fh:
-            fh.write(content)
-        return target_path
-
-    authorized = pfh.ensure_writable_file(
-        target_path,
-        label=label,
-        create_parents=True,
-        overwrite=True,
-    )
-    _check_no_symlinks_or_loops(authorized, label=label)
-    if os.path.lexists(str(authorized)):
-        st_existing = os.lstat(str(authorized))
-        if stat.S_ISLNK(st_existing.st_mode) or not stat.S_ISREG(st_existing.st_mode):
-            raise ValueError(f"Refusing non-regular or symlink {label}: {authorized}")
-
-    encoded = content.encode("utf-8")
+            create_parents=True,
+            overwrite=True,
+        )
+    except FilePathError as exc:
+        if "hardlink" in str(exc).lower():
+            raise ValueError(str(exc)) from exc
+        raise
     fmode = int(pfh.file_mode) if pfh.file_mode is not None else 0o600
-    tmp_path = authorized.with_name(f".{authorized.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp")
-    open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-    fd = -1
-    tmp_path_unlink = True
-    try:
-        if os.name == "posix":
-            with _UMASK_LOCK:
-                prev_umask = os.umask(0o777 & ~fmode)
-                try:
-                    fd = os.open(str(tmp_path), open_flags, fmode)
-                finally:
-                    os.umask(prev_umask)
-        else:
-            fd = os.open(str(tmp_path), open_flags, fmode)
-        st_tmp = os.fstat(fd)
-        if not stat.S_ISREG(st_tmp.st_mode):
-            raise ValueError(f"Refusing non-regular staging file for {label}: {tmp_path}")
-        if os.name == "posix" and hasattr(os, "fchmod"):
-            os.fchmod(fd, fmode)
-        with os.fdopen(fd, "wb") as fh:
-            fd = -1
-            fh.write(encoded)
-            fh.flush()
-        _check_no_symlinks_or_loops(authorized, label=label)
-        os.replace(str(tmp_path), str(authorized))
-        tmp_path_unlink = False
-    finally:
-        if fd >= 0:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-        if tmp_path_unlink:
-            try:
-                if os.path.lexists(str(tmp_path)):
-                    os.unlink(str(tmp_path))
-            except OSError:
-                pass
-    return authorized
+    return atomic_write_bytes_pinned(
+        authorized,
+        content.encode("utf-8"),
+        file_mode=fmode,
+        label=label,
+        pfh=pfh,
+        error_cls=ValueError,
+    )
 
 
 _BUNDLE_FILENAMES: Tuple[str, ...] = (
@@ -1041,88 +1255,505 @@ def _collect_missing_dirs(dir_path: Path) -> List[Path]:
     return missing
 
 
-def _snapshot_existing_regular_bytes(path: Path) -> Tuple[bool, Optional[bytes]]:
-    """Return ``(existed_before, orig_bytes_or_none)`` for an optional pre-existing regular non-symlink file."""
+def _snapshot_existing_regular_bytes(
+    path: Path,
+    *,
+    max_bytes: int = _MAX_ROLLBACK_SNAPSHOT_BYTES,
+    allow_oversized_identity_only: bool = False,
+) -> Tuple[bool, Optional[bytes]]:
+    """Return ``(existed_before, orig_bytes_or_none)``; fails closed on symlinks, hardlinks, and >max_bytes."""
     if not os.path.lexists(str(path)):
         return False, None
     st = os.lstat(str(path))
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-        return True, None
-    if st.st_size > _MAX_ROLLBACK_SNAPSHOT_BYTES:
-        return True, None
-    return True, path.read_bytes()
+        raise ValueError(f"Refusing non-regular or symlink file during rollback snapshot: {path}")
+    if os.name == "posix" and int(getattr(st, "st_nlink", 1)) > 1:
+        raise ValueError(
+            f"Refusing hardlinked regular file during rollback snapshot (st_nlink={st.st_nlink}): {path}"
+        )
+    if st.st_size > max_bytes:
+        if allow_oversized_identity_only:
+            return True, None
+        raise ValueError(
+            f"Refusing to overwrite file exceeding {max_bytes} byte rollback snapshot cap: {path}"
+        )
+    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    if os.name == "posix" and _dir_fd_supported(os.open):
+        parent_fd = open_dir_pinned_nofollow(
+            path.parent, label="rollback snapshot parent", error_cls=ValueError
+        )
+        st_parent = os.fstat(parent_fd)
+        try:
+            fd = os.open(path.name, open_flags, dir_fd=parent_fd)
+        finally:
+            os.close(parent_fd)
+    else:
+        st_parent = None
+        fd = os.open(str(path), open_flags)
+    try:
+        if st_parent is not None:
+            chk_fd = open_dir_pinned_nofollow(
+                path.parent, label="rollback snapshot parent", error_cls=ValueError
+            )
+            try:
+                st_cur_p = os.fstat(chk_fd)
+            finally:
+                os.close(chk_fd)
+            if (st_cur_p.st_dev, st_cur_p.st_ino) != (st_parent.st_dev, st_parent.st_ino):
+                raise ValueError(f"Parent directory changed during rollback snapshot: {path}")
+        st_fd = os.fstat(fd)
+        if not stat.S_ISREG(st_fd.st_mode):
+            raise ValueError(f"Refusing non-regular file during rollback snapshot: {path}")
+        if os.name == "posix" and int(getattr(st_fd, "st_nlink", 1)) > 1:
+            raise ValueError(
+                f"Refusing hardlinked regular file during rollback snapshot (st_nlink={st_fd.st_nlink}): {path}"
+            )
+        if (st_fd.st_dev, st_fd.st_ino) != (st.st_dev, st.st_ino):
+            raise ValueError(f"Concurrent file replacement detected during rollback snapshot: {path}")
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            data = fh.read(max_bytes + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(data) > max_bytes:
+        if allow_oversized_identity_only:
+            return True, None
+        raise ValueError(
+            f"Refusing to overwrite file exceeding {max_bytes} byte rollback snapshot cap: {path}"
+        )
+    return True, data
 
 
-def _safe_unlink_regular_file(path: Path, *, label: str) -> None:
-    """Safely remove a regular non-symlink file after symlink/loop validation."""
+def _safe_unlink_regular_file(
+    path: Path,
+    *,
+    label: str,
+    expected_identity: Optional[Tuple[int, int]] = None,
+) -> None:
+    """Safely remove a regular non-symlink, non-hardlinked file via O_DIRECTORY|O_NOFOLLOW dir_fd."""
     _check_no_symlinks_or_loops(path, label=label)
+    if os.name == "posix" and hasattr(os, "O_DIRECTORY") and _lstat_supports_dir_fd(os.unlink):
+        parent = path.parent
+        try:
+            dir_fd = open_dir_pinned_nofollow(parent, label=f"{label} parent", error_cls=ValueError)
+        except FileNotFoundError:
+            return
+        try:
+            try:
+                st = os.lstat(path.name, dir_fd=dir_fd)
+            except FileNotFoundError:
+                return
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"Refusing to unlink non-regular or symlink {label} during rollback: {path}")
+            if int(getattr(st, "st_nlink", 1)) > 1:
+                raise ValueError(
+                    f"Refusing to unlink hardlinked regular {label} during rollback (st_nlink={st.st_nlink}): {path}"
+                )
+            if expected_identity is not None and (st.st_dev, st.st_ino) != expected_identity:
+                raise ValueError(
+                    f"Concurrent file replacement detected before rollback unlink for {label}: {path}"
+                )
+            os.unlink(path.name, dir_fd=dir_fd)
+        finally:
+            os.close(dir_fd)
+        return
+
     if not os.path.lexists(str(path)):
         return
     st = os.lstat(str(path))
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
         raise ValueError(f"Refusing to unlink non-regular or symlink {label} during rollback: {path}")
+    if os.name == "posix" and int(getattr(st, "st_nlink", 1)) > 1:
+        raise ValueError(
+            f"Refusing to unlink hardlinked regular {label} during rollback (st_nlink={st.st_nlink}): {path}"
+        )
+    if expected_identity is not None and (st.st_dev, st.st_ino) != expected_identity:
+        raise ValueError(f"Concurrent file replacement detected before rollback unlink for {label}: {path}")
     os.unlink(str(path))
 
 
 def _atomic_restore_bytes(path: Path, content: bytes, *, fmode: int = 0o600, label: str) -> None:
     """Atomically and symlink-safely restore raw file bytes via O_NOFOLLOW temp staging."""
+    atomic_write_bytes_pinned(
+        path,
+        content,
+        file_mode=fmode,
+        label=label,
+        pfh=None,
+        error_cls=ValueError,
+    )
+
+
+def regular_file_matches_snapshot_strict(
+    path: Path,
+    expected_bytes: bytes,
+    *,
+    max_bytes: int = _MAX_ROLLBACK_SNAPSHOT_BYTES,
+    label: str = "file",
+) -> bool:
+    """
+    Non-blocking, O_NOFOLLOW, hardlink-rejecting comparison of an on-disk regular file against
+    its rollback byte snapshot. Returns False if absent or bytes differ; raises FilePathError on
+    symlink, FIFO/non-regular, or hardlinked (st_nlink > 1) targets.
+    """
     _check_no_symlinks_or_loops(path, label=label)
-    if os.path.lexists(str(path)):
-        st = os.lstat(str(path))
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-            raise ValueError(f"Refusing to restore non-regular or symlink {label}: {path}")
-    tmp_path = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp")
-    open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     fd = -1
-    tmp_unlink = True
+    st_parent: Optional[os.stat_result] = None
     try:
-        if os.name == "posix":
-            with _UMASK_LOCK:
-                prev_umask = os.umask(0o777 & ~fmode)
-                try:
-                    fd = os.open(str(tmp_path), open_flags, fmode)
-                finally:
-                    os.umask(prev_umask)
+        if os.name == "posix" and _dir_fd_supported(os.open):
+            parent_fd = open_dir_pinned_nofollow(
+                path.parent, label=f"{label} parent", error_cls=FilePathError
+            )
+            st_parent = os.fstat(parent_fd)
+            try:
+                fd = os.open(path.name, open_flags, dir_fd=parent_fd)
+            finally:
+                os.close(parent_fd)
         else:
-            fd = os.open(str(tmp_path), open_flags, fmode)
-        st_tmp = os.fstat(fd)
-        if not stat.S_ISREG(st_tmp.st_mode):
-            raise ValueError(f"Refusing non-regular staging file during rollback for {label}: {tmp_path}")
-        if os.name == "posix" and hasattr(os, "fchmod"):
-            os.fchmod(fd, fmode)
-        with os.fdopen(fd, "wb") as fh:
+            fd = os.open(str(path), open_flags)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise FilePathError(f"Refusing symlink {label} during pre-restore check: {path}") from exc
+        raise
+    try:
+        if st_parent is not None:
+            chk_fd = open_dir_pinned_nofollow(
+                path.parent, label=f"{label} parent", error_cls=FilePathError
+            )
+            try:
+                st_cur_p = os.fstat(chk_fd)
+            finally:
+                os.close(chk_fd)
+            if (st_cur_p.st_dev, st_cur_p.st_ino) != (st_parent.st_dev, st_parent.st_ino):
+                raise FilePathError(
+                    f"Parent directory changed during pre-restore check for {label}: {path}"
+                )
+        st_fd = os.fstat(fd)
+        if not stat.S_ISREG(st_fd.st_mode):
+            raise FilePathError(f"Refusing non-regular {label} during pre-restore check: {path}")
+        if os.name == "posix" and int(getattr(st_fd, "st_nlink", 1)) > 1:
+            raise FilePathError(
+                f"Refusing hardlinked regular {label} during pre-restore check "
+                f"(st_nlink={st_fd.st_nlink}): {path}"
+            )
+        if st_fd.st_size > max_bytes:
+            return False
+        with os.fdopen(fd, "rb") as fh:
             fd = -1
-            fh.write(content)
-            fh.flush()
-        _check_no_symlinks_or_loops(path, label=label)
-        os.replace(str(tmp_path), str(path))
-        tmp_unlink = False
+            data = fh.read(max_bytes + 1)
     finally:
         if fd >= 0:
             try:
                 os.close(fd)
             except OSError:
                 pass
-        if tmp_unlink:
+    if len(data) > max_bytes:
+        return False
+    return data == expected_bytes
+
+
+def safe_rmdir_pinned(
+    dir_path: Path,
+    *,
+    allow_concurrent_nonempty: bool = False,
+    label: str = "rollback directory",
+) -> None:
+    """
+    Fail-closed removal of an empty non-symlink directory pinned via parent ``dir_fd``
+    (``O_DIRECTORY | O_NOFOLLOW``) after checking all ancestor segments for symlinks/loops.
+    """
+    try:
+        _check_no_symlinks_or_loops(dir_path, label=label)
+    except ValueError as exc:
+        raise FilePathError(str(exc)) from exc
+
+    if not os.path.lexists(str(dir_path)):
+        return
+
+    if (
+        os.name == "posix"
+        and hasattr(os, "O_DIRECTORY")
+        and _lstat_supports_dir_fd(os.rmdir)
+        and _lstat_supports_dir_fd(os.lstat)
+    ):
+        try:
+            parent_fd = open_dir_pinned_nofollow(
+                dir_path.parent, label=f"{label} parent", error_cls=FilePathError
+            )
+        except FileNotFoundError:
+            return
+        try:
             try:
-                if os.path.lexists(str(tmp_path)):
-                    os.unlink(str(tmp_path))
+                st = os.lstat(dir_path.name, dir_fd=parent_fd)
+            except FileNotFoundError:
+                return
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                raise FilePathError(
+                    f"Refusing symlink or non-directory during {label} cleanup: {dir_path}"
+                )
+            try:
+                os.rmdir(dir_path.name, dir_fd=parent_fd)
+            except FileNotFoundError:
+                return
+            except OSError as exc:
+                if allow_concurrent_nonempty and exc.errno in (errno.ENOTEMPTY, errno.EEXIST):
+                    return
+                raise RuntimeError(
+                    f"Failed to remove newly created directory during rollback '{dir_path}': {exc}"
+                ) from exc
+        finally:
+            try:
+                os.close(parent_fd)
             except OSError:
                 pass
+        return
+
+    try:
+        st = os.lstat(str(dir_path))
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise FilePathError(
+            f"Refusing symlink or non-directory during {label} cleanup: {dir_path}"
+        )
+    try:
+        os.rmdir(str(dir_path))
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        if allow_concurrent_nonempty and exc.errno in (errno.ENOTEMPTY, errno.EEXIST):
+            return
+        raise RuntimeError(
+            f"Failed to remove newly created directory during rollback '{dir_path}': {exc}"
+        ) from exc
 
 
 def _cleanup_missing_dirs(missing_dirs: Sequence[Path]) -> None:
-    """Best-effort removal of newly created empty non-symlink directories (child-first)."""
+    """Strict non-aborting removal of newly created empty non-symlink directories (child-first); aggregates all errors."""
+    dir_errors: List[Tuple[Exception, str]] = []
     for dir_path in missing_dirs:
-        if not os.path.lexists(str(dir_path)):
-            continue
         try:
-            st = os.lstat(str(dir_path))
-            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-                continue
-            os.rmdir(str(dir_path))
-        except OSError:
-            pass
+            safe_rmdir_pinned(dir_path, allow_concurrent_nonempty=False, label="rollback directory")
+        except Exception as exc:
+            dir_errors.append((exc, str(exc)))
+    if dir_errors:
+        if len(dir_errors) == 1:
+            raise dir_errors[0][0]
+        err_cls = FilePathError if any(isinstance(e, FilePathError) for e, _ in dir_errors) else RuntimeError
+        raise err_cls("; ".join(msg for _, msg in dir_errors))
+
+
+def _cleanup_shared_missing_dirs(dir_lists: Sequence[Sequence[Path]]) -> None:
+    """Deduplicate and remove newly created directories across sibling targets deepest-first."""
+    unique: Dict[str, Path] = {}
+    for dlist in dir_lists:
+        for dp in dlist:
+            key = str(dp)
+            if key not in unique:
+                unique[key] = dp
+    if not unique:
+        return
+    ordered = sorted(unique.values(), key=lambda p: (len(p.parts), str(p)), reverse=True)
+    _cleanup_missing_dirs(ordered)
+
+
+def restore_preexisting_regular_file_strict(
+    orig_path: Path,
+    orig_b: Optional[bytes],
+    orig_mode: int,
+    orig_ident: Optional[Tuple[int, int, int, int]],
+    label: str,
+) -> None:
+    """Restore a pre-existing regular file fail-closed; treat an untouched >16 MiB non-hardlinked file as a clean no-op."""
+    _check_no_symlinks_or_loops(orig_path, label=label)
+    if orig_b is None:
+        if orig_ident is not None and os.path.lexists(str(orig_path)):
+            st_cur = os.lstat(str(orig_path))
+            if (
+                not stat.S_ISLNK(st_cur.st_mode)
+                and stat.S_ISREG(st_cur.st_mode)
+                and (os.name != "posix" or int(getattr(st_cur, "st_nlink", 1)) == 1)
+                and (st_cur.st_dev, st_cur.st_ino, st_cur.st_size, st_cur.st_mtime_ns) == orig_ident
+            ):
+                return
+        raise ValueError(f"Missing rollback snapshot bytes for pre-existing {label}: {orig_path.name}")
+    if regular_file_matches_snapshot_strict(orig_path, orig_b, label=label):
+        return
+    mkdir_parents_pinned(
+        orig_path.parent,
+        mode=0o700,
+        label=f"{label} parent directory",
+        error_cls=FilePathError,
+    )
+    _atomic_restore_bytes(orig_path, orig_b, fmode=orig_mode, label=label)
+
+
+def rollback_pack_fs_target_strict(
+    snap: Optional[Dict[str, Any]],
+    *,
+    defer_dir_cleanup: bool = False,
+) -> None:
+    """Strict, symlink/FIFO/hardlink-rejecting filesystem rollback for snapshotted dir or file targets."""
+    if not snap or snap.get("skip"):
+        return
+    from vulnparse_pin.core.assets_context import safe_unlink_lockfile_if_unheld
+
+    root: Path = snap["root"]
+    label: str = snap["label"]
+    pre_dirs: Set[Path] = snap["pre_dirs"]
+    pre_files: Set[Path] = snap["pre_files"]
+    pre_bytes: Dict[Path, Tuple[Optional[bytes], int]] = snap["pre_bytes"]
+    pre_identities: Dict[Path, Tuple[int, int, int, int]] = snap.get("pre_identities") or {}
+    lock_path: Optional[Path] = snap.get("lock_path")
+    lock_existed: bool = bool(snap.get("lock_existed", True))
+
+    rb_errors: List[Tuple[Exception, str]] = []
+
+    def _raise_if_rb_errors() -> None:
+        if not rb_errors:
+            return
+        if len(rb_errors) == 1:
+            raise rb_errors[0][0]
+        err_cls = FilePathError if any(isinstance(e, FilePathError) for e, _ in rb_errors) else RuntimeError
+        raise err_cls("; ".join(msg for _, msg in rb_errors))
+
+    try:
+        _check_no_symlinks_or_loops(root, label=label)
+        root_ok = True
+    except Exception as exc:
+        rb_errors.append((exc, str(exc)))
+        root_ok = False
+
+    if snap["is_dir"]:
+        if root_ok and os.path.lexists(str(root)):
+            try:
+                st_r = os.lstat(str(root))
+                if stat.S_ISLNK(st_r.st_mode) or not stat.S_ISDIR(st_r.st_mode):
+                    raise FilePathError(f"Refusing symlink or non-directory {label} during rollback: {root.name}")
+                dir_walk_ok = True
+            except Exception as exc:
+                rb_errors.append((exc, str(exc)))
+                dir_walk_ok = False
+            if dir_walk_ok:
+                for dirpath, dnames, fnames in os.walk(root, topdown=False, followlinks=False):
+                    dp = Path(dirpath)
+                    for fn in fnames:
+                        fpath = dp / fn
+                        if fpath not in pre_files and os.path.lexists(str(fpath)):
+                            try:
+                                if lock_path is not None and fpath == lock_path and not lock_existed:
+                                    safe_unlink_lockfile_if_unheld(fpath, label=f"{label} lock file")
+                                else:
+                                    st_f = os.lstat(str(fpath))
+                                    if stat.S_ISLNK(st_f.st_mode) or not stat.S_ISREG(st_f.st_mode):
+                                        raise FilePathError(
+                                            f"Refusing symlink or non-regular entry in {label} during rollback: {fn}"
+                                        )
+                                    if os.name == "posix" and int(getattr(st_f, "st_nlink", 1)) > 1:
+                                        raise FilePathError(
+                                            f"Refusing hardlinked file in {label} during rollback "
+                                            f"(st_nlink={st_f.st_nlink}): {fn}"
+                                        )
+                                    _safe_unlink_regular_file(fpath, label=f"{label} '{fn}'")
+                            except Exception as exc:
+                                rb_errors.append((exc, str(exc)))
+                    for dn in dnames:
+                        dpath = dp / dn
+                        if os.path.lexists(str(dpath)):
+                            try:
+                                st_d = os.lstat(str(dpath))
+                                if stat.S_ISLNK(st_d.st_mode) or not stat.S_ISDIR(st_d.st_mode):
+                                    raise FilePathError(
+                                        f"Refusing symlink or non-directory subdirectory in {label} during rollback: {dn}"
+                                    )
+                                if dpath not in pre_dirs:
+                                    safe_rmdir_pinned(
+                                        dpath,
+                                        allow_concurrent_nonempty=False,
+                                        label=f"{label} subdirectory",
+                                    )
+                            except Exception as exc:
+                                rb_errors.append((exc, str(exc)))
+                for orig_path, (orig_b, orig_mode) in pre_bytes.items():
+                    try:
+                        restore_preexisting_regular_file_strict(
+                            orig_path, orig_b, orig_mode, pre_identities.get(orig_path), label
+                        )
+                    except Exception as exc:
+                        rb_errors.append((exc, str(exc)))
+        if lock_path is not None and not lock_existed and os.path.lexists(str(lock_path)):
+            try:
+                safe_unlink_lockfile_if_unheld(lock_path, label=f"{label} lock file")
+            except Exception as exc:
+                rb_errors.append((exc, str(exc)))
+        if not defer_dir_cleanup:
+            try:
+                _cleanup_missing_dirs(snap["missing_dirs"])
+            except Exception as exc:
+                rb_errors.append((exc, str(exc)))
+        _raise_if_rb_errors()
+    else:
+        if root_ok:
+            try:
+                if root in pre_bytes:
+                    orig_b, orig_mode = pre_bytes[root]
+                    restore_preexisting_regular_file_strict(root, orig_b, orig_mode, pre_identities.get(root), label)
+                elif root not in pre_files and os.path.lexists(str(root)):
+                    st_f = os.lstat(str(root))
+                    if stat.S_ISLNK(st_f.st_mode) or not stat.S_ISREG(st_f.st_mode):
+                        raise FilePathError(f"Refusing symlink or non-regular {label} during rollback: {root.name}")
+                    if os.name == "posix" and int(getattr(st_f, "st_nlink", 1)) > 1:
+                        raise FilePathError(
+                            f"Refusing hardlinked {label} during rollback (st_nlink={st_f.st_nlink}): {root.name}"
+                        )
+                    _safe_unlink_regular_file(root, label=label)
+            except Exception as exc:
+                rb_errors.append((exc, str(exc)))
+        if lock_path is not None and not lock_existed and os.path.lexists(str(lock_path)):
+            try:
+                safe_unlink_lockfile_if_unheld(lock_path, label=f"{label} lock file")
+            except Exception as exc:
+                rb_errors.append((exc, str(exc)))
+        if not defer_dir_cleanup:
+            try:
+                _cleanup_missing_dirs(snap["missing_dirs"])
+            except Exception as exc:
+                rb_errors.append((exc, str(exc)))
+        _raise_if_rb_errors()
+
+
+def assert_dir_write_targets_within_snapshot_cap(
+    snap: Optional[Dict[str, Any]],
+    rel_paths: Iterable[str],
+    *,
+    label: str = "output directory",
+) -> None:
+    """
+    Fail closed BEFORE writing if any file path that will be overwritten inside ``snap['root']``
+    exceeds the 16 MiB rollback snapshot cap (i.e. recorded only by identity in ``pre_identities``),
+    while permitting untouched >16 MiB sibling files (F-PR-12).
+    """
+    if not snap or snap.get("skip"):
+        return
+    pre_identities = snap.get("pre_identities")
+    if not isinstance(pre_identities, dict) or not pre_identities:
+        return
+    root: Path = snap["root"]
+    oversized_norm = {Path(os.path.normpath(str(p))) for p in pre_identities.keys()}
+    for rel_p in rel_paths:
+        parts = [seg for seg in str(rel_p).replace("\\", "/").split("/") if seg and seg != "."]
+        if not parts:
+            continue
+        cand = Path(os.path.normpath(str(root.joinpath(*parts))))
+        if cand in oversized_norm:
+            raise FilePathError(
+                f"Refusing to overwrite pre-existing {label} target exceeding "
+                f"{_MAX_ROLLBACK_SNAPSHOT_BYTES} byte rollback snapshot cap: {rel_p}"
+            )
 
 
 def write_agent_pr_bundle(
@@ -1192,23 +1823,35 @@ def write_agent_pr_bundle(
                 pfh=pfh,
                 label=label,
             )
-    except Exception:
-        for fname, written_path in reversed(list(written.items())):
+    except BaseException as orig_exc:
+        rb_errors: List[str] = []
+        for fname, _, _ in reversed(bundle_specs):
+            target_path = written.get(fname, out_dir / fname)
             try:
                 if fname in preexisting_files:
                     orig_bytes = preexisting_files[fname]
-                    if orig_bytes is not None:
+                    if orig_bytes is not None and not regular_file_matches_snapshot_strict(
+                        target_path, orig_bytes, label=f"Agent PR bundle {fname}"
+                    ):
                         _atomic_restore_bytes(
-                            written_path,
+                            target_path,
                             orig_bytes,
                             fmode=fmode,
                             label=f"Agent PR bundle {fname}",
                         )
-                else:
-                    _safe_unlink_regular_file(written_path, label=f"Agent PR bundle {fname}")
-            except Exception:
-                pass
-        _cleanup_missing_dirs(missing_dirs)
+                elif os.path.lexists(str(target_path)):
+                    _safe_unlink_regular_file(target_path, label=f"Agent PR bundle {fname}")
+            except Exception as rb_exc:
+                rb_errors.append(f"{fname}: {rb_exc}")
+        try:
+            _cleanup_missing_dirs(missing_dirs)
+        except Exception as dir_exc:
+            rb_errors.append(f"directory cleanup: {dir_exc}")
+        if rb_errors:
+            raise RuntimeError(
+                f"Failed to write agent PR bundle ({orig_exc}); rollback also failed: "
+                f"{'; '.join(rb_errors)}"
+            ) from orig_exc
         raise
     return written
 

@@ -51,6 +51,8 @@ from vulnparse_pin.app.output import (
 from vulnparse_pin.app.runtime_helpers import (
     authorize_output_dir,
     authorize_output_path,
+    authorize_uncreated_output_path,
+    authorize_uncreated_overlay_dir,
     build_feed_cache_policy,
     build_run_log,
 )

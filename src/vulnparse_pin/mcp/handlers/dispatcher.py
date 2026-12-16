@@ -18,6 +18,7 @@ from jsonschema import Draft202012Validator
 from jsonschema.exceptions import ValidationError as JsonSchemaValidationError
 from ruamel.yaml import YAMLError
 
+from vulnparse_pin.app.runtime_helpers import validate_uncreated_ancestor
 from vulnparse_pin.cli.errors import VppError
 from vulnparse_pin.core.apppaths import AppPaths
 from vulnparse_pin.core.assets_context import (
@@ -40,10 +41,14 @@ from vulnparse_pin.mcp.handlers.common import (
     _build_mcp_pfh,
     _build_silent_mcp_logger,
     _make_yaml_target_pfh,
+    _resolve_run_id,
     _tool_result,
     parse_mcp_scopes,
 )
-from vulnparse_pin.mcp.handlers.defer_export_handlers import McpDeferExportHandlersMixin
+from vulnparse_pin.mcp.handlers.defer_export_handlers import (
+    McpDeferExportHandlersMixin,
+    _assert_not_hardlinked_regular_path,
+)
 from vulnparse_pin.mcp.handlers.diff_handlers import McpDiffHandlersMixin
 from vulnparse_pin.mcp.handlers.handoff_handlers import McpHandoffHandlersMixin
 from vulnparse_pin.mcp.handlers.read_handlers import McpReadHandlersMixin
@@ -51,6 +56,7 @@ from vulnparse_pin.mcp.handlers.scan_handlers import McpScanHandlersMixin
 from vulnparse_pin.mcp.handlers.tool_specs import build_mcp_tool_specs
 from vulnparse_pin.mcp.handlers.triage_handlers import McpTriageHandlersMixin
 from vulnparse_pin.storage.db import VppDatabase, _check_no_symlinks_or_loops, _validate_duckdb_paths
+from vulnparse_pin.storage.repositories import list_runs
 
 
 class McpToolDispatcher(
@@ -258,6 +264,64 @@ class McpToolDispatcher(
             db_path, label="DuckDB Workspace", create_parents=True, overwrite=True, log=False
         )
         return db_cls(checked, read_only=False)
+
+    def _prevalidate_db_run(
+        self,
+        requested_run_id: Any,
+        *,
+        require_runs: bool = True,
+    ) -> Optional[str]:
+        """Fail closed via read-only DB probe before opening RW or mutating filesystem state."""
+        list_runs_fn = _tools_attr("list_runs", list_runs)
+        with self._open_db_ro() as db:
+            if require_runs:
+                run_id, _, _ = _resolve_run_id(db, requested_run_id)
+                return run_id
+            runs = list_runs_fn(db)
+            if runs:
+                run_id, _, _ = _resolve_run_id(db, requested_run_id)
+                return run_id
+            if requested_run_id is not None and str(requested_run_id).strip():
+                raise ValueError(f"Run '{str(requested_run_id).strip()}' does not exist in workspace.")
+            return None
+
+    def _prevalidate_writable_target_no_mkdir(
+        self,
+        anchored_path: Path,
+        *,
+        label: str,
+        target_pfh: Optional[PermFileHandler] = None,
+    ) -> Path:
+        """Validate a writable regular-file target without creating parent directories."""
+        active_pfh = target_pfh or self.pfh
+        _check_no_symlinks_or_loops(anchored_path, label=label)
+        active_pfh._assert_not_forbidden_symlink(anchored_path, label, op="write")
+        norm = active_pfh.normalize(anchored_path)
+        _check_no_symlinks_or_loops(norm, label=label)
+        if isinstance(active_pfh, _ExactTargetPermFileHandler):
+            active_pfh._assert_exact_write_file(norm, label)
+        elif active_pfh.enforce_roots_on_write:
+            active_pfh._assert_within_roots(norm, label)
+            active_pfh._assert_parent_within_roots(norm, label)
+        validate_uncreated_ancestor(
+            norm,
+            label=label,
+            require_write=True,
+            forbid_symlinks=active_pfh.forbid_symlinks_write,
+            is_dir_target=False,
+        )
+        if os.path.lexists(str(norm)):
+            st_norm = os.lstat(norm)
+            if stat.S_ISLNK(st_norm.st_mode):
+                raise FilePathError(f"Refusing symlink {label}: {norm}")
+            if stat.S_ISDIR(st_norm.st_mode):
+                raise FilePathError(f"Expected file for {label}, found directory: {norm}")
+            if not stat.S_ISREG(st_norm.st_mode):
+                raise FilePathError(f"Refusing non-regular file for {label}: {norm}")
+            if not os.access(norm, os.W_OK):
+                raise FilePermissionError(f"{label} is not writable: {norm}")
+        _assert_not_hardlinked_regular_path(norm, label=label)
+        return norm
 
     def _is_within_pfh_roots(self, candidate: Path) -> bool:
         if not self.pfh.enforce_roots_on_read or not self.pfh.allowed_roots:

@@ -20,6 +20,7 @@ import stat
 import tarfile
 import tempfile
 from typing import Any, Dict, FrozenSet, List, Optional, Set, Tuple, Union
+import unicodedata
 import zipfile
 import zlib
 
@@ -150,6 +151,8 @@ def _validate_archive_member_relpath(raw_name: str, *, allow_empty_dir: bool = F
         raise ValueError(f"Refusing archive member with backslash path separator: {raw_name!r}")
     if raw_name.startswith("/") or _DRIVE_PREFIX_RE.match(raw_name):
         raise ValueError(f"Refusing absolute archive member path: {raw_name!r}")
+    if not allow_empty_dir and raw_name.endswith("/"):
+        raise ValueError(f"Refusing regular archive member with trailing slash: {raw_name!r}")
 
     cleaned = raw_name
     while cleaned.startswith("./"):
@@ -165,6 +168,49 @@ def _validate_archive_member_relpath(raw_name: str, *, allow_empty_dir: bool = F
         if seg in ("", ".", ".."):
             raise ValueError(f"Refusing unsafe traversal segment in archive member path: {raw_name!r}")
     return "/".join(parts)
+
+
+def _record_archive_member_collision_free(
+    rel: str,
+    *,
+    is_dir: bool,
+    raw_name: str,
+    seen_files_cf: Set[str],
+    seen_dirs_cf: Set[str],
+) -> None:
+    """Fail closed on duplicate, NFC/case-colliding, or file-vs-directory colliding archive members."""
+    rel_nfc = unicodedata.normalize("NFC", rel)
+    parts_cf = rel_nfc.casefold().split("/")
+    rel_cf = "/".join(parts_cf)
+    ancestor_prefixes = ["/".join(parts_cf[:idx]) for idx in range(1, len(parts_cf))]
+
+    for anc_cf in ancestor_prefixes:
+        if anc_cf in seen_files_cf:
+            raise ValueError(
+                f"Refusing archive member colliding with prior regular file ancestor: {raw_name!r}"
+            )
+
+    if is_dir:
+        if rel_cf in seen_files_cf:
+            raise ValueError(
+                f"Refusing directory archive member colliding with prior regular file: {raw_name!r}"
+            )
+        seen_dirs_cf.add(rel_cf)
+        for anc_cf in ancestor_prefixes:
+            seen_dirs_cf.add(anc_cf)
+        return
+
+    if rel_cf in seen_files_cf:
+        raise ValueError(
+            f"Refusing duplicate or case-colliding archive file member: {raw_name!r}"
+        )
+    if rel_cf in seen_dirs_cf:
+        raise ValueError(
+            f"Refusing regular file archive member colliding with prior directory: {raw_name!r}"
+        )
+    seen_files_cf.add(rel_cf)
+    for anc_cf in ancestor_prefixes:
+        seen_dirs_cf.add(anc_cf)
 
 
 def _make_private_temp_dir(prefix: str) -> Path:
@@ -205,7 +251,7 @@ def _open_regular_archive_fd(archive_path: Path, *, pfh: Optional[PermFileHandle
             if size > MAX_ARCHIVE_BYTES:
                 raise ValueError(f"Archive exceeds {MAX_ARCHIVE_BYTES} byte limit: {archive_path}")
             return fh, size
-        except Exception:
+        except BaseException:
             fh.close()
             raise
 
@@ -216,13 +262,39 @@ def _open_regular_archive_fd(archive_path: Path, *, pfh: Optional[PermFileHandle
     )
 
     open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    st_parent: Optional[os.stat_result] = None
     try:
-        fd = os.open(str(archive_path), open_flags)
+        if os.name == "posix":
+            from vulnparse_pin.storage.db import _dir_fd_supported, open_dir_pinned_nofollow
+
+            parent_fd = open_dir_pinned_nofollow(
+                archive_path.parent, label="archive parent", error_cls=ValueError
+            )
+            st_parent = os.fstat(parent_fd)
+            try:
+                if _dir_fd_supported(os.open):
+                    fd = os.open(archive_path.name, open_flags, dir_fd=parent_fd)
+                else:
+                    fd = os.open(str(archive_path), open_flags)
+            finally:
+                os.close(parent_fd)
+        else:
+            fd = os.open(str(archive_path), open_flags)
     except OSError as exc:
         if exc.errno == errno.ELOOP:
             raise ValueError(f"Refusing symlink archive file: {archive_path}") from exc
         raise ValueError(f"Unable to open archive '{archive_path}': {exc}") from exc
     try:
+        if st_parent is not None:
+            chk_fd = open_dir_pinned_nofollow(
+                archive_path.parent, label="archive parent", error_cls=ValueError
+            )
+            try:
+                st_cur_p = os.fstat(chk_fd)
+            finally:
+                os.close(chk_fd)
+            if (st_cur_p.st_dev, st_cur_p.st_ino) != (st_parent.st_dev, st_parent.st_ino):
+                raise ValueError(f"Parent directory changed while opening archive: {archive_path}")
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise ValueError(f"Refusing non-regular archive file: {archive_path}")
@@ -234,7 +306,7 @@ def _open_regular_archive_fd(archive_path: Path, *, pfh: Optional[PermFileHandle
         size = int(st.st_size)
         if size > MAX_ARCHIVE_BYTES:
             raise ValueError(f"Archive exceeds {MAX_ARCHIVE_BYTES} byte limit: {archive_path}")
-    except Exception:
+    except BaseException:
         os.close(fd)
         raise
     return os.fdopen(fd, "rb"), size
@@ -261,15 +333,13 @@ def _check_decompression_limits(
             f"Archive rejected: aggregate decompression ratio exceeds {MAX_COMPRESSION_RATIO:.1f}:1 "
             "(potential decompression bomb)."
         )
-    if (
-        member_extracted > MIN_RATIO_CHECK_BYTES
-        and member_compressed > 0
-        and (float(member_extracted) / float(member_compressed)) > MAX_COMPRESSION_RATIO
-    ):
-        raise ValueError(
-            f"Archive rejected: member decompression ratio exceeds {MAX_COMPRESSION_RATIO:.1f}:1 "
-            "(potential decompression bomb)."
-        )
+    if member_extracted > MIN_RATIO_CHECK_BYTES:
+        effective_compressed = max(1, int(member_compressed))
+        if (float(member_extracted) / float(effective_compressed)) > MAX_COMPRESSION_RATIO:
+            raise ValueError(
+                f"Archive rejected: member decompression ratio exceeds {MAX_COMPRESSION_RATIO:.1f}:1 "
+                "(potential decompression bomb)."
+            )
 
 
 def _extract_tar_archive_safely(
@@ -293,6 +363,14 @@ def _extract_tar_archive_safely(
                 entry_count = 0
                 reg_file_count = 0
                 total_extracted = 0
+                seen_files_cf: Set[str] = set()
+                seen_dirs_cf: Set[str] = set()
+                file_mode = (
+                    int(pfh.file_mode)
+                    if pfh is not None and getattr(pfh, "file_mode", None) is not None
+                    else 0o600
+                )
+                open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
                 for member in tf:
                     entry_count += 1
                     if entry_count > entry_cap:
@@ -316,6 +394,13 @@ def _extract_tar_archive_safely(
                     rel = _validate_archive_member_relpath(member.name, allow_empty_dir=member.isdir())
                     if rel is None:
                         continue
+                    _record_archive_member_collision_free(
+                        rel,
+                        is_dir=member.isdir(),
+                        raw_name=member.name,
+                        seen_files_cf=seen_files_cf,
+                        seen_dirs_cf=seen_dirs_cf,
+                    )
                     out_path = (resolved_dest / Path(*rel.split("/"))).resolve()
                     try:
                         out_path.relative_to(resolved_dest)
@@ -341,7 +426,13 @@ def _extract_tar_archive_safely(
                     if src_stream is None:
                         raise ValueError(f"Unable to read regular tar member: {member.name!r}")
                     with src_stream:
-                        with open(out_path, "wb") as out_fh:
+                        try:
+                            out_fd = os.open(str(out_path), open_flags, file_mode)
+                        except FileExistsError as exc:
+                            raise ValueError(
+                                f"Refusing duplicate archive member overwrite: {member.name!r}"
+                            ) from exc
+                        with os.fdopen(out_fd, "wb") as out_fh:
                             while True:
                                 chunk = src_stream.read(_COPY_CHUNK_BYTES)
                                 if not chunk:
@@ -383,8 +474,18 @@ def _extract_zip_archive_safely(
                     )
                 reg_file_count = 0
                 total_extracted = 0
+                seen_files_cf: Set[str] = set()
+                seen_dirs_cf: Set[str] = set()
+                file_mode = (
+                    int(pfh.file_mode)
+                    if pfh is not None and getattr(pfh, "file_mode", None) is not None
+                    else 0o600
+                )
+                open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
                 for info in infos:
                     mode = info.external_attr >> 16
+                    mode_is_reg = False
+                    mode_is_dir = False
                     if stat.S_IFMT(mode) != 0:
                         if stat.S_ISLNK(mode):
                             raise ValueError(f"Refusing symlink member in zip archive: {info.filename!r}")
@@ -392,11 +493,24 @@ def _extract_zip_archive_safely(
                             raise ValueError(
                                 f"Refusing special non-regular member in zip archive: {info.filename!r}"
                             )
+                        mode_is_reg = stat.S_ISREG(mode)
+                        mode_is_dir = stat.S_ISDIR(mode)
+                    if mode_is_reg and info.filename.endswith("/"):
+                        raise ValueError(
+                            f"Refusing regular zip member with trailing slash: {info.filename!r}"
+                        )
 
-                    is_dir = info.is_dir()
+                    is_dir = info.is_dir() or mode_is_dir
                     rel = _validate_archive_member_relpath(info.filename, allow_empty_dir=is_dir)
                     if rel is None:
                         continue
+                    _record_archive_member_collision_free(
+                        rel,
+                        is_dir=is_dir,
+                        raw_name=info.filename,
+                        seen_files_cf=seen_files_cf,
+                        seen_dirs_cf=seen_dirs_cf,
+                    )
                     out_path = (resolved_dest / Path(*rel.split("/"))).resolve()
                     try:
                         out_path.relative_to(resolved_dest)
@@ -405,7 +519,18 @@ def _extract_zip_archive_safely(
                             f"Refusing zip path escape outside staging directory: {info.filename!r}"
                         ) from exc
 
-                    if is_dir:
+                    if is_dir or info.filename.endswith("/"):
+                        if info.file_size > 0 or (
+                            info.compress_type == zipfile.ZIP_STORED and info.compress_size > 0
+                        ):
+                            raise ValueError(
+                                f"Refusing zip directory member with non-empty payload: {info.filename!r}"
+                            )
+                        with zf.open(info, "r") as dir_probe:
+                            if dir_probe.read(1):
+                                raise ValueError(
+                                    f"Refusing zip directory member with non-empty stream payload: {info.filename!r}"
+                                )
                         out_path.mkdir(parents=True, exist_ok=True)
                         continue
 
@@ -417,20 +542,27 @@ def _extract_zip_archive_safely(
 
                     out_path.parent.mkdir(parents=True, exist_ok=True)
                     member_extracted = 0
-                    with zf.open(info, "r") as src_stream, open(out_path, "wb") as out_fh:
-                        while True:
-                            chunk = src_stream.read(_COPY_CHUNK_BYTES)
-                            if not chunk:
-                                break
-                            member_extracted += len(chunk)
-                            total_extracted += len(chunk)
-                            _check_decompression_limits(
-                                total_extracted=total_extracted,
-                                archive_size=archive_size,
-                                member_extracted=member_extracted,
-                                member_compressed=int(info.compress_size),
-                            )
-                            out_fh.write(chunk)
+                    with zf.open(info, "r") as src_stream:
+                        try:
+                            out_fd = os.open(str(out_path), open_flags, file_mode)
+                        except FileExistsError as exc:
+                            raise ValueError(
+                                f"Refusing duplicate archive member overwrite: {info.filename!r}"
+                            ) from exc
+                        with os.fdopen(out_fd, "wb") as out_fh:
+                            while True:
+                                chunk = src_stream.read(_COPY_CHUNK_BYTES)
+                                if not chunk:
+                                    break
+                                member_extracted += len(chunk)
+                                total_extracted += len(chunk)
+                                _check_decompression_limits(
+                                    total_extracted=total_extracted,
+                                    archive_size=archive_size,
+                                    member_extracted=member_extracted,
+                                    member_compressed=int(info.compress_size),
+                                )
+                                out_fh.write(chunk)
     except ValueError:
         raise
     except (OSError, EOFError, zlib.error, zipfile.BadZipFile) as exc:

@@ -308,7 +308,12 @@ class McpDiffHandlersMixin:
                         decisions_registry=eff_reg,
                     )
                     if eff_reg is None:
-                        _re_evaluate_stored_triage_assumptions(db, target_src_id, re_id)
+                        _re_evaluate_stored_triage_assumptions(
+                            db,
+                            target_src_id,
+                            re_id,
+                            ledger=getattr(getattr(v2_ctx, "services", None), "ledger", None),
+                        )
                     report = diff_engine_cls(db, decisions_registry=eff_reg).compare(
                         base_id,
                         re_id,

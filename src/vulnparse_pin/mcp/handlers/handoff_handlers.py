@@ -15,6 +15,7 @@ from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Tuple
 
 from vulnparse_pin.app.output import _append_rechained_ledger_events_to_db
+from vulnparse_pin.app.runtime_helpers import validate_uncreated_ancestor
 from vulnparse_pin.core.classes.decision_reasons import DecisionReasonCodes
 from vulnparse_pin.core.classes.execution_manifest import LedgerService
 from vulnparse_pin.core.deferral_tx import restore_db_run_snapshot, snapshot_db_run_state
@@ -22,11 +23,12 @@ from vulnparse_pin.core.handoff import (
     _BUNDLE_FILENAMES,
     HANDOFF_GOALS,
     _atomic_restore_bytes,
-    _cleanup_missing_dirs,
+    _cleanup_shared_missing_dirs,
     _collect_missing_dirs,
     _safe_unlink_regular_file,
     _snapshot_existing_regular_bytes,
     build_remediation_handoff,
+    regular_file_matches_snapshot_strict,
     write_agent_pr_bundle,
 )
 from vulnparse_pin.io.pfhandler import FilePathError
@@ -37,6 +39,7 @@ from vulnparse_pin.mcp.handlers.common import (
     _resolve_run_id,
     _tool_result,
 )
+from vulnparse_pin.mcp.handlers.defer_export_handlers import _assert_not_hardlinked_regular_path
 from vulnparse_pin.storage.db import _check_no_symlinks_or_loops
 from vulnparse_pin.storage.repositories import _table_exists, save_remediation_handoff
 from vulnparse_pin.utils.prompt_sanitization import frame_untrusted_payload
@@ -59,14 +62,7 @@ class McpHandoffHandlersMixin:
             if "\x00" in out_str:
                 raise ValueError("'output_path' contains forbidden NUL byte.")
             raw_out = self._anchor_mcp_path(out_str)
-            _check_no_symlinks_or_loops(raw_out, label="Remediation Handoff JSON")
-            self.pfh._assert_not_forbidden_symlink(raw_out, "Remediation Handoff JSON", op="write")
-            norm_out = self.pfh.normalize(raw_out)
-            if self.pfh.enforce_roots_on_write:
-                self.pfh._assert_within_roots(norm_out, "Remediation Handoff JSON")
-                self.pfh._assert_parent_within_roots(norm_out, "Remediation Handoff JSON")
-            if os.path.lexists(str(norm_out)) and norm_out.is_dir():
-                raise FilePathError(f"Remediation Handoff JSON target is a directory: {norm_out.name}")
+            norm_out = self._prevalidate_writable_target_no_mkdir(raw_out, label="Remediation Handoff JSON")
             self._assert_export_target_not_protected(norm_out)
 
         norm_bdir: Optional[Path] = None
@@ -82,6 +78,13 @@ class McpHandoffHandlersMixin:
             norm_bdir = self.pfh.normalize(raw_bdir)
             if self.pfh.enforce_roots_on_write:
                 self.pfh._assert_within_roots(norm_bdir, "Agent PR bundle directory")
+            validate_uncreated_ancestor(
+                norm_bdir,
+                label="Agent PR bundle directory",
+                require_write=True,
+                forbid_symlinks=self.pfh.forbid_symlinks_write,
+                is_dir_target=True,
+            )
             if os.path.lexists(str(norm_bdir)) and not norm_bdir.is_dir():
                 raise FilePathError(
                     f"Agent PR bundle directory path exists and is not a directory: {norm_bdir.name}"
@@ -92,6 +95,7 @@ class McpHandoffHandlersMixin:
                 self.pfh._assert_not_forbidden_symlink(cand, f"Agent PR bundle {fname}", op="write")
                 if self.pfh.enforce_roots_on_write:
                     self.pfh._assert_within_roots(cand, f"Agent PR bundle {fname}")
+                _assert_not_hardlinked_regular_path(cand, label=f"Agent PR bundle {fname}")
                 self._assert_export_target_not_protected(cand)
 
         return norm_out, norm_bdir
@@ -166,249 +170,206 @@ class McpHandoffHandlersMixin:
             )
 
             table_exists_fn = _tools_attr("_table_exists", _table_exists)
+            self._prevalidate_db_run(req_run, require_runs=True)
             db_ctx = self._open_db_rw() if record_in_db else self._open_db_ro()
             written_paths: Dict[str, str] = {}
             ledger_events_appended = 0
-            with db_ctx as db:
-                run_id, _, _ = _resolve_run_id(db, req_run)
-                handoff = build_handoff_fn(
-                    db,
-                    run_id=run_id,
-                    action_ids=parsed_action_ids,
-                    goal=parsed_goal,
-                    top_n=parsed_top_n,
-                    target_risk_pct=parsed_target_pct,
-                    hmac_key=signing_val,
-                )
+            out_existed_before = False
+            out_orig_bytes: Optional[bytes] = None
+            out_missing_dirs: List[Path] = []
+            bdir_missing_dirs: List[Path] = []
+            preexisting_bundle_files: Dict[str, Optional[bytes]] = {}
+            fmode = int(self.pfh.file_mode) if self.pfh.file_mode is not None else 0o600
+            out_written_path: Optional[Path] = None
+            db_snapshot = None
+            mutated = False
+            rolled_back = False
 
-                handoff_id = str(handoff["handoff_id"])
-                integrity = handoff.get("integrity") if isinstance(handoff.get("integrity"), dict) else {}
-                payload_sha256 = str(integrity.get("payload_sha256") or "")
-                is_signed = "hmac_sha256" in integrity
-
-                planned_written_paths: Dict[str, str] = {}
-                if norm_out is not None:
-                    planned_written_paths["output_path"] = str(norm_out)
+            def _rollback_handoff_fs(rb_errors: List[str]) -> None:
                 if norm_bdir is not None:
-                    for fname in _BUNDLE_FILENAMES:
-                        planned_written_paths[fname] = str(norm_bdir / fname)
-
-                out_existed_before = False
-                out_orig_bytes: Optional[bytes] = None
-                out_missing_dirs: List[Path] = []
+                    for fname in reversed(_BUNDLE_FILENAMES):
+                        fpath = norm_bdir / fname
+                        try:
+                            if fname in preexisting_bundle_files:
+                                orig_b = preexisting_bundle_files[fname]
+                                if orig_b is not None and not regular_file_matches_snapshot_strict(
+                                    fpath, orig_b, label=f"Agent PR bundle {fname}"
+                                ):
+                                    _atomic_restore_bytes(
+                                        fpath, orig_b, fmode=fmode, label=f"Agent PR bundle {fname}"
+                                    )
+                            elif os.path.lexists(str(fpath)):
+                                _safe_unlink_regular_file(fpath, label=f"Agent PR bundle {fname}")
+                        except Exception as bdir_rb_exc:
+                            rb_errors.append(f"Bundle rollback failed ({fname}): {bdir_rb_exc}")
                 if norm_out is not None:
-                    out_existed_before, out_orig_bytes = _snapshot_existing_regular_bytes(norm_out)
-                    out_missing_dirs = _collect_missing_dirs(norm_out.parent)
-
-                bdir_missing_dirs: List[Path] = []
-                preexisting_bundle_files: Dict[str, Optional[bytes]] = {}
-                if norm_bdir is not None:
-                    bdir_missing_dirs = _collect_missing_dirs(norm_bdir)
-                    if norm_bdir.is_dir():
-                        for fname in _BUNDLE_FILENAMES:
-                            existed, orig_bytes = _snapshot_existing_regular_bytes(norm_bdir / fname)
-                            if existed:
-                                preexisting_bundle_files[fname] = orig_bytes
-
-                db_snapshot = None
-                prev_handoff_row: Optional[Tuple[Tuple[str, ...], Tuple[Any, ...]]] = None
-                if record_in_db:
-                    db_snapshot = snapshot_db_fn(
-                        db,
-                        run_id,
-                        run_columns=(),
-                        tables=("ledger_events",),
-                    )
-                    if table_exists_fn(db.conn, "remediation_handoffs"):
-                        cur_prev = db.execute(
-                            "SELECT * FROM remediation_handoffs WHERE run_id = ? AND handoff_id = ?",
-                            [run_id, handoff_id],
-                        )
-                        row_prev = cur_prev.fetchone()
-                        if row_prev is not None and cur_prev.description:
-                            prev_handoff_row = (
-                                tuple(str(d[0]) for d in cur_prev.description),
-                                tuple(row_prev),
-                            )
-
-                fmode = int(self.pfh.file_mode) if self.pfh.file_mode is not None else 0o600
-                out_written_path: Optional[Path] = None
+                    try:
+                        target_out = out_written_path or norm_out
+                        if out_existed_before:
+                            if out_orig_bytes is not None and not regular_file_matches_snapshot_strict(
+                                target_out, out_orig_bytes, label="Remediation Handoff JSON"
+                            ):
+                                _atomic_restore_bytes(
+                                    target_out, out_orig_bytes, fmode=fmode, label="Remediation Handoff JSON"
+                                )
+                        elif os.path.lexists(str(target_out)):
+                            _safe_unlink_regular_file(target_out, label="Remediation Handoff JSON")
+                    except Exception as out_rb_exc:
+                        rb_errors.append(f"Output file rollback failed: {out_rb_exc}")
                 try:
-                    if record_in_db:
-                        bundle_record_path = (
-                            str(norm_bdir)
-                            if norm_bdir is not None
-                            else planned_written_paths.get("output_path")
+                    _cleanup_shared_missing_dirs(
+                        (
+                            bdir_missing_dirs if norm_bdir is not None else (),
+                            out_missing_dirs if norm_out is not None else (),
                         )
-                        save_handoff_fn(
-                            db,
-                            handoff,
-                            bundle_path=bundle_record_path,
-                            metadata={
-                                "source": "mcp",
-                                "signed": is_signed,
-                                "written_paths": dict(planned_written_paths),
-                            },
-                        )
-                        ledger = LedgerService()
-                        impact = handoff.get("projected_impact") or {}
-                        ledger.append_event(
-                            component="MCP",
-                            event_type="REMEDIATION_HANDOFF_CREATED",
-                            subject_ref=f"handoff:{handoff_id}",
-                            reason_code=DecisionReasonCodes.PASS_EXECUTION_COMPLETED,
-                            reason_text=(
-                                f"MCP created RemediationHandoff@1.0 '{handoff_id}' for run '{run_id}' "
-                                f"({len(handoff.get('actions') or [])} action(s), "
-                                f"{int(impact.get('findings_closed') or 0)} expected closed finding(s))."
-                            ),
-                            evidence={
-                                "handoff_id": handoff_id,
-                                "run_id": run_id,
-                                "schema_version": handoff.get("schema_version"),
-                                "payload_sha256": payload_sha256,
-                                "signed": is_signed,
-                                "action_ids": [a["action_id"] for a in (handoff.get("actions") or [])],
-                                "projected_findings_closed": int(impact.get("findings_closed") or 0),
-                                "projected_risk_reduced": float(impact.get("risk_reduced") or 0.0),
-                                "written_paths": dict(planned_written_paths),
-                            },
-                        )
-                        ledger_ctx = SimpleNamespace(services=SimpleNamespace(ledger=ledger))
-                        ledger_events_appended = int(
-                            ledger_append_fn(db, run_id, ledger_ctx) or 0
-                        )
+                    )
+                except Exception as dir_rb_exc:
+                    rb_errors.append(f"Output directory rollback failed: {dir_rb_exc}")
+
+            try:
+                with db_ctx as db:
+                    run_id, _, _ = _resolve_run_id(db, req_run)
+                    handoff = build_handoff_fn(
+                        db,
+                        run_id=run_id,
+                        action_ids=parsed_action_ids,
+                        goal=parsed_goal,
+                        top_n=parsed_top_n,
+                        target_risk_pct=parsed_target_pct,
+                        hmac_key=signing_val,
+                    )
+
+                    handoff_id = str(handoff["handoff_id"])
+                    integrity = handoff.get("integrity") if isinstance(handoff.get("integrity"), dict) else {}
+                    payload_sha256 = str(integrity.get("payload_sha256") or "")
+                    is_signed = "hmac_sha256" in integrity
+
+                    planned_written_paths: Dict[str, str] = {}
+                    if norm_out is not None:
+                        planned_written_paths["output_path"] = str(norm_out)
+                    if norm_bdir is not None:
+                        for fname in _BUNDLE_FILENAMES:
+                            planned_written_paths[fname] = str(norm_bdir / fname)
 
                     if norm_out is not None:
-                        handoff_text = (
-                            json.dumps(handoff, indent=2, sort_keys=True, ensure_ascii=True, allow_nan=False) + "\n"
-                        )
-                        checked_out = self._atomic_write_text_pfh(
-                            norm_out,
-                            handoff_text,
-                            label="Remediation Handoff JSON",
-                        )
-                        out_written_path = checked_out
-                        written_paths["output_path"] = str(checked_out)
+                        out_existed_before, out_orig_bytes = _snapshot_existing_regular_bytes(norm_out)
+                        out_missing_dirs = _collect_missing_dirs(norm_out.parent)
 
                     if norm_bdir is not None:
-                        bundle_written = write_bundle_fn(
-                            handoff,
-                            norm_bdir,
-                            pfh=self.pfh,
-                            db_hint=str(self.config.db_path.name),
+                        bdir_missing_dirs = _collect_missing_dirs(norm_bdir)
+                        if norm_bdir.is_dir():
+                            for fname in _BUNDLE_FILENAMES:
+                                existed, orig_bytes = _snapshot_existing_regular_bytes(norm_bdir / fname)
+                                if existed:
+                                    preexisting_bundle_files[fname] = orig_bytes
+
+                    if record_in_db:
+                        db_snapshot = snapshot_db_fn(
+                            db,
+                            run_id,
+                            run_columns=(),
+                            tables=("remediation_handoffs", "ledger_events"),
                         )
-                        for fname, fpath in bundle_written.items():
-                            written_paths[fname] = str(fpath)
-                except Exception as orig_exc:
-                    rb_errors: List[str] = []
-                    if norm_bdir is not None:
-                        try:
-                            for fname in reversed(_BUNDLE_FILENAMES):
-                                fpath = norm_bdir / fname
-                                if fname in preexisting_bundle_files:
-                                    orig_b = preexisting_bundle_files[fname]
-                                    if orig_b is not None:
-                                        needs_restore = not os.path.lexists(str(fpath))
-                                        if not needs_restore:
-                                            st_cur = os.lstat(str(fpath))
-                                            if stat.S_ISLNK(st_cur.st_mode) or not stat.S_ISREG(st_cur.st_mode):
-                                                raise ValueError(
-                                                    f"Refusing to restore non-regular or symlink bundle file: {fpath.name}"
-                                                )
-                                            needs_restore = fpath.read_bytes() != orig_b
-                                        if needs_restore:
-                                            _atomic_restore_bytes(
-                                                fpath,
-                                                orig_b,
-                                                fmode=fmode,
-                                                label=f"Agent PR bundle {fname}",
-                                            )
-                                elif os.path.lexists(str(fpath)):
-                                    _safe_unlink_regular_file(fpath, label=f"Agent PR bundle {fname}")
-                            _cleanup_missing_dirs(bdir_missing_dirs)
-                        except Exception as bdir_rb_exc:
-                            rb_errors.append(f"Bundle rollback failed: {bdir_rb_exc}")
-                    if norm_out is not None and (
-                        out_written_path is not None or (not out_existed_before and os.path.lexists(str(norm_out)))
-                    ):
-                        try:
-                            target_out = out_written_path or norm_out
-                            if out_existed_before:
-                                if out_orig_bytes is not None:
-                                    _atomic_restore_bytes(
-                                        target_out,
-                                        out_orig_bytes,
-                                        fmode=fmode,
-                                        label="Remediation Handoff JSON",
-                                    )
-                            else:
-                                _safe_unlink_regular_file(target_out, label="Remediation Handoff JSON")
-                            _cleanup_missing_dirs(out_missing_dirs)
-                        except Exception as out_rb_exc:
-                            rb_errors.append(f"Output file rollback failed: {out_rb_exc}")
-                    elif norm_out is not None:
-                        _cleanup_missing_dirs(out_missing_dirs)
-                    if record_in_db and db_snapshot is not None:
-                        def _restore_handoff_row_in_tx() -> None:
-                            if not table_exists_fn(db.conn, "remediation_handoffs"):
-                                return
-                            db.execute(
-                                "DELETE FROM remediation_handoffs WHERE run_id = ? AND handoff_id = ?",
-                                [run_id, handoff_id],
+
+                    try:
+                        mutated = True
+                        if record_in_db:
+                            bundle_record_path = (
+                                str(norm_bdir)
+                                if norm_bdir is not None
+                                else planned_written_paths.get("output_path")
                             )
-                            if prev_handoff_row is not None:
-                                p_cols, p_vals = prev_handoff_row
-                                if not all(re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", c) for c in p_cols):
-                                    raise ValueError("Unsafe column identifier during handoff rollback.")
-                                qmarks = ", ".join(["?"] * len(p_cols))
-                                col_list = ", ".join(p_cols)
-                                db.execute(
-                                    f"INSERT INTO remediation_handoffs ({col_list}) VALUES ({qmarks})",
-                                    list(p_vals),
-                                )
+                            save_handoff_fn(
+                                db,
+                                handoff,
+                                bundle_path=bundle_record_path,
+                                metadata={
+                                    "source": "mcp",
+                                    "signed": is_signed,
+                                    "written_paths": dict(planned_written_paths),
+                                },
+                            )
+                            ledger = LedgerService()
+                            impact = handoff.get("projected_impact") or {}
+                            ledger.append_event(
+                                component="MCP",
+                                event_type="REMEDIATION_HANDOFF_CREATED",
+                                subject_ref=f"handoff:{handoff_id}",
+                                reason_code=DecisionReasonCodes.PASS_EXECUTION_COMPLETED,
+                                reason_text=(
+                                    f"MCP created RemediationHandoff@1.0 '{handoff_id}' for run '{run_id}' "
+                                    f"({len(handoff.get('actions') or [])} action(s), "
+                                    f"{int(impact.get('findings_closed') or 0)} expected closed finding(s))."
+                                ),
+                                evidence={
+                                    "handoff_id": handoff_id,
+                                    "run_id": run_id,
+                                    "schema_version": handoff.get("schema_version"),
+                                    "payload_sha256": payload_sha256,
+                                    "signed": is_signed,
+                                    "action_ids": [a["action_id"] for a in (handoff.get("actions") or [])],
+                                    "projected_findings_closed": int(impact.get("findings_closed") or 0),
+                                    "projected_risk_reduced": float(impact.get("risk_reduced") or 0.0),
+                                    "written_paths": dict(planned_written_paths),
+                                },
+                            )
+                            ledger_ctx = SimpleNamespace(services=SimpleNamespace(ledger=ledger))
+                            ledger_events_appended = int(
+                                ledger_append_fn(db, run_id, ledger_ctx) or 0
+                            )
 
-                        try:
-                            if restore_db_fn is restore_db_run_snapshot:
-                                with db.transaction():
-                                    for tbl_snap in reversed(db_snapshot.table_snapshots):
-                                        if tbl_snap.table_name != "ledger_events":
-                                            raise ValueError(
-                                                f"Unexpected snapshot table during handoff rollback: {tbl_snap.table_name!r}"
-                                            )
-                                        if table_exists_fn(db.conn, tbl_snap.table_name):
-                                            db.execute(
-                                                "DELETE FROM ledger_events WHERE run_id = ?",
-                                                [db_snapshot.run_id],
-                                            )
-                                    for tbl_snap in db_snapshot.table_snapshots:
-                                        if (
-                                            tbl_snap.existed_before
-                                            and tbl_snap.columns
-                                            and tbl_snap.rows
-                                            and table_exists_fn(db.conn, tbl_snap.table_name)
-                                        ):
-                                            if not all(re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", c) for c in tbl_snap.columns):
-                                                raise ValueError("Unsafe column identifier during ledger rollback.")
-                                            qmarks = ", ".join(["?"] * len(tbl_snap.columns))
-                                            col_list = ", ".join(tbl_snap.columns)
-                                            db.conn.executemany(
-                                                f"INSERT INTO ledger_events ({col_list}) VALUES ({qmarks})",
-                                                list(tbl_snap.rows),
-                                            )
-                                    _restore_handoff_row_in_tx()
-                            else:
+                        if norm_out is not None:
+                            handoff_text = (
+                                json.dumps(handoff, indent=2, sort_keys=True, ensure_ascii=True, allow_nan=False) + "\n"
+                            )
+                            checked_out = self._atomic_write_text_pfh(
+                                norm_out,
+                                handoff_text,
+                                label="Remediation Handoff JSON",
+                            )
+                            out_written_path = checked_out
+                            written_paths["output_path"] = str(checked_out)
+
+                        if norm_bdir is not None:
+                            bundle_written = write_bundle_fn(
+                                handoff,
+                                norm_bdir,
+                                pfh=self.pfh,
+                                db_hint=str(self.config.db_path.name),
+                            )
+                            for fname, fpath in bundle_written.items():
+                                written_paths[fname] = str(fpath)
+                    except BaseException as orig_exc:
+                        rb_errors: List[str] = []
+                        _rollback_handoff_fs(rb_errors)
+                        if record_in_db and db_snapshot is not None:
+                            try:
                                 restore_db_fn(db, db_snapshot)
-                                with db.transaction():
-                                    _restore_handoff_row_in_tx()
+                            except Exception as db_rb_exc:
+                                rb_errors.append(f"DuckDB rollback failed: {db_rb_exc}")
+                        rolled_back = True
+                        if rb_errors:
+                            raise RuntimeError(
+                                f"Handoff creation failed ({orig_exc}) and rollback encountered error(s): "
+                                f"{'; '.join(rb_errors)}"
+                            ) from orig_exc
+                        raise
+            except BaseException as close_exc:
+                if mutated and not rolled_back:
+                    close_rb_errors: List[str] = []
+                    _rollback_handoff_fs(close_rb_errors)
+                    if record_in_db and db_snapshot is not None:
+                        try:
+                            with self._open_db_rw() as rb_db:
+                                restore_db_fn(rb_db, db_snapshot)
                         except Exception as db_rb_exc:
-                            rb_errors.append(f"DuckDB rollback failed: {db_rb_exc}")
-                    if rb_errors:
+                            close_rb_errors.append(f"DuckDB rollback failed: {db_rb_exc}")
+                    if close_rb_errors:
                         raise RuntimeError(
-                            f"Handoff creation failed ({orig_exc}) and rollback encountered error(s): "
-                            f"{'; '.join(rb_errors)}"
-                        ) from orig_exc
-                    raise
+                            f"Handoff DB close failed ({close_exc}) and rollback encountered error(s): "
+                            f"{'; '.join(close_rb_errors)}"
+                        ) from close_exc
+                raise
 
             structured: Dict[str, Any] = {
                 "handoff_id": handoff_id,

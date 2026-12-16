@@ -6,6 +6,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 import errno
 from importlib import resources
+import inspect
 import os
 from pathlib import Path
 import re
@@ -17,6 +18,8 @@ from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tupl
 import duckdb
 
 from vulnparse_pin.io.pfhandler import _UMASK_LOCK, _is_trusted_darwin_root_symlink
+
+_ORIG_OS_OPEN = os.open
 
 
 _DUCKDB_MEMORY_LIMIT_RE = re.compile(
@@ -269,6 +272,286 @@ def _validate_posix_mode(mode: int, *, label: str) -> int:
     return mode
 
 
+def _dir_fd_supported(fn: Any) -> bool:
+    if fn in os.supports_dir_fd:
+        return True
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return "dir_fd" in params
+
+
+def _lstat_supports_dir_fd(lstat_fn: Any) -> bool:
+    return _dir_fd_supported(lstat_fn)
+
+
+def _replace_supports_dir_fd(replace_fn: Any) -> bool:
+    if replace_fn in os.supports_dir_fd:
+        return True
+    try:
+        params = inspect.signature(replace_fn).parameters
+    except (TypeError, ValueError):
+        return False
+    if any(param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()):
+        return True
+    return "src_dir_fd" in params and "dst_dir_fd" in params
+
+
+def _resolve_open_parent_dir_db(parent: Path, *, label: str) -> Path:
+    st_p = os.lstat(str(parent))
+    if stat.S_ISLNK(st_p.st_mode):
+        darwin_p = _is_trusted_darwin_root_symlink(parent, st_p)
+        if darwin_p is None:
+            raise ValueError(f"Refusing symlink parent directory for {label}: {parent}")
+        return darwin_p
+    if not stat.S_ISDIR(st_p.st_mode):
+        raise ValueError(f"Refusing non-directory parent for {label}: {parent}")
+    return parent
+
+
+def _open_darwin_trusted_root_fd(darwin_p: Path, dir_flags: int) -> int:
+    """Open a trusted macOS root symlink target (e.g. /private/var) segment-by-segment."""
+    sub_fd = _ORIG_OS_OPEN(os.sep, dir_flags)
+    try:
+        for dseg in darwin_p.parts[1:]:
+            if not dseg or dseg in (".", ".."):
+                continue
+            n_fd = _ORIG_OS_OPEN(dseg, dir_flags, dir_fd=sub_fd)
+            os.close(sub_fd)
+            sub_fd = n_fd
+    except BaseException:
+        try:
+            os.close(sub_fd)
+        except OSError:
+            pass
+        raise
+    return sub_fd
+
+
+def open_dir_pinned_nofollow(
+    dir_path: Union[Path, str],
+    *,
+    label: str = "directory",
+    error_cls: type[Exception] = ValueError,
+) -> int:
+    """
+    Open ``dir_path`` via segment-by-segment ``O_RDONLY | O_DIRECTORY | O_NOFOLLOW`` ``dir_fd``
+    traversal from ``/`` (honoring trusted macOS root symlinks ``/tmp``, ``/var``, ``/etc``
+    only at root depth 0), eliminating any ancestor-symlink TOCTOU window between symlink
+    validation and ``os.open``.
+    """
+    raw = Path(dir_path).expanduser()
+    try:
+        _check_no_symlinks_or_loops(raw, label=label)
+    except ValueError as exc:
+        if error_cls is ValueError:
+            raise
+        raise error_cls(str(exc)) from exc
+
+    abs_p = Path(os.path.normpath(os.path.abspath(str(raw))))
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    if (
+        os.name != "posix"
+        or not hasattr(os, "O_DIRECTORY")
+        or not _dir_fd_supported(_ORIG_OS_OPEN)
+    ):
+        try:
+            open_parent = _resolve_open_parent_dir_db(abs_p, label=label)
+        except ValueError as exc:
+            if error_cls is ValueError:
+                raise
+            raise error_cls(str(exc)) from exc
+        try:
+            return _ORIG_OS_OPEN(str(open_parent), dir_flags)
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                raise error_cls(
+                    f"Refusing symlink or non-directory in {label}: {abs_p}"
+                ) from exc
+            raise
+
+    parts = abs_p.parts
+    if not parts or parts[0] != os.sep:
+        raise error_cls(f"Expected absolute POSIX path for {label}: {abs_p}")
+
+    cur_fd = _ORIG_OS_OPEN(os.sep, dir_flags)
+    try:
+        for idx, seg in enumerate(parts[1:]):
+            if not seg or seg in (".", ".."):
+                continue
+            try:
+                next_fd = _ORIG_OS_OPEN(seg, dir_flags, dir_fd=cur_fd)
+            except FileNotFoundError:
+                raise
+            except OSError as exc:
+                if exc.errno == errno.ELOOP and idx == 0:
+                    top_path = Path(os.sep) / seg
+                    darwin_p = _is_trusted_darwin_root_symlink(top_path, os.lstat(str(top_path)))
+                    if darwin_p is not None:
+                        next_fd = _open_darwin_trusted_root_fd(darwin_p, dir_flags)
+                    else:
+                        raise error_cls(
+                            f"Refusing symlink directory in {label}: {top_path}"
+                        ) from exc
+                elif exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise error_cls(
+                        f"Refusing symlink or non-directory segment '{seg}' in {label}: {abs_p}"
+                    ) from exc
+                else:
+                    raise
+            os.close(cur_fd)
+            cur_fd = next_fd
+    except BaseException:
+        if cur_fd >= 0:
+            try:
+                os.close(cur_fd)
+            except OSError:
+                pass
+        raise
+    return cur_fd
+
+
+def mkdir_parents_pinned(
+    dir_path: Union[Path, str],
+    *,
+    mode: Optional[int] = 0o700,
+    label: str = "directory",
+    created_out: Optional[List[Path]] = None,
+    error_cls: type[Exception] = ValueError,
+) -> Path:
+    """
+    Create missing directory segments one by one via ``O_DIRECTORY | O_NOFOLLOW`` ``dir_fd``
+    traversal so an attacker cannot swap an intermediate segment to a symlink mid-creation.
+    When ``created_out`` is provided, appends each segment truly created by this call in
+    shallowest-to-deepest order as soon as ``os.mkdir`` succeeds.
+    """
+    dmode: Optional[int] = _validate_posix_mode(mode, label="dir_mode") if mode is not None else None
+    raw = Path(dir_path).expanduser()
+    abs_p = Path(os.path.normpath(os.path.abspath(str(raw))))
+    try:
+        _check_no_symlinks_or_loops(abs_p, label=label)
+    except ValueError as exc:
+        if error_cls is ValueError:
+            raise
+        raise error_cls(str(exc)) from exc
+    if (
+        os.name != "posix"
+        or not _dir_fd_supported(os.mkdir)
+        or not _dir_fd_supported(_ORIG_OS_OPEN)
+        or not hasattr(os, "O_DIRECTORY")
+    ):
+        if not abs_p.exists():
+            missing_non_posix: List[Path] = []
+            probe = abs_p
+            while not os.path.lexists(str(probe)):
+                missing_non_posix.append(probe)
+                if probe.parent == probe:
+                    break
+                probe = probe.parent
+            for seg_path in reversed(missing_non_posix):
+                try:
+                    if dmode is not None and os.name == "posix":
+                        with _UMASK_LOCK:
+                            old_umask = os.umask(0o777 & ~dmode)
+                            try:
+                                os.mkdir(str(seg_path), dmode)
+                            finally:
+                                os.umask(old_umask)
+                    elif dmode is not None:
+                        os.mkdir(seg_path, dmode)
+                    else:
+                        os.mkdir(seg_path)
+                    if created_out is not None:
+                        created_out.append(seg_path)
+                except FileExistsError:
+                    pass
+        try:
+            _check_no_symlinks_or_loops(abs_p, label=label)
+        except ValueError as exc:
+            if error_cls is ValueError:
+                raise
+            raise error_cls(str(exc)) from exc
+        if not abs_p.is_dir():
+            raise error_cls(f"Expected directory for {label}, found non-directory: {abs_p}")
+        return abs_p
+
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+    parts = abs_p.parts
+    if not parts or parts[0] != os.sep:
+        raise error_cls(f"Expected absolute POSIX path for {label}: {abs_p}")
+
+    cur_fd = _ORIG_OS_OPEN(os.sep, dir_flags)
+    cur_path = Path(os.sep)
+    try:
+        for idx, seg in enumerate(parts[1:]):
+            if not seg or seg in (".", ".."):
+                continue
+            cur_path = cur_path / seg
+            try:
+                next_fd = _ORIG_OS_OPEN(seg, dir_flags, dir_fd=cur_fd)
+            except FileNotFoundError:
+                created_here = False
+                if dmode is not None:
+                    with _UMASK_LOCK:
+                        old_umask = os.umask(0o777 & ~dmode)
+                        try:
+                            try:
+                                os.mkdir(seg, dmode, dir_fd=cur_fd)
+                                created_here = True
+                            except FileExistsError:
+                                pass
+                        finally:
+                            os.umask(old_umask)
+                else:
+                    try:
+                        os.mkdir(seg, 0o777, dir_fd=cur_fd)
+                        created_here = True
+                    except FileExistsError:
+                        pass
+                if created_here and created_out is not None:
+                    created_out.append(cur_path)
+                try:
+                    next_fd = _ORIG_OS_OPEN(seg, dir_flags, dir_fd=cur_fd)
+                except OSError as exc:
+                    if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                        raise error_cls(
+                            f"Refusing symlink or non-directory segment '{seg}' in {label}: {abs_p}"
+                        ) from exc
+                    raise
+            except OSError as exc:
+                if exc.errno == errno.ELOOP and idx == 0:
+                    top_path = Path(os.sep) / seg
+                    darwin_p = _is_trusted_darwin_root_symlink(top_path, os.lstat(str(top_path)))
+                    if darwin_p is not None:
+                        next_fd = _open_darwin_trusted_root_fd(darwin_p, dir_flags)
+                    else:
+                        raise error_cls(
+                            f"Refusing symlink directory in {label}: {top_path}"
+                        ) from exc
+                elif exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise error_cls(
+                        f"Refusing symlink or non-directory segment '{seg}' in {label}: {abs_p}"
+                    ) from exc
+                else:
+                    raise
+            os.close(cur_fd)
+            cur_fd = next_fd
+    finally:
+        if cur_fd >= 0:
+            try:
+                os.close(cur_fd)
+            except OSError:
+                pass
+    try:
+        _check_no_symlinks_or_loops(abs_p, label=label)
+    except ValueError as exc:
+        if error_cls is ValueError:
+            raise
+        raise error_cls(str(exc)) from exc
+    return abs_p
+
+
 def ensure_safe_dir_non_pfh(
     dir_path: Union[Path, str],
     *,
@@ -282,15 +565,7 @@ def ensure_safe_dir_non_pfh(
     if target.exists() and not target.is_dir():
         raise ValueError(f"Expected directory for {label}, found non-directory: {target}")
     if not target.exists():
-        if os.name == "posix":
-            with _UMASK_LOCK:
-                old_umask = os.umask(0o777 & ~dmode)
-                try:
-                    target.mkdir(mode=dmode, parents=True, exist_ok=True)
-                finally:
-                    os.umask(old_umask)
-        else:
-            target.mkdir(parents=True, exist_ok=True)
+        mkdir_parents_pinned(target, mode=dmode, label=label)
     _check_no_symlinks_or_loops(target, label=label)
     if not target.is_dir():
         raise ValueError(f"Expected directory for {label}, found non-directory: {target}")
@@ -309,8 +584,10 @@ def open_for_write_non_pfh(
 ) -> Iterator[Any]:
     """
     Safely write a file without PFH: validate all ancestors against symlinks/loops,
-    create missing parents under restricted dir umask, create a staging temp file
-    with owner-only POSIX perms under `_UMASK_LOCK`, and atomically replace target.
+    create missing parents via per-segment ``dir_fd`` traversal under restricted dir umask,
+    pin parent ``dir_fd`` (``O_DIRECTORY | O_NOFOLLOW``), verify ``(st_dev, st_ino)`` parent
+    identity and ``dir_fd`` target invariants before ``dir_fd``-pinned ``os.replace``, and
+    clean up FDs/temp files on ``BaseException`` (including ``KeyboardInterrupt``).
     """
     dmode = _validate_posix_mode(dir_mode, label="dir_mode")
     fmode = _validate_posix_mode(file_mode, label="file_mode")
@@ -330,70 +607,129 @@ def open_for_write_non_pfh(
             raise ValueError(f"Refusing non-regular file for {label}: {target}")
         _reject_hardlinked_regular_file(st, target, label=label)
 
-    tmp_path: Optional[Path] = None
+    open_parent = (
+        _resolve_open_parent_dir_db(target.parent, label=label)
+        if os.name == "posix"
+        else target.parent
+    )
+    tmp_name = f".{target.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+    tmp_path = open_parent / tmp_name
+    replace_target = open_parent / target.name
+    open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    parent_dir_fd = -1
+    if os.name == "posix":
+        parent_dir_fd = open_dir_pinned_nofollow(target.parent, label=label, error_cls=ValueError)
+
+    fd = -1
     fh: Any = None
+    tmp_created = False
+    tmp_unlink = True
     try:
+        parent_st_orig = os.fstat(parent_dir_fd) if parent_dir_fd >= 0 else None
         if os.name == "posix":
             with _UMASK_LOCK:
                 old_umask = os.umask(0o777 & ~fmode)
                 try:
-                    fh = tempfile.NamedTemporaryFile(
-                        mode="w",
-                        encoding=encoding,
-                        newline=newline,
-                        dir=str(target.parent),
-                        prefix=f".{target.name}.",
-                        suffix=".tmp",
-                        delete=False,
-                    )
+                    if parent_dir_fd >= 0 and _dir_fd_supported(os.open):
+                        fd = os.open(tmp_name, open_flags, fmode, dir_fd=parent_dir_fd)
+                    else:
+                        fd = os.open(str(tmp_path), open_flags, fmode)
                 finally:
                     os.umask(old_umask)
         else:
-            fh = tempfile.NamedTemporaryFile(
-                mode="w",
-                encoding=encoding,
-                newline=newline,
-                dir=str(target.parent),
-                prefix=f".{target.name}.",
-                suffix=".tmp",
-                delete=False,
-            )
-        tmp_path = Path(fh.name)
+            fd = os.open(str(tmp_path), open_flags, fmode)
+        tmp_created = True
+        fst_tmp = os.fstat(fd)
+        if not stat.S_ISREG(fst_tmp.st_mode):
+            raise ValueError(f"Refusing non-regular temp file for {label}: {tmp_path}")
+        _reject_hardlinked_regular_file(fst_tmp, tmp_path, label=f"{label} staging file")
+        if os.name == "posix" and hasattr(os, "fchmod"):
+            os.fchmod(fd, fmode)
+        fh = os.fdopen(fd, "w", encoding=encoding, newline=newline)
+        fd = -1
         yield fh
         fh.flush()
         if hasattr(fh, "fileno"):
-            fst_tmp = os.fstat(fh.fileno())
-            if not stat.S_ISREG(fst_tmp.st_mode):
-                raise ValueError(f"Refusing non-regular temp file for {label}: {tmp_path}")
-            _reject_hardlinked_regular_file(fst_tmp, tmp_path, label=f"{label} staging file")
-            if os.name == "posix" and hasattr(os, "fchmod"):
-                os.fchmod(fh.fileno(), fmode)
+            os.fsync(fh.fileno())
         fh.close()
         fh = None
-        if os.name == "posix" and not hasattr(os, "fchmod"):
-            if fmode == 0o600:
-                _chmod_0600_if_exists(tmp_path)
-            else:
-                os.chmod(tmp_path, fmode)
+
         _check_no_symlinks_or_loops(target, label=label)
-        if os.path.lexists(str(target)):
-            st_final = os.lstat(target)
+        if parent_st_orig is not None:
+            chk_fd = open_dir_pinned_nofollow(target.parent, label=label, error_cls=ValueError)
+            try:
+                st_cur_parent = os.fstat(chk_fd)
+            finally:
+                os.close(chk_fd)
+            if not stat.S_ISDIR(st_cur_parent.st_mode):
+                raise ValueError(f"Refusing symlink or non-directory parent for {label}: {open_parent}")
+            if (st_cur_parent.st_dev, st_cur_parent.st_ino) != (parent_st_orig.st_dev, parent_st_orig.st_ino):
+                raise ValueError(
+                    f"Refusing atomic replace because parent directory changed mid-write for {label}: {open_parent}"
+                )
+        st_final: Optional[os.stat_result] = None
+        if parent_dir_fd >= 0 and _lstat_supports_dir_fd(os.lstat):
+            try:
+                st_final = os.lstat(target.name, dir_fd=parent_dir_fd)
+            except FileNotFoundError:
+                st_final = None
+        elif os.path.lexists(str(replace_target)):
+            st_final = os.lstat(replace_target)
+        if st_final is not None:
             if stat.S_ISLNK(st_final.st_mode):
                 raise ValueError(f"Refusing symlink {label}: {target}")
             if not stat.S_ISREG(st_final.st_mode):
                 raise ValueError(f"Refusing non-regular file for {label}: {target}")
             _reject_hardlinked_regular_file(st_final, target, label=label)
-        os.replace(tmp_path, target)
-        tmp_path = None
+        if parent_dir_fd >= 0 and _replace_supports_dir_fd(os.replace):
+            os.replace(tmp_name, target.name, src_dir_fd=parent_dir_fd, dst_dir_fd=parent_dir_fd)
+        else:
+            os.replace(tmp_path, replace_target)
+        tmp_unlink = False
+        if parent_dir_fd >= 0:
+            try:
+                os.fsync(parent_dir_fd)
+            except OSError:
+                pass
+    except BaseException:
+        if fh is not None:
+            try:
+                fh.close()
+            except Exception:
+                pass
+            fh = None
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            fd = -1
+        if tmp_created and tmp_unlink:
+            if parent_dir_fd >= 0 and _dir_fd_supported(os.unlink):
+                try:
+                    os.unlink(tmp_name, dir_fd=parent_dir_fd)
+                except OSError:
+                    pass
+            elif os.path.lexists(str(tmp_path)):
+                try:
+                    os.unlink(str(tmp_path))
+                except OSError:
+                    pass
+        raise
     finally:
         if fh is not None:
             try:
                 fh.close()
             except Exception:
                 pass
-        if tmp_path is not None:
+        if fd >= 0:
             try:
-                tmp_path.unlink(missing_ok=True)
+                os.close(fd)
+            except OSError:
+                pass
+        if parent_dir_fd >= 0:
+            try:
+                os.close(parent_dir_fd)
             except OSError:
                 pass
 
@@ -511,75 +847,220 @@ def _copy_snapshot_file_0600(
                     _stat_regular_snapshot_file(src, label=label, allow_missing=allow_missing_src)
                     return None
         else:
-            open_read_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+            open_read_flags = (
+                os.O_RDONLY
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_NONBLOCK", 0)
+                | getattr(os, "O_BINARY", 0)
+            )
+            src_parent_fd = -1
+            src_parent_st_pre: Optional[os.stat_result] = None
             try:
-                src_fd = os.open(str(src), open_read_flags)
-            except FileNotFoundError:
-                if allow_missing_src:
-                    return None
-                raise
-            except OSError as exc:
-                if exc.errno == errno.ELOOP:
-                    raise ValueError(f"Refusing symlink {label}: {src}") from exc
-                raise
+                if os.name == "posix":
+                    try:
+                        pin_src_fd = open_dir_pinned_nofollow(
+                            src.parent, label=f"{label} parent", error_cls=ValueError
+                        )
+                    except FileNotFoundError:
+                        if allow_missing_src:
+                            return None
+                        raise
+                    if _dir_fd_supported(os.open):
+                        src_parent_fd = pin_src_fd
+                        src_parent_st_pre = os.fstat(src_parent_fd)
+                    else:
+                        try:
+                            src_parent_st_pre = os.fstat(pin_src_fd)
+                        finally:
+                            os.close(pin_src_fd)
+                try:
+                    if src_parent_fd >= 0 and _dir_fd_supported(os.open):
+                        src_fd = os.open(src.name, open_read_flags, dir_fd=src_parent_fd)
+                    else:
+                        src_fd = os.open(str(src), open_read_flags)
+                except FileNotFoundError:
+                    if allow_missing_src:
+                        return None
+                    raise
+                except OSError as exc:
+                    if exc.errno == errno.ELOOP:
+                        raise ValueError(f"Refusing symlink {label}: {src}") from exc
+                    if exc.errno == getattr(errno, "ENXIO", -1):
+                        raise ValueError(f"Refusing non-regular file for {label}: {src}") from exc
+                    raise
+            finally:
+                if src_parent_fd >= 0:
+                    try:
+                        os.close(src_parent_fd)
+                    except OSError:
+                        pass
             fst_src = os.fstat(src_fd)
             if not stat.S_ISREG(fst_src.st_mode):
                 raise ValueError(f"Refusing non-regular file for {label}: {src}")
             _reject_hardlinked_regular_file(fst_src, src, label=label)
+            if src_parent_st_pre is not None:
+                chk_src_fd = open_dir_pinned_nofollow(
+                    src.parent, label=f"{label} parent", error_cls=ValueError
+                )
+                try:
+                    src_parent_st_post = os.fstat(chk_src_fd)
+                finally:
+                    os.close(chk_src_fd)
+                if (src_parent_st_post.st_dev, src_parent_st_post.st_ino) != (
+                    src_parent_st_pre.st_dev,
+                    src_parent_st_pre.st_ino,
+                ):
+                    raise ValueError(
+                        f"Concurrent parent directory replacement detected while reading {label}: {src}"
+                    )
             if (fst_src.st_dev, fst_src.st_ino) != expected_dev_ino:
                 _stat_regular_snapshot_file(src, label=label, allow_missing=allow_missing_src)
                 return None
             src_fh = os.fdopen(src_fd, "rb")
             src_fd = -1
 
-        tmp_dst = dst.parent / f".{dst.name}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
+        open_parent = (
+            _resolve_open_parent_dir_db(dst.parent, label=f"{label} snapshot")
+            if os.name == "posix"
+            else dst.parent
+        )
+        tmp_name = f".{dst.name}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
+        tmp_dst = open_parent / tmp_name
+        replace_dst = open_parent / dst.name
         open_write_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-        try:
-            if os.name == "posix":
-                with _UMASK_LOCK:
-                    prev_umask = os.umask(0o177)
-                    try:
-                        dst_fd = os.open(str(tmp_dst), open_write_flags, 0o600)
-                    finally:
-                        os.umask(prev_umask)
-            else:
-                dst_fd = os.open(str(tmp_dst), open_write_flags, 0o600)
-        except OSError as exc:
-            if exc.errno == errno.ELOOP:
-                raise ValueError(
-                    f"Refusing symlink {label} snapshot destination: {tmp_dst}"
-                ) from exc
-            raise
-        created_tmp = True
-        fst_dst = os.fstat(dst_fd)
-        if not stat.S_ISREG(fst_dst.st_mode):
-            raise ValueError(
-                f"Refusing non-regular file for {label} snapshot staging file: {tmp_dst}"
+        parent_dir_fd = -1
+        parent_st_orig: Optional[os.stat_result] = None
+        if os.name == "posix":
+            pin_fd = open_dir_pinned_nofollow(
+                dst.parent, label=f"{label} snapshot", error_cls=ValueError
             )
-        _reject_hardlinked_regular_file(fst_dst, tmp_dst, label=f"{label} snapshot staging file")
-        if os.name == "posix" and hasattr(os, "fchmod"):
-            os.fchmod(dst_fd, 0o600)
+            if _dir_fd_supported(os.open):
+                parent_dir_fd = pin_fd
+                parent_st_orig = os.fstat(parent_dir_fd)
+            else:
+                try:
+                    parent_st_orig = os.fstat(pin_fd)
+                finally:
+                    os.close(pin_fd)
+        try:
+            try:
+                if os.name == "posix":
+                    with _UMASK_LOCK:
+                        prev_umask = os.umask(0o177)
+                        try:
+                            if parent_dir_fd >= 0 and _dir_fd_supported(os.open):
+                                dst_fd = os.open(tmp_name, open_write_flags, 0o600, dir_fd=parent_dir_fd)
+                            else:
+                                dst_fd = os.open(str(tmp_dst), open_write_flags, 0o600)
+                        finally:
+                            os.umask(prev_umask)
+                else:
+                    dst_fd = os.open(str(tmp_dst), open_write_flags, 0o600)
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    raise ValueError(
+                        f"Refusing symlink {label} snapshot destination: {tmp_dst}"
+                    ) from exc
+                raise
+            created_tmp = True
+            fst_dst = os.fstat(dst_fd)
+            if not stat.S_ISREG(fst_dst.st_mode):
+                raise ValueError(
+                    f"Refusing non-regular file for {label} snapshot staging file: {tmp_dst}"
+                )
+            _reject_hardlinked_regular_file(fst_dst, tmp_dst, label=f"{label} snapshot staging file")
+            if os.name == "posix" and hasattr(os, "fchmod"):
+                os.fchmod(dst_fd, 0o600)
 
-        dst_fh = os.fdopen(dst_fd, "wb")
-        dst_fd = -1
+            dst_fh = os.fdopen(dst_fd, "wb")
+            dst_fd = -1
 
-        bytes_copied = 0
-        while True:
-            chunk = src_fh.read(1024 * 1024)
-            if not chunk:
-                break
-            dst_fh.write(chunk)
-            bytes_copied += len(chunk)
-        dst_fh.flush()
-        os.fsync(dst_fh.fileno())
-        dst_fh.close()
-        dst_fh = None
+            bytes_copied = 0
+            while True:
+                chunk = src_fh.read(1024 * 1024)
+                if not chunk:
+                    break
+                dst_fh.write(chunk)
+                bytes_copied += len(chunk)
+            dst_fh.flush()
+            os.fsync(dst_fh.fileno())
+            dst_fh.close()
+            dst_fh = None
 
-        _assert_safe_snapshot_destination(dst, label=label)
-        os.replace(tmp_dst, dst)
-        created_tmp = False
-        return bytes_copied
-    except Exception:
+            _assert_safe_snapshot_destination(dst, label=label)
+            if parent_st_orig is not None:
+                chk_fd = open_dir_pinned_nofollow(
+                    dst.parent, label=f"{label} snapshot", error_cls=ValueError
+                )
+                try:
+                    st_cur_parent = os.fstat(chk_fd)
+                finally:
+                    os.close(chk_fd)
+                if not stat.S_ISDIR(st_cur_parent.st_mode):
+                    raise ValueError(
+                        f"Refusing symlink or non-directory parent for {label} snapshot: {open_parent}"
+                    )
+                if (st_cur_parent.st_dev, st_cur_parent.st_ino) != (
+                    parent_st_orig.st_dev,
+                    parent_st_orig.st_ino,
+                ):
+                    raise ValueError(
+                        f"Refusing atomic replace because parent directory changed mid-write for "
+                        f"{label} snapshot: {open_parent}"
+                    )
+            st_pre_dst: Optional[os.stat_result] = None
+            if parent_dir_fd >= 0 and _lstat_supports_dir_fd(os.lstat):
+                try:
+                    st_pre_dst = os.lstat(dst.name, dir_fd=parent_dir_fd)
+                except FileNotFoundError:
+                    st_pre_dst = None
+            elif os.path.lexists(str(replace_dst)):
+                st_pre_dst = os.lstat(replace_dst)
+            if st_pre_dst is not None:
+                if stat.S_ISLNK(st_pre_dst.st_mode) or not stat.S_ISREG(st_pre_dst.st_mode):
+                    raise ValueError(f"Refusing non-regular or symlink {label} snapshot destination: {dst}")
+                _reject_hardlinked_regular_file(st_pre_dst, dst, label=f"{label} snapshot destination")
+            if parent_dir_fd >= 0 and _replace_supports_dir_fd(os.replace):
+                os.replace(tmp_name, dst.name, src_dir_fd=parent_dir_fd, dst_dir_fd=parent_dir_fd)
+            else:
+                os.replace(tmp_dst, replace_dst)
+            created_tmp = False
+            if parent_dir_fd >= 0:
+                try:
+                    os.fsync(parent_dir_fd)
+                except OSError:
+                    pass
+            return bytes_copied
+        except BaseException:
+            if dst_fh is not None:
+                try:
+                    dst_fh.close()
+                except Exception:
+                    pass
+                dst_fh = None
+            if dst_fd >= 0:
+                try:
+                    os.close(dst_fd)
+                except OSError:
+                    pass
+                dst_fd = -1
+            if created_tmp:
+                if parent_dir_fd >= 0 and _dir_fd_supported(os.unlink):
+                    try:
+                        os.unlink(tmp_name, dir_fd=parent_dir_fd)
+                    except OSError:
+                        pass
+                elif tmp_dst is not None:
+                    _unlink_snapshot_artifact_best_effort(tmp_dst)
+                created_tmp = False
+            raise
+        finally:
+            if parent_dir_fd >= 0:
+                try:
+                    os.close(parent_dir_fd)
+                except OSError:
+                    pass
+    except BaseException:
         if dst_fh is not None:
             try:
                 dst_fh.close()
@@ -714,7 +1195,7 @@ def copy_readonly_duckdb_snapshot(
 
             _unlink_snapshot_artifact_best_effort(dst_path)
             _unlink_snapshot_artifact_best_effort(dst_wal)
-    except Exception:
+    except BaseException:
         _unlink_snapshot_artifact_best_effort(dst_path)
         _unlink_snapshot_artifact_best_effort(dst_wal)
         raise
@@ -770,7 +1251,7 @@ class VppDatabase:
             try:
                 self._apply_resource_pragmas()
                 self.initialize_schema()
-            except Exception:
+            except BaseException:
                 try:
                     self._conn.close()
                 except Exception:
@@ -821,7 +1302,7 @@ class VppDatabase:
                 self.initialize_schema()
                 _chmod_0600_if_exists(path)
                 _chmod_0600_if_exists(Path(f"{path}.wal"))
-        except Exception:
+        except BaseException:
             try:
                 with self._private_umask_if_writable():
                     self._conn.close()

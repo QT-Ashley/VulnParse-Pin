@@ -14,17 +14,19 @@ from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from vulnparse_pin.app.output import _append_rechained_ledger_events_to_db
+from vulnparse_pin.app.runtime_helpers import validate_uncreated_ancestor
 from vulnparse_pin.core.classes.decision_reasons import DecisionReasonCodes
 from vulnparse_pin.core.classes.execution_manifest import LedgerService
 from vulnparse_pin.core.deferral_tx import restore_db_run_snapshot, snapshot_db_run_state
 from vulnparse_pin.core.handoff import (
     _atomic_restore_bytes,
-    _cleanup_missing_dirs,
     _collect_missing_dirs,
     _safe_unlink_regular_file,
     _snapshot_existing_regular_bytes,
+    regular_file_matches_snapshot_strict,
+    safe_rmdir_pinned,
 )
-from vulnparse_pin.io.pfhandler import FilePathError
+from vulnparse_pin.io.pfhandler import _UMASK_LOCK, FilePathError
 from vulnparse_pin.mcp.handlers import _tools_attr
 from vulnparse_pin.mcp.handlers.common import (
     _HANDOFF_ID_RE,
@@ -33,7 +35,8 @@ from vulnparse_pin.mcp.handlers.common import (
     _resolve_run_id,
     _tool_result,
 )
-from vulnparse_pin.storage.db import _check_no_symlinks_or_loops
+from vulnparse_pin.mcp.handlers.defer_export_handlers import _assert_not_hardlinked_regular_path
+from vulnparse_pin.storage.db import _check_no_symlinks_or_loops, mkdir_parents_pinned
 from vulnparse_pin.storage.repositories import (
     _table_exists,
     list_triage_runs,
@@ -234,6 +237,13 @@ class McpTriageHandlersMixin:
         norm_dir = self.pfh.normalize(raw_dir)
         if self.pfh.enforce_roots_on_write:
             self.pfh._assert_within_roots(norm_dir, "Triage plan output directory")
+        validate_uncreated_ancestor(
+            norm_dir,
+            label="Triage plan output directory",
+            require_write=True,
+            forbid_symlinks=self.pfh.forbid_symlinks_write,
+            is_dir_target=True,
+        )
         if os.path.lexists(str(norm_dir)) and not norm_dir.is_dir():
             raise FilePathError(
                 f"Triage plan output directory path exists and is not a directory: {norm_dir.name}"
@@ -250,6 +260,7 @@ class McpTriageHandlersMixin:
                     raise FilePathError(
                         f"Refusing non-regular or symlink triage kit file: {probe_name}"
                     )
+                _assert_not_hardlinked_regular_path(cand, label=f"Triage plan {probe_name}")
             self._assert_export_target_not_protected(cand)
 
         for sub_name in _KIT_SUBDIRS:
@@ -281,6 +292,7 @@ class McpTriageHandlersMixin:
                         raise FilePathError(
                             f"Refusing non-regular or symlink file inside triage kit '{sub_name}': {child_name}"
                         )
+                    _assert_not_hardlinked_regular_path(child, label=f"Triage kit '{sub_name}/{child_name}'")
                     self._assert_export_target_not_protected(child)
         return norm_dir
 
@@ -391,243 +403,258 @@ class McpTriageHandlersMixin:
             )
             table_exists_fn = _tools_attr("_table_exists", _table_exists)
 
+            self._prevalidate_db_run(req_run, require_runs=True)
             db_ctx = self._open_db_rw() if record_in_db else self._open_db_ro()
             written_paths: Dict[str, str] = {}
             ledger_events_appended = 0
 
-            with db_ctx as db:
-                run_id, _, _ = _resolve_run_id(db, req_run)
-                plan = build_plan_fn(
-                    db,
-                    run_id=run_id,
-                    strict_4factor=strict_4factor,
-                    include_14day=include_14day,
-                    cves=parsed_cves,
-                    asset_ids=parsed_assets,
-                    handoff_id_or_payload=handoff_id,
-                    allow_handoff_file_fallback=False,
-                    collection_workspace=collection_workspace,
-                    min_free_mb=min_free_mb,
-                    max_artifact_mb=max_artifact_mb,
-                    max_bundle_mb=max_bundle_mb,
-                    ml_mode=ml_mode,
-                )
+            fmode = int(self.pfh.file_mode) if self.pfh.file_mode is not None else 0o600
+            out_missing_dirs: List[Path] = []
+            out_preexisting_paths: set[Path] = set()
+            out_preexisting_dirs: set[Path] = set()
+            out_preexisting_bytes: Dict[Path, Tuple[Optional[bytes], int]] = {}
+            db_snapshot = None
+            mutated = False
+            rolled_back = False
 
-                triage_id = str(plan["triage_id"])
-                plan_sha256 = str(plan.get("plan_sha256") or "")
-                summary = plan.get("summary") if isinstance(plan.get("summary"), dict) else {}
-
-                fmode = int(self.pfh.file_mode) if self.pfh.file_mode is not None else 0o600
-                out_missing_dirs: List[Path] = []
-                out_preexisting_paths: set[Path] = set()
-                out_preexisting_dirs: set[Path] = set()
-                out_preexisting_bytes: Dict[Path, Tuple[Optional[bytes], int]] = {}
-                if norm_out_dir is not None:
-                    out_missing_dirs = _collect_missing_dirs(norm_out_dir)
-                    if norm_out_dir.is_dir():
-                        for root_s, dnames, fnames in os.walk(norm_out_dir):
-                            for dn in dnames:
-                                out_preexisting_dirs.add(Path(root_s) / dn)
-                            for fn in fnames:
-                                out_preexisting_paths.add(Path(root_s) / fn)
-                        snap_total = 0
-                        snap_candidates: List[Path] = [norm_out_dir / fn for fn in _KIT_TOP_FILES]
-                        for sub_name in _KIT_SUBDIRS:
-                            sub_d = norm_out_dir / sub_name
-                            if sub_d.is_dir() and not sub_d.is_symlink():
-                                for child_name in sorted(os.listdir(sub_d)):
-                                    snap_candidates.append(sub_d / child_name)
-                        for cand_p in snap_candidates:
-                            if not os.path.lexists(str(cand_p)):
-                                continue
-                            st_p = os.lstat(str(cand_p))
-                            if stat.S_ISLNK(st_p.st_mode) or not stat.S_ISREG(st_p.st_mode):
-                                raise FilePathError(
-                                    f"Refusing non-regular or symlink pre-existing triage kit file: {cand_p.name}"
-                                )
-                            if snap_total + st_p.st_size > _MAX_ROLLBACK_SNAPSHOT_BYTES:
-                                raise ValueError(
-                                    f"Pre-existing files in '{norm_out_dir.name}' exceed rollback snapshot budget."
-                                )
-                            existed, orig_b = _snapshot_existing_regular_bytes(cand_p)
-                            if existed:
-                                if orig_b is None:
-                                    raise ValueError(
-                                        f"Pre-existing file '{cand_p.name}' exceeds 16 MiB rollback snapshot cap; "
-                                        "refusing to overwrite without restorable snapshot."
-                                    )
-                                snap_total += len(orig_b)
-                                out_preexisting_bytes[cand_p] = (orig_b, stat.S_IMODE(st_p.st_mode) or fmode)
-
-                db_snapshot = None
-                prev_triage_row: Optional[Tuple[Tuple[str, ...], Tuple[Any, ...]]] = None
-                if record_in_db:
-                    db_snapshot = snapshot_db_fn(
-                        db,
-                        run_id,
-                        run_columns=(),
-                        tables=("ledger_events",),
-                    )
-                    if table_exists_fn(db.conn, "triage_runs"):
-                        cur_prev = db.execute(
-                            "SELECT * FROM triage_runs WHERE run_id = ? AND triage_id = ?",
-                            [run_id, triage_id],
-                        )
-                        row_prev = cur_prev.fetchone()
-                        if row_prev is not None and cur_prev.description:
-                            prev_triage_row = (
-                                tuple(str(d[0]) for d in cur_prev.description),
-                                tuple(row_prev),
-                            )
-
+            def _rollback_triage_kit_fs(rb_errors: List[str]) -> None:
+                if norm_out_dir is None:
+                    return
                 try:
-                    if record_in_db:
-                        save_tr_fn(
-                            db,
-                            run_id=run_id,
-                            plan=plan,
-                            bundle_path=str(norm_out_dir) if norm_out_dir is not None else None,
-                            metadata={
-                                "source": "mcp",
-                                "output_dir": str(norm_out_dir) if norm_out_dir is not None else None,
-                            },
-                        )
-                        ledger = LedgerService()
-                        ledger.append_event(
-                            component="MCP",
-                            event_type="MCP_TRIAGE_PLAN_CREATED",
-                            subject_ref=f"triage:{triage_id}",
-                            reason_code=DecisionReasonCodes.PASS_EXECUTION_COMPLETED,
-                            reason_text=(
-                                f"MCP created BOD 26-04 TriagePlan@1.0 '{triage_id}' for run '{run_id}' "
-                                f"({int(summary.get('target_count') or 0)} asset target(s), "
-                                f"{int(summary.get('finding_count') or 0)} finding(s))."
-                            ),
-                            evidence={
-                                "triage_id": triage_id,
-                                "run_id": run_id,
-                                "plan_sha256": plan_sha256,
-                                "status": plan.get("status"),
-                                "target_count": int(summary.get("target_count") or 0),
-                                "finding_count": int(summary.get("finding_count") or 0),
-                                "playbook_ids": list(plan.get("playbook_ids") or []),
-                                "output_dir": str(norm_out_dir) if norm_out_dir is not None else None,
-                            },
-                        )
-                        ledger_ctx = SimpleNamespace(services=SimpleNamespace(ledger=ledger))
-                        ledger_events_appended = int(ledger_append_fn(db, run_id, ledger_ctx) or 0)
+                    _check_no_symlinks_or_loops(norm_out_dir, label="triage kit output_dir")
+                    dir_ok = os.path.lexists(str(norm_out_dir))
+                    if dir_ok:
+                        st_top_rb = os.lstat(str(norm_out_dir))
+                        if stat.S_ISLNK(st_top_rb.st_mode) or not stat.S_ISDIR(st_top_rb.st_mode):
+                            raise FilePathError(f"Refusing symlink or non-directory output_dir during rollback: {norm_out_dir.name}")
+                except Exception as top_rb_exc:
+                    rb_errors.append(f"Triage kit filesystem rollback failed: {top_rb_exc}")
+                    dir_ok = False
+                if dir_ok:
+                    for root_s, dirs, fnames in os.walk(norm_out_dir, topdown=False, followlinks=False):
+                        for fn in fnames:
+                            fpath = Path(root_s) / fn
+                            if fpath not in out_preexisting_paths and os.path.lexists(str(fpath)):
+                                try:
+                                    st_f = os.lstat(str(fpath))
+                                    if stat.S_ISLNK(st_f.st_mode) or not stat.S_ISREG(st_f.st_mode):
+                                        raise FilePathError(f"Refusing symlink or non-regular entry during triage kit rollback: {fn}")
+                                    if os.name == "posix" and int(getattr(st_f, "st_nlink", 1)) > 1:
+                                        raise FilePathError(f"Refusing hardlinked file during triage kit rollback (st_nlink={st_f.st_nlink}): {fn}")
+                                    _safe_unlink_regular_file(fpath, label=f"triage kit '{fn}'")
+                                except Exception as fn_rb_exc:
+                                    rb_errors.append(f"Triage kit rollback failed ({fn}): {fn_rb_exc}")
+                        for dname in dirs:
+                            dpath = Path(root_s) / dname
+                            if os.path.lexists(str(dpath)):
+                                try:
+                                    st_d = os.lstat(str(dpath))
+                                    if stat.S_ISLNK(st_d.st_mode) or not stat.S_ISDIR(st_d.st_mode):
+                                        raise FilePathError(f"Refusing symlink or non-directory subdirectory during triage kit rollback: {dname}")
+                                    if dpath not in out_preexisting_dirs:
+                                        safe_rmdir_pinned(dpath, allow_concurrent_nonempty=False, label="triage kit subdirectory")
+                                except Exception as dn_rb_exc:
+                                    rb_errors.append(f"Triage kit subdir rollback failed ({dname}): {dn_rb_exc}")
+                    for orig_path, (orig_b, orig_mode) in out_preexisting_bytes.items():
+                        try:
+                            if orig_b is None:
+                                raise ValueError(f"Missing rollback snapshot bytes for pre-existing kit file: {orig_path.name}")
+                            if not regular_file_matches_snapshot_strict(orig_path, orig_b, label=f"triage kit '{orig_path.name}'"):
+                                dmode = int(self.pfh.dir_mode) if self.pfh.dir_mode is not None else 0o700
+                                mkdir_parents_pinned(orig_path.parent, mode=dmode if os.name == "posix" else None, label=f"triage kit '{orig_path.name}' parent", error_cls=FilePathError)
+                                _atomic_restore_bytes(orig_path, orig_b, fmode=orig_mode, label=f"triage kit '{orig_path.name}'")
+                        except Exception as orig_rb_exc:
+                            rb_errors.append(f"Triage kit restore failed ({orig_path.name}): {orig_rb_exc}")
+                for dpath in out_missing_dirs:
+                    try:
+                        safe_rmdir_pinned(dpath, allow_concurrent_nonempty=False, label="triage kit directory")
+                    except Exception as md_rb_exc:
+                        rb_errors.append(f"Triage kit dir cleanup failed ({dpath.name}): {md_rb_exc}")
+
+            try:
+                with db_ctx as db:
+                    run_id, _, _ = _resolve_run_id(db, req_run)
+                    plan = build_plan_fn(
+                        db,
+                        run_id=run_id,
+                        strict_4factor=strict_4factor,
+                        include_14day=include_14day,
+                        cves=parsed_cves,
+                        asset_ids=parsed_assets,
+                        handoff_id_or_payload=handoff_id,
+                        allow_handoff_file_fallback=False,
+                        collection_workspace=collection_workspace,
+                        min_free_mb=min_free_mb,
+                        max_artifact_mb=max_artifact_mb,
+                        max_bundle_mb=max_bundle_mb,
+                        ml_mode=ml_mode,
+                    )
+
+                    triage_id = str(plan["triage_id"])
+                    plan_sha256 = str(plan.get("plan_sha256") or "")
+                    summary = plan.get("summary") if isinstance(plan.get("summary"), dict) else {}
 
                     if norm_out_dir is not None:
-                        kit_written = write_kit_fn(plan, norm_out_dir, pfh=self.pfh)
-                        for rel_k, abs_v in kit_written.items():
-                            written_paths[str(rel_k)] = str(abs_v)
-                except Exception as orig_exc:
-                    rb_errors: List[str] = []
-                    if norm_out_dir is not None:
+                        _check_no_symlinks_or_loops(norm_out_dir, label="triage kit output_dir")
+                        out_missing_dirs = _collect_missing_dirs(norm_out_dir)
                         try:
-                            if norm_out_dir.is_dir():
-                                for root_s, dirs, fnames in os.walk(norm_out_dir, topdown=False):
-                                    for fn in fnames:
-                                        fpath = Path(root_s) / fn
-                                        if fpath not in out_preexisting_paths and os.path.lexists(str(fpath)):
-                                            st_f = os.lstat(fpath)
-                                            if stat.S_ISREG(st_f.st_mode):
-                                                _safe_unlink_regular_file(fpath, label=f"triage kit '{fn}'")
-                                    for dname in dirs:
-                                        dpath = Path(root_s) / dname
-                                        if dpath not in out_preexisting_dirs:
-                                            try:
-                                                dpath.rmdir()
-                                            except OSError:
-                                                pass
-                                for orig_path, (orig_b, orig_mode) in out_preexisting_bytes.items():
+                            st_out_top: Optional[os.stat_result] = os.lstat(str(norm_out_dir))
+                        except FileNotFoundError:
+                            st_out_top = None
+                        except OSError as exc:
+                            raise FilePathError(
+                                f"Could not inspect triage kit output_dir '{norm_out_dir.name}': {exc}"
+                            ) from exc
+                        if st_out_top is not None:
+                            if stat.S_ISLNK(st_out_top.st_mode) or not stat.S_ISDIR(st_out_top.st_mode):
+                                raise FilePathError(
+                                    f"Refusing symlink or non-directory triage kit output_dir: {norm_out_dir.name}"
+                                )
+
+                            def _raise_kit_walk_err(walk_exc: OSError) -> None:
+                                raise FilePathError(
+                                    f"Could not walk triage kit output_dir '{norm_out_dir.name}': {walk_exc}"
+                                ) from walk_exc
+
+                            for root_s, dnames, fnames in os.walk(
+                                norm_out_dir, followlinks=False, onerror=_raise_kit_walk_err
+                            ):
+                                for dn in dnames:
+                                    dp_pre = Path(root_s) / dn
+                                    try:
+                                        st_dp = os.lstat(str(dp_pre))
+                                    except OSError as exc:
+                                        raise FilePathError(
+                                            f"Could not inspect triage kit subdirectory '{dn}': {exc}"
+                                        ) from exc
+                                    if stat.S_ISLNK(st_dp.st_mode) or not stat.S_ISDIR(st_dp.st_mode):
+                                        raise FilePathError(
+                                            f"Refusing pre-existing symlink directory in triage kit output_dir: {dn}"
+                                        )
+                                    out_preexisting_dirs.add(dp_pre)
+                                for fn in fnames:
+                                    fp_pre = Path(root_s) / fn
+                                    try:
+                                        st_fp = os.lstat(str(fp_pre))
+                                    except OSError as exc:
+                                        raise FilePathError(
+                                            f"Could not inspect triage kit file '{fn}': {exc}"
+                                        ) from exc
+                                    if stat.S_ISLNK(st_fp.st_mode) or not stat.S_ISREG(st_fp.st_mode):
+                                        raise FilePathError(
+                                            f"Refusing pre-existing symlink or non-regular file in triage kit output_dir: {fn}"
+                                        )
+                                    out_preexisting_paths.add(fp_pre)
+                            snap_total = 0
+                            snap_candidates: List[Path] = [norm_out_dir / fn for fn in _KIT_TOP_FILES]
+                            for sub_name in _KIT_SUBDIRS:
+                                sub_d = norm_out_dir / sub_name
+                                if sub_d.is_dir() and not sub_d.is_symlink():
+                                    for child_name in sorted(os.listdir(sub_d)):
+                                        snap_candidates.append(sub_d / child_name)
+                            for cand_p in snap_candidates:
+                                if not os.path.lexists(str(cand_p)):
+                                    continue
+                                st_p = os.lstat(str(cand_p))
+                                if stat.S_ISLNK(st_p.st_mode) or not stat.S_ISREG(st_p.st_mode):
+                                    raise FilePathError(
+                                        f"Refusing non-regular or symlink pre-existing triage kit file: {cand_p.name}"
+                                    )
+                                if snap_total + st_p.st_size > _MAX_ROLLBACK_SNAPSHOT_BYTES:
+                                    raise ValueError(
+                                        f"Pre-existing files in '{norm_out_dir.name}' exceed rollback snapshot budget."
+                                    )
+                                existed, orig_b = _snapshot_existing_regular_bytes(cand_p)
+                                if existed:
                                     if orig_b is None:
                                         raise ValueError(
-                                            f"Missing rollback snapshot bytes for pre-existing kit file: {orig_path.name}"
+                                            f"Pre-existing file '{cand_p.name}' exceeds 16 MiB rollback snapshot cap; "
+                                            "refusing to overwrite without restorable snapshot."
                                         )
-                                    needs_restore = not os.path.lexists(str(orig_path))
-                                    if not needs_restore:
-                                        st_cur = os.lstat(str(orig_path))
-                                        if stat.S_ISLNK(st_cur.st_mode) or not stat.S_ISREG(st_cur.st_mode):
-                                            raise ValueError(
-                                                f"Refusing to restore non-regular or symlink kit file: {orig_path.name}"
-                                            )
-                                        needs_restore = orig_path.read_bytes() != orig_b
-                                    if needs_restore:
-                                        orig_path.parent.mkdir(parents=True, exist_ok=True)
-                                        _atomic_restore_bytes(
-                                            orig_path,
-                                            orig_b,
-                                            fmode=orig_mode,
-                                            label=f"triage kit '{orig_path.name}'",
-                                        )
-                            _cleanup_missing_dirs(out_missing_dirs)
-                        except Exception as fs_rb_exc:
-                            rb_errors.append(f"Triage kit filesystem rollback failed: {fs_rb_exc}")
+                                    snap_total += len(orig_b)
+                                    out_preexisting_bytes[cand_p] = (orig_b, stat.S_IMODE(st_p.st_mode) or fmode)
 
-                    if record_in_db and db_snapshot is not None:
-                        def _restore_triage_row_in_tx() -> None:
-                            if not table_exists_fn(db.conn, "triage_runs"):
-                                return
-                            db.execute(
-                                "DELETE FROM triage_runs WHERE run_id = ? AND triage_id = ?",
-                                [run_id, triage_id],
+                    if record_in_db:
+                        db_snapshot = snapshot_db_fn(
+                            db,
+                            run_id,
+                            run_columns=(),
+                            tables=("triage_runs", "ledger_events"),
+                        )
+
+                    try:
+                        mutated = True
+                        if record_in_db:
+                            save_tr_fn(
+                                db,
+                                run_id=run_id,
+                                plan=plan,
+                                bundle_path=str(norm_out_dir) if norm_out_dir is not None else None,
+                                metadata={
+                                    "source": "mcp",
+                                    "output_dir": str(norm_out_dir) if norm_out_dir is not None else None,
+                                },
                             )
-                            if prev_triage_row is not None:
-                                p_cols, p_vals = prev_triage_row
-                                if not all(re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", c) for c in p_cols):
-                                    raise ValueError("Unsafe column identifier during triage_runs rollback.")
-                                qmarks = ", ".join(["?"] * len(p_cols))
-                                col_list = ", ".join(p_cols)
-                                db.execute(
-                                    f"INSERT INTO triage_runs ({col_list}) VALUES ({qmarks})",
-                                    list(p_vals),
-                                )
+                            ledger = LedgerService()
+                            ledger.append_event(
+                                component="MCP",
+                                event_type="MCP_TRIAGE_PLAN_CREATED",
+                                subject_ref=f"triage:{triage_id}",
+                                reason_code=DecisionReasonCodes.PASS_EXECUTION_COMPLETED,
+                                reason_text=(
+                                    f"MCP created BOD 26-04 TriagePlan@1.0 '{triage_id}' for run '{run_id}' "
+                                    f"({int(summary.get('target_count') or 0)} asset target(s), "
+                                    f"{int(summary.get('finding_count') or 0)} finding(s))."
+                                ),
+                                evidence={
+                                    "triage_id": triage_id,
+                                    "run_id": run_id,
+                                    "plan_sha256": plan_sha256,
+                                    "status": plan.get("status"),
+                                    "target_count": int(summary.get("target_count") or 0),
+                                    "finding_count": int(summary.get("finding_count") or 0),
+                                    "playbook_ids": list(plan.get("playbook_ids") or []),
+                                    "output_dir": str(norm_out_dir) if norm_out_dir is not None else None,
+                                },
+                            )
+                            ledger_ctx = SimpleNamespace(services=SimpleNamespace(ledger=ledger))
+                            ledger_events_appended = int(ledger_append_fn(db, run_id, ledger_ctx) or 0)
 
-                        try:
-                            if restore_db_fn is restore_db_run_snapshot:
-                                with db.transaction():
-                                    for tbl_snap in reversed(db_snapshot.table_snapshots):
-                                        if tbl_snap.table_name != "ledger_events":
-                                            raise ValueError(
-                                                f"Unexpected snapshot table during triage rollback: {tbl_snap.table_name!r}"
-                                            )
-                                        if table_exists_fn(db.conn, tbl_snap.table_name):
-                                            db.execute(
-                                                "DELETE FROM ledger_events WHERE run_id = ?",
-                                                [db_snapshot.run_id],
-                                            )
-                                    for tbl_snap in db_snapshot.table_snapshots:
-                                        if (
-                                            tbl_snap.existed_before
-                                            and tbl_snap.columns
-                                            and tbl_snap.rows
-                                            and table_exists_fn(db.conn, tbl_snap.table_name)
-                                        ):
-                                            if not all(
-                                                re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", c) for c in tbl_snap.columns
-                                            ):
-                                                raise ValueError("Unsafe column identifier during ledger rollback.")
-                                            qmarks = ", ".join(["?"] * len(tbl_snap.columns))
-                                            col_list = ", ".join(tbl_snap.columns)
-                                            db.conn.executemany(
-                                                f"INSERT INTO ledger_events ({col_list}) VALUES ({qmarks})",
-                                                list(tbl_snap.rows),
-                                            )
-                                    _restore_triage_row_in_tx()
-                            else:
+                        if norm_out_dir is not None:
+                            kit_written = write_kit_fn(plan, norm_out_dir, pfh=self.pfh)
+                            for rel_k, abs_v in kit_written.items():
+                                written_paths[str(rel_k)] = str(abs_v)
+                    except BaseException as orig_exc:
+                        rb_errors: List[str] = []
+                        _rollback_triage_kit_fs(rb_errors)
+                        if record_in_db and db_snapshot is not None:
+                            try:
                                 restore_db_fn(db, db_snapshot)
-                                with db.transaction():
-                                    _restore_triage_row_in_tx()
+                            except Exception as db_rb_exc:
+                                rb_errors.append(f"DuckDB rollback failed: {db_rb_exc}")
+                        rolled_back = True
+                        if rb_errors:
+                            raise RuntimeError(
+                                f"Triage plan creation failed ({orig_exc}) and rollback encountered error(s): "
+                                f"{'; '.join(rb_errors)}"
+                            ) from orig_exc
+                        raise
+            except BaseException as close_exc:
+                if mutated and not rolled_back:
+                    close_rb_errors: List[str] = []
+                    _rollback_triage_kit_fs(close_rb_errors)
+                    if record_in_db and db_snapshot is not None:
+                        try:
+                            with self._open_db_rw() as rb_db:
+                                restore_db_fn(rb_db, db_snapshot)
                         except Exception as db_rb_exc:
-                            rb_errors.append(f"DuckDB rollback failed: {db_rb_exc}")
-
-                    if rb_errors:
+                            close_rb_errors.append(f"DuckDB rollback failed: {db_rb_exc}")
+                    if close_rb_errors:
                         raise RuntimeError(
-                            f"Triage plan creation failed ({orig_exc}) and rollback encountered error(s): "
-                            f"{'; '.join(rb_errors)}"
-                        ) from orig_exc
-                    raise
+                            f"Triage plan DB close failed ({close_exc}) and rollback encountered error(s): "
+                            f"{'; '.join(close_rb_errors)}"
+                        ) from close_exc
+                raise
 
             structured: Dict[str, Any] = {
                 "triage_id": triage_id,

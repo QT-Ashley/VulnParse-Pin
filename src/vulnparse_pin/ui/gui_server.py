@@ -37,6 +37,7 @@ from vulnparse_pin.core.assets_context import (
     DecisionsRegistry,
     _to_json_compatible,
     _validate_against_schema,
+    assert_decision_target_not_protected,
     atomic_write_yaml_bytes,
     compute_yaml_target_sha256,
     discover_yaml_overlay_files,
@@ -51,9 +52,11 @@ from vulnparse_pin.core.assets_context import (
 from vulnparse_pin.core.classes.dataclass import RunContext, Services
 from vulnparse_pin.core.classes.decision_reasons import DecisionReasonCodes
 from vulnparse_pin.core.classes.execution_manifest import LedgerService
+from vulnparse_pin.app.runtime_helpers import validate_uncreated_ancestor
 from vulnparse_pin.core.deferral_tx import (
     DeferralOccConflictError,
     DeferralTxRequest,
+    _cleanup_new_lock_and_dirs_on_error,
     compute_file_sha256_pfh,
     execute_transactional_deferral,
     restore_db_run_snapshot,
@@ -70,6 +73,7 @@ from vulnparse_pin.core.handoff import (
     _safe_unlink_regular_file,
     _snapshot_existing_regular_bytes,
     build_remediation_handoff,
+    regular_file_matches_snapshot_strict,
     render_handoff_checklist,
     render_handoff_pr_brief,
     write_agent_pr_bundle,
@@ -272,13 +276,23 @@ def _compute_handoff_bundle_artifacts(
     return handoff_json_text, pr_brief_text, checklist_text, sha256sums_text
 
 
+def _resolve_effective_run_id(args: Dict[str, Any], default_run_id: Optional[str]) -> Any:
+    """Resolve run_id from args, falling back to pinned default_run_id on omission, None, or blank string."""
+    raw = args.get("run_id")
+    if raw is None:
+        return default_run_id
+    if isinstance(raw, str) and not raw.strip():
+        return default_run_id if default_run_id is not None else raw
+    return raw
+
+
 def _validate_handoff_selector_args(
     args: Dict[str, Any],
     *,
     default_run_id: Optional[str],
 ) -> Tuple[Optional[str], Optional[List[str]], Optional[str], Optional[int], Optional[float]]:
     """Validate optional handoff selector parameters strictly fail-closed."""
-    req_run = args.get("run_id") if "run_id" in args else default_run_id
+    req_run = _resolve_effective_run_id(args, default_run_id)
     if req_run is not None:
         if not isinstance(req_run, str) or not req_run.strip():
             raise ValueError("'run_id' must be a non-empty string.")
@@ -668,6 +682,16 @@ def _normalize_cidr_entry(raw: str) -> str:
         raise ValueError(f"Invalid IP or CIDR selector '{s}': {exc}") from exc
 
 
+def _safe_lstat_optional(path: Path, *, label: str) -> Optional[os.stat_result]:
+    """Perform os.lstat returning None only on FileNotFoundError; normalize other OSErrors to FilePathError."""
+    try:
+        return os.lstat(str(path))
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise FilePathError(f"Could not inspect {label}: {path.name} ({exc})") from exc
+
+
 def _upsert_asset_rule_fallback(
     assets_path: Path,
     rule_entry: Dict[str, Any],
@@ -685,7 +709,7 @@ def _upsert_asset_rule_fallback(
     lock_cm = locked_yaml_file(assets_path, label="Assets Config", pfh=pfh) if hold_lock else nullcontext(assets_path)
     with lock_cm as target_path:
         data: Any = None
-        if os.path.lexists(str(target_path)):
+        if _safe_lstat_optional(target_path, label="Assets Config") is not None:
             raw_bytes = read_regular_yaml_bytes_safe(
                 target_path,
                 label="Assets Config",
@@ -755,22 +779,13 @@ def _authorize_uncreated_overlay_dir_for_gui(
         pfh._assert_within_roots(target_dir, label)
         pfh._assert_within_roots(lock_path, f"{label} lock file")
         pfh._assert_parent_within_roots(lock_path, f"{label} lock file")
-    anc = target_dir.parent
-    while not os.path.lexists(str(anc)):
-        if anc.parent == anc:
-            break
-        anc = anc.parent
-    if anc.parent == anc:
-        raise FilePathError(f"{label} cannot be authorized at filesystem root: {target_dir}")
-    if not os.path.lexists(str(anc)):
-        raise FilePathError(f"Parent directory does not exist for {label}: {target_dir.parent}")
-    st_anc = os.lstat(anc)
-    if pfh.forbid_symlinks_write and stat.S_ISLNK(st_anc.st_mode):
-        raise FilePathError(f"Parent directory is a forbidden symlink for {label}: {anc}")
-    if not stat.S_ISDIR(st_anc.st_mode):
-        raise FilePathError(f"Parent path for {label} is not a directory: {anc}")
-    if not os.access(anc, os.W_OK | os.X_OK):
-        raise FilePermissionError(f"Parent directory is not writable for {label}: {anc}")
+    validate_uncreated_ancestor(
+        target_dir,
+        label=label,
+        require_write=True,
+        forbid_symlinks=pfh.forbid_symlinks_write,
+        is_dir_target=True,
+    )
     return target_dir
 
 
@@ -789,22 +804,13 @@ def _authorize_uncreated_yaml_file_for_gui(
     if pfh.enforce_roots_on_write:
         pfh._assert_within_roots(target_file, label)
         pfh._assert_parent_within_roots(target_file, label)
-    anc = target_file.parent
-    while not os.path.lexists(str(anc)):
-        if anc.parent == anc:
-            break
-        anc = anc.parent
-    if anc.parent == anc:
-        raise FilePathError(f"{label} cannot be authorized at filesystem root: {target_file}")
-    if not os.path.lexists(str(anc)):
-        raise FilePathError(f"Parent directory does not exist for {label}: {target_file.parent}")
-    st_anc = os.lstat(anc)
-    if pfh.forbid_symlinks_write and stat.S_ISLNK(st_anc.st_mode):
-        raise FilePathError(f"Parent directory is a forbidden symlink for {label}: {anc}")
-    if not stat.S_ISDIR(st_anc.st_mode):
-        raise FilePathError(f"Parent path for {label} is not a directory: {anc}")
-    if not os.access(anc, os.W_OK | os.X_OK):
-        raise FilePermissionError(f"Parent directory is not writable for {label}: {anc}")
+    validate_uncreated_ancestor(
+        target_file,
+        label=label,
+        require_write=True,
+        forbid_symlinks=pfh.forbid_symlinks_write,
+        is_dir_target=False,
+    )
     return target_file
 
 
@@ -1348,8 +1354,15 @@ class VppGuiApp(GuiTriageHandlersMixin):
         args: Dict[str, Any] = dict(params or {})
 
         if name in _READONLY_MCP_METHODS:
-            if name in _RUN_DEFAULTED_MCP_METHODS and "run_id" not in args and self.config.run_id:
-                args["run_id"] = self.config.run_id
+            if self.config.run_id:
+                if name in _RUN_DEFAULTED_MCP_METHODS:
+                    raw_r = args.get("run_id")
+                    if raw_r is None or (isinstance(raw_r, str) and not raw_r.strip()):
+                        args["run_id"] = self.config.run_id
+                elif name == "vpp_diff_and_drift":
+                    raw_tr = args.get("target_run_id")
+                    if raw_tr is None or (isinstance(raw_tr, str) and not raw_tr.strip()):
+                        args["target_run_id"] = self.config.run_id
             tool_res = self.dispatcher.call_tool(name, args)
             if tool_res.get("isError") is True:
                 sc = tool_res.get("structuredContent") or {}
@@ -1431,14 +1444,15 @@ class VppGuiApp(GuiTriageHandlersMixin):
         """Resolve configured assets.yaml/assets.d/ or default workspace_root / sibling assets target if present."""
         if self.config.assets_path is not None:
             candidate = Path(self.config.assets_path).expanduser()
-            return candidate if os.path.lexists(str(candidate)) else None
+            return candidate if _safe_lstat_optional(candidate, label="Assets Config") is not None else None
         base = self._default_config_dir()
         fallback = base / "assets.yaml"
-        if os.path.lexists(str(fallback)):
+        if _safe_lstat_optional(fallback, label="Assets Config") is not None:
             if self.config.workspace_root is not None or self._is_within_pfh_roots(fallback):
                 return fallback
         fallback_dir = base / "assets.d"
-        if os.path.lexists(str(fallback_dir)) and stat.S_ISDIR(os.lstat(fallback_dir).st_mode):
+        st_fb = _safe_lstat_optional(fallback_dir, label="Assets Config directory")
+        if st_fb is not None and stat.S_ISDIR(st_fb.st_mode):
             if self.config.workspace_root is not None or self._is_within_pfh_roots(fallback_dir):
                 return fallback_dir
         return None
@@ -1447,14 +1461,15 @@ class VppGuiApp(GuiTriageHandlersMixin):
         """Resolve configured decisions.yaml/decisions.d/ or default workspace_root / sibling decisions target if present."""
         if self.config.decisions_path is not None:
             candidate = Path(self.config.decisions_path).expanduser()
-            return candidate if os.path.lexists(str(candidate)) else None
+            return candidate if _safe_lstat_optional(candidate, label="Decisions Config") is not None else None
         base = self._default_config_dir()
         fallback = base / "decisions.yaml"
-        if os.path.lexists(str(fallback)):
+        if _safe_lstat_optional(fallback, label="Decisions Config") is not None:
             if self.config.workspace_root is not None or self._is_within_pfh_roots(fallback):
                 return fallback
         fallback_dir = base / "decisions.d"
-        if os.path.lexists(str(fallback_dir)) and stat.S_ISDIR(os.lstat(fallback_dir).st_mode):
+        st_fb = _safe_lstat_optional(fallback_dir, label="Decisions Config directory")
+        if st_fb is not None and stat.S_ISDIR(st_fb.st_mode):
             if self.config.workspace_root is not None or self._is_within_pfh_roots(fallback_dir):
                 return fallback_dir
         return None
@@ -1544,7 +1559,7 @@ class VppGuiApp(GuiTriageHandlersMixin):
         extra = set(args.keys()) - {"run_id"}
         if extra:
             raise ValueError(f"Unexpected parameter(s) for gui_assets_overview: {', '.join(sorted(extra))}.")
-        req_run = args.get("run_id") if "run_id" in args else self.config.run_id
+        req_run = _resolve_effective_run_id(args, self.config.run_id)
         if req_run is not None and not isinstance(req_run, str):
             raise ValueError("'run_id' must be a string.")
 
@@ -1625,7 +1640,7 @@ class VppGuiApp(GuiTriageHandlersMixin):
         extra = set(args.keys()) - {"run_id"}
         if extra:
             raise ValueError(f"Unexpected parameter(s) for gui_deferrals_overview: {', '.join(sorted(extra))}.")
-        req_run = args.get("run_id") if "run_id" in args else self.config.run_id
+        req_run = _resolve_effective_run_id(args, self.config.run_id)
         if req_run is not None and not isinstance(req_run, str):
             raise ValueError("'run_id' must be a string.")
 
@@ -1640,7 +1655,8 @@ class VppGuiApp(GuiTriageHandlersMixin):
                     raw_decisions, pfh=dec_pfh, prefixed=True
                 )
                 checked_decisions = dec_pfh.normalize(raw_decisions)
-                dec_is_dir = stat.S_ISDIR(os.lstat(checked_decisions).st_mode)
+                st_dec_list = _safe_lstat_optional(checked_decisions, label="Decisions Config")
+                dec_is_dir = bool(st_dec_list is not None and stat.S_ISDIR(st_dec_list.st_mode))
                 dec_source_label = f"{checked_decisions.name}/" if dec_is_dir else checked_decisions.name
                 for ent in dec_reg.entries:
                     file_entries.append((dec_source_label, ent))
@@ -1872,7 +1888,7 @@ class VppGuiApp(GuiTriageHandlersMixin):
             raise ValueError(
                 f"Unsupported export format '{raw_fmt}'. Allowed: {', '.join(sorted(_GUI_EXPORT_FORMATS))}."
             )
-        req_run = args.get("run_id") if "run_id" in args else self.config.run_id
+        req_run = _resolve_effective_run_id(args, self.config.run_id)
         if req_run is not None and not isinstance(req_run, str):
             raise ValueError("'run_id' must be a string.")
         finding_id = args.get("finding_id")
@@ -2021,7 +2037,7 @@ class VppGuiApp(GuiTriageHandlersMixin):
         extra = set(args.keys()) - {"run_id", "limit"}
         if extra:
             raise ValueError(f"Unexpected parameter(s) for gui_list_handoffs: {', '.join(sorted(extra))}.")
-        req_run = args.get("run_id") if "run_id" in args else self.config.run_id
+        req_run = _resolve_effective_run_id(args, self.config.run_id)
         if req_run is not None and not isinstance(req_run, str):
             raise ValueError("'run_id' must be a string.")
         raw_limit = args.get("limit", 50)
@@ -2043,7 +2059,7 @@ class VppGuiApp(GuiTriageHandlersMixin):
     def _handle_render_asset_fragment(self, args: Dict[str, Any]) -> Dict[str, Any]:
         """Strictly read-only GitOps `assets.d/<slug>.yaml` renderer with zero disk writes."""
         parsed = _parse_asset_rule_inputs(args, method_name="gui_render_asset_fragment", allow_occ=False)
-        req_run = args.get("run_id") if "run_id" in args else self.config.run_id
+        req_run = _resolve_effective_run_id(args, self.config.run_id)
         if req_run is not None and not isinstance(req_run, str):
             raise ValueError("'run_id' must be a string.")
 
@@ -2267,215 +2283,205 @@ class VppGuiApp(GuiTriageHandlersMixin):
         if not isinstance(write_bundle, bool):
             raise ValueError("'write_bundle' must be a boolean.")
 
-        db_res = Path(self.config.db_path).expanduser().resolve()
-        protected_paths = {
-            db_res,
-            Path(f"{db_res}.wal"),
-            Path(f"{db_res}.tmp"),
-            db_res.parent / "decisions.yaml",
-            db_res.parent / "assets.yaml",
-            db_res.parent / "config.yaml",
-            db_res.parent / "scoring.json",
-            db_res.parent / "tn_triage.json",
-        }
-        protected_dirs: set[Path] = {
-            db_res.parent / "assets.d",
-            db_res.parent / "decisions.d",
-        }
+        protected_paths, protected_dirs = self._gui_triage_protected_sets()
         if self.config.workspace_root is not None:
-            ws_res = Path(self.config.workspace_root).expanduser().resolve()
+            ws_res = Path(self.config.workspace_root).expanduser().resolve(strict=False)
             protected_dirs.add(ws_res / "assets.d")
             protected_dirs.add(ws_res / "decisions.d")
-        for cfg_p in (self.config.assets_path, self.config.decisions_path):
-            if cfg_p is not None:
-                resolved_cfg = Path(cfg_p).expanduser().resolve()
-                protected_paths.add(resolved_cfg)
-                if resolved_cfg.is_dir() or resolved_cfg.name.endswith(".d"):
-                    protected_dirs.add(resolved_cfg)
 
         with self._exec_lock:
+            self.dispatcher._prevalidate_db_run(req_run, require_runs=True)
             _, paths = self.dispatcher._resolve_active_config_bundle_and_paths()
-            with self.dispatcher._open_db_rw() as db:
-                run_id, _, _ = _resolve_run_id(db, req_run)
-                handoff = build_remediation_handoff(
-                    db,
-                    run_id=run_id,
-                    action_ids=action_ids,
-                    goal=goal,
-                    top_n=top_n,
-                    target_risk_pct=target_risk_pct,
-                )
+            bundle_target: Optional[Path] = None
+            bundle_missing_dirs: List[Path] = []
+            preexisting_bundle_files: Dict[str, Optional[bytes]] = {}
+            fmode = int(self.pfh.file_mode) if self.pfh.file_mode is not None else 0o600
+            written_files: Dict[str, Path] = {}
+            db_snapshot = None
+            mutated = False
+            rolled_back = False
 
-                bundle_target: Optional[Path] = None
-                if raw_bundle_dir is not None or write_bundle:
-                    if raw_bundle_dir is not None:
-                        cand = Path(raw_bundle_dir).expanduser()
-                        bundle_target = cand if cand.is_absolute() else (self._default_config_dir() / cand)
-                    else:
-                        bundle_target = (
-                            self._default_config_dir()
-                            / "handoffs"
-                            / _safe_filename_stem(handoff["handoff_id"])
-                        )
-                    if bundle_target.exists() and not bundle_target.is_dir():
-                        raise ValueError(
-                            f"Expected directory for agent PR bundle directory, found non-directory: {bundle_target}"
-                        )
-                    _check_no_symlinks_or_loops(bundle_target, label="agent PR bundle directory")
-                    if bundle_target.resolve() in protected_paths or any(
-                        bundle_target.resolve() == pdir or pdir in bundle_target.resolve().parents
-                        for pdir in protected_dirs
-                    ):
-                        raise ValueError(
-                            f"Refusing to use protected workspace path as bundle_dir: {bundle_target}"
-                        )
-                    for fname in ("handoff.json", "PR_BRIEF.md", "CHECKLIST.md", "SHA256SUMS"):
-                        target_file = (bundle_target / fname).resolve()
-                        if target_file in protected_paths:
-                            raise ValueError(
-                                f"Refusing to overwrite protected workspace file via bundle_dir: {target_file}"
-                            )
-                    if self.pfh.enforce_roots_on_write and self.pfh.allowed_roots:
-                        resolved_dir = bundle_target.resolve()
-                        if not any(
-                            resolved_dir == root or root in resolved_dir.parents
-                            for root in self.pfh.allowed_roots
-                        ):
-                            raise FilePathError(
-                                f"Refusing agent PR bundle write outside workspace_root: {bundle_target}"
-                            )
-
-                db_snapshot = snapshot_db_run_state(
-                    db,
-                    run_id,
-                    run_columns=(),
-                    tables=("ledger_events",),
-                )
-                prev_handoff_row: Optional[Tuple[Tuple[str, ...], Tuple[Any, ...]]] = None
-                if _table_exists(db.conn, "remediation_handoffs"):
-                    cur_prev = db.execute(
-                        "SELECT * FROM remediation_handoffs WHERE run_id = ? AND handoff_id = ?",
-                        [run_id, handoff["handoff_id"]],
-                    )
-                    row_prev = cur_prev.fetchone()
-                    if row_prev is not None and cur_prev.description:
-                        prev_handoff_row = (
-                            tuple(str(d[0]) for d in cur_prev.description),
-                            tuple(row_prev),
-                        )
-
-                bundle_dir_written: Optional[Path] = bundle_target.resolve() if bundle_target is not None else None
-                bundle_missing_dirs: List[Path] = []
-                preexisting_bundle_files: Dict[str, Optional[bytes]] = {}
-                if bundle_target is not None:
-                    bundle_missing_dirs = _collect_missing_dirs(bundle_target)
-                    if bundle_target.is_dir():
-                        for fname in _BUNDLE_FILENAMES:
-                            existed, orig_bytes = _snapshot_existing_regular_bytes(bundle_target / fname)
-                            if existed:
-                                preexisting_bundle_files[fname] = orig_bytes
-                fmode = int(self.pfh.file_mode) if self.pfh.file_mode is not None else 0o600
-                written_files: Dict[str, Path] = {}
-                try:
-                    save_remediation_handoff(
-                        db,
-                        handoff,
-                        bundle_path=str(bundle_dir_written) if bundle_dir_written is not None else None,
-                        metadata={"source": "gui"},
-                    )
-
-                    ledger = LedgerService()
-                    services = Services(db=db, run_id=run_id, ledger=ledger)
-                    ctx = RunContext(
-                        paths=paths,
-                        pfh=self.pfh,
-                        logger=_build_silent_mcp_logger(),
-                        services=services,
-                        db=db,
-                        run_id=run_id,
-                    )
-                    ledger.append_event(
-                        component="GUI",
-                        event_type="REMEDIATION_HANDOFF_CREATED",
-                        subject_ref=f"handoff:{handoff['handoff_id']}",
-                        reason_code=DecisionReasonCodes.PASS_EXECUTION_COMPLETED,
-                        reason_text=(
-                            f"GUI created RemediationHandoff@1.0 '{handoff['handoff_id']}' "
-                            f"for run '{run_id}' ({len(handoff['actions'])} action(s))."
-                        ),
-                        evidence={
-                            "handoff_id": handoff["handoff_id"],
-                            "payload_sha256": handoff["integrity"]["payload_sha256"],
-                            "action_ids": [a["action_id"] for a in handoff["actions"]],
-                            "findings_closed": handoff["projected_impact"]["findings_closed"],
-                            "risk_reduced": handoff["projected_impact"]["risk_reduced"],
-                            "bundle_path": str(bundle_dir_written) if bundle_dir_written is not None else None,
-                        },
-                    )
-                    ledger_appended = _append_rechained_ledger_events_to_db(db, run_id, ctx)
-
-                    if bundle_target is not None:
-                        written_files = write_agent_pr_bundle(
-                            handoff,
-                            bundle_target,
-                            pfh=self.pfh,
-                            db_hint=Path(self.config.db_path).name,
-                        )
-                except Exception as orig_exc:
-                    rb_errors: List[str] = []
-                    if bundle_target is not None:
-                        try:
-                            for fname in reversed(_BUNDLE_FILENAMES):
-                                fpath = bundle_target / fname
-                                if fname in preexisting_bundle_files:
-                                    orig_b = preexisting_bundle_files[fname]
-                                    if orig_b is not None:
-                                        needs_restore = not os.path.lexists(str(fpath))
-                                        if not needs_restore:
-                                            st_cur = os.lstat(str(fpath))
-                                            if stat.S_ISLNK(st_cur.st_mode) or not stat.S_ISREG(st_cur.st_mode):
-                                                raise ValueError(
-                                                    f"Refusing to restore non-regular or symlink bundle file: {fpath.name}"
-                                                )
-                                            needs_restore = fpath.read_bytes() != orig_b
-                                        if needs_restore:
-                                            _atomic_restore_bytes(
-                                                fpath,
-                                                orig_b,
-                                                fmode=fmode,
-                                                label=f"Agent PR bundle {fname}",
-                                            )
-                                elif os.path.lexists(str(fpath)):
-                                    _safe_unlink_regular_file(fpath, label=f"Agent PR bundle {fname}")
-                            _cleanup_missing_dirs(bundle_missing_dirs)
-                        except Exception as bdir_rb_exc:
-                            rb_errors.append(f"Bundle rollback failed: {bdir_rb_exc}")
+            def _rollback_gui_handoff_fs(rb_errors: List[str]) -> None:
+                if bundle_target is None:
+                    return
+                for fname in reversed(_BUNDLE_FILENAMES):
+                    fpath = bundle_target / fname
                     try:
-                        restore_db_run_snapshot(db, db_snapshot)
-                        if _table_exists(db.conn, "remediation_handoffs"):
-                            with db.transaction():
-                                db.execute(
-                                    "DELETE FROM remediation_handoffs WHERE run_id = ? AND handoff_id = ?",
-                                    [run_id, handoff["handoff_id"]],
+                        if fname in preexisting_bundle_files:
+                            orig_b = preexisting_bundle_files[fname]
+                            if orig_b is not None and not regular_file_matches_snapshot_strict(
+                                fpath, orig_b, label=f"Agent PR bundle {fname}"
+                            ):
+                                _atomic_restore_bytes(
+                                    fpath, orig_b, fmode=fmode, label=f"Agent PR bundle {fname}"
                                 )
-                                if prev_handoff_row is not None:
-                                    p_cols, p_vals = prev_handoff_row
-                                    if not all(re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", c) for c in p_cols):
-                                        raise ValueError("Unsafe column identifier during handoff rollback.")
-                                    qmarks = ", ".join(["?"] * len(p_cols))
-                                    col_list = ", ".join(p_cols)
-                                    db.execute(
-                                        f"INSERT INTO remediation_handoffs ({col_list}) VALUES ({qmarks})",
-                                        list(p_vals),
-                                    )
-                    except Exception as db_rb_exc:
-                        rb_errors.append(f"DuckDB rollback failed: {db_rb_exc}")
-                    if rb_errors:
+                        elif _safe_lstat_optional(fpath, label=f"Agent PR bundle {fname}") is not None:
+                            _safe_unlink_regular_file(fpath, label=f"Agent PR bundle {fname}")
+                    except Exception as bdir_rb_exc:
+                        rb_errors.append(f"Bundle rollback failed ({fname}): {bdir_rb_exc}")
+                try:
+                    _cleanup_missing_dirs(bundle_missing_dirs)
+                except Exception as dir_rb_exc:
+                    rb_errors.append(f"Bundle directory rollback failed: {dir_rb_exc}")
+
+            try:
+                with self.dispatcher._open_db_rw() as db:
+                    run_id, _, _ = _resolve_run_id(db, req_run)
+                    handoff = build_remediation_handoff(
+                        db,
+                        run_id=run_id,
+                        action_ids=action_ids,
+                        goal=goal,
+                        top_n=top_n,
+                        target_risk_pct=target_risk_pct,
+                    )
+
+                    st_bundle: Optional[os.stat_result] = None
+                    if raw_bundle_dir is not None or write_bundle:
+                        if raw_bundle_dir is not None:
+                            cand = Path(raw_bundle_dir).expanduser()
+                            bundle_target = cand if cand.is_absolute() else (self._default_config_dir() / cand)
+                        else:
+                            bundle_target = (
+                                self._default_config_dir()
+                                / "handoffs"
+                                / _safe_filename_stem(handoff["handoff_id"])
+                            )
+                        _check_no_symlinks_or_loops(bundle_target, label="agent PR bundle directory")
+                        st_bundle = _safe_lstat_optional(bundle_target, label="agent PR bundle directory")
+                        if st_bundle is not None:
+                            if stat.S_ISLNK(st_bundle.st_mode):
+                                raise FilePathError(
+                                    f"Refusing symlink agent PR bundle directory: {bundle_target}"
+                                )
+                            if not stat.S_ISDIR(st_bundle.st_mode):
+                                raise ValueError(
+                                    f"Expected directory for agent PR bundle directory, found non-directory: {bundle_target}"
+                                )
+                        resolved_bundle = bundle_target.resolve(strict=False)
+                        if any(
+                            anc.name.lower() in ("assets.d", "decisions.d")
+                            for anc in (resolved_bundle, *resolved_bundle.parents)
+                        ):
+                            raise ValueError(
+                                f"Refusing to use protected overlay directory as bundle_dir: {bundle_target}"
+                            )
+                        if resolved_bundle in protected_paths or any(
+                            resolved_bundle == pdir or pdir in resolved_bundle.parents
+                            for pdir in protected_dirs
+                        ):
+                            raise ValueError(
+                                f"Refusing to use protected workspace path as bundle_dir: {bundle_target}"
+                            )
+                        for fname in ("handoff.json", "PR_BRIEF.md", "CHECKLIST.md", "SHA256SUMS"):
+                            target_file = (resolved_bundle / fname).resolve(strict=False)
+                            if target_file in protected_paths:
+                                raise ValueError(
+                                    f"Refusing to overwrite protected workspace file via bundle_dir: {target_file}"
+                                )
+                        if self.pfh.enforce_roots_on_write and self.pfh.allowed_roots:
+                            if not any(
+                                resolved_bundle == root or root in resolved_bundle.parents
+                                for root in self.pfh.allowed_roots
+                            ):
+                                raise FilePathError(
+                                    f"Refusing agent PR bundle write outside workspace_root: {bundle_target}"
+                                )
+
+                    db_snapshot = snapshot_db_run_state(
+                        db,
+                        run_id,
+                        run_columns=(),
+                        tables=("remediation_handoffs", "ledger_events"),
+                    )
+
+                    bundle_dir_written: Optional[Path] = (
+                        bundle_target.resolve(strict=False) if bundle_target is not None else None
+                    )
+                    if bundle_target is not None:
+                        bundle_missing_dirs = _collect_missing_dirs(bundle_target)
+                        if st_bundle is not None and stat.S_ISDIR(st_bundle.st_mode):
+                            for fname in _BUNDLE_FILENAMES:
+                                existed, orig_bytes = _snapshot_existing_regular_bytes(bundle_target / fname)
+                                if existed:
+                                    preexisting_bundle_files[fname] = orig_bytes
+                    try:
+                        mutated = True
+                        save_remediation_handoff(
+                            db,
+                            handoff,
+                            bundle_path=str(bundle_dir_written) if bundle_dir_written is not None else None,
+                            metadata={"source": "gui"},
+                        )
+
+                        ledger = LedgerService()
+                        services = Services(db=db, run_id=run_id, ledger=ledger)
+                        ctx = RunContext(
+                            paths=paths,
+                            pfh=self.pfh,
+                            logger=_build_silent_mcp_logger(),
+                            services=services,
+                            db=db,
+                            run_id=run_id,
+                        )
+                        ledger.append_event(
+                            component="GUI",
+                            event_type="REMEDIATION_HANDOFF_CREATED",
+                            subject_ref=f"handoff:{handoff['handoff_id']}",
+                            reason_code=DecisionReasonCodes.PASS_EXECUTION_COMPLETED,
+                            reason_text=(
+                                f"GUI created RemediationHandoff@1.0 '{handoff['handoff_id']}' "
+                                f"for run '{run_id}' ({len(handoff['actions'])} action(s))."
+                            ),
+                            evidence={
+                                "handoff_id": handoff["handoff_id"],
+                                "payload_sha256": handoff["integrity"]["payload_sha256"],
+                                "action_ids": [a["action_id"] for a in handoff["actions"]],
+                                "findings_closed": handoff["projected_impact"]["findings_closed"],
+                                "risk_reduced": handoff["projected_impact"]["risk_reduced"],
+                                "bundle_path": str(bundle_dir_written) if bundle_dir_written is not None else None,
+                            },
+                        )
+                        ledger_appended = _append_rechained_ledger_events_to_db(db, run_id, ctx)
+
+                        if bundle_target is not None:
+                            written_files = write_agent_pr_bundle(
+                                handoff,
+                                bundle_target,
+                                pfh=self.pfh,
+                                db_hint=Path(self.config.db_path).name,
+                            )
+                    except BaseException as orig_exc:
+                        rb_errors: List[str] = []
+                        _rollback_gui_handoff_fs(rb_errors)
+                        if db_snapshot is not None:
+                            try:
+                                restore_db_run_snapshot(db, db_snapshot)
+                            except Exception as db_rb_exc:
+                                rb_errors.append(f"DuckDB rollback failed: {db_rb_exc}")
+                        rolled_back = True
+                        if rb_errors:
+                            raise RuntimeError(
+                                f"Handoff creation failed ({orig_exc}) and rollback encountered error(s): "
+                                f"{'; '.join(rb_errors)}"
+                            ) from orig_exc
+                        raise
+            except BaseException as close_exc:
+                if mutated and not rolled_back:
+                    close_rb_errors: List[str] = []
+                    _rollback_gui_handoff_fs(close_rb_errors)
+                    if db_snapshot is not None:
+                        try:
+                            with self.dispatcher._open_db_rw() as rb_db:
+                                restore_db_run_snapshot(rb_db, db_snapshot)
+                        except Exception as db_rb_exc:
+                            close_rb_errors.append(f"DuckDB rollback failed: {db_rb_exc}")
+                    if close_rb_errors:
                         raise RuntimeError(
-                            f"Handoff creation failed ({orig_exc}) and rollback encountered error(s): "
-                            f"{'; '.join(rb_errors)}"
-                        ) from orig_exc
-                    raise
+                            f"Handoff DB close failed ({close_exc}) and rollback encountered error(s): "
+                            f"{'; '.join(close_rb_errors)}"
+                        ) from close_exc
+                raise
 
         handoff_json_text, pr_brief, checklist, sha256sums = _compute_handoff_bundle_artifacts(
             handoff, db_hint=Path(self.config.db_path).name
@@ -2525,7 +2531,7 @@ class VppGuiApp(GuiTriageHandlersMixin):
         owner = args.get("owner")
         expires_at = args.get("expires_at")
         raw_assumptions = args.get("assumptions")
-        requested_run = args.get("run_id") if "run_id" in args else self.config.run_id
+        requested_run = _resolve_effective_run_id(args, self.config.run_id)
         if requested_run is not None and not isinstance(requested_run, str):
             raise ValueError("'run_id' must be a string.")
 
@@ -2549,9 +2555,21 @@ class VppGuiApp(GuiTriageHandlersMixin):
         with self._exec_lock:
             decisions_raw = self.dispatcher._resolve_default_decisions_path()
             _check_no_symlinks_or_loops(decisions_raw, label="Decisions Config")
+            assert_decision_target_not_protected(
+                decisions_raw,
+                label="Decisions Config",
+                allow_dir_target=True,
+                db_path=self.config.db_path,
+                workspace_root=self.config.workspace_root,
+                assets_path=self.config.assets_path,
+                config_dirs=(
+                    self.dispatcher._default_config_dir(),
+                    self.dispatcher._resolve_active_app_paths().config_dir,
+                ),
+            )
             dec_pfh = self.dispatcher._pfh_for_decisions(decisions_raw)
-            if os.path.lexists(str(decisions_raw)):
-                st_dec = os.lstat(decisions_raw)
+            st_dec = _safe_lstat_optional(decisions_raw, label="Decisions Config")
+            if st_dec is not None:
                 if stat.S_ISLNK(st_dec.st_mode):
                     raise FilePathError(f"Refusing symlink Decisions Config: {decisions_raw}")
                 if stat.S_ISDIR(st_dec.st_mode):
@@ -2583,7 +2601,8 @@ class VppGuiApp(GuiTriageHandlersMixin):
                     dec_pfh, decisions_raw, label="Decisions Config"
                 )
 
-            if expected_sha is not None and not os.path.lexists(str(decisions_target)):
+            self.dispatcher._prevalidate_db_run(requested_run, require_runs=False)
+            if expected_sha is not None and _safe_lstat_optional(decisions_target, label="Decisions Config") is None:
                 raise OccConflictError(
                     f"Optimistic concurrency conflict on {decisions_target.name}: expected {expected_sha}, "
                     "current on-disk digest is absent.",
@@ -2661,7 +2680,7 @@ class VppGuiApp(GuiTriageHandlersMixin):
         parsed = _parse_asset_rule_inputs(args, method_name="gui_promote_shadow_asset", allow_occ=True)
         expected_sha = _extract_expected_sha256(args, specific_key="expected_assets_sha256")
 
-        requested_run = args.get("run_id") if "run_id" in args else self.config.run_id
+        requested_run = _resolve_effective_run_id(args, self.config.run_id)
         if requested_run is not None and not isinstance(requested_run, str):
             raise ValueError("'run_id' must be a string.")
 
@@ -2691,8 +2710,8 @@ class VppGuiApp(GuiTriageHandlersMixin):
             _check_no_symlinks_or_loops(assets_raw, label="Assets Config")
             assets_pfh = self.dispatcher._pfh_for_assets(assets_raw)
             assets_is_dir = False
-            if os.path.lexists(str(assets_raw)):
-                st_assets = os.lstat(assets_raw)
+            st_assets = _safe_lstat_optional(assets_raw, label="Assets Config")
+            if st_assets is not None:
                 if stat.S_ISLNK(st_assets.st_mode):
                     raise FilePathError(f"Refusing symlink Assets Config: {assets_raw}")
                 if stat.S_ISDIR(st_assets.st_mode):
@@ -2724,7 +2743,26 @@ class VppGuiApp(GuiTriageHandlersMixin):
                     assets_pfh, assets_raw, label="Assets Config"
                 )
 
-            if expected_sha is not None and not os.path.lexists(str(assets_target)):
+            with self.dispatcher._open_db_ro() as probe_db:
+                probe_runs = list_runs(probe_db)
+                probe_run_id: Optional[str] = None
+                if probe_runs:
+                    probe_run_id, _, _ = _resolve_run_id(probe_db, requested_run)
+                elif requested_run is not None and str(requested_run).strip():
+                    raise ValueError(f"Run '{requested_run}' does not exist in workspace.")
+                if asset_id and not (cidrs or hostnames or uris or images or repos or aliases):
+                    if not probe_run_id:
+                        raise ValueError("No runs recorded in DuckDB workspace.")
+                    if (
+                        probe_db.execute(
+                            "SELECT 1 FROM assets WHERE run_id = ? AND asset_id = ?",
+                            [probe_run_id, asset_id],
+                        ).fetchone()
+                        is None
+                    ):
+                        raise ValueError(f"Asset '{asset_id}' was not found in run '{probe_run_id}'.")
+
+            if expected_sha is not None and _safe_lstat_optional(assets_target, label="Assets Config") is None:
                 raise OccConflictError(
                     f"Optimistic concurrency conflict on {assets_target.name}: expected {expected_sha}, "
                     "current on-disk digest is absent.",
@@ -2734,10 +2772,14 @@ class VppGuiApp(GuiTriageHandlersMixin):
 
             written_fragment_path: Optional[Path] = None
             with locked_yaml_target(
-                assets_target, label="Assets Config", pfh=assets_pfh, is_dir=assets_is_dir
+                assets_target,
+                label="Assets Config",
+                pfh=assets_pfh,
+                is_dir=assets_is_dir,
+                unlink_if_created_on_error=True,
             ) as locked_assets:
                 current_sha256: Optional[str] = None
-                if assets_is_dir or os.path.lexists(str(locked_assets)):
+                if assets_is_dir or _safe_lstat_optional(locked_assets, label="Assets Config") is not None:
                     current_sha256 = compute_yaml_target_sha256(
                         locked_assets, label="Assets Config", pfh=assets_pfh, prefixed=True
                     )
@@ -2760,335 +2802,382 @@ class VppGuiApp(GuiTriageHandlersMixin):
                 target_run_id: Optional[str] = None
                 ledger_appended = 0
                 assets_matched_count = 0
-                with self.dispatcher._open_db_rw() as db:
-                    runs = list_runs(db)
-                    run_meta: Dict[str, Any] = {}
-                    if runs:
-                        target_run_id, run_meta, _ = _resolve_run_id(db, requested_run)
-                    elif requested_run is not None and str(requested_run).strip():
-                        raise ValueError(f"Run '{requested_run}' does not exist in workspace.")
+                from vulnparse_pin.core.deferral_tx import (
+                    _capture_parent_dir_identity,
+                    _parent_identity_matches,
+                )
+                write_file_target: Optional[Path] = None
+                existed_before = False
+                orig_parent_identity: Optional[Tuple[int, int]] = None
+                orig_bytes: Optional[bytes] = None
+                db_snapshot = None
+                yaml_mutated = False
+                rolled_back = False
 
-                    # Hydrate selectors from DuckDB asset row when asset_id is supplied without explicit selectors
-                    if asset_id and target_run_id and not (cidrs or hostnames or uris or images or repos or aliases):
-                        a_row = db.execute(
-                            """
-                            SELECT ip_address, hostname, target_uri, image_or_repo
-                            FROM assets WHERE run_id = ? AND asset_id = ?
-                            """,
-                            [target_run_id, asset_id],
-                        ).fetchone()
-                        if a_row is None:
-                            raise ValueError(f"Asset '{asset_id}' was not found in run '{target_run_id}'.")
-                        if a_row[0]:
-                            clean_ip = _strip_ansi_fallback(str(a_row[0])).strip()
-                            if clean_ip:
-                                cidrs.append(_normalize_cidr_entry(clean_ip))
-                        if a_row[1]:
-                            clean_h = _strip_ansi_fallback(str(a_row[1])).strip()
-                            if clean_h:
-                                hostnames.append(clean_h)
-                        if a_row[2]:
-                            clean_u = _strip_ansi_fallback(str(a_row[2])).strip()
-                            if clean_u:
-                                uris.append(clean_u)
-                        if a_row[3]:
-                            clean_i = _strip_ansi_fallback(str(a_row[3])).strip()
-                            if clean_i:
-                                images.append(clean_i)
+                try:
+                    with self.dispatcher._open_db_rw() as db:
+                        runs = list_runs(db)
+                        run_meta: Dict[str, Any] = {}
+                        if runs:
+                            target_run_id, run_meta, _ = _resolve_run_id(db, requested_run)
+                        elif requested_run is not None and str(requested_run).strip():
+                            raise ValueError(f"Run '{requested_run}' does not exist in workspace.")
 
-                    rule_id, rule_entry = _assemble_asset_rule_entry(parsed, id_prefix="promoted")
-
-                    if assets_is_dir:
-                        write_file_target, _ = _resolve_directory_asset_rule_target(
-                            locked_assets, rule_id, pfh=assets_pfh
-                        )
-                        written_fragment_path = write_file_target
-                    else:
-                        write_file_target = locked_assets
-
-                    existed_before = os.path.lexists(str(write_file_target))
-                    orig_bytes: Optional[bytes] = None
-                    if existed_before:
-                        orig_bytes = read_regular_yaml_bytes_safe(
-                            write_file_target,
-                            label="Assets Config",
-                            pfh=assets_pfh,
-                        )
-
-                    db_snapshot = (
-                        snapshot_db_run_state(
-                            db,
-                            target_run_id,
-                            run_columns=("assets_sha256", "manifest_digest"),
-                            tables=(
-                                "assets",
-                                "scores",
-                                "triage_decisions",
-                                "remediation_actions",
-                                "remediation_action_findings",
-                                "ledger_events",
-                            ),
-                        )
-                        if runs and target_run_id is not None
-                        else None
-                    )
-
-                    try:
-                        promote_fn = None
-                        try:
-                            from vulnparse_pin.core.inventory_compiler import promote_shadow_asset_rule as promote_fn
-                        except ImportError:
-                            promote_fn = None
-
-                        promoted_ok = False
-                        saved_rule: Dict[str, Any] = dict(rule_entry)
-                        if callable(promote_fn):
-                            primary_ip = cidrs[0].split("/", 1)[0] if cidrs else None
-                            ok_call, res = _invoke_with_matching_kwargs(
-                                promote_fn,
-                                {
-                                    "assets_path": write_file_target,
-                                    "path": write_file_target,
-                                    "output_path": write_file_target,
-                                    "rule": rule_entry,
-                                    "entry": rule_entry,
-                                    "rule_id": rule_id,
-                                    "id": rule_id,
-                                    "db": db,
-                                    "run_id": target_run_id,
-                                    "asset_id": asset_id,
-                                    "ip_address": primary_ip,
-                                    "ip": primary_ip,
-                                    "cidr": cidrs[0] if cidrs else None,
-                                    "cidrs": cidrs or None,
-                                    "hostnames": hostnames or None,
-                                    "hostname": hostnames[0] if hostnames else None,
-                                    "uris": uris or None,
-                                    "target_uri": uris[0] if uris else None,
-                                    "images": images or None,
-                                    "image_or_repo": images[0] if images else None,
-                                    "repos": repos or None,
-                                    "aliases": aliases or None,
-                                    "criticality": criticality,
-                                    "internet_facing": internet_facing,
-                                    "owner": owner,
-                                    "env": env_list or None,
-                                    "tags": tags or None,
-                                    "pfh": assets_pfh,
-                                    "hold_lock": False,
-                                },
-                            )
-                            if ok_call:
-                                promoted_ok = True
-                                if res is not None and not isinstance(res, (Path, str)):
-                                    res_dict = _coerce_result_dict(res)
-                                    cand = res_dict.get("rule") if isinstance(res_dict.get("rule"), dict) else res_dict
-                                    if isinstance(cand, dict) and cand:
-                                        saved_rule = dict(cand)
-                                        if isinstance(saved_rule.get("id"), str) and saved_rule["id"].strip():
-                                            rule_id = saved_rule["id"].strip()
-
-                        if not promoted_ok:
-                            saved_rule = _upsert_asset_rule_fallback(
-                                write_file_target, rule_entry, pfh=assets_pfh, hold_lock=False
-                            )
-
-                        # Fail-closed single-pass validation + SHA-256 of full merged assets target (file or assets.d/)
-                        matcher, assets_sha256 = AssetContextMatcher.from_file_with_sha256(
-                            locked_assets, pfh=assets_pfh, prefixed=True
-                        )
-
-                        if runs and target_run_id is not None:
-                            aliases_by_asset: Dict[str, List[str]] = {}
-                            if _table_exists(db.conn, "asset_aliases"):
-                                for aid_al, aval in db.execute(
-                                    "SELECT asset_id, alias_value FROM asset_aliases WHERE run_id = ?",
-                                    [target_run_id],
-                                ).fetchall():
-                                    if aid_al and aval:
-                                        aliases_by_asset.setdefault(str(aid_al), []).append(str(aval))
-
-                            asset_rows = db.execute(
+                        # Hydrate selectors from DuckDB asset row when asset_id is supplied without explicit selectors
+                        if asset_id and target_run_id and not (cidrs or hostnames or uris or images or repos or aliases):
+                            a_row = db.execute(
                                 """
-                                SELECT asset_id, hostname, ip_address, target_uri, image_or_repo,
-                                       internet_facing, declared_criticality, owner, env_tags_json,
-                                       inventory_status, matched_rule_id
-                                FROM assets
-                                WHERE run_id = ?
+                                SELECT ip_address, hostname, target_uri, image_or_repo
+                                FROM assets WHERE run_id = ? AND asset_id = ?
                                 """,
-                                [target_run_id],
-                            ).fetchall()
-                            defined_rule_ids_lower = {r.rule_id.lower() for r in matcher.rules}
+                                [target_run_id, asset_id],
+                            ).fetchone()
+                            if a_row is None:
+                                raise ValueError(f"Asset '{asset_id}' was not found in run '{target_run_id}'.")
+                            if a_row[0]:
+                                clean_ip = _strip_ansi_fallback(str(a_row[0])).strip()
+                                if clean_ip:
+                                    cidrs.append(_normalize_cidr_entry(clean_ip))
+                            if a_row[1]:
+                                clean_h = _strip_ansi_fallback(str(a_row[1])).strip()
+                                if clean_h:
+                                    hostnames.append(clean_h)
+                            if a_row[2]:
+                                clean_u = _strip_ansi_fallback(str(a_row[2])).strip()
+                                if clean_u:
+                                    uris.append(clean_u)
+                            if a_row[3]:
+                                clean_i = _strip_ansi_fallback(str(a_row[3])).strip()
+                                if clean_i:
+                                    images.append(clean_i)
 
-                            with db.transaction():
-                                db.execute(
-                                    "UPDATE runs SET assets_sha256 = ?, manifest_digest = NULL WHERE run_id = ?",
-                                    [assets_sha256, target_run_id],
-                                )
-                                for (
-                                    aid_val,
-                                    h_val,
-                                    ip_val,
-                                    uri_val,
-                                    img_val,
-                                    prev_facing,
-                                    prev_crit,
-                                    prev_owner,
-                                    prev_env_json,
-                                    prev_inv_status,
-                                    prev_matched_rule_id,
-                                ) in asset_rows:
-                                    live_ctx = matcher.resolve(
-                                        ip=ip_val,
-                                        hostname=h_val,
-                                        target_uri=uri_val,
-                                        image_or_repo=img_val,
-                                        asset_id=aid_val,
-                                    )
-                                    if live_ctx.inventory_status != "matched":
-                                        for alias_val in aliases_by_asset.get(str(aid_val), ()):
-                                            probe = matcher.resolve(asset_id=alias_val)
-                                            if probe.inventory_status == "matched":
-                                                live_ctx = probe
-                                                break
+                        rule_id, rule_entry = _assemble_asset_rule_entry(parsed, id_prefix="promoted")
 
-                                    if live_ctx.inventory_status == "matched" and live_ctx.matched_rule_id:
-                                        assets_matched_count += 1
-                                        new_facing = (
-                                            live_ctx.internet_facing
-                                            if live_ctx.internet_facing is not None
-                                            else prev_facing
-                                        )
-                                        new_crit = (
-                                            live_ctx.declared_criticality
-                                            if live_ctx.declared_criticality is not None
-                                            else prev_crit
-                                        )
-                                        new_owner = live_ctx.owner if live_ctx.owner is not None else prev_owner
-                                        if live_ctx.env_tags or live_ctx.tags:
-                                            new_env_json = json.dumps(
-                                                {"env": list(live_ctx.env_tags), "tags": dict(live_ctx.tags)},
-                                                sort_keys=True,
-                                                allow_nan=False,
-                                            )
-                                        else:
-                                            new_env_json = prev_env_json
-                                        db.execute(
-                                            """
-                                            UPDATE assets
-                                            SET inventory_status = 'matched',
-                                                matched_rule_id = ?,
-                                                internet_facing = ?,
-                                                declared_criticality = ?,
-                                                owner = ?,
-                                                env_tags_json = ?
-                                            WHERE run_id = ? AND asset_id = ?
-                                            """,
-                                            [
-                                                live_ctx.matched_rule_id,
-                                                new_facing,
-                                                new_crit,
-                                                new_owner,
-                                                new_env_json,
-                                                target_run_id,
-                                                aid_val,
-                                            ],
-                                        )
-                                    elif (
-                                        prev_matched_rule_id
-                                        and str(prev_matched_rule_id).strip().lower() in defined_rule_ids_lower
-                                    ):
-                                        db.execute(
-                                            """
-                                            UPDATE assets
-                                            SET inventory_status = 'unmatched_shadow',
-                                                matched_rule_id = NULL
-                                            WHERE run_id = ? AND asset_id = ?
-                                            """,
-                                            [target_run_id, aid_val],
-                                        )
-                                    elif prev_inv_status == "matched":
-                                        assets_matched_count += 1
-
-                            eff_decisions = merge_decisions_registries(existing_decisions_reg, matcher.inline_decisions_registry())
-                            ledger = LedgerService()
-                            services = Services(
-                                db=db,
-                                run_id=target_run_id,
-                                decisions_registry=eff_decisions,
-                                ledger=ledger,
+                        if assets_is_dir:
+                            write_file_target, _ = _resolve_directory_asset_rule_target(
+                                locked_assets, rule_id, pfh=assets_pfh
                             )
-                            ctx = RunContext(
-                                paths=paths,
-                                pfh=self.pfh,
-                                logger=_build_silent_mcp_logger(),
-                                services=services,
-                                db=db,
-                                run_id=target_run_id,
-                                decisions_registry=eff_decisions,
-                            )
-                            f_count = db.execute(
-                                "SELECT COUNT(*) FROM findings WHERE run_id = ?", [target_run_id]
-                            ).fetchone()[0]
-                            if int(f_count or 0) > 0:
-                                ScoringV3Pass(
-                                    bundle.scoring_policy,
-                                    ml_policy=getattr(bundle, "ml_policy", None),
-                                ).run(ctx)
-                                TriageDecisionPass(
-                                    bundle.triage_policy,
-                                    profile=run_meta.get("profile") or "default",
-                                    decisions_registry=eff_decisions,
-                                ).run(ctx)
-                                RemediationPass().run(ctx)
+                            written_fragment_path = write_file_target
+                        else:
+                            write_file_target = locked_assets
 
-                            promo_dest_label = (
-                                f"{locked_assets.name}/{write_file_target.name}"
-                                if assets_is_dir
-                                else locked_assets.name
+                        existed_before = _safe_lstat_optional(write_file_target, label="Assets Config") is not None
+                        orig_parent_identity = _capture_parent_dir_identity(write_file_target)
+                        if existed_before:
+                            orig_bytes = read_regular_yaml_bytes_safe(
+                                write_file_target,
+                                label="Assets Config",
+                                pfh=assets_pfh,
                             )
-                            promo_evidence: Dict[str, Any] = {
-                                "rule_id": rule_id,
-                                "asset_id": asset_id,
-                                "rule": saved_rule,
-                                "assets_sha256": assets_sha256,
-                                "matched_assets_after": assets_matched_count,
-                            }
-                            if written_fragment_path is not None:
-                                promo_evidence["written_fragment_path"] = str(written_fragment_path)
-                            ledger.append_event(
-                                component="GUI",
-                                event_type="GUI_ASSET_RULE_PROMOTED",
-                                subject_ref=f"asset_rule:{rule_id}",
-                                reason_code=DecisionReasonCodes.PASS_EXECUTION_COMPLETED,
-                                reason_text=(
-                                    f"GUI promoted shadow asset rule '{rule_id}' into {promo_dest_label}."
+
+                        db_snapshot = (
+                            snapshot_db_run_state(
+                                db,
+                                target_run_id,
+                                run_columns=("assets_sha256", "manifest_digest"),
+                                tables=(
+                                    "assets",
+                                    "findings",
+                                    "scores",
+                                    "triage_decisions",
+                                    "remediation_actions",
+                                    "remediation_action_findings",
+                                    "ledger_events",
                                 ),
-                                evidence=promo_evidence,
                             )
-                            ledger_appended = _append_rechained_ledger_events_to_db(db, target_run_id, ctx)
-                    except Exception as orig_exc:
-                        rb_errors: List[str] = []
+                            if runs and target_run_id is not None
+                            else None
+                        )
+
+                        try:
+                            promote_fn = None
+                            try:
+                                from vulnparse_pin.core.inventory_compiler import promote_shadow_asset_rule as promote_fn
+                            except ImportError:
+                                promote_fn = None
+
+                            promoted_ok = False
+                            saved_rule: Dict[str, Any] = dict(rule_entry)
+                            if callable(promote_fn):
+                                primary_ip = cidrs[0].split("/", 1)[0] if cidrs else None
+                                ok_call, res = _invoke_with_matching_kwargs(
+                                    promote_fn,
+                                    {
+                                        "assets_path": write_file_target,
+                                        "path": write_file_target,
+                                        "output_path": write_file_target,
+                                        "rule": rule_entry,
+                                        "entry": rule_entry,
+                                        "rule_id": rule_id,
+                                        "id": rule_id,
+                                        "db": db,
+                                        "run_id": target_run_id,
+                                        "asset_id": asset_id,
+                                        "ip_address": primary_ip,
+                                        "ip": primary_ip,
+                                        "cidr": cidrs[0] if cidrs else None,
+                                        "cidrs": cidrs or None,
+                                        "hostnames": hostnames or None,
+                                        "hostname": hostnames[0] if hostnames else None,
+                                        "uris": uris or None,
+                                        "target_uri": uris[0] if uris else None,
+                                        "images": images or None,
+                                        "image_or_repo": images[0] if images else None,
+                                        "repos": repos or None,
+                                        "aliases": aliases or None,
+                                        "criticality": criticality,
+                                        "internet_facing": internet_facing,
+                                        "owner": owner,
+                                        "env": env_list or None,
+                                        "tags": tags or None,
+                                        "pfh": assets_pfh,
+                                        "hold_lock": False,
+                                    },
+                                )
+                                if ok_call:
+                                    promoted_ok = True
+                                    if res is not None and not isinstance(res, (Path, str)):
+                                        res_dict = _coerce_result_dict(res)
+                                        cand = res_dict.get("rule") if isinstance(res_dict.get("rule"), dict) else res_dict
+                                        if isinstance(cand, dict) and cand:
+                                            saved_rule = dict(cand)
+                                            if isinstance(saved_rule.get("id"), str) and saved_rule["id"].strip():
+                                                rule_id = saved_rule["id"].strip()
+
+                            if not promoted_ok:
+                                saved_rule = _upsert_asset_rule_fallback(
+                                    write_file_target, rule_entry, pfh=assets_pfh, hold_lock=False
+                                )
+                            yaml_mutated = True
+
+                            # Fail-closed single-pass validation + SHA-256 of full merged assets target (file or assets.d/)
+                            matcher, assets_sha256 = AssetContextMatcher.from_file_with_sha256(
+                                locked_assets, pfh=assets_pfh, prefixed=True
+                            )
+
+                            if runs and target_run_id is not None:
+                                aliases_by_asset: Dict[str, List[str]] = {}
+                                if _table_exists(db.conn, "asset_aliases"):
+                                    for aid_al, aval in db.execute(
+                                        "SELECT asset_id, alias_value FROM asset_aliases WHERE run_id = ?",
+                                        [target_run_id],
+                                    ).fetchall():
+                                        if aid_al and aval:
+                                            aliases_by_asset.setdefault(str(aid_al), []).append(str(aval))
+
+                                asset_rows = db.execute(
+                                    """
+                                    SELECT asset_id, hostname, ip_address, target_uri, image_or_repo,
+                                           internet_facing, declared_criticality, owner, env_tags_json,
+                                           inventory_status, matched_rule_id
+                                    FROM assets
+                                    WHERE run_id = ?
+                                    """,
+                                    [target_run_id],
+                                ).fetchall()
+                                defined_rule_ids_lower = {r.rule_id.lower() for r in matcher.rules}
+
+                                with db.transaction():
+                                    db.execute(
+                                        "UPDATE runs SET assets_sha256 = ?, manifest_digest = NULL WHERE run_id = ?",
+                                        [assets_sha256, target_run_id],
+                                    )
+                                    for (
+                                        aid_val,
+                                        h_val,
+                                        ip_val,
+                                        uri_val,
+                                        img_val,
+                                        prev_facing,
+                                        prev_crit,
+                                        prev_owner,
+                                        prev_env_json,
+                                        prev_inv_status,
+                                        prev_matched_rule_id,
+                                    ) in asset_rows:
+                                        live_ctx = matcher.resolve(
+                                            ip=ip_val,
+                                            hostname=h_val,
+                                            target_uri=uri_val,
+                                            image_or_repo=img_val,
+                                            asset_id=aid_val,
+                                        )
+                                        if live_ctx.inventory_status != "matched":
+                                            for alias_val in aliases_by_asset.get(str(aid_val), ()):
+                                                probe = matcher.resolve(asset_id=alias_val)
+                                                if probe.inventory_status == "matched":
+                                                    live_ctx = probe
+                                                    break
+
+                                        if live_ctx.inventory_status == "matched" and live_ctx.matched_rule_id:
+                                            assets_matched_count += 1
+                                            new_facing = (
+                                                live_ctx.internet_facing
+                                                if live_ctx.internet_facing is not None
+                                                else prev_facing
+                                            )
+                                            new_crit = (
+                                                live_ctx.declared_criticality
+                                                if live_ctx.declared_criticality is not None
+                                                else prev_crit
+                                            )
+                                            new_owner = live_ctx.owner if live_ctx.owner is not None else prev_owner
+                                            if live_ctx.env_tags or live_ctx.tags:
+                                                new_env_json = json.dumps(
+                                                    {"env": list(live_ctx.env_tags), "tags": dict(live_ctx.tags)},
+                                                    sort_keys=True,
+                                                    allow_nan=False,
+                                                )
+                                            else:
+                                                new_env_json = prev_env_json
+                                            db.execute(
+                                                """
+                                                UPDATE assets
+                                                SET inventory_status = 'matched',
+                                                    matched_rule_id = ?,
+                                                    internet_facing = ?,
+                                                    declared_criticality = ?,
+                                                    owner = ?,
+                                                    env_tags_json = ?
+                                                WHERE run_id = ? AND asset_id = ?
+                                                """,
+                                                [
+                                                    live_ctx.matched_rule_id,
+                                                    new_facing,
+                                                    new_crit,
+                                                    new_owner,
+                                                    new_env_json,
+                                                    target_run_id,
+                                                    aid_val,
+                                                ],
+                                            )
+                                        elif (
+                                            prev_matched_rule_id
+                                            and str(prev_matched_rule_id).strip().lower() in defined_rule_ids_lower
+                                        ):
+                                            db.execute(
+                                                """
+                                                UPDATE assets
+                                                SET inventory_status = 'unmatched_shadow',
+                                                    matched_rule_id = NULL
+                                                WHERE run_id = ? AND asset_id = ?
+                                                """,
+                                                [target_run_id, aid_val],
+                                            )
+                                        elif prev_inv_status == "matched":
+                                            assets_matched_count += 1
+
+                                eff_decisions = merge_decisions_registries(existing_decisions_reg, matcher.inline_decisions_registry())
+                                ledger = LedgerService()
+                                services = Services(
+                                    db=db,
+                                    run_id=target_run_id,
+                                    decisions_registry=eff_decisions,
+                                    ledger=ledger,
+                                )
+                                ctx = RunContext(
+                                    paths=paths,
+                                    pfh=self.pfh,
+                                    logger=_build_silent_mcp_logger(),
+                                    services=services,
+                                    db=db,
+                                    run_id=target_run_id,
+                                    decisions_registry=eff_decisions,
+                                )
+                                f_count = db.execute(
+                                    "SELECT COUNT(*) FROM findings WHERE run_id = ?", [target_run_id]
+                                ).fetchone()[0]
+                                if int(f_count or 0) > 0:
+                                    ScoringV3Pass(
+                                        bundle.scoring_policy,
+                                        ml_policy=getattr(bundle, "ml_policy", None),
+                                    ).run(ctx)
+                                    TriageDecisionPass(
+                                        bundle.triage_policy,
+                                        profile=run_meta.get("profile") or "default",
+                                        decisions_registry=eff_decisions,
+                                    ).run(ctx)
+                                    RemediationPass().run(ctx)
+
+                                promo_dest_label = (
+                                    f"{locked_assets.name}/{write_file_target.name}"
+                                    if assets_is_dir
+                                    else locked_assets.name
+                                )
+                                promo_evidence: Dict[str, Any] = {
+                                    "rule_id": rule_id,
+                                    "asset_id": asset_id,
+                                    "rule": saved_rule,
+                                    "assets_sha256": assets_sha256,
+                                    "matched_assets_after": assets_matched_count,
+                                }
+                                if written_fragment_path is not None:
+                                    promo_evidence["written_fragment_path"] = str(written_fragment_path)
+                                ledger.append_event(
+                                    component="GUI",
+                                    event_type="GUI_ASSET_RULE_PROMOTED",
+                                    subject_ref=f"asset_rule:{rule_id}",
+                                    reason_code=DecisionReasonCodes.PASS_EXECUTION_COMPLETED,
+                                    reason_text=(
+                                        f"GUI promoted shadow asset rule '{rule_id}' into {promo_dest_label}."
+                                    ),
+                                    evidence=promo_evidence,
+                                )
+                                ledger_appended = _append_rechained_ledger_events_to_db(db, target_run_id, ctx)
+                        except BaseException as orig_exc:
+                            rb_errors: List[str] = []
+                            if db_snapshot is not None:
+                                try:
+                                    restore_db_run_snapshot(db, db_snapshot)
+                                except Exception as db_rb_exc:
+                                    rb_errors.append(f"DuckDB rollback failed: {db_rb_exc}")
+                            if yaml_mutated or _parent_identity_matches(write_file_target, orig_parent_identity):
+                                try:
+                                    rollback_yaml_file_safely(
+                                        write_file_target,
+                                        existed_before=existed_before,
+                                        orig_bytes=orig_bytes,
+                                        pfh=assets_pfh,
+                                        label="Assets Config",
+                                        expected_parent_identity=orig_parent_identity,
+                                    )
+                                except Exception as yaml_rb_exc:
+                                    rb_errors.append(f"{write_file_target.name} rollback failed: {yaml_rb_exc}")
+                            rolled_back = True
+                            if rb_errors:
+                                raise RuntimeError(
+                                    f"Rollback error after {type(orig_exc).__name__} ({orig_exc}): {'; '.join(rb_errors)}"
+                                ) from orig_exc
+                            raise
+                except BaseException as close_exc:
+                    if not rolled_back and (yaml_mutated or db_snapshot is not None):
+                        close_rb_errors: List[str] = []
                         if db_snapshot is not None:
                             try:
-                                restore_db_run_snapshot(db, db_snapshot)
+                                with self.dispatcher._open_db_rw() as rb_db:
+                                    restore_db_run_snapshot(rb_db, db_snapshot)
                             except Exception as db_rb_exc:
-                                rb_errors.append(f"DuckDB rollback failed: {db_rb_exc}")
-                        try:
-                            rollback_yaml_file_safely(
-                                write_file_target,
-                                existed_before=existed_before,
-                                orig_bytes=orig_bytes,
-                                pfh=assets_pfh,
-                                label="Assets Config",
-                            )
-                        except Exception as yaml_rb_exc:
-                            rb_errors.append(f"{write_file_target.name} rollback failed: {yaml_rb_exc}")
-                        if rb_errors:
+                                close_rb_errors.append(f"DuckDB rollback failed: {db_rb_exc}")
+                        if write_file_target is not None and (
+                            yaml_mutated or _parent_identity_matches(write_file_target, orig_parent_identity)
+                        ):
+                            try:
+                                rollback_yaml_file_safely(
+                                    write_file_target,
+                                    existed_before=existed_before,
+                                    orig_bytes=orig_bytes,
+                                    pfh=assets_pfh,
+                                    label="Assets Config",
+                                    expected_parent_identity=orig_parent_identity,
+                                )
+                            except Exception as yaml_rb_exc:
+                                close_rb_errors.append(f"{write_file_target.name} rollback failed: {yaml_rb_exc}")
+                        if close_rb_errors:
                             raise RuntimeError(
-                                f"Rollback error after {type(orig_exc).__name__} ({orig_exc}): {'; '.join(rb_errors)}"
-                            ) from orig_exc
-                        raise
+                                f"Rollback error after DB close {type(close_exc).__name__} ({close_exc}): "
+                                f"{'; '.join(close_rb_errors)}"
+                            ) from close_exc
+                    raise
 
         promo_res: Dict[str, Any] = {
             "rule_id": rule_id,

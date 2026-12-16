@@ -21,6 +21,7 @@ import argparse
 import base64
 import errno
 import http.client
+import inspect
 import ipaddress
 import json
 import math
@@ -36,6 +37,7 @@ import threading
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union
 from urllib.parse import urlencode, urlsplit, urlunsplit
 import xml.etree.ElementTree as ET
+from xml.parsers import expat
 
 
 SUPPORTED_PROVIDERS: Tuple[str, ...] = ("servicenow", "qualys", "crowdstrike")
@@ -69,8 +71,6 @@ _NAT64_WELL_KNOWN = ipaddress.IPv6Network("64:ff9b::/96")
 _NAT64_LOCAL = ipaddress.IPv6Network("64:ff9b:1::/48")
 _SERVICENOW_TABLE_RE = re.compile(r"^[A-Za-z0-9_]{1,128}$")
 _QUALYS_CURSOR_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
-_XML_PROLOG_FORBIDDEN_RE = re.compile(rb"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
-_XML_COMMENT_RE = re.compile(rb"<!--.*?-->", re.DOTALL)
 
 _ERR_SERVICENOW_ENV = (
     "ServiceNow authentication requires SERVICENOW_TOKEN or both "
@@ -351,7 +351,7 @@ def _dial_pinned_ip_socket(
                     f"Pinned socket connected to unexpected IP '{peer_ip}' (expected '{ip_obj}')."
                 )
         return raw_sock
-    except Exception:
+    except BaseException:
         try:
             raw_sock.close()
         except OSError:
@@ -431,7 +431,7 @@ def _make_pinned_https_connection(
 
             try:
                 self.sock = ctx.wrap_socket(raw_sock, server_hostname=norm_host)
-            except Exception:
+            except BaseException:
                 try:
                     raw_sock.close()
                 except OSError:
@@ -552,33 +552,86 @@ def _basic_auth_header(principal: str, credential: str) -> str:
 
 
 def _normalize_xml_head_utf8(raw_bytes: bytes) -> bytes:
-    sample = raw_bytes[: 1024 * 1024]
+    """Decode the full bounded XML response payload to UTF-8 for fail-closed DTD/ENTITY inspection."""
+    sample = raw_bytes
     try:
         if sample.startswith(b"\xef\xbb\xbf"):
             return sample[3:].lstrip()
         if sample.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
-            rem = len(sample) % 4
-            trimmed = sample[: len(sample) - rem] if rem and len(raw_bytes) > 1024 * 1024 else sample
-            return trimmed.decode("utf-32", errors="strict").encode("utf-8").lstrip()
+            return sample.decode("utf-32", errors="strict").encode("utf-8").lstrip()
         if sample.startswith((b"\xff\xfe", b"\xfe\xff")):
-            trimmed = sample[:-1] if (len(sample) % 2 == 1 and len(raw_bytes) > 1024 * 1024) else sample
-            return trimmed.decode("utf-16", errors="strict").encode("utf-8").lstrip()
+            return sample.decode("utf-16", errors="strict").encode("utf-8").lstrip()
         # Detect BOM-less UTF-16LE / UTF-16BE XML prologs
         pos = 0
         while pos + 1 < len(sample) and sample[pos : pos + 2] in (b" \x00", b"\t\x00", b"\n\x00", b"\r\x00"):
             pos += 2
         if pos + 1 < len(sample) and sample[pos : pos + 2] == b"<\x00":
-            trimmed = sample[:-1] if (len(sample) % 2 == 1 and len(raw_bytes) > 1024 * 1024) else sample
-            return trimmed.decode("utf-16-le", errors="strict").encode("utf-8").lstrip()
+            return sample.decode("utf-16-le", errors="strict").encode("utf-8").lstrip()
         pos = 0
         while pos + 1 < len(sample) and sample[pos : pos + 2] in (b"\x00 ", b"\x00\t", b"\x00\n", b"\x00\r"):
             pos += 2
         if pos + 1 < len(sample) and sample[pos : pos + 2] == b"\x00<":
-            trimmed = sample[:-1] if (len(sample) % 2 == 1 and len(raw_bytes) > 1024 * 1024) else sample
-            return trimmed.decode("utf-16-be", errors="strict").encode("utf-8").lstrip()
+            return sample.decode("utf-16-be", errors="strict").encode("utf-8").lstrip()
     except UnicodeDecodeError as exc:
         raise ValueError(f"Malformed encoded XML snapshot response: {exc}") from exc
     return sample.lstrip()
+
+
+def _scan_xml_bytes_fail_closed(stripped: bytes) -> None:
+    """Single-pass lexical byte scanner rejecting unclosed constructs and <!DOCTYPE/<!ENTITY declarations."""
+    i = 0
+    n = len(stripped)
+    while i < n:
+        lt = stripped.find(b"<", i)
+        if lt == -1:
+            break
+        if stripped.startswith(b"<!--", lt):
+            end = stripped.find(b"-->", lt + 4)
+            if end == -1:
+                raise ValueError("Qualys XML snapshot response contains unclosed XML comment.")
+            i = end + 3
+            continue
+        if stripped.startswith(b"<![CDATA[", lt):
+            end = stripped.find(b"]]>", lt + 9)
+            if end == -1:
+                raise ValueError("Qualys XML snapshot response contains unclosed CDATA section.")
+            i = end + 3
+            continue
+        if stripped.startswith(b"<?", lt):
+            end = stripped.find(b"?>", lt + 2)
+            if end == -1:
+                raise ValueError(
+                    "Qualys XML snapshot response contains unclosed XML processing instruction."
+                )
+            i = end + 2
+            continue
+        if stripped.startswith(b"<!", lt):
+            raise ValueError(
+                "Qualys XML snapshot response contains forbidden <!DOCTYPE>/<!ENTITY> markup."
+            )
+        i = lt + 1
+
+
+def _validate_xml_with_expat_fail_closed(raw_bytes: bytes) -> None:
+    """Validate exact XML bytes with Expat handlers aborting on any DTD/entity/notation declaration."""
+    parser = expat.ParserCreate()
+
+    def _reject_dtd(*_args: Any, **_kwargs: Any) -> Any:
+        raise ValueError(
+            "Qualys XML snapshot response contains forbidden <!DOCTYPE>/<!ENTITY> markup."
+        )
+
+    parser.StartDoctypeDeclHandler = _reject_dtd
+    parser.EntityDeclHandler = _reject_dtd
+    parser.UnparsedEntityDeclHandler = _reject_dtd
+    parser.NotationDeclHandler = _reject_dtd
+    parser.ExternalEntityRefHandler = _reject_dtd
+    try:
+        parser.Parse(raw_bytes, True)
+    except ValueError:
+        raise
+    except expat.ExpatError as exc:
+        raise ValueError(f"Malformed Qualys XML response: {exc}") from exc
 
 
 def _validate_qualys_xml_bytes(raw_bytes: bytes) -> None:
@@ -587,26 +640,8 @@ def _validate_qualys_xml_bytes(raw_bytes: bytes) -> None:
         raise ValueError("Qualys XML snapshot response contains forbidden NUL byte.")
     if not stripped.startswith(b"<"):
         raise ValueError("Qualys XML snapshot response does not start with XML markup.")
-    no_comments = _XML_COMMENT_RE.sub(b" ", stripped)
-    # Scan prolog up to first root element start tag for DOCTYPE/ENTITY, and ban ENTITY anywhere
-    if re.search(rb"<!\s*ENTITY\b", no_comments, re.IGNORECASE):
-        raise ValueError("Qualys XML snapshot response contains forbidden <!DOCTYPE>/<!ENTITY> markup.")
-    i = 0
-    n = len(no_comments)
-    while i < n:
-        while i < n and no_comments[i] in (32, 9, 10, 13):
-            i += 1
-        if i >= n or no_comments[i] != 60:
-            break
-        if no_comments.startswith(b"<?", i):
-            end = no_comments.find(b"?>", i + 2)
-            if end == -1:
-                break
-            i = end + 2
-            continue
-        if _XML_PROLOG_FORBIDDEN_RE.match(no_comments, i):
-            raise ValueError("Qualys XML snapshot response contains forbidden <!DOCTYPE>/<!ENTITY> markup.")
-        break
+    _scan_xml_bytes_fail_closed(stripped)
+    _validate_xml_with_expat_fail_closed(raw_bytes)
 
 
 def fetch_servicenow_snapshot(
@@ -770,6 +805,7 @@ def _extract_qualys_json_page(
 def _extract_qualys_xml_page(
     raw_bytes: bytes,
 ) -> Tuple[bool, Optional[str], List[ET.Element]]:
+    _validate_qualys_xml_bytes(raw_bytes)
     try:
         root = ET.fromstring(raw_bytes)
     except ET.ParseError as exc:
@@ -1205,6 +1241,213 @@ def _check_no_symlinks_in_path(path: Path, *, label: str = "Snapshot output") ->
             raise ValueError(f"Refusing symlink in {label} path: {cur}")
 
 
+def _dir_fd_supported(fn: Any) -> bool:
+    if fn in os.supports_dir_fd:
+        return True
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return "dir_fd" in params
+
+
+def _lstat_supports_dir_fd(lstat_fn: Any) -> bool:
+    return _dir_fd_supported(lstat_fn)
+
+
+def _replace_supports_dir_fd(replace_fn: Any) -> bool:
+    if replace_fn in os.supports_dir_fd:
+        return True
+    try:
+        params = inspect.signature(replace_fn).parameters
+    except (TypeError, ValueError):
+        return False
+    if any(param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()):
+        return True
+    return "src_dir_fd" in params and "dst_dir_fd" in params
+
+
+def _mkdir_parents_pinned_snapshot(dir_path: Path, *, mode: int = 0o700) -> Path:
+    """Create missing snapshot parent directories one segment at a time via O_DIRECTORY | O_NOFOLLOW dir_fd."""
+    abs_p = Path(os.path.normpath(os.path.abspath(str(dir_path))))
+    _check_no_symlinks_in_path(abs_p, label="Snapshot output parent")
+    if (
+        os.name != "posix"
+        or not _dir_fd_supported(os.mkdir)
+        or not _dir_fd_supported(os.open)
+        or not hasattr(os, "O_DIRECTORY")
+    ):
+        if not abs_p.exists():
+            missing: List[Path] = []
+            probe = abs_p
+            while not os.path.lexists(str(probe)):
+                missing.append(probe)
+                if probe.parent == probe:
+                    break
+                probe = probe.parent
+            for anc in reversed(missing):
+                _check_no_symlinks_in_path(anc, label="Snapshot output parent")
+                if os.name == "posix":
+                    with _UMASK_LOCK:
+                        old_umask = os.umask(0o777 & ~mode)
+                        try:
+                            try:
+                                os.mkdir(str(anc), mode)
+                            except FileExistsError:
+                                pass
+                        finally:
+                            os.umask(old_umask)
+                else:
+                    try:
+                        os.mkdir(str(anc), mode)
+                    except FileExistsError:
+                        pass
+        _check_no_symlinks_in_path(abs_p, label="Snapshot output parent")
+        if not abs_p.is_dir():
+            raise ValueError(f"Snapshot output parent must be a non-symlink directory: {abs_p}")
+        return abs_p
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+    parts = abs_p.parts
+    if not parts or parts[0] != os.sep:
+        raise ValueError(f"Snapshot output parent must be an absolute POSIX path: {abs_p}")
+    cur_fd = os.open(os.sep, dir_flags)
+    try:
+        for idx, seg in enumerate(parts[1:]):
+            if not seg or seg in (".", ".."):
+                continue
+            try:
+                next_fd = os.open(seg, dir_flags, dir_fd=cur_fd)
+            except FileNotFoundError:
+                with _UMASK_LOCK:
+                    old_umask = os.umask(0o777 & ~mode)
+                    try:
+                        try:
+                            os.mkdir(seg, mode, dir_fd=cur_fd)
+                        except FileExistsError:
+                            pass
+                    finally:
+                        os.umask(old_umask)
+                try:
+                    next_fd = os.open(seg, dir_flags, dir_fd=cur_fd)
+                except OSError as exc:
+                    if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                        raise ValueError(
+                            f"Snapshot output parent must be a non-symlink directory: {abs_p}"
+                        ) from exc
+                    raise
+            except OSError as exc:
+                if exc.errno == errno.ELOOP and idx == 0:
+                    top_p = Path(os.sep) / seg
+                    darwin_p = _is_trusted_darwin_root_symlink(top_p, os.lstat(str(top_p)))
+                    if darwin_p is not None:
+                        next_fd = _open_darwin_trusted_root_fd_snapshot(darwin_p, dir_flags)
+                    else:
+                        raise ValueError(
+                            f"Snapshot output parent must be a non-symlink directory: {top_p}"
+                        ) from exc
+                elif exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise ValueError(
+                        f"Snapshot output parent must be a non-symlink directory: {abs_p}"
+                    ) from exc
+                else:
+                    raise
+            os.close(cur_fd)
+            cur_fd = next_fd
+    finally:
+        if cur_fd >= 0:
+            try:
+                os.close(cur_fd)
+            except OSError:
+                pass
+    _check_no_symlinks_in_path(abs_p, label="Snapshot output parent")
+    return abs_p
+
+
+def _open_darwin_trusted_root_fd_snapshot(darwin_p: Path, dir_flags: int) -> int:
+    """Open a trusted macOS root symlink target (e.g. /private/var) segment-by-segment."""
+    sub_fd = os.open(os.sep, dir_flags)
+    try:
+        for dseg in darwin_p.parts[1:]:
+            if not dseg or dseg in (".", ".."):
+                continue
+            n_fd = os.open(dseg, dir_flags, dir_fd=sub_fd)
+            os.close(sub_fd)
+            sub_fd = n_fd
+    except BaseException:
+        try:
+            os.close(sub_fd)
+        except OSError:
+            pass
+        raise
+    return sub_fd
+
+
+def _open_dir_pinned_nofollow_snapshot(
+    dir_path: Path,
+    *,
+    label: str = "Snapshot output parent",
+) -> int:
+    """Open `dir_path` segment-by-segment with O_RDONLY | O_DIRECTORY | O_NOFOLLOW from `/`."""
+    raw = Path(dir_path).expanduser()
+    _check_no_symlinks_in_path(raw, label=label)
+    abs_p = Path(os.path.normpath(os.path.abspath(str(raw))))
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    if (
+        os.name != "posix"
+        or not hasattr(os, "O_DIRECTORY")
+        or not _lstat_supports_dir_fd(os.open)
+    ):
+        st_p = os.lstat(str(abs_p))
+        open_p = abs_p
+        if stat.S_ISLNK(st_p.st_mode):
+            darwin_p = _is_trusted_darwin_root_symlink(abs_p, st_p)
+            if darwin_p is None:
+                raise ValueError(f"{label} must be a non-symlink directory: {abs_p}")
+            open_p = darwin_p
+        elif not stat.S_ISDIR(st_p.st_mode):
+            raise ValueError(f"{label} must be a non-symlink directory: {abs_p}")
+        try:
+            return os.open(str(open_p), dir_flags)
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                raise ValueError(f"{label} must be a non-symlink directory: {abs_p}") from exc
+            raise
+
+    parts = abs_p.parts
+    if not parts or parts[0] != os.sep:
+        raise ValueError(f"Expected absolute POSIX path for {label}: {abs_p}")
+
+    cur_fd = os.open(os.sep, dir_flags)
+    try:
+        for idx, seg in enumerate(parts[1:]):
+            if not seg or seg in (".", ".."):
+                continue
+            try:
+                next_fd = os.open(seg, dir_flags, dir_fd=cur_fd)
+            except OSError as exc:
+                if exc.errno == errno.ELOOP and idx == 0:
+                    top_p = Path(os.sep) / seg
+                    darwin_p = _is_trusted_darwin_root_symlink(top_p, os.lstat(str(top_p)))
+                    if darwin_p is not None:
+                        next_fd = _open_darwin_trusted_root_fd_snapshot(darwin_p, dir_flags)
+                    else:
+                        raise ValueError(f"{label} must be a non-symlink directory: {top_p}") from exc
+                elif exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise ValueError(f"{label} must be a non-symlink directory: {abs_p}") from exc
+                else:
+                    raise
+            os.close(cur_fd)
+            cur_fd = next_fd
+    except BaseException:
+        if cur_fd >= 0:
+            try:
+                os.close(cur_fd)
+            except OSError:
+                pass
+        raise
+    return cur_fd
+
+
 def atomic_write_snapshot_bytes(
     output_path: Union[Path, str],
     data: bytes,
@@ -1232,33 +1475,14 @@ def atomic_write_snapshot_bytes(
             raise ValueError(f"Refusing symlink Snapshot output: {target}")
         if not stat.S_ISREG(st_existing.st_mode):
             raise ValueError(f"Refusing non-regular Snapshot output: {target}")
+        if os.name == "posix" and int(getattr(st_existing, "st_nlink", 1)) > 1:
+            raise ValueError(
+                f"Refusing hardlinked Snapshot output (st_nlink={st_existing.st_nlink}): {target}"
+            )
 
     parent = target.parent
     if not os.path.lexists(str(parent)):
-        missing: List[Path] = []
-        cur = parent
-        while not os.path.lexists(str(cur)):
-            missing.append(cur)
-            nxt = cur.parent
-            if nxt == cur:
-                break
-            cur = nxt
-        for seg in reversed(missing):
-            if os.name == "posix":
-                with _UMASK_LOCK:
-                    old_umask = os.umask(0o077)
-                    try:
-                        os.mkdir(str(seg), 0o700)
-                    except FileExistsError:
-                        st_seg = os.lstat(str(seg))
-                        if stat.S_ISLNK(st_seg.st_mode) or not stat.S_ISDIR(st_seg.st_mode):
-                            raise ValueError(
-                                f"Snapshot output parent must be a non-symlink directory: {seg}"
-                            )
-                    finally:
-                        os.umask(old_umask)
-            else:
-                seg.mkdir(exist_ok=True)
+        _mkdir_parents_pinned_snapshot(parent, mode=0o700)
     else:
         st_parent = os.lstat(str(parent))
         if stat.S_ISLNK(st_parent.st_mode):
@@ -1271,16 +1495,39 @@ def atomic_write_snapshot_bytes(
 
     _check_no_symlinks_in_path(target, label="Snapshot output")
 
-    tmp_path = parent / f".{target.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+    tmp_name = f".{target.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+    tmp_path = parent / tmp_name
     open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
     if hasattr(os, "O_NOFOLLOW"):
         open_flags |= os.O_NOFOLLOW
 
-    fd = os.open(str(tmp_path), open_flags, 0o600)
+    parent_dir_fd = -1
+    if os.name == "posix":
+        parent_dir_fd = _open_dir_pinned_nofollow_snapshot(target.parent, label="Snapshot output parent")
+
+    fd = -1
+    tmp_created = False
+    tmp_unlink = True
     try:
+        parent_st_orig = os.fstat(parent_dir_fd) if parent_dir_fd >= 0 else None
+        if os.name == "posix":
+            with _UMASK_LOCK:
+                prev_umask = os.umask(0o077)
+                try:
+                    if parent_dir_fd >= 0 and _dir_fd_supported(os.open):
+                        fd = os.open(tmp_name, open_flags, 0o600, dir_fd=parent_dir_fd)
+                    else:
+                        fd = os.open(str(tmp_path), open_flags, 0o600)
+                finally:
+                    os.umask(prev_umask)
+        else:
+            fd = os.open(str(tmp_path), open_flags, 0o600)
+        tmp_created = True
         st_fd = os.fstat(fd)
         if not stat.S_ISREG(st_fd.st_mode):
             raise ValueError(f"Refusing non-regular temp snapshot file: {tmp_path}")
+        if os.name == "posix" and int(getattr(st_fd, "st_nlink", 1)) > 1:
+            raise ValueError(f"Refusing hardlinked temp snapshot file (st_nlink={st_fd.st_nlink}): {tmp_path}")
         if hasattr(os, "fchmod"):
             os.fchmod(fd, 0o600)
         with os.fdopen(fd, "wb") as handle:
@@ -1288,20 +1535,71 @@ def atomic_write_snapshot_bytes(
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
-        if os.path.lexists(str(target)) and stat.S_ISLNK(os.lstat(str(target)).st_mode):
-            raise ValueError(f"Refusing symlink Snapshot output: {target}")
-        os.replace(str(tmp_path), str(target))
-    except Exception:
+
+        _check_no_symlinks_in_path(target, label="Snapshot output")
+        if parent_st_orig is not None:
+            chk_fd = _open_dir_pinned_nofollow_snapshot(target.parent, label="Snapshot output parent")
+            try:
+                st_cur_parent = os.fstat(chk_fd)
+            finally:
+                os.close(chk_fd)
+            if not stat.S_ISDIR(st_cur_parent.st_mode):
+                raise ValueError(f"Refusing symlink or non-directory Snapshot output parent: {parent}")
+            if (st_cur_parent.st_dev, st_cur_parent.st_ino) != (parent_st_orig.st_dev, parent_st_orig.st_ino):
+                raise ValueError(
+                    f"Refusing atomic replace because Snapshot output parent directory changed mid-write: {parent}"
+                )
+        st_pre: Optional[os.stat_result] = None
+        if parent_dir_fd >= 0 and _lstat_supports_dir_fd(os.lstat):
+            try:
+                st_pre = os.lstat(target.name, dir_fd=parent_dir_fd)
+            except FileNotFoundError:
+                st_pre = None
+        elif os.path.lexists(str(target)):
+            st_pre = os.lstat(str(target))
+        if st_pre is not None:
+            if stat.S_ISLNK(st_pre.st_mode):
+                raise ValueError(f"Refusing symlink Snapshot output: {target}")
+            if not stat.S_ISREG(st_pre.st_mode):
+                raise ValueError(f"Refusing non-regular Snapshot output: {target}")
+            if os.name == "posix" and int(getattr(st_pre, "st_nlink", 1)) > 1:
+                raise ValueError(
+                    f"Refusing hardlinked Snapshot output (st_nlink={st_pre.st_nlink}): {target}"
+                )
+        if parent_dir_fd >= 0 and _replace_supports_dir_fd(os.replace):
+            os.replace(tmp_name, target.name, src_dir_fd=parent_dir_fd, dst_dir_fd=parent_dir_fd)
+        else:
+            os.replace(str(tmp_path), str(target))
+        tmp_unlink = False
+        if parent_dir_fd >= 0:
+            try:
+                os.fsync(parent_dir_fd)
+            except OSError:
+                pass
+    except BaseException:
         if fd >= 0:
             try:
                 os.close(fd)
             except OSError:
                 pass
-        try:
-            os.unlink(str(tmp_path))
-        except OSError:
-            pass
+        if tmp_created and tmp_unlink:
+            if parent_dir_fd >= 0 and _dir_fd_supported(os.unlink):
+                try:
+                    os.unlink(tmp_name, dir_fd=parent_dir_fd)
+                except OSError:
+                    pass
+            elif os.path.lexists(str(tmp_path)):
+                try:
+                    os.unlink(str(tmp_path))
+                except OSError:
+                    pass
         raise
+    finally:
+        if parent_dir_fd >= 0:
+            try:
+                os.close(parent_dir_fd)
+            except OSError:
+                pass
 
     return target
 

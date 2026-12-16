@@ -171,7 +171,7 @@ class _PinnedIPHTTPSAdapter(HTTPAdapter):
                         raise ValueError(
                             f"Webhook socket connected to unexpected IP '{peer_ip}' (expected '{expected_ip}')."
                         )
-                except Exception:
+                except BaseException:
                     sock.close()
                     raise
                 return sock
@@ -788,7 +788,7 @@ def _spool_delivery(ctx: Any, *, payload: dict[str, Any], endpoint: Any, error_t
                 handle.write(serialized)
                 handle.flush()
             os.replace(str(tmp_path), str(spool_path))
-        except Exception:
+        except BaseException:
             if fd >= 0:
                 try:
                     os.close(fd)

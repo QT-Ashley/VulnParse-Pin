@@ -21,6 +21,7 @@ import re
 import stat
 import threading
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple, Union
+import unicodedata
 
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import ValidationError as JsonSchemaValidationError
@@ -390,7 +391,7 @@ def _read_bytes_safe(
         if fst.st_size > max_bytes:
             raise ValueError(f"{label} exceeds {max_bytes} byte limit: {p}")
         fh = os.fdopen(fd, "rb")
-    except Exception:
+    except BaseException:
         os.close(fd)
         raise
 
@@ -402,7 +403,7 @@ def _read_bytes_safe(
 
 
 def _strip_ansi_and_control(value: Any) -> str:
-    """Strip ANSI/OSC terminal escape sequences and control characters."""
+    """Strip ANSI/OSC terminal escape sequences, Unicode Cf/BiDi format controls, and control characters."""
     if value is None:
         return ""
     s = str(value)
@@ -418,7 +419,8 @@ def _strip_ansi_and_control(value: Any) -> str:
         .replace("\u2028", " ")
         .replace("\u2029", " ")
     )
-    return _CTRL_ALL_RE.sub("", s)
+    s = _CTRL_ALL_RE.sub("", s)
+    return "".join(ch for ch in s if unicodedata.category(ch) != "Cf")
 
 
 def _clean_str(value: Any, *, max_len: Optional[int] = None) -> Optional[str]:

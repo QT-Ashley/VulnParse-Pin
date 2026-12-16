@@ -10,6 +10,7 @@ import errno
 import fnmatch
 import hashlib
 from importlib import resources
+import inspect
 import io
 import ipaddress
 import json
@@ -45,9 +46,17 @@ from vulnparse_pin.core.id import (
     normalize_ip_value,
     normalize_target_uri,
 )
+from vulnparse_pin.io.pfhandler import (
+    FilePathError,
+    _UMASK_LOCK,
+    _is_trusted_darwin_root_symlink,
+)
 from vulnparse_pin.storage.db import (
     _check_no_symlinks_or_loops,
+    _dir_fd_supported,
     ensure_safe_dir_non_pfh,
+    mkdir_parents_pinned,
+    open_dir_pinned_nofollow,
     open_for_write_non_pfh,
 )
 
@@ -62,15 +71,29 @@ _YAML_OVERLAY_EXTENSIONS = (".yaml", ".yml")
 _PROTECTED_FRAGMENT_FILENAMES = frozenset(
     {
         "config.yaml",
+        "config.yml",
         "scoring.json",
         "tn_triage.json",
         "decisions.yaml",
+        "decisions.yml",
         "assets.yaml",
+        "assets.yml",
+    }
+)
+_PROTECTED_NON_DECISION_FILENAMES = frozenset(
+    {
+        "assets.yaml",
+        "assets.yml",
+        "config.yaml",
+        "config.yml",
+        "scoring.json",
+        "tn_triage.json",
     }
 )
 _PROTECTED_FRAGMENT_SUFFIXES = (
     ".vpp.db",
     ".db",
+    ".duckdb",
     ".sqlite",
     ".sqlite3",
     ".wal",
@@ -79,6 +102,13 @@ _PROTECTED_FRAGMENT_SUFFIXES = (
     "-wal",
     "-shm",
     "-journal",
+    ".tmp",
+    ".lock",
+    ".json",
+    ".tar",
+    ".gz",
+    ".tgz",
+    ".zip",
 )
 _DECISION_FIELD_ORDER: Tuple[str, ...] = (
     "id",
@@ -290,6 +320,465 @@ def assert_fragment_target_not_protected(
     return abs_target
 
 
+def collect_cfg_yaml_protected_targets(
+    cfg_yaml: Any,
+    *,
+    anchor_bases: Sequence[Optional[Union[Path, str]]] = (),
+) -> Tuple[List[Path], List[Path], List[Path]]:
+    """Extract custom protected asset/monolithic-decision paths and allowed decision overlay dirs from config.yaml."""
+    protected_paths: List[Path] = []
+    protected_dirs: List[Path] = []
+    allowed_decisions_dirs: List[Path] = []
+    if not isinstance(cfg_yaml, dict):
+        return protected_paths, protected_dirs, allowed_decisions_dirs
+
+    resolved_bases: List[Path] = []
+    seen_bases: Set[Path] = set()
+    for raw_base in anchor_bases:
+        if raw_base is None or not str(raw_base).strip():
+            continue
+        b_res = Path(str(raw_base)).expanduser().resolve(strict=False)
+        if b_res not in seen_bases:
+            seen_bases.add(b_res)
+            resolved_bases.append(b_res)
+    if not resolved_bases:
+        resolved_bases.append(Path.cwd().resolve(strict=False))
+
+    def _expand_cfg_candidates(raw_cfg_path: str) -> List[Path]:
+        p_raw = Path(raw_cfg_path.strip()).expanduser()
+        if p_raw.is_absolute():
+            cands = [Path(os.path.abspath(str(p_raw))), p_raw.resolve(strict=False)]
+            out_abs: List[Path] = []
+            for c in cands:
+                if c not in out_abs:
+                    out_abs.append(c)
+            return out_abs
+        seen_c: Set[Path] = set()
+        out_c: List[Path] = []
+        for base in resolved_bases:
+            cand_c = (base / p_raw).resolve(strict=False)
+            if cand_c not in seen_c:
+                seen_c.add(cand_c)
+                out_c.append(cand_c)
+        return out_c
+
+    def _path_is_dir_or_dot_d(cand: Path) -> bool:
+        if cand.name.endswith(".d"):
+            return True
+        try:
+            return stat.S_ISDIR(os.lstat(str(cand)).st_mode)
+        except OSError:
+            return False
+
+    assets_blk = cfg_yaml.get("assets")
+    if isinstance(assets_blk, dict):
+        raw_ap = assets_blk.get("path")
+        if isinstance(raw_ap, str) and raw_ap.strip():
+            for ap in _expand_cfg_candidates(raw_ap):
+                if ap not in protected_paths:
+                    protected_paths.append(ap)
+                if _path_is_dir_or_dot_d(ap) or not ap.name.lower().endswith(_YAML_OVERLAY_EXTENSIONS):
+                    if ap not in protected_dirs:
+                        protected_dirs.append(ap)
+
+    decisions_blk = cfg_yaml.get("decisions")
+    if isinstance(decisions_blk, dict):
+        raw_dp = decisions_blk.get("path")
+        if isinstance(raw_dp, str) and raw_dp.strip():
+            for dp in _expand_cfg_candidates(raw_dp):
+                if _path_is_dir_or_dot_d(dp):
+                    if dp not in protected_paths and dp not in protected_dirs and dp not in allowed_decisions_dirs:
+                        allowed_decisions_dirs.append(dp)
+                elif dp not in protected_paths:
+                    protected_paths.append(dp)
+
+    return protected_paths, protected_dirs, allowed_decisions_dirs
+
+
+def load_cfg_yaml_protected_targets_from_dir(
+    search_dirs: Sequence[Optional[Union[Path, str]]],
+    *,
+    anchor_bases: Sequence[Optional[Union[Path, str]]] = (),
+    skip_paths: Sequence[Optional[Union[Path, str]]] = (),
+) -> Tuple[List[Path], List[Path], List[Path]]:
+    """Safely load any config.yaml in ``search_dirs`` and collect custom protected asset/decision targets."""
+    protected_paths: List[Path] = []
+    protected_dirs: List[Path] = []
+    allowed_decisions_dirs: List[Path] = []
+    seen_cfgs: Set[Path] = set()
+    for sp in skip_paths:
+        if sp is not None and str(sp).strip():
+            seen_cfgs.add(Path(str(sp)).expanduser().resolve(strict=False))
+
+    for raw_dir in search_dirs:
+        if raw_dir is None or not str(raw_dir).strip():
+            continue
+        dir_res = Path(str(raw_dir)).expanduser().resolve(strict=False)
+        cfg_p = (dir_res / "config.yaml").resolve(strict=False)
+        if cfg_p in seen_cfgs:
+            continue
+        seen_cfgs.add(cfg_p)
+        try:
+            os.lstat(str(cfg_p))
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise FilePathError(f"Could not inspect workspace config.yaml: {cfg_p} ({exc})") from exc
+        raw_bytes = read_regular_yaml_bytes_safe(cfg_p, label="Workspace config.yaml")
+        parsed = _SAFE_YAML.load(raw_bytes.decode("utf-8"))
+        if not isinstance(parsed, dict):
+            continue
+        p_paths, p_dirs, d_dirs = collect_cfg_yaml_protected_targets(
+            parsed,
+            anchor_bases=(*anchor_bases, cfg_p.parent),
+        )
+        for p in p_paths:
+            if p not in protected_paths:
+                protected_paths.append(p)
+        for d in p_dirs:
+            if d not in protected_dirs:
+                protected_dirs.append(d)
+        for dd in d_dirs:
+            if dd not in protected_paths and dd not in protected_dirs and dd not in allowed_decisions_dirs:
+                allowed_decisions_dirs.append(dd)
+
+    return protected_paths, protected_dirs, allowed_decisions_dirs
+
+
+def load_cfg_yaml_assets_targets_from_dir(
+    search_dirs: Sequence[Optional[Union[Path, str]]],
+    *,
+    anchor_bases: Sequence[Optional[Union[Path, str]]] = (),
+    skip_paths: Sequence[Optional[Union[Path, str]]] = (),
+) -> Tuple[List[Path], List[Path]]:
+    """Safely load config.yaml/config.yml in ``search_dirs`` and return ONLY custom assets paths/dirs (never decisions.path)."""
+    assets_paths: List[Path] = []
+    assets_dirs: List[Path] = []
+    seen_cfgs: Set[Path] = set()
+    for sp in skip_paths:
+        if sp is not None and str(sp).strip():
+            seen_cfgs.add(Path(str(sp)).expanduser().resolve(strict=False))
+
+    for raw_dir in search_dirs:
+        if raw_dir is None or not str(raw_dir).strip():
+            continue
+        dir_res = Path(str(raw_dir)).expanduser().resolve(strict=False)
+        for cfg_name in ("config.yaml", "config.yml"):
+            cfg_p = (dir_res / cfg_name).resolve(strict=False)
+            if cfg_p in seen_cfgs:
+                continue
+            seen_cfgs.add(cfg_p)
+            try:
+                os.lstat(str(cfg_p))
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                raise FilePathError(f"Could not inspect workspace {cfg_name}: {cfg_p} ({exc})") from exc
+            raw_bytes = read_regular_yaml_bytes_safe(cfg_p, label=f"Workspace {cfg_name}")
+            parsed = _SAFE_YAML.load(raw_bytes.decode("utf-8"))
+            if not isinstance(parsed, dict):
+                continue
+            assets_only = {"assets": parsed.get("assets")} if isinstance(parsed.get("assets"), dict) else {}
+            if not assets_only:
+                continue
+            p_paths, p_dirs, _ = collect_cfg_yaml_protected_targets(
+                assets_only,
+                anchor_bases=(*anchor_bases, cfg_p.parent),
+            )
+            for p in p_paths:
+                if p not in assets_paths:
+                    assets_paths.append(p)
+            for d in p_dirs:
+                if d not in assets_dirs:
+                    assets_dirs.append(d)
+
+    return assets_paths, assets_dirs
+
+
+def assert_decision_target_not_protected(
+    target_path: Union[Path, str],
+    *,
+    label: str = "Decisions Config",
+    allow_dir_target: bool = True,
+    require_dir_target: bool = False,
+    protected_paths: Sequence[Optional[Union[Path, str]]] = (),
+    protected_dirs: Sequence[Optional[Union[Path, str]]] = (),
+    db_path: Optional[Union[Path, str]] = None,
+    workspace_root: Optional[Union[Path, str]] = None,
+    assets_path: Optional[Union[Path, str]] = None,
+    config_dirs: Sequence[Optional[Union[Path, str]]] = (),
+) -> Path:
+    """
+    Shared fail-closed guard for ALL decision writers (CLI, MCP, GUI, fragment/upsert helpers):
+    - Allows valid decisions.yaml / decisions.yml / decisions.d/ / custom decisions targets.
+    - Blocks assets.yaml/yml, config.yaml/yml, scoring.json, tn_triage.json (even uncreated),
+      any path inside or equal to assets.d, custom config.yaml assets.path files/dirs,
+      configured assets_path, DB/lock/archive/JSON suffixes, dotfiles, .git, and non-YAML file targets.
+    """
+    from vulnparse_pin import __version__ as _vpp_version
+    from vulnparse_pin.core.apppaths import AppPaths
+
+    raw_str = str(target_path).strip()
+    raw_path = _validate_raw_yaml_path(target_path, label=label)
+    if raw_path.name in ("", ".", "..") or raw_path.name.startswith("."):
+        raise ValueError(f"Refusing hidden or invalid {label} path: {raw_path}")
+
+    abs_target = raw_path.resolve(strict=False)
+    norm_abs = Path(os.path.normpath(os.path.abspath(str(raw_path))))
+    if not abs_target.name:
+        raise ValueError(f"Refusing root path for {label}: {abs_target}")
+
+    for cand_t in (abs_target, norm_abs):
+        rel_parts = cand_t.parts[1:] if cand_t.anchor else cand_t.parts
+        if any(part.lower() == ".git" for part in rel_parts):
+            raise ValueError(f"Refusing '.git' path component for {label}: {cand_t}")
+        if any(part.lower() == "assets.d" for part in rel_parts):
+            raise ValueError(f"Refusing protected 'assets.d' target for {label}: {cand_t}")
+
+    name_low = abs_target.name.lower()
+    if name_low in _PROTECTED_NON_DECISION_FILENAMES:
+        raise ValueError(f"Refusing protected config filename '{abs_target.name}' for {label}: {abs_target}")
+    if any(name_low.endswith(suf) for suf in _PROTECTED_FRAGMENT_SUFFIXES):
+        raise ValueError(f"Refusing protected database/state/archive file suffix for {label}: {abs_target}")
+
+    existing_st: Optional[os.stat_result] = None
+    try:
+        existing_st = os.lstat(abs_target)
+    except FileNotFoundError:
+        existing_st = None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(f"Refusing symlink loop in {label}: {abs_target}") from exc
+        raise ValueError(f"Could not inspect {label}: {abs_target} ({exc})") from exc
+
+    if existing_st is not None:
+        if stat.S_ISLNK(existing_st.st_mode):
+            raise ValueError(f"Refusing symlink for {label}: {abs_target}")
+        if stat.S_ISDIR(existing_st.st_mode):
+            if not (allow_dir_target or require_dir_target):
+                raise ValueError(f"Expected YAML file for {label}, found directory: {abs_target}")
+        elif stat.S_ISREG(existing_st.st_mode):
+            if require_dir_target:
+                raise ValueError(f"Expected directory for {label}, found file: {abs_target}")
+            if not name_low.endswith(_YAML_OVERLAY_EXTENSIONS):
+                raise ValueError(f"{label} must end with .yaml or .yml: {abs_target}")
+        else:
+            raise ValueError(f"Refusing non-regular file for {label}: {abs_target}")
+    else:
+        looks_like_dir = require_dir_target or (
+            allow_dir_target
+            and (
+                name_low.endswith(".d")
+                or raw_str.endswith("/")
+                or (os.sep != "/" and raw_str.endswith(os.sep))
+            )
+        )
+        if not looks_like_dir and not name_low.endswith(_YAML_OVERLAY_EXTENSIONS):
+            raise ValueError(f"{label} must end with .yaml or .yml: {abs_target}")
+
+    search_dirs: List[Path] = []
+    seen_sdirs: Set[Path] = set()
+
+    def _add_sdir(raw_d: Optional[Union[Path, str]]) -> None:
+        if raw_d is None or not str(raw_d).strip():
+            return
+        dr = Path(str(raw_d)).expanduser().resolve(strict=False)
+        if dr not in seen_sdirs:
+            seen_sdirs.add(dr)
+            search_dirs.append(dr)
+
+    _add_sdir(Path.cwd())
+    _add_sdir(abs_target.parent)
+    if db_path is not None and str(db_path).strip():
+        db_res = Path(str(db_path)).expanduser().resolve(strict=False)
+        _add_sdir(db_res.parent)
+        _add_sdir(db_res.parent / "data" / "versions" / _vpp_version / "config")
+    else:
+        db_res = None
+    if workspace_root is not None and str(workspace_root).strip():
+        ws_res = Path(str(workspace_root)).expanduser().resolve(strict=False)
+        _add_sdir(ws_res)
+        _add_sdir(ws_res / "data" / "versions" / _vpp_version / "config")
+    for raw_cd in config_dirs:
+        _add_sdir(raw_cd)
+    for is_port in (False, True):
+        try:
+            ap_cfg = AppPaths.resolve(portable=is_port).config_dir
+            _add_sdir(ap_cfg)
+        except Exception:
+            pass
+
+    prot_paths_all: List[Union[Path, str]] = [p for p in protected_paths if p is not None and str(p).strip()]
+    prot_dirs_all: List[Union[Path, str]] = [d for d in protected_dirs if d is not None and str(d).strip()]
+    for sdir in search_dirs:
+        for fname in _PROTECTED_NON_DECISION_FILENAMES:
+            prot_paths_all.append(sdir / fname)
+        prot_dirs_all.append(sdir / "assets.d")
+    if db_res is not None:
+        prot_paths_all.extend((db_res, Path(f"{db_res}.wal"), Path(f"{db_res}.tmp")))
+    if assets_path is not None and str(assets_path).strip():
+        ap_raw = Path(str(assets_path)).expanduser()
+        ap_res = ap_raw.resolve(strict=False)
+        prot_paths_all.append(ap_res)
+        if ap_res.name.lower().endswith(".d") or not ap_res.name.lower().endswith(_YAML_OVERLAY_EXTENSIONS):
+            prot_dirs_all.append(ap_res)
+        else:
+            try:
+                if stat.S_ISDIR(os.lstat(str(ap_res)).st_mode):
+                    prot_dirs_all.append(ap_res)
+            except OSError:
+                pass
+
+    cfg_a_paths, cfg_a_dirs = load_cfg_yaml_assets_targets_from_dir(
+        search_dirs,
+        anchor_bases=search_dirs,
+    )
+    prot_paths_all.extend(cfg_a_paths)
+    prot_dirs_all.extend(cfg_a_dirs)
+
+    target_cands = (abs_target, norm_abs)
+    for raw_prot in prot_paths_all:
+        p_exp = Path(str(raw_prot)).expanduser()
+        for norm_pp in (Path(os.path.normpath(os.path.abspath(str(p_exp)))), p_exp.resolve(strict=False)):
+            for tc in target_cands:
+                if tc == norm_pp or tc.is_relative_to(norm_pp):
+                    raise ValueError(
+                        f"Refusing protected path for {label}: {abs_target} conflicts with {norm_pp}"
+                    )
+
+    for raw_pdir in prot_dirs_all:
+        d_exp = Path(str(raw_pdir)).expanduser()
+        for norm_pd in (Path(os.path.normpath(os.path.abspath(str(d_exp)))), d_exp.resolve(strict=False)):
+            for tc in target_cands:
+                if tc == norm_pd or tc.is_relative_to(norm_pd):
+                    raise ValueError(
+                        f"Refusing protected directory for {label}: {abs_target} conflicts with {norm_pd}"
+                    )
+
+    return abs_target
+
+
+def prevalidate_emit_decision_target(
+    emit_target: Any,
+    *,
+    runtime: Any,
+    pfh: Any,
+    db_arg: Optional[str],
+    check_sym_fn: Any = _check_no_symlinks_or_loops,
+    assert_frag_fn: Any = assert_fragment_target_not_protected,
+    authorize_write: bool = True,
+) -> Tuple[Path, bool, List[Any], List[Any], Optional[Path]]:
+    """Fail-closed pre-validation of `--emit-decision-fragment` without mkdir or snapshotting protected files."""
+    from vulnparse_pin.app.runtime_helpers import (
+        authorize_uncreated_output_path,
+        authorize_uncreated_overlay_dir,
+    )
+
+    if not isinstance(emit_target, str) or not emit_target.strip() or "\x00" in emit_target:
+        raise ValueError("path must be a non-empty string without NUL bytes.")
+    raw_target = Path(emit_target).expanduser()
+    check_sym_fn(raw_target, label="Decision Fragment Target")
+    try:
+        st_t: Optional[os.stat_result] = os.lstat(raw_target)
+    except FileNotFoundError:
+        st_t = None
+    except OSError as exc:
+        raise FilePathError(f"Could not inspect --emit-decision-fragment target: {raw_target} ({exc})") from exc
+    if st_t is not None:
+        if stat.S_ISLNK(st_t.st_mode):
+            raise ValueError(f"Refusing symlink --emit-decision-fragment target: {raw_target}")
+        if stat.S_ISDIR(st_t.st_mode):
+            is_dir_target = True
+        elif stat.S_ISREG(st_t.st_mode):
+            if os.name == "posix" and int(getattr(st_t, "st_nlink", 1)) > 1:
+                raise ValueError(
+                    f"Refusing hardlinked --emit-decision-fragment target "
+                    f"(st_nlink={st_t.st_nlink}): {raw_target}"
+                )
+            is_dir_target = False
+        else:
+            raise ValueError(
+                f"--emit-decision-fragment target is not a regular file or directory: {raw_target}"
+            )
+    else:
+        is_dir_target = raw_target.name.endswith(".d")
+
+    protected_paths: List[Any] = [
+        db_arg,
+        getattr(runtime, "cfg_yaml_path", None),
+        getattr(runtime, "cfg_score_path", None),
+        getattr(runtime, "cfg_topn_path", None),
+    ]
+    protected_dirs: List[Any] = [Path.cwd() / "assets.d"]
+    rt_paths = getattr(runtime, "paths", None)
+    if rt_paths is not None and getattr(rt_paths, "config_dir", None) is not None:
+        protected_dirs.append(rt_paths.config_dir / "assets.d")
+    cfg_yaml = getattr(runtime, "cfg_yaml", None)
+    cfg_yaml_p = getattr(runtime, "cfg_yaml_path", None)
+    anchor_bases: List[Optional[Path]] = [
+        Path.cwd(),
+        Path(cfg_yaml_p).expanduser().resolve(strict=False).parent if cfg_yaml_p is not None else None,
+        Path(rt_paths.config_dir).expanduser().resolve(strict=False)
+        if rt_paths is not None and getattr(rt_paths, "config_dir", None) is not None
+        else None,
+        Path(pfh.root_dir).expanduser().resolve(strict=False)
+        if getattr(pfh, "root_dir", None) is not None
+        else None,
+    ]
+    cfg_p_paths, cfg_p_dirs, _ = collect_cfg_yaml_protected_targets(
+        cfg_yaml,
+        anchor_bases=anchor_bases,
+    )
+    protected_paths.extend(cfg_p_paths)
+    for d in cfg_p_dirs:
+        if d not in protected_dirs:
+            protected_dirs.append(d)
+    disk_p_paths, disk_p_dirs, _ = load_cfg_yaml_protected_targets_from_dir(
+        search_dirs=(
+            Path.cwd(),
+            Path(db_arg).expanduser().parent if db_arg else None,
+            getattr(pfh, "root_dir", None),
+        ),
+        anchor_bases=anchor_bases,
+        skip_paths=(cfg_yaml_p,) if isinstance(cfg_yaml, dict) and cfg_yaml_p is not None else (),
+    )
+    for p in disk_p_paths:
+        if p not in protected_paths:
+            protected_paths.append(p)
+    for d in disk_p_dirs:
+        if d not in protected_dirs:
+            protected_dirs.append(d)
+    cand_abs = raw_target.expanduser().resolve(strict=False)
+    for anc in (cand_abs, *cand_abs.parents):
+        if anc.name.lower() == "assets.d":
+            protected_dirs.append(anc)
+            break
+    sib_assets = cand_abs.parent / "assets.d"
+    if sib_assets not in protected_dirs:
+        protected_dirs.append(sib_assets)
+    base_dir: Optional[Path] = None
+    pfh_root = getattr(pfh, "root_dir", None)
+    if pfh_root is not None:
+        root_abs = Path(pfh_root).expanduser().resolve(strict=False)
+        if cand_abs.is_relative_to(root_abs):
+            base_dir = root_abs
+
+    assert_frag_fn(
+        raw_target,
+        label="Decision Fragment Directory" if is_dir_target else "Decision Fragment",
+        protected_paths=protected_paths,
+        protected_dirs=protected_dirs,
+        base_dir=base_dir,
+        allow_dir_target=is_dir_target,
+    )
+    if authorize_write:
+        if is_dir_target:
+            authorize_uncreated_overlay_dir(pfh, raw_target, label="Decision Fragment Directory")
+        else:
+            authorize_uncreated_output_path(pfh, raw_target, label="Decision Fragment")
+    return raw_target, is_dir_target, protected_paths, protected_dirs, base_dir
+
+
 def _raise_symlink_rejection(message: str, pfh: Optional[Any], cause: Optional[BaseException] = None) -> None:
     """Raise FilePathError when PFH enforces forbid_symlinks_read, else ValueError."""
     if pfh is not None and bool(getattr(pfh, "forbid_symlinks_read", True)):
@@ -492,12 +981,30 @@ def read_regular_yaml_bytes_safe(
         | getattr(os, "O_NONBLOCK", 0)
         | getattr(os, "O_BINARY", 0)
     )
+    pin_err_cls: type[Exception] = FilePathError if pfh is not None else ValueError
+    parent_fd = -1
+    parent_st_pre: Optional[os.stat_result] = None
     try:
-        fd = os.open(str(raw_path), flags)
-    except OSError as exc:
-        if exc.errno == errno.ELOOP:
-            raise ValueError(f"Refusing symlink {label}: {raw_path}") from exc
-        raise
+        if os.name == "posix":
+            parent_fd = open_dir_pinned_nofollow(
+                raw_path.parent, label=f"{label} parent", error_cls=pin_err_cls
+            )
+            parent_st_pre = os.fstat(parent_fd)
+        try:
+            if parent_fd >= 0 and _dir_fd_supported(os.open):
+                fd = os.open(raw_path.name, flags, dir_fd=parent_fd)
+            else:
+                fd = os.open(str(raw_path), flags)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                _raise_symlink_rejection(f"Refusing symlink {label}: {raw_path}", pfh, cause=exc)
+            raise
+    finally:
+        if parent_fd >= 0:
+            try:
+                os.close(parent_fd)
+            except OSError:
+                pass
 
     try:
         fst = os.fstat(fd)
@@ -509,6 +1016,21 @@ def read_regular_yaml_bytes_safe(
             raise ValueError(
                 f"Refusing hardlinked regular file for {label} (st_nlink={fst.st_nlink}): {raw_path}"
             )
+        if parent_st_pre is not None:
+            chk_fd = open_dir_pinned_nofollow(
+                raw_path.parent, label=f"{label} parent", error_cls=pin_err_cls
+            )
+            try:
+                parent_st_post = os.fstat(chk_fd)
+            finally:
+                os.close(chk_fd)
+            if (parent_st_post.st_dev, parent_st_post.st_ino) != (
+                parent_st_pre.st_dev,
+                parent_st_pre.st_ino,
+            ):
+                raise pin_err_cls(
+                    f"Concurrent parent directory replacement detected while reading {label}: {raw_path}"
+                )
         if fst.st_size > _MAX_YAML_CONFIG_BYTES:
             raise ValueError(f"{label} exceeds {_MAX_YAML_CONFIG_BYTES} byte limit: {raw_path}")
         if aggregate_remaining is not None and fst.st_size > aggregate_remaining:
@@ -517,7 +1039,7 @@ def read_regular_yaml_bytes_safe(
                 f"{aggregate_dir_path or raw_path.parent}"
             )
         fh = os.fdopen(fd, "rb")
-    except Exception:
+    except BaseException:
         os.close(fd)
         raise
 
@@ -2075,6 +2597,12 @@ def write_decision_fragment(
     pfh: Optional[Any] = None,
     overwrite: bool = True,
     hold_lock: bool = True,
+    protected_paths: Sequence[Optional[Union[Path, str]]] = (),
+    protected_dirs: Sequence[Optional[Union[Path, str]]] = (),
+    db_path: Optional[Union[Path, str]] = None,
+    workspace_root: Optional[Union[Path, str]] = None,
+    assets_path: Optional[Union[Path, str]] = None,
+    config_dirs: Sequence[Optional[Union[Path, str]]] = (),
 ) -> Tuple[Path, Dict[str, Any], str]:
     """
     Atomically write a single-decision GitOps YAML fragment to either `target_path` or
@@ -2090,77 +2618,176 @@ def write_decision_fragment(
     dir_p: Optional[Path] = None
     safe_id: Optional[str] = None
     if fragment_dir is not None:
+        assert_decision_target_not_protected(
+            fragment_dir,
+            label="Decisions Config directory",
+            allow_dir_target=True,
+            require_dir_target=True,
+            protected_paths=protected_paths,
+            protected_dirs=protected_dirs,
+            db_path=db_path,
+            workspace_root=workspace_root,
+            assets_path=assets_path,
+            config_dirs=config_dirs,
+        )
         dir_p = assert_fragment_target_not_protected(
             fragment_dir,
             label="Decisions Config directory",
             allow_dir_target=True,
+            protected_paths=protected_paths,
+            protected_dirs=protected_dirs,
         )
         safe_id = validate_safe_fragment_id(normalized["id"])
+        assert_decision_target_not_protected(
+            dir_p / f"{safe_id}.yaml",
+            label="Decisions Config",
+            allow_dir_target=False,
+            protected_paths=protected_paths,
+            protected_dirs=protected_dirs,
+            db_path=db_path,
+            workspace_root=workspace_root,
+            assets_path=assets_path,
+            config_dirs=config_dirs,
+        )
         dest = assert_fragment_target_not_protected(
             dir_p / f"{safe_id}.yaml",
             label="Decisions Config",
             base_dir=dir_p,
             allow_dir_target=False,
+            protected_paths=protected_paths,
+            protected_dirs=protected_dirs,
         )
     else:
         assert target_path is not None
+        assert_decision_target_not_protected(
+            target_path,
+            label="Decisions Config",
+            allow_dir_target=False,
+            protected_paths=protected_paths,
+            protected_dirs=protected_dirs,
+            db_path=db_path,
+            workspace_root=workspace_root,
+            assets_path=assets_path,
+            config_dirs=config_dirs,
+        )
         dest = assert_fragment_target_not_protected(
             target_path,
             label="Decisions Config",
             allow_dir_target=False,
+            protected_paths=protected_paths,
+            protected_dirs=protected_dirs,
         )
 
     _check_no_symlinks_or_loops(dest, label="Decisions Config")
 
+    from vulnparse_pin.core.handoff import (
+        _atomic_restore_bytes,
+        _cleanup_missing_dirs,
+        _collect_missing_dirs,
+        _safe_unlink_regular_file,
+        _snapshot_existing_regular_bytes,
+        regular_file_matches_snapshot_strict,
+    )
+
+    outer_missing_dirs: List[Path] = []
+    if not (dir_p is not None and hold_lock):
+        outer_missing_dirs = _collect_missing_dirs(dir_p if dir_p is not None else dest.parent)
+
     lock_cm = (
-        locked_yaml_target(dir_p, label="Decisions Config directory", pfh=pfh, is_dir=True)
+        locked_yaml_target(
+            dir_p,
+            label="Decisions Config directory",
+            pfh=pfh,
+            is_dir=True,
+            unlink_if_created_on_error=True,
+        )
         if dir_p is not None and hold_lock
         else nullcontext(dir_p)
     )
-    with lock_cm as locked_dir:
-        active_dest = Path(locked_dir) / f"{safe_id}.yaml" if locked_dir is not None and safe_id is not None else dest
-        _check_no_symlinks_or_loops(active_dest, label="Decisions Config")
+    try:
+        with lock_cm as locked_dir:
+            active_dest = Path(locked_dir) / f"{safe_id}.yaml" if locked_dir is not None and safe_id is not None else dest
+            _check_no_symlinks_or_loops(active_dest, label="Decisions Config")
 
-        if pfh is not None:
-            checked_dest = Path(
-                pfh.ensure_writable_file(
-                    active_dest,
-                    label="Decisions Config",
-                    create_parents=True,
-                    overwrite=True,
-                    log=False,
+            if pfh is not None:
+                checked_dest = Path(
+                    pfh.ensure_writable_file(
+                        active_dest,
+                        label="Decisions Config",
+                        create_parents=True,
+                        overwrite=True,
+                        log=False,
+                    )
+                )
+                _check_no_symlinks_or_loops(checked_dest, label="Decisions Config")
+            else:
+                checked_dest = active_dest
+
+            if os.path.lexists(str(checked_dest)):
+                st_dest = os.lstat(checked_dest)
+                if stat.S_ISLNK(st_dest.st_mode):
+                    raise ValueError(f"Refusing symlink Decisions Config: {checked_dest}")
+                if not stat.S_ISREG(st_dest.st_mode):
+                    raise ValueError(f"Refusing non-regular file target for Decisions Config: {checked_dest}")
+                if (
+                    os.name == "posix"
+                    and stat.S_ISREG(st_dest.st_mode)
+                    and int(getattr(st_dest, "st_nlink", 1)) > 1
+                ):
+                    raise ValueError(
+                        f"Refusing hardlinked regular file target for Decisions Config "
+                        f"(st_nlink={st_dest.st_nlink}): {checked_dest}"
+                    )
+                if not overwrite:
+                    raise FileExistsError(
+                        f"Decisions Config fragment already exists and overwrite=False: {checked_dest}"
+                    )
+
+            pre_existed, pre_bytes = _snapshot_existing_regular_bytes(checked_dest)
+            pre_mode = (
+                stat.S_IMODE(os.lstat(str(checked_dest)).st_mode)
+                if pre_existed
+                else (
+                    int(pfh.file_mode)
+                    if (pfh is not None and getattr(pfh, "file_mode", None) is not None)
+                    else 0o600
                 )
             )
-            _check_no_symlinks_or_loops(checked_dest, label="Decisions Config")
-        else:
-            checked_dest = active_dest
-
-        if os.path.lexists(str(checked_dest)):
-            st_dest = os.lstat(checked_dest)
-            if stat.S_ISLNK(st_dest.st_mode):
-                raise ValueError(f"Refusing symlink Decisions Config: {checked_dest}")
-            if not stat.S_ISREG(st_dest.st_mode):
-                raise ValueError(f"Refusing non-regular file target for Decisions Config: {checked_dest}")
-            if (
-                os.name == "posix"
-                and stat.S_ISREG(st_dest.st_mode)
-                and int(getattr(st_dest, "st_nlink", 1)) > 1
-            ):
-                raise ValueError(
-                    f"Refusing hardlinked regular file target for Decisions Config "
-                    f"(st_nlink={st_dest.st_nlink}): {checked_dest}"
+            try:
+                written = atomic_write_yaml_bytes(
+                    checked_dest,
+                    yaml_bytes,
+                    label="Decisions Config",
+                    pfh=pfh,
                 )
-            if not overwrite:
-                raise FileExistsError(
-                    f"Decisions Config fragment already exists and overwrite=False: {checked_dest}"
-                )
-
-        written = atomic_write_yaml_bytes(
-            checked_dest,
-            yaml_bytes,
-            label="Decisions Config",
-            pfh=pfh,
-        )
+            except BaseException as w_exc:
+                try:
+                    if pre_existed:
+                        if pre_bytes is not None and not regular_file_matches_snapshot_strict(
+                            checked_dest, pre_bytes, label="Decisions Config"
+                        ):
+                            _atomic_restore_bytes(
+                                checked_dest,
+                                pre_bytes,
+                                fmode=pre_mode,
+                                label="Decisions Config",
+                            )
+                    elif os.path.lexists(str(checked_dest)):
+                        _safe_unlink_regular_file(checked_dest, label="Decisions Config")
+                except Exception as rb_exc:
+                    raise RuntimeError(
+                        f"Decision fragment write failed ({w_exc}); fragment rollback also failed: {rb_exc}"
+                    ) from w_exc
+                raise
+    except BaseException as orig_exc:
+        if outer_missing_dirs:
+            try:
+                _cleanup_missing_dirs(outer_missing_dirs)
+            except Exception as dir_exc:
+                raise RuntimeError(
+                    f"Decision fragment write failed ({orig_exc}); directory cleanup failed: {dir_exc}"
+                ) from orig_exc
+        raise
     return written, normalized, sha256_hex
 
 
@@ -2203,9 +2830,14 @@ def _resolve_directory_decision_target(
             loaded = {}
         if not isinstance(loaded, dict):
             raise ValueError(f"Decisions config fragment '{frag.name}' root must be a mapping/object.")
-        decisions_list = loaded.get("decisions")
-        if decisions_list is None:
+        if loaded and "decisions" not in loaded:
+            raise ValueError(
+                f"Decisions config fragment '{frag.name}' is missing required 'decisions' key "
+                "(refusing non-decisions YAML directory)."
+            )
+        if "decisions" not in loaded:
             continue
+        decisions_list = loaded["decisions"]
         if not isinstance(decisions_list, list):
             raise ValueError(f"Decisions config fragment '{frag.name}' 'decisions' field must be a list.")
         if any(
@@ -2226,6 +2858,158 @@ def _resolve_directory_decision_target(
     return resolved_dir / f"{safe_id}.yaml", False
 
 
+_MAX_LOCK_ACQUIRE_RETRIES = 64
+
+
+def _open_lock_parent_dir_fd(parent: Path, *, label: str) -> int:
+    """Open lockfile parent directory segment-by-segment with O_DIRECTORY | O_NOFOLLOW."""
+    from vulnparse_pin.io.pfhandler import FilePathError
+
+    return open_dir_pinned_nofollow(parent, label=f"{label} lock parent", error_cls=FilePathError)
+
+
+def _unlink_held_lockfile(lock_path: Path, lock_fd: int, *, label: str) -> None:
+    """Unlink a newly created lockfile via dir_fd WHILE STILL HOLDING LOCK_EX, verifying inode/type/nlink."""
+    from vulnparse_pin.io.pfhandler import FilePathError
+
+    st_fd = os.fstat(lock_fd)
+    dir_fd = _open_lock_parent_dir_fd(lock_path.parent, label=label)
+    try:
+        try:
+            st_path = os.lstat(lock_path.name, dir_fd=dir_fd)
+        except FileNotFoundError:
+            return
+        if stat.S_ISLNK(st_path.st_mode) or not stat.S_ISREG(st_path.st_mode):
+            raise FilePathError(
+                f"Refusing symlink or non-regular lock file during cleanup for {label}: {lock_path}"
+            )
+        if os.name == "posix" and int(getattr(st_path, "st_nlink", 1)) > 1:
+            raise FilePathError(
+                f"Refusing hardlinked lock file during cleanup for {label} "
+                f"(st_nlink={st_path.st_nlink}): {lock_path}"
+            )
+        if (st_path.st_dev, st_path.st_ino) != (st_fd.st_dev, st_fd.st_ino):
+            raise FilePathError(
+                f"Lock file inode changed during cleanup for {label}: {lock_path}"
+            )
+        os.unlink(lock_path.name, dir_fd=dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
+def safe_unlink_lockfile_if_unheld(lock_path: Union[Path, str], *, label: str = "YAML Config") -> bool:
+    """
+    Acquire non-blocking LOCK_EX on `lock_path`, verify symlink/hardlink/inode parity via `dir_fd`,
+    and unlink WHILE HOLDING LOCK_EX. Returns False if absent or held by another process; raises
+    FilePathError on symlink/non-regular/hardlink tampering (never swallowed).
+    """
+    from vulnparse_pin.io.pfhandler import FilePathError
+
+    lp = Path(str(lock_path)).expanduser()
+    if os.name != "posix":
+        try:
+            _check_no_symlinks_or_loops(lp, label=f"{label} lock file")
+        except ValueError as exc:
+            raise FilePathError(str(exc)) from exc
+        try:
+            st_pre = os.lstat(str(lp))
+        except FileNotFoundError:
+            return False
+        if stat.S_ISLNK(st_pre.st_mode) or not stat.S_ISREG(st_pre.st_mode):
+            raise FilePathError(
+                f"Refusing symlink or non-regular lock file during cleanup for {label}: {lp}"
+            )
+        try:
+            os.unlink(str(lp))
+            return True
+        except (FileNotFoundError, PermissionError):
+            return False
+    try:
+        dir_fd = _open_lock_parent_dir_fd(lp.parent, label=label)
+    except FileNotFoundError:
+        return False
+
+    fd = -1
+    locked = False
+    try:
+        try:
+            st_pre = os.lstat(lp.name, dir_fd=dir_fd)
+        except FileNotFoundError:
+            return False
+        if stat.S_ISLNK(st_pre.st_mode) or not stat.S_ISREG(st_pre.st_mode):
+            raise FilePathError(
+                f"Refusing symlink or non-regular lock file during cleanup for {label}: {lp}"
+            )
+        if os.name == "posix" and int(getattr(st_pre, "st_nlink", 1)) > 1:
+            raise FilePathError(
+                f"Refusing hardlinked lock file during cleanup for {label} "
+                f"(st_nlink={st_pre.st_nlink}): {lp}"
+            )
+
+        open_flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        try:
+            fd = os.open(lp.name, open_flags, dir_fd=dir_fd)
+        except FileNotFoundError:
+            return False
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise FilePathError(
+                    f"Refusing symlink lock file during cleanup for {label}: {lp}"
+                ) from exc
+            raise
+
+        st_fd = os.fstat(fd)
+        if not stat.S_ISREG(st_fd.st_mode):
+            raise FilePathError(
+                f"Refusing non-regular lock file during cleanup for {label}: {lp}"
+            )
+        if os.name == "posix" and int(getattr(st_fd, "st_nlink", 1)) > 1:
+            raise FilePathError(
+                f"Refusing hardlinked lock file during cleanup for {label} "
+                f"(st_nlink={st_fd.st_nlink}): {lp}"
+            )
+
+        if fcntl is not None:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+            except OSError as exc:
+                if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
+                    return False
+                raise
+
+        try:
+            st_now = os.lstat(lp.name, dir_fd=dir_fd)
+        except FileNotFoundError:
+            return False
+        if stat.S_ISLNK(st_now.st_mode) or not stat.S_ISREG(st_now.st_mode):
+            raise FilePathError(
+                f"Refusing symlink or non-regular lock file during cleanup for {label}: {lp}"
+            )
+        if os.name == "posix" and int(getattr(st_now, "st_nlink", 1)) > 1:
+            raise FilePathError(
+                f"Refusing hardlinked lock file during cleanup for {label} "
+                f"(st_nlink={st_now.st_nlink}): {lp}"
+            )
+        if (st_now.st_dev, st_now.st_ino) != (st_fd.st_dev, st_fd.st_ino):
+            return False
+
+        os.unlink(lp.name, dir_fd=dir_fd)
+        return True
+    finally:
+        if fd >= 0:
+            if locked and fcntl is not None:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        os.close(dir_fd)
+
+
 @contextmanager
 def locked_yaml_target(
     path: Union[Path, str],
@@ -2233,11 +3017,18 @@ def locked_yaml_target(
     label: str = "YAML Config",
     pfh: Optional[Any] = None,
     is_dir: Optional[bool] = None,
+    unlink_if_created_on_error: bool = False,
 ) -> Iterator[Path]:
     """
     Acquire an exclusive, fail-closed POSIX file lock for either a single YAML file
     (`.<name>.lock` in its parent directory) or a YAML overlay directory (`<dir>/.vpp.lock`).
+
+    Uses atomic O_CREAT|O_EXCL detection + post-flock dir_fd inode verification to prevent
+    POSIX flock unlink split-brain; when ``unlink_if_created_on_error=True``, newly created
+    lockfiles are unlinked via ``dir_fd`` while still holding ``LOCK_EX``.
     """
+    from vulnparse_pin.io.pfhandler import FilePathError
+
     p = _validate_raw_yaml_path(path, label=label)
 
     existing_st: Optional[os.stat_result] = None
@@ -2279,77 +3070,347 @@ def locked_yaml_target(
     else:
         target_is_dir = bool(is_dir)
 
-    if target_is_dir:
-        if pfh is not None:
-            lock_path = Path(
+    from vulnparse_pin.core.handoff import (
+        _cleanup_missing_dirs,
+        safe_rmdir_pinned,
+    )
+
+    created_dirs: List[Path] = []
+
+    def _record_truly_created_dirs(newly_created: List[Path]) -> None:
+        if not newly_created:
+            return
+        seen_dirs = {str(d) for d in created_dirs}
+        for d in newly_created:
+            if str(d) not in seen_dirs:
+                created_dirs.append(d)
+                seen_dirs.add(str(d))
+        created_dirs.sort(key=lambda d: len(d.parts), reverse=True)
+
+    def _mkdir_parents_tracking_created(target_dir: Path, *, mode: int, track: bool = True) -> List[Path]:
+        truly_created: List[Path] = []
+        try:
+            mkdir_parents_pinned(
+                target_dir,
+                mode=mode,
+                label=label,
+                created_out=truly_created,
+                error_cls=FilePathError,
+            )
+        finally:
+            if track and unlink_if_created_on_error and truly_created:
+                _record_truly_created_dirs(truly_created)
+        return list(reversed(truly_created))
+
+    def _cleanup_setup_created_dirs_concurrent_safe(dirs: List[Path]) -> None:
+        for d in sorted(dirs, key=lambda item: len(item.parts), reverse=True):
+            safe_rmdir_pinned(d, allow_concurrent_nonempty=True, label="lock cleanup directory")
+
+    def _prevalidate_pfh_target_no_mkdir(pfh_obj: PermFileHandler, target_file: Path, *, target_label: str) -> Path:
+        pfh_obj._assert_not_forbidden_symlink(target_file, target_label, op="write")
+        norm_t = pfh_obj.normalize(target_file)
+        exact_fn = getattr(pfh_obj, "_assert_exact_write_file", None)
+        if callable(exact_fn):
+            exact_fn(norm_t, target_label)
+        if getattr(pfh_obj, "enforce_roots_on_write", False):
+            pfh_obj._assert_within_roots(norm_t, target_label)
+            pfh_obj._assert_parent_within_roots(norm_t, target_label)
+        pfh_obj._assert_not_forbidden_symlink(norm_t.parent, f"{target_label} parent directory", op="write")
+        return norm_t
+
+    def _pfh_dir_mode(pfh_obj: Optional[PermFileHandler]) -> int:
+        raw_dm = getattr(pfh_obj, "dir_mode", None) if pfh_obj is not None else None
+        if raw_dm is None:
+            return 0o700
+        return int(raw_dm)
+
+    def _ensure_lock_parent_dir(parent_dir: Path) -> None:
+        dmode = _pfh_dir_mode(pfh)
+        if target_is_dir:
+            if pfh is not None:
+                norm_lock = _prevalidate_pfh_target_no_mkdir(
+                    pfh, parent_dir / ".vpp.lock", target_label=f"{label} lock file"
+                )
+                made = _mkdir_parents_tracking_created(norm_lock.parent, mode=dmode)
+                if unlink_if_created_on_error:
+                    _record_truly_created_dirs(made)
                 pfh.ensure_writable_file(
-                    p / ".vpp.lock",
+                    norm_lock,
                     label=f"{label} lock file",
                     create_parents=True,
                     overwrite=True,
                     log=False,
                 )
-            )
-            p = lock_path.parent
-            _check_no_symlinks_or_loops(p, label=label)
+                _check_no_symlinks_or_loops(norm_lock.parent, label=label)
+            else:
+                made = _mkdir_parents_tracking_created(parent_dir, mode=dmode)
+                if unlink_if_created_on_error:
+                    _record_truly_created_dirs(made)
+                ensure_safe_dir_non_pfh(parent_dir, label=label, dir_mode=dmode)
         else:
-            p = ensure_safe_dir_non_pfh(p, label=label, dir_mode=0o700)
-            lock_path = p / ".vpp.lock"
-    else:
-        if pfh is not None:
-            p = Path(pfh.ensure_writable_file(p, label=label, create_parents=True, overwrite=True))
-        else:
-            _check_no_symlinks_or_loops(p.parent, label=label)
-            if not p.parent.exists():
-                os.makedirs(p.parent, mode=0o700, exist_ok=True)
-            _check_no_symlinks_or_loops(p.parent, label=label)
-            if not p.parent.is_dir():
-                raise ValueError(f"Parent path for {label} is not a directory: {p.parent}")
-        lock_path = p.parent / f".{p.name}.lock"
+            if pfh is not None:
+                norm_file = _prevalidate_pfh_target_no_mkdir(pfh, p, target_label=label)
+                made = _mkdir_parents_tracking_created(norm_file.parent, mode=dmode)
+                if unlink_if_created_on_error:
+                    _record_truly_created_dirs(made)
+                pfh.ensure_writable_file(norm_file, label=label, create_parents=True, overwrite=True)
+            else:
+                made = _mkdir_parents_tracking_created(parent_dir, mode=dmode)
+                if unlink_if_created_on_error:
+                    _record_truly_created_dirs(made)
+                _check_no_symlinks_or_loops(parent_dir, label=label)
+                if not parent_dir.is_dir():
+                    raise ValueError(f"Parent path for {label} is not a directory: {parent_dir}")
 
-    if fcntl is None:  # pragma: no cover - Windows fallback
-        yield p
-        return
-
-    _check_no_symlinks_or_loops(lock_path, label=f"{label} lock file")
-    if os.path.islink(str(lock_path)):
-        raise ValueError(f"Refusing symlink lock file for {label}: {lock_path}")
-
-    lock_fd = os.open(
-        str(lock_path),
-        os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
-        0o600,
-    )
-    lock_fh = None
     try:
-        fst = os.fstat(lock_fd)
-        if not stat.S_ISREG(fst.st_mode):
-            raise ValueError(f"Refusing non-regular lock file for {label}: {lock_path}")
-        if os.name == "posix" and stat.S_ISREG(fst.st_mode) and int(getattr(fst, "st_nlink", 1)) > 1:
-            raise ValueError(
-                f"Refusing hardlinked regular lock file for {label} "
-                f"(st_nlink={fst.st_nlink}): {lock_path}"
+        dmode = _pfh_dir_mode(pfh)
+        if target_is_dir:
+            if pfh is not None:
+                norm_lock = _prevalidate_pfh_target_no_mkdir(
+                    pfh, p / ".vpp.lock", target_label=f"{label} lock file"
+                )
+                made = _mkdir_parents_tracking_created(norm_lock.parent, mode=dmode)
+                if unlink_if_created_on_error:
+                    _record_truly_created_dirs(made)
+                lock_path = Path(
+                    pfh.ensure_writable_file(
+                        norm_lock,
+                        label=f"{label} lock file",
+                        create_parents=True,
+                        overwrite=True,
+                        log=False,
+                    )
+                )
+                p = lock_path.parent
+                _check_no_symlinks_or_loops(p, label=label)
+            else:
+                made = _mkdir_parents_tracking_created(p, mode=dmode)
+                if unlink_if_created_on_error:
+                    _record_truly_created_dirs(made)
+                p = ensure_safe_dir_non_pfh(p, label=label, dir_mode=dmode)
+                lock_path = p / ".vpp.lock"
+        else:
+            if pfh is not None:
+                norm_file = _prevalidate_pfh_target_no_mkdir(pfh, p, target_label=label)
+                made = _mkdir_parents_tracking_created(norm_file.parent, mode=dmode)
+                if unlink_if_created_on_error:
+                    _record_truly_created_dirs(made)
+                p = Path(pfh.ensure_writable_file(norm_file, label=label, create_parents=True, overwrite=True))
+            else:
+                made = _mkdir_parents_tracking_created(p.parent, mode=dmode)
+                if unlink_if_created_on_error:
+                    _record_truly_created_dirs(made)
+                _check_no_symlinks_or_loops(p.parent, label=label)
+                if not p.parent.is_dir():
+                    raise ValueError(f"Parent path for {label} is not a directory: {p.parent}")
+            lock_path = p.parent / f".{p.name}.lock"
+
+        if fcntl is None:  # pragma: no cover - Windows fallback
+            try:
+                yield p
+            except BaseException as w_exc:
+                if created_dirs:
+                    try:
+                        _cleanup_missing_dirs(created_dirs)
+                    except Exception as dir_exc:
+                        raise RuntimeError(
+                            f"Operation failed ({w_exc}); directory cleanup also failed: {dir_exc}"
+                        ) from w_exc
+                raise
+            return
+
+        _check_no_symlinks_or_loops(lock_path, label=f"{label} lock file")
+        if os.path.islink(str(lock_path)):
+            raise ValueError(f"Refusing symlink lock file for {label}: {lock_path}")
+
+        base_flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        lock_fh = None
+        created_by_us = False
+        for _attempt in range(_MAX_LOCK_ACQUIRE_RETRIES):
+            lock_fd = -1
+            locked = False
+            created_this_try = False
+            dir_fd = -1
+            try:
+                dir_fd = _open_lock_parent_dir_fd(lock_path.parent, label=label)
+            except FileNotFoundError:
+                _ensure_lock_parent_dir(lock_path.parent)
+                continue
+
+            try:
+                try:
+                    try:
+                        lock_fd = os.open(
+                            lock_path.name,
+                            os.O_CREAT | os.O_EXCL | base_flags,
+                            0o600,
+                            dir_fd=dir_fd,
+                        )
+                        created_this_try = True
+                    except FileNotFoundError:
+                        _ensure_lock_parent_dir(lock_path.parent)
+                        continue
+                    except FileExistsError:
+                        try:
+                            lock_fd = os.open(lock_path.name, base_flags, dir_fd=dir_fd)
+                        except FileNotFoundError:
+                            continue
+                        except OSError as exc:
+                            if exc.errno == errno.ELOOP:
+                                raise FilePathError(
+                                    f"Refusing symlink lock file for {label}: {lock_path}"
+                                ) from exc
+                            raise
+                    except OSError as exc:
+                        if exc.errno == errno.ELOOP:
+                            raise FilePathError(
+                                f"Refusing symlink lock file for {label}: {lock_path}"
+                            ) from exc
+                        raise
+                finally:
+                    if dir_fd >= 0:
+                        _close_dir_fd = dir_fd
+                        dir_fd = -1
+                        os.close(_close_dir_fd)
+
+                fst = os.fstat(lock_fd)
+                if not stat.S_ISREG(fst.st_mode):
+                    raise ValueError(f"Refusing non-regular lock file for {label}: {lock_path}")
+                if os.name == "posix" and int(getattr(fst, "st_nlink", 1)) > 1:
+                    raise ValueError(
+                        f"Refusing hardlinked regular lock file for {label} "
+                        f"(st_nlink={fst.st_nlink}): {lock_path}"
+                    )
+                if hasattr(os, "fchmod"):
+                    os.fchmod(lock_fd, 0o600)
+                fcntl.flock(lock_fd, fcntl.LOCK_EX)
+                locked = True
+
+                # Verify inode parity via fresh dir_fd AFTER acquiring LOCK_EX (prevents unlink split-brain)
+                try:
+                    v_dfd = _open_lock_parent_dir_fd(lock_path.parent, label=label)
+                except FileNotFoundError:
+                    # Previous holder unlinked lockfile and rmdir'd its parent while holding LOCK_EX; recreate & retry
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                    locked = False
+                    os.close(lock_fd)
+                    lock_fd = -1
+                    _ensure_lock_parent_dir(lock_path.parent)
+                    continue
+                try:
+                    try:
+                        st_cur = os.lstat(lock_path.name, dir_fd=v_dfd)
+                    except FileNotFoundError:
+                        # Previous holder unlinked lockfile while holding LOCK_EX; retry cleanly
+                        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                        locked = False
+                        os.close(lock_fd)
+                        lock_fd = -1
+                        continue
+                finally:
+                    os.close(v_dfd)
+
+                if stat.S_ISLNK(st_cur.st_mode) or not stat.S_ISREG(st_cur.st_mode):
+                    raise FilePathError(
+                        f"Refusing symlink or non-regular lock file for {label}: {lock_path}"
+                    )
+                if os.name == "posix" and int(getattr(st_cur, "st_nlink", 1)) > 1:
+                    raise FilePathError(
+                        f"Refusing hardlinked regular lock file for {label} "
+                        f"(st_nlink={st_cur.st_nlink}): {lock_path}"
+                    )
+                if (st_cur.st_dev, st_cur.st_ino) != (fst.st_dev, fst.st_ino):
+                    # Lockfile was unlinked & recreated by another process; retry on current inode
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                    locked = False
+                    os.close(lock_fd)
+                    lock_fd = -1
+                    continue
+
+                lock_fh = os.fdopen(lock_fd, "r+")
+                lock_fd = -1
+                created_by_us = created_this_try
+                break
+            except BaseException as attempt_exc:
+                cleanup_err: Optional[Exception] = None
+                try:
+                    if lock_fd >= 0 and created_this_try and unlink_if_created_on_error:
+                        if not locked:
+                            try:
+                                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                                locked = True
+                            except OSError:
+                                pass
+                        if locked:
+                            try:
+                                _unlink_held_lockfile(lock_path, lock_fd, label=label)
+                            except Exception as u_exc:
+                                cleanup_err = u_exc
+                finally:
+                    if lock_fd >= 0:
+                        if locked:
+                            try:
+                                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                            except OSError:
+                                pass
+                        try:
+                            os.close(lock_fd)
+                        except OSError:
+                            pass
+                if cleanup_err is not None:
+                    raise RuntimeError(
+                        f"Lock acquisition failed ({attempt_exc}); lockfile cleanup also failed: {cleanup_err}"
+                    ) from attempt_exc
+                raise
+        else:
+            raise RuntimeError(
+                f"Failed to acquire stable exclusive lock for {label} after "
+                f"{_MAX_LOCK_ACQUIRE_RETRIES} retries: {lock_path}"
             )
-        if hasattr(os, "fchmod"):
-            os.fchmod(lock_fd, 0o600)
-        lock_fh = os.fdopen(lock_fd, "r+")
-        lock_fd = -1
-        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
-    except Exception:
-        if lock_fd >= 0:
+    except BaseException as setup_exc:
+        if created_dirs:
             try:
-                os.close(lock_fd)
-            except OSError:
-                pass
-        if lock_fh is not None:
-            try:
-                lock_fh.close()
-            except OSError:
-                pass
+                _cleanup_setup_created_dirs_concurrent_safe(created_dirs)
+            except Exception as dir_exc:
+                raise RuntimeError(
+                    f"Lock acquisition failed ({setup_exc}); directory cleanup also failed: {dir_exc}"
+                ) from setup_exc
         raise
 
+    body_exc: Optional[BaseException] = None
+    cleanup_errs: List[str] = []
     try:
         yield p
+    except BaseException as exc:
+        body_exc = exc
+        if created_by_us and unlink_if_created_on_error:
+            try:
+                _unlink_held_lockfile(lock_path, lock_fh.fileno(), label=label)
+            except Exception as u_exc:
+                cleanup_errs.append(f"lockfile cleanup also failed: {u_exc}")
+            if created_dirs:
+                try:
+                    if target_is_dir:
+                        norm_p = Path(os.path.normpath(os.path.abspath(str(p))))
+                        strict_self = [
+                            d
+                            for d in created_dirs
+                            if Path(os.path.normpath(os.path.abspath(str(d)))) == norm_p
+                        ]
+                        shared_anc = [
+                            d
+                            for d in created_dirs
+                            if Path(os.path.normpath(os.path.abspath(str(d)))) != norm_p
+                        ]
+                        if strict_self:
+                            _cleanup_missing_dirs(strict_self)
+                        if shared_anc:
+                            _cleanup_setup_created_dirs_concurrent_safe(shared_anc)
+                    else:
+                        _cleanup_setup_created_dirs_concurrent_safe(created_dirs)
+                except Exception as dir_exc:
+                    cleanup_errs.append(f"directory cleanup also failed: {dir_exc}")
+        raise
     finally:
         unlock_err: Optional[OSError] = None
         try:
@@ -2361,7 +3422,13 @@ def locked_yaml_target(
                 lock_fh.close()
             except OSError:
                 pass
-        if unlock_err is not None:
+        if cleanup_errs:
+            if body_exc is not None:
+                raise RuntimeError(
+                    f"Operation failed ({body_exc}); {'; '.join(cleanup_errs)}"
+                ) from body_exc
+            raise RuntimeError("; ".join(cleanup_errs))
+        if unlock_err is not None and body_exc is None:
             raise unlock_err
 
 
@@ -2372,13 +3439,44 @@ def locked_yaml_file(
     label: str = "YAML Config",
     pfh: Optional[Any] = None,
     is_dir: Optional[bool] = None,
+    unlink_if_created_on_error: bool = False,
 ) -> Iterator[Path]:
     """
     Acquire an exclusive, fail-closed POSIX file lock for a YAML config file (`<parent>/.<name>.lock`)
     or existing/overlay YAML directory (`<dir>/.vpp.lock`).
     """
-    with locked_yaml_target(path, label=label, pfh=pfh, is_dir=is_dir) as locked_p:
+    with locked_yaml_target(
+        path,
+        label=label,
+        pfh=pfh,
+        is_dir=is_dir,
+        unlink_if_created_on_error=unlink_if_created_on_error,
+    ) as locked_p:
         yield locked_p
+
+
+def _lstat_supports_dir_fd(lstat_fn: Any) -> bool:
+    if lstat_fn in os.supports_dir_fd:
+        return True
+    try:
+        params = inspect.signature(lstat_fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return "dir_fd" in params or any(
+        param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
+    )
+
+
+def _replace_supports_dir_fd(replace_fn: Any) -> bool:
+    if replace_fn in os.supports_dir_fd:
+        return True
+    try:
+        params = inspect.signature(replace_fn).parameters
+    except (TypeError, ValueError):
+        return False
+    if any(param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()):
+        return True
+    return "src_dir_fd" in params and "dst_dir_fd" in params
 
 
 def atomic_write_yaml_bytes(
@@ -2390,7 +3488,7 @@ def atomic_write_yaml_bytes(
 ) -> Path:
     """
     Atomically write `data` to `path` via a unique sibling temp file (`O_EXCL | O_NOFOLLOW`),
-    `os.fsync`, `fchmod`, and `os.replace`, honoring `PermFileHandler` policies when supplied.
+    `os.fsync`, `fchmod`, and `dir_fd`-pinned `os.replace`, honoring `PermFileHandler` policies when supplied.
     """
     if path is None:
         raise ValueError(f"{label} path must not be None.")
@@ -2401,7 +3499,12 @@ def atomic_write_yaml_bytes(
     _check_no_symlinks_or_loops(p, label=label)
 
     if pfh is not None:
-        p = Path(pfh.ensure_writable_file(p, label=label, create_parents=True, overwrite=True))
+        try:
+            p = Path(pfh.ensure_writable_file(p, label=label, create_parents=True, overwrite=True))
+        except FilePathError as exc:
+            if "hardlink" in str(exc).lower():
+                raise ValueError(str(exc)) from exc
+            raise
         raw_fm = getattr(pfh, "file_mode", None)
         if raw_fm is None:
             file_mode = 0o600
@@ -2412,7 +3515,7 @@ def atomic_write_yaml_bytes(
     else:
         _check_no_symlinks_or_loops(p.parent, label=label)
         if not p.parent.exists():
-            os.makedirs(p.parent, mode=0o700, exist_ok=True)
+            mkdir_parents_pinned(p.parent, mode=0o700, label=f"{label} parent directory")
         _check_no_symlinks_or_loops(p.parent, label=label)
         file_mode = 0o600
 
@@ -2432,14 +3535,42 @@ def atomic_write_yaml_bytes(
                 f"(st_nlink={st_existing.st_nlink}): {p}"
             )
 
-    tmp_path = p.parent / f".{p.name}.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(6)}.tmp"
-    fd = os.open(
-        str(tmp_path),
-        os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0),
-        file_mode,
-    )
-    fh = None
+    open_parent = p.parent
+    if os.name == "posix":
+        st_parent = os.lstat(str(p.parent))
+        if stat.S_ISLNK(st_parent.st_mode):
+            darwin_parent = _is_trusted_darwin_root_symlink(p.parent, st_parent)
+            if darwin_parent is None:
+                raise FilePathError(f"Refusing symlink parent directory for {label}: {p.parent}")
+            open_parent = darwin_parent
+        elif not stat.S_ISDIR(st_parent.st_mode):
+            raise FilePathError(f"Refusing non-directory parent for {label}: {p.parent}")
+
+    tmp_name = f".{p.name}.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(6)}.tmp"
+    tmp_path = open_parent / tmp_name
+    replace_target = open_parent / p.name
+    parent_dir_fd = -1
+    if os.name == "posix":
+        parent_dir_fd = open_dir_pinned_nofollow(p.parent, label=label, error_cls=FilePathError)
+    fd = -1
+    tmp_created = False
+    tmp_unlink = True
     try:
+        parent_st_orig = os.fstat(parent_dir_fd) if parent_dir_fd >= 0 else None
+        open_flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+        if os.name == "posix":
+            with _UMASK_LOCK:
+                prev_umask = os.umask(0o077)
+                try:
+                    if parent_dir_fd >= 0 and _dir_fd_supported(os.open):
+                        fd = os.open(tmp_name, open_flags, 0o600, dir_fd=parent_dir_fd)
+                    else:
+                        fd = os.open(str(tmp_path), open_flags, 0o600)
+                finally:
+                    os.umask(prev_umask)
+        else:
+            fd = os.open(str(tmp_path), open_flags, file_mode)
+        tmp_created = True
         fst = os.fstat(fd)
         if not stat.S_ISREG(fst.st_mode):
             raise ValueError(f"Refusing non-regular temp file for {label}: {tmp_path}")
@@ -2450,16 +3581,36 @@ def atomic_write_yaml_bytes(
             )
         if hasattr(os, "fchmod"):
             os.fchmod(fd, file_mode)
-        fh = os.fdopen(fd, "wb")
-        fd = -1
-        fh.write(data)
-        fh.flush()
-        os.fsync(fh.fileno())
-        fh.close()
-        fh = None
+        with os.fdopen(fd, "wb") as fh:
+            fd = -1
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
 
-        if os.path.lexists(str(p)):
-            st_final = os.lstat(p)
+        _check_no_symlinks_or_loops(p, label=label)
+        if pfh is not None:
+            pfh._assert_not_forbidden_symlink(p, label, op="write")
+        if parent_st_orig is not None:
+            chk_fd = open_dir_pinned_nofollow(p.parent, label=label, error_cls=FilePathError)
+            try:
+                st_cur_parent = os.fstat(chk_fd)
+            finally:
+                os.close(chk_fd)
+            if not stat.S_ISDIR(st_cur_parent.st_mode):
+                raise FilePathError(f"Refusing symlink or non-directory parent for {label}: {open_parent}")
+            if (st_cur_parent.st_dev, st_cur_parent.st_ino) != (parent_st_orig.st_dev, parent_st_orig.st_ino):
+                raise FilePathError(
+                    f"Refusing atomic replace because parent directory changed mid-write for {label}: {open_parent}"
+                )
+        st_final: Optional[os.stat_result] = None
+        if parent_dir_fd >= 0 and _lstat_supports_dir_fd(os.lstat):
+            try:
+                st_final = os.lstat(p.name, dir_fd=parent_dir_fd)
+            except FileNotFoundError:
+                st_final = None
+        elif os.path.lexists(str(replace_target)):
+            st_final = os.lstat(replace_target)
+        if st_final is not None:
             if stat.S_ISLNK(st_final.st_mode):
                 raise ValueError(f"Refusing symlink target for {label}: {p}")
             if not stat.S_ISREG(st_final.st_mode):
@@ -2473,39 +3624,40 @@ def atomic_write_yaml_bytes(
                     f"Refusing hardlinked regular file target for {label} "
                     f"(st_nlink={st_final.st_nlink}): {p}"
                 )
-        os.replace(tmp_path, p)
-    except Exception:
+        if parent_dir_fd >= 0 and _replace_supports_dir_fd(os.replace):
+            os.replace(tmp_name, p.name, src_dir_fd=parent_dir_fd, dst_dir_fd=parent_dir_fd)
+        else:
+            os.replace(tmp_path, replace_target)
+        tmp_unlink = False
+        if parent_dir_fd >= 0:
+            try:
+                os.fsync(parent_dir_fd)
+            except OSError:
+                pass
+    except BaseException:
         if fd >= 0:
             try:
                 os.close(fd)
             except OSError:
                 pass
-        if fh is not None:
-            try:
-                fh.close()
-            except OSError:
-                pass
-        if os.path.lexists(str(tmp_path)):
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
-        raise
-
-    # Best-effort parent directory fsync for crash durability
-    if os.name == "posix":
-        dir_fd = -1
-        try:
-            dir_fd = os.open(str(p.parent), os.O_RDONLY)
-            os.fsync(dir_fd)
-        except OSError:
-            pass
-        finally:
-            if dir_fd >= 0:
+        if tmp_created and tmp_unlink:
+            if parent_dir_fd >= 0 and _dir_fd_supported(os.unlink):
                 try:
-                    os.close(dir_fd)
+                    os.unlink(tmp_name, dir_fd=parent_dir_fd)
                 except OSError:
                     pass
+            elif os.path.lexists(str(tmp_path)):
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+        raise
+    finally:
+        if parent_dir_fd >= 0:
+            try:
+                os.close(parent_dir_fd)
+            except OSError:
+                pass
     return p
 
 
@@ -2515,6 +3667,12 @@ def upsert_decision(
     *,
     pfh: Optional[Any] = None,
     hold_lock: bool = True,
+    protected_paths: Sequence[Optional[Union[Path, str]]] = (),
+    protected_dirs: Sequence[Optional[Union[Path, str]]] = (),
+    db_path: Optional[Union[Path, str]] = None,
+    workspace_root: Optional[Union[Path, str]] = None,
+    assets_path: Optional[Union[Path, str]] = None,
+    config_dirs: Sequence[Optional[Union[Path, str]]] = (),
 ) -> Dict[str, Any]:
     """
     Safely insert or update a decision entry in decisions.yaml using ruamel.yaml,
@@ -2524,11 +3682,32 @@ def upsert_decision(
     _validate_decision_entry(clean_entry)
 
     p = _validate_raw_yaml_path(path, label="Decisions Config")
+    assert_decision_target_not_protected(
+        p,
+        label="Decisions Config",
+        allow_dir_target=False,
+        protected_paths=protected_paths,
+        protected_dirs=protected_dirs,
+        db_path=db_path,
+        workspace_root=workspace_root,
+        assets_path=assets_path,
+        config_dirs=config_dirs,
+    )
     rt_yaml = YAML(typ="rt")
     rt_yaml.preserve_quotes = True
     rt_yaml.indent(mapping=2, sequence=4, offset=2)
 
-    lock_cm = locked_yaml_target(p, label="Decisions Config", pfh=pfh, is_dir=False) if hold_lock else nullcontext(p)
+    lock_cm = (
+        locked_yaml_target(
+            p,
+            label="Decisions Config",
+            pfh=pfh,
+            is_dir=False,
+            unlink_if_created_on_error=True,
+        )
+        if hold_lock
+        else nullcontext(p)
+    )
     with lock_cm as target_p:
         data: Any = None
         if os.path.lexists(str(target_p)):
@@ -2541,6 +3720,14 @@ def upsert_decision(
                 safe_obj = _SAFE_YAML.load(raw_text)
                 if safe_obj is not None and not isinstance(safe_obj, dict):
                     raise ValueError("decisions.yaml root must be a mapping/object.")
+                if isinstance(safe_obj, dict) and safe_obj:
+                    if "assets" in safe_obj or "decisions" not in safe_obj:
+                        raise ValueError(
+                            f"Refusing to overwrite non-decisions YAML file '{target_p.name}' "
+                            "(missing required 'decisions' key)."
+                        )
+                    if not isinstance(safe_obj["decisions"], list):
+                        raise ValueError("decisions.yaml 'decisions' field must be a list.")
                 data = rt_yaml.load(raw_text)
 
         if data is None:
@@ -2586,6 +3773,12 @@ def upsert_decision_in_directory(
     *,
     pfh: Optional[Any] = None,
     hold_lock: bool = True,
+    protected_paths: Sequence[Optional[Union[Path, str]]] = (),
+    protected_dirs: Sequence[Optional[Union[Path, str]]] = (),
+    db_path: Optional[Union[Path, str]] = None,
+    workspace_root: Optional[Union[Path, str]] = None,
+    assets_path: Optional[Union[Path, str]] = None,
+    config_dirs: Sequence[Optional[Union[Path, str]]] = (),
 ) -> Tuple[Path, Dict[str, Any]]:
     """
     Upsert a single decision entry inside a `decisions.d/` GitOps overlay directory.
@@ -2600,13 +3793,31 @@ def upsert_decision_in_directory(
         sibling entries, avoiding data loss).
     """
     raw_dir = _validate_raw_yaml_path(dir_path, label="Decisions Config directory")
+    assert_decision_target_not_protected(
+        raw_dir,
+        label="Decisions Config directory",
+        allow_dir_target=True,
+        require_dir_target=True,
+        protected_paths=protected_paths,
+        protected_dirs=protected_dirs,
+        db_path=db_path,
+        workspace_root=workspace_root,
+        assets_path=assets_path,
+        config_dirs=config_dirs,
+    )
     prepared = _prepare_decision_entry(entry, generate_id_if_omitted=True)
     entry_id = prepared["id"]
     if not os.path.lexists(str(raw_dir)):
         validate_safe_fragment_id(entry_id)
 
     lock_cm = (
-        locked_yaml_target(raw_dir, label="Decisions Config directory", pfh=pfh, is_dir=True)
+        locked_yaml_target(
+            raw_dir,
+            label="Decisions Config directory",
+            pfh=pfh,
+            is_dir=True,
+            unlink_if_created_on_error=True,
+        )
         if hold_lock
         else nullcontext(raw_dir)
     )
@@ -2644,7 +3855,18 @@ def upsert_decision_in_directory(
             pfh=pfh,
         )
         if found_existing or os.path.lexists(str(frag_target)):
-            saved = upsert_decision(frag_target, prepared, pfh=pfh, hold_lock=False)
+            saved = upsert_decision(
+                frag_target,
+                prepared,
+                pfh=pfh,
+                hold_lock=False,
+                protected_paths=protected_paths,
+                protected_dirs=protected_dirs,
+                db_path=db_path,
+                workspace_root=workspace_root,
+                assets_path=assets_path,
+                config_dirs=config_dirs,
+            )
             return frag_target, saved
 
         written_path, saved_entry, _ = write_decision_fragment(
@@ -2654,6 +3876,12 @@ def upsert_decision_in_directory(
             pfh=pfh,
             overwrite=False,
             hold_lock=False,
+            protected_paths=protected_paths,
+            protected_dirs=protected_dirs,
+            db_path=db_path,
+            workspace_root=workspace_root,
+            assets_path=assets_path,
+            config_dirs=config_dirs,
         )
         return written_path, saved_entry
 
@@ -2666,12 +3894,17 @@ __all__ = [
     "DecisionEvaluation",
     "DecisionsRegistry",
     "MAX_YAML_OVERLAY_DIR_BYTES",
+    "assert_decision_target_not_protected",
     "assert_fragment_target_not_protected",
     "atomic_write_yaml_bytes",
+    "collect_cfg_yaml_protected_targets",
     "compute_yaml_target_sha256",
     "discover_yaml_overlay_files",
+    "load_cfg_yaml_assets_targets_from_dir",
+    "load_cfg_yaml_protected_targets_from_dir",
     "locked_yaml_file",
     "locked_yaml_target",
+    "safe_unlink_lockfile_if_unheld",
     "make_deterministic_decision_id",
     "merge_decisions_registries",
     "read_regular_yaml_bytes_safe",

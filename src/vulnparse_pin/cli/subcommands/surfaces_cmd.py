@@ -14,7 +14,14 @@ from typing import Any, Dict, List, Optional
 import duckdb
 
 from vulnparse_pin.app.bootstrap import build_pfh, initialize_runtime
-from vulnparse_pin.app.runtime_helpers import authorize_output_dir, authorize_output_path
+from vulnparse_pin.app.runtime_helpers import (
+    assert_within_workspace_root_if_confined,
+    authorize_output_dir,
+    authorize_output_path,
+    authorize_uncreated_output_path,
+    authorize_uncreated_overlay_dir,
+    validate_uncreated_ancestor,
+)
 from vulnparse_pin.cli.errors import VppError
 from vulnparse_pin.cli.subcommands import _cmd_attr
 from vulnparse_pin.cli.subcommands.intel_health import _verify_sqlite_caches_fail_closed
@@ -26,6 +33,7 @@ from vulnparse_pin.cli.subcommands.shared import (
     _load_decisions_target,
 )
 from vulnparse_pin.core.apppaths import AppPaths
+from vulnparse_pin.core.assets_context import assert_decision_target_not_protected
 from vulnparse_pin.io.pfhandler import FilePathError, FilePermissionError, PermFileHandler
 from vulnparse_pin.storage.db import VppDatabase, _check_no_symlinks_or_loops, _validate_duckdb_paths
 from vulnparse_pin.storage.repositories import list_runs
@@ -51,33 +59,7 @@ def _is_overlay_dir_root(path: Path) -> bool:
 
 def _authorize_uncreated_overlay_dir(pfh: Any, raw_dir: Path, *, label: str) -> Path:
     """Authorize a non-existent `*.d` overlay directory via PFH without creating it on disk."""
-    unresolved = (
-        pfh._to_unresolved_abs_path(raw_dir)
-        if hasattr(pfh, "_to_unresolved_abs_path")
-        else (raw_dir.expanduser() if raw_dir.expanduser().is_absolute() else Path(os.getcwd()) / raw_dir.expanduser())
-    )
-    if getattr(pfh, "forbid_symlinks_write", True) and hasattr(pfh, "_inspect_raw_symlinks"):
-        pfh._inspect_raw_symlinks(unresolved, label=label, op="write", raise_on_error=True)
-    anc = Path(os.path.normpath(str(unresolved)))
-    while not os.path.lexists(str(anc)):
-        parent = anc.parent
-        if parent == anc:
-            break
-        anc = parent
-    if anc.parent == anc:
-        raise FilePathError(f"{label} cannot be authorized at filesystem root: {unresolved}")
-    if not os.path.lexists(str(anc)):
-        raise FilePathError(f"Parent directory does not exist for {label}: {unresolved.parent}")
-    st_anc = os.lstat(anc)
-    if getattr(pfh, "forbid_symlinks_write", True) and stat.S_ISLNK(st_anc.st_mode):
-        raise FilePathError(f"Parent directory is a forbidden symlink for {label}: {anc}")
-    if not stat.S_ISDIR(st_anc.st_mode):
-        raise FilePathError(f"Parent path for {label} is not a directory: {anc}")
-    if not os.access(anc, os.W_OK | os.X_OK):
-        raise FilePermissionError(f"Parent directory is not writable for {label}: {anc}")
-    if hasattr(pfh, "allow_workspace_root"):
-        pfh.allow_workspace_root(anc)
-    return pfh.normalize(unresolved) if hasattr(pfh, "normalize") else unresolved.resolve(strict=False)
+    return authorize_uncreated_overlay_dir(pfh, raw_dir, label=label)
 
 
 def run_ui_command(args: Any) -> int:
@@ -152,6 +134,9 @@ def run_ui_command(args: Any) -> int:
         raw_dec = Path(decisions_arg).expanduser()
         try:
             check_sym_fn(raw_dec, label="Decisions Config")
+            assert_decision_target_not_protected(
+                raw_dec, label="Decisions Config", allow_dir_target=True, db_path=db_path, config_dirs=(runtime.paths.config_dir,)
+            )
         except ValueError as exc:
             raise VppError(str(exc), exit_code=1) from exc
         load_decisions_fn(pfh, raw_dec)
@@ -243,6 +228,7 @@ def run_mcp_command(args: Any) -> int:
     validate_db_fn = _cmd_attr("_validate_duckdb_paths", _validate_duckdb_paths)
     auth_db_fn = _cmd_attr("_authorize_existing_db_path", _authorize_existing_db_path)
     auth_out_fn = _cmd_attr("authorize_output_path", authorize_output_path)
+    auth_uncreated_out_fn = _cmd_attr("authorize_uncreated_output_path", authorize_uncreated_output_path)
     auth_dir_fn = _cmd_attr("authorize_output_dir", authorize_output_dir)
     check_sym_fn = _cmd_attr("_check_no_symlinks_or_loops", _check_no_symlinks_or_loops)
     load_assets_fn = _cmd_attr("_load_assets_target", _load_assets_target)
@@ -300,63 +286,41 @@ def run_mcp_command(args: Any) -> int:
     except ValueError as exc:
         raise VppError(str(exc), exit_code=1) from exc
 
-    # Operator-supplied *existing* --db targets without --enforce-root-read remain authorized
-    # as exact startup targets (matching run_gui_command while mcp_pfh.allowed_roots stays
-    # confined to [ws_root]); non-existent (cold / uncreated write) --db paths or
-    # --enforce-root-read runs must reside strictly inside ws_root before write authorization.
-    if ws_root is not None and (
-        not os.path.lexists(str(raw_db)) or bool(getattr(args, "enforce_root_read", False))
-    ):
-        ws_root_res = ws_root.resolve()
-        try:
-            check_sym_fn(raw_db, label="DuckDB Workspace")
-            if hasattr(pfh, "_assert_not_forbidden_symlink"):
-                pfh._assert_not_forbidden_symlink(
-                    raw_db, "DuckDB Workspace", op="write" if needs_db_write else "read"
-                )
-            raw_ws_abs = raw_db if raw_db.is_absolute() else (Path(os.getcwd()) / raw_db)
-            raw_ws_abs.resolve(strict=False).relative_to(ws_root_res)
-        except VppError:
-            raise
-        except Exception as exc:
-            raise VppError(
-                f"DuckDB workspace path '{raw_db}' escapes --workspace-root '{ws_root_res}': {exc}",
-                exit_code=1,
-            ) from exc
+    enforce_root_read_flag = bool(getattr(args, "enforce_root_read", False))
+    assert_within_workspace_root_if_confined(
+        pfh,
+        raw_db,
+        ws_root=ws_root,
+        enforce_root_read=enforce_root_read_flag,
+        label="DuckDB Workspace",
+        op="write" if needs_db_write else "read",
+        check_sym_fn=check_sym_fn,
+    )
 
     if needs_db_write:
         if os.path.lexists(str(raw_db)):
             db_path = auth_db_fn(pfh, raw_db, read_only=False)
         else:
-            db_path = auth_out_fn(pfh, raw_db, label="DuckDB Workspace")
+            db_path = auth_uncreated_out_fn(pfh, raw_db, label="DuckDB Workspace")
     elif os.path.lexists(str(raw_db)):
         db_path = auth_db_fn(pfh, raw_db, read_only=True)
     else:
-        # Cold-workspace MCP introspection (e.g., Glama sandbox or fresh IDE workspace):
-        # allow startup for initialize, tools/list, resources/list, and prompts/list
-        # while enforcing fail-closed symlink, ancestor readability, and root confinement checks.
+        # Cold-workspace MCP introspection: allow startup while enforcing fail-closed symlink,
+        # ancestor readability/writability (with macOS SSV root-symlink awareness), and root confinement.
         try:
             check_sym_fn(raw_db, label="DuckDB Workspace")
             if hasattr(pfh, "_assert_not_forbidden_symlink"):
                 pfh._assert_not_forbidden_symlink(raw_db, "DuckDB Workspace", op="read")
             raw_abs = raw_db if raw_db.is_absolute() else (Path(os.getcwd()) / raw_db)
-            norm_abs = Path(os.path.normpath(str(raw_abs)))
-            anc = norm_abs.parent
-            while not os.path.lexists(str(anc)) and anc.parent != anc:
-                anc = anc.parent
-            if anc.parent == anc:
-                raise FilePathError(f"DuckDB Workspace cannot be authorized at filesystem root: {norm_abs}")
-            if not os.path.lexists(str(anc)):
-                raise FilePathError(f"Parent directory does not exist for DuckDB Workspace: {norm_abs.parent}")
-            st_anc = os.lstat(anc)
-            if stat.S_ISLNK(st_anc.st_mode):
-                raise FilePathError(f"Parent directory is a forbidden symlink for DuckDB Workspace: {anc}")
-            if not stat.S_ISDIR(st_anc.st_mode):
-                raise FilePathError(f"Parent path for DuckDB Workspace is not a directory: {anc}")
+            _, anc = validate_uncreated_ancestor(
+                raw_abs,
+                label="DuckDB Workspace",
+                require_write=allow_write,
+                forbid_symlinks=getattr(pfh, "forbid_symlinks_read", True),
+                is_dir_target=False,
+            )
             if not os.access(anc, os.R_OK | os.X_OK):
                 raise FilePermissionError(f"Parent directory is not readable for DuckDB Workspace: {anc}")
-            if allow_write and not os.access(anc, os.W_OK | os.X_OK):
-                raise FilePermissionError(f"Parent directory is not writable for DuckDB Workspace: {anc}")
             candidate = raw_abs.resolve(strict=False)
             if getattr(pfh, "enforce_roots_on_read", False):
                 if hasattr(pfh, "_assert_within_roots"):
@@ -372,6 +336,15 @@ def run_mcp_command(args: Any) -> int:
     assets_path: Optional[Path] = None
     if assets_arg is not None:
         raw_assets = Path(assets_arg).expanduser()
+        assert_within_workspace_root_if_confined(
+            pfh,
+            raw_assets,
+            ws_root=ws_root,
+            enforce_root_read=enforce_root_read_flag,
+            label="Assets Config",
+            op="read",
+            check_sym_fn=check_sym_fn,
+        )
         try:
             check_sym_fn(raw_assets, label="Assets Config")
         except ValueError as exc:
@@ -393,8 +366,20 @@ def run_mcp_command(args: Any) -> int:
     decisions_path: Optional[Path] = None
     if decisions_arg is not None:
         raw_dec = Path(decisions_arg).expanduser()
+        assert_within_workspace_root_if_confined(
+            pfh,
+            raw_dec,
+            ws_root=ws_root,
+            enforce_root_read=enforce_root_read_flag,
+            label="Decisions Config",
+            op="write" if (allow_write and "defer" in active_scopes) else "read",
+            check_sym_fn=check_sym_fn,
+        )
         try:
             check_sym_fn(raw_dec, label="Decisions Config")
+            assert_decision_target_not_protected(
+                raw_dec, label="Decisions Config", allow_dir_target=True, db_path=db_path, workspace_root=ws_root, assets_path=assets_path, config_dirs=(app_paths_cls.resolve(portable=bool(getattr(args, "portable", False))).config_dir,)
+            )
         except ValueError as exc:
             raise VppError(str(exc), exit_code=1) from exc
         if os.path.lexists(str(raw_dec)):
@@ -418,7 +403,7 @@ def run_mcp_command(args: Any) -> int:
             if raw_dec.name.endswith(".d"):
                 decisions_path = _authorize_uncreated_overlay_dir(pfh, raw_dec, label="Decisions Config")
             else:
-                decisions_path = auth_out_fn(pfh, raw_dec, label="Decisions Config")
+                decisions_path = auth_uncreated_out_fn(pfh, raw_dec, label="Decisions Config")
         else:
             load_decisions_fn(pfh, raw_dec)
 
@@ -518,6 +503,7 @@ def run_gui_command(args: Any) -> int:
     load_decisions_fn = _cmd_attr("_load_decisions_target", _load_decisions_target)
     auth_dir_fn = _cmd_attr("authorize_output_dir", authorize_output_dir)
     auth_out_fn = _cmd_attr("authorize_output_path", authorize_output_path)
+    auth_uncreated_out_fn = _cmd_attr("authorize_uncreated_output_path", authorize_uncreated_output_path)
     pfh_cls = _cmd_attr("PermFileHandler", PermFileHandler)
 
     args._quiet_banner = True
@@ -552,8 +538,18 @@ def run_gui_command(args: Any) -> int:
     ws_root_arg = _validate_cli_path(getattr(args, "workspace_root", None), "--workspace-root", required=False)
     ws_root: Optional[Path] = pfh.allow_workspace_root(ws_root_arg) if ws_root_arg is not None else None
 
+    enforce_root_read_flag = bool(getattr(args, "enforce_root_read", False))
     db_str_gui = _validate_cli_path(getattr(args, "db", None), "--db", required=True)
     assert db_str_gui is not None
+    assert_within_workspace_root_if_confined(
+        pfh,
+        Path(db_str_gui).expanduser(),
+        ws_root=ws_root,
+        enforce_root_read=enforce_root_read_flag,
+        label="DuckDB Workspace",
+        op="write" if allow_write else "read",
+        check_sym_fn=check_sym_fn,
+    )
     db_path = auth_db_fn(pfh, db_str_gui, read_only=not allow_write)
     requested_run_id = getattr(args, "run_id", None)
     try:
@@ -570,6 +566,15 @@ def run_gui_command(args: Any) -> int:
     assets_path: Optional[Path] = None
     if assets_arg is not None:
         raw_assets = Path(assets_arg).expanduser()
+        assert_within_workspace_root_if_confined(
+            pfh,
+            raw_assets,
+            ws_root=ws_root,
+            enforce_root_read=enforce_root_read_flag,
+            label="Assets Config",
+            op="write" if allow_write else "read",
+            check_sym_fn=check_sym_fn,
+        )
         try:
             check_sym_fn(raw_assets, label="Assets Config")
         except ValueError as exc:
@@ -595,7 +600,7 @@ def run_gui_command(args: Any) -> int:
             if raw_assets.name.endswith(".d"):
                 assets_path = _authorize_uncreated_overlay_dir(pfh, raw_assets, label="Assets Config")
             else:
-                assets_path = auth_out_fn(pfh, raw_assets, label="Assets Config")
+                assets_path = auth_uncreated_out_fn(pfh, raw_assets, label="Assets Config")
         else:
             load_assets_fn(pfh, raw_assets, read_only=True)
 
@@ -603,8 +608,20 @@ def run_gui_command(args: Any) -> int:
     decisions_path: Optional[Path] = None
     if decisions_arg is not None:
         raw_dec = Path(decisions_arg).expanduser()
+        assert_within_workspace_root_if_confined(
+            pfh,
+            raw_dec,
+            ws_root=ws_root,
+            enforce_root_read=enforce_root_read_flag,
+            label="Decisions Config",
+            op="write" if allow_write else "read",
+            check_sym_fn=check_sym_fn,
+        )
         try:
             check_sym_fn(raw_dec, label="Decisions Config")
+            assert_decision_target_not_protected(
+                raw_dec, label="Decisions Config", allow_dir_target=True, db_path=db_path, workspace_root=ws_root, assets_path=assets_path, config_dirs=(app_paths_cls.resolve(portable=bool(getattr(args, "portable", False))).config_dir,)
+            )
         except ValueError as exc:
             raise VppError(str(exc), exit_code=1) from exc
         if os.path.lexists(str(raw_dec)):
@@ -628,7 +645,7 @@ def run_gui_command(args: Any) -> int:
             if raw_dec.name.endswith(".d"):
                 decisions_path = _authorize_uncreated_overlay_dir(pfh, raw_dec, label="Decisions Config")
             else:
-                decisions_path = auth_out_fn(pfh, raw_dec, label="Decisions Config")
+                decisions_path = auth_uncreated_out_fn(pfh, raw_dec, label="Decisions Config")
         else:
             load_decisions_fn(pfh, raw_dec)
 
@@ -636,6 +653,15 @@ def run_gui_command(args: Any) -> int:
     template_dir: Optional[Path] = None
     if template_dir_arg is not None:
         raw_tpl = Path(template_dir_arg).expanduser()
+        assert_within_workspace_root_if_confined(
+            pfh,
+            raw_tpl,
+            ws_root=ws_root,
+            enforce_root_read=enforce_root_read_flag,
+            label="Template Directory",
+            op="read",
+            check_sym_fn=check_sym_fn,
+        )
         if getattr(pfh, "forbid_symlinks_read", True):
             try:
                 check_sym_fn(raw_tpl, label="Template Directory")

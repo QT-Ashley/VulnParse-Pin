@@ -958,7 +958,7 @@ class FeedCacheManager:
             )
             tmp_path.replace(data_path)
             self._harden_file_mode(data_path)
-        except Exception:
+        except BaseException:
             try:
                 tmp_path.unlink(missing_ok=True)
             except OSError:
@@ -1131,7 +1131,7 @@ class FeedCacheManager:
             )
             tmp_path.replace(data_path)
             self._harden_file_mode(data_path)
-        except Exception:
+        except BaseException:
             try:
                 tmp_path.unlink(missing_ok=True)
             except OSError:
@@ -1538,7 +1538,7 @@ class FeedCacheManager:
             )
             tmp_path.replace(data_path)
             self._harden_file_mode(data_path)
-        except Exception:
+        except BaseException:
             try:
                 tmp_path.unlink(missing_ok=True)
             except OSError:

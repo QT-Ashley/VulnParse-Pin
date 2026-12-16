@@ -273,7 +273,7 @@ MCP_TOOL_OUTPUT_SCHEMAS: Dict[str, Dict[str, Any]] = {
             "db_mutated": {"type": "boolean", "description": "False when emitted as a zero-DB-write GitOps fragment."},
             "decisions_path": {"type": "string", "description": "Target decisions.yaml or decisions.d path updated in transactional DB mode."},
             "decisions_sha256": {"type": "string", "description": "Updated SHA-256 digest of the decisions registry after the transaction."},
-            "run_id": {"type": "string", "description": "DuckDB run identifier re-triaged after recording the decision."},
+            "run_id": {"type": ["string", "null"], "description": "DuckDB run identifier re-triaged after recording the decision (null when workspace has no recorded runs)."},
             "ledger_event_type": {"type": "string", "description": "Hash-chained decision ledger event type appended ('MCP_DEFERRAL_PROPOSED')."},
             "ledger_events_appended": {"type": "integer", "description": "Count of hash-chained ledger events appended to DuckDB."},
             "written_fragment_path": {"type": "string", "description": "Overlay fragment file written when decisions_path is a decisions.d directory."},

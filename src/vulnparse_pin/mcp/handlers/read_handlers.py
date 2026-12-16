@@ -395,16 +395,17 @@ class McpReadHandlersMixin:
         )
         ledger = manifest.get("decision_ledger") or {}
         verification = manifest.get("verification") or {}
+        ledger_entry_count = int(ledger.get("entry_count") or 0)
         structured = {
             "verified": True,
             "manifest_path": str(checked_path),
             "run_id": manifest.get("run_id"),
             "manifest_digest": verification.get("manifest_digest"),
-            "ledger_entry_count": ledger.get("entry_count", 0),
+            "ledger_entry_count": ledger_entry_count,
             "ledger_chain_root": ledger.get("chain_root"),
             "outputs_verified": verify_outputs,
         }
         return _tool_result(
-            f"RunManifest verified for run '{manifest.get('run_id')}' (entries={ledger.get('entry_count', 0)}).",
+            f"RunManifest verified for run '{manifest.get('run_id')}' (entries={ledger_entry_count}).",
             structured,
         )

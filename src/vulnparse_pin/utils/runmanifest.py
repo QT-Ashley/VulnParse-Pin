@@ -61,7 +61,7 @@ def _open_regular_readonly_fd(path: Path, *, allow_symlinks: bool = False, label
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise ValueError(f"Refusing non-regular {label}: {path}")
-    except Exception:
+    except BaseException:
         os.close(fd)
         raise
     return fd
@@ -1557,20 +1557,60 @@ def build_runmanifest_from_db(
 def write_runmanifest(ctx, manifest: Dict[str, Any], output_path: Union[Path, str]) -> None:
     validate_runmanifest_schema(manifest)
     verify_runmanifest_integrity(manifest)
-    out_p = Path(output_path)
+    rm_text = json.dumps(manifest, indent=2, allow_nan=False) + "\n"
+    out_p = Path(output_path).expanduser()
+
+    from vulnparse_pin.core.handoff import (
+        _atomic_restore_bytes,
+        _cleanup_missing_dirs,
+        _collect_missing_dirs,
+        _safe_unlink_regular_file,
+        _snapshot_existing_regular_bytes,
+        regular_file_matches_snapshot_strict,
+    )
+    from vulnparse_pin.io.pfhandler import FilePathError
+    from vulnparse_pin.storage.db import _check_no_symlinks_or_loops
 
     if ctx is None:
-        with open_for_write_non_pfh(out_p, label="RunManifest output", encoding="utf-8") as f:
-            json.dump(manifest, f, indent=2, allow_nan=False)
-            f.write("\n")
+        _check_no_symlinks_or_loops(out_p, label="RunManifest output")
+        missing_dirs = _collect_missing_dirs(out_p.parent)
+        pre_existed, pre_bytes = _snapshot_existing_regular_bytes(out_p, allow_oversized_identity_only=False)
+        pre_mode = stat.S_IMODE(os.lstat(str(out_p)).st_mode) if (pre_existed and os.name == "posix") else 0o600
+        try:
+            with open_for_write_non_pfh(out_p, label="RunManifest output", encoding="utf-8") as f:
+                f.write(rm_text)
+        except BaseException as orig_exc:
+            rb_errs: List[Tuple[Exception, str]] = []
+            try:
+                if pre_existed and pre_bytes is not None:
+                    if not regular_file_matches_snapshot_strict(out_p, pre_bytes, label="RunManifest output"):
+                        _atomic_restore_bytes(out_p, pre_bytes, fmode=pre_mode, label="RunManifest output")
+                elif not pre_existed and os.path.lexists(str(out_p)):
+                    _safe_unlink_regular_file(out_p, label="RunManifest output")
+            except Exception as file_rb_exc:
+                rb_errs.append((file_rb_exc, f"file rollback failed: {file_rb_exc}"))
+            if missing_dirs:
+                try:
+                    _cleanup_missing_dirs(missing_dirs)
+                except Exception as dir_rb_exc:
+                    rb_errs.append((dir_rb_exc, f"dir rollback failed: {dir_rb_exc}"))
+            if rb_errs:
+                if len(rb_errs) == 1 and isinstance(rb_errs[0][0], FilePathError):
+                    raise rb_errs[0][0] from orig_exc
+                msg = f"RunManifest write failed ({orig_exc}); rollback errors: {'; '.join(m for _, m in rb_errs)}"
+                if any(isinstance(e, FilePathError) for e, _ in rb_errs):
+                    raise FilePathError(msg) from orig_exc
+                raise RuntimeError(msg) from orig_exc
+            raise
         return
 
-    if hasattr(ctx, "open_for_write"):
-        with ctx.open_for_write(out_p, mode="w", encoding="utf-8", label="RunManifest Output") as f:
-            json.dump(manifest, f, indent=2, allow_nan=False)
-            f.write("\n")
+    pfh_obj = ctx if hasattr(ctx, "open_for_write") else getattr(ctx, "pfh", None)
+    if pfh_obj is not None:
+        from vulnparse_pin.app.output import rollback_safe_export_target
+
+        with rollback_safe_export_target(pfh_obj, out_p, label="RunManifest Output") as target:
+            with pfh_obj.open_for_write(target, mode="w", encoding="utf-8", label="RunManifest Output") as f:
+                f.write(rm_text)
         return
 
-    with ctx.pfh.open_for_write(out_p, mode="w", encoding="utf-8", label="RunManifest Output") as f:
-        json.dump(manifest, f, indent=2, allow_nan=False)
-        f.write("\n")
+    raise FilePathError("RunManifest writer requires a valid PermFileHandler or None context.")

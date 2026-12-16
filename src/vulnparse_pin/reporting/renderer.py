@@ -11,7 +11,9 @@ import math
 import os
 from pathlib import Path
 import re
+import stat
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
+import unicodedata
 
 import duckdb
 from jinja2 import (
@@ -208,7 +210,7 @@ _CTRL_ALL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
 
 def _strip_ansi_and_control(value: Any, *, preserve_newlines: bool = False) -> str:
-    """Strip ANSI/OSC terminal escape sequences and control characters from text."""
+    """Strip ANSI/OSC terminal escape sequences, Unicode Cf/BiDi format controls, and control characters."""
     if value is None:
         return ""
     s = str(value)
@@ -216,7 +218,7 @@ def _strip_ansi_and_control(value: Any, *, preserve_newlines: bool = False) -> s
     if preserve_newlines:
         s = s.replace("\r\n", "\n").replace("\r", "\n").replace("\u2028", "\n").replace("\u2029", "\n")
         s = _CTRL_NON_NEWLINE_RE.sub("", s)
-        return s
+        return "".join(ch for ch in s if unicodedata.category(ch) != "Cf")
     s = (
         s.replace("\r\n", " ")
         .replace("\n", " ")
@@ -228,7 +230,8 @@ def _strip_ansi_and_control(value: Any, *, preserve_newlines: bool = False) -> s
         .replace("\u2028", " ")
         .replace("\u2029", " ")
     )
-    return _CTRL_ALL_RE.sub("", s)
+    s = _CTRL_ALL_RE.sub("", s)
+    return "".join(ch for ch in s if unicodedata.category(ch) != "Cf")
 
 
 def _jinja_finalize(value: Any) -> Any:
@@ -4573,15 +4576,12 @@ def export_dossier_bundle(
     Write Decision Defense Dossier Markdown and HTML files into `output_dir` and
     return `{"markdown": path_md, "html": path_html}`.
     """
-    out_dir = Path(output_dir)
-    if pfh is None:
-        ensure_safe_dir_non_pfh(out_dir, label="dossier bundle output directory")
-
+    out_dir = Path(output_dir).expanduser()
     prefix = f"{_safe_filename_stem(finding_id)}_dossier" if finding_id is not None else "dossier"
     path_md = out_dir / f"{prefix}.md"
     path_html = out_dir / f"{prefix}.html"
 
-    # Compute context once so both artifacts carry consistent data and timestamps
+    # Compute context and render both files BEFORE creating directories or touching disk
     env = _build_jinja_env(template_dir)
     ctx = _build_dossier_context(
         db,
@@ -4600,6 +4600,89 @@ def export_dossier_bundle(
     html_rendered = _inject_truncation_notice_html(html_rendered, ctx.get("truncation"))
     html_text = _inject_handoff_html_dossier(html_rendered, ctx.get("diff"))
 
-    written_md = _write_text_safe(path_md, md_text, pfh=pfh, label="Dossier Markdown")
-    written_html = _write_text_safe(path_html, html_text, pfh=pfh, label="Dossier HTML")
+    from vulnparse_pin.app.runtime_helpers import authorize_output_dir, authorize_uncreated_overlay_dir
+    from vulnparse_pin.core.handoff import (
+        _atomic_restore_bytes,
+        _cleanup_missing_dirs,
+        _collect_missing_dirs,
+        _safe_unlink_regular_file,
+        _snapshot_existing_regular_bytes,
+        regular_file_matches_snapshot_strict,
+    )
+    from vulnparse_pin.io.pfhandler import FilePathError
+    from vulnparse_pin.storage.db import _check_no_symlinks_or_loops
+
+    _check_no_symlinks_or_loops(out_dir, label="dossier bundle output directory")
+    if pfh is not None:
+        out_dir = authorize_uncreated_overlay_dir(pfh, out_dir, label="Dossier Output Directory")
+        path_md = out_dir / f"{prefix}.md"
+        path_html = out_dir / f"{prefix}.html"
+    _check_no_symlinks_or_loops(path_md, label="Dossier Markdown")
+    _check_no_symlinks_or_loops(path_html, label="Dossier HTML")
+
+    missing_dirs = _collect_missing_dirs(out_dir)
+    default_mode = int(getattr(pfh, "file_mode", None) or 0o600) if pfh is not None else 0o600
+    pre_snaps: List[Tuple[Path, str, bool, Optional[bytes], int]] = []
+    for fpath, flabel in ((path_md, "Dossier Markdown"), (path_html, "Dossier HTML")):
+        existed = False
+        orig_b: Optional[bytes] = None
+        orig_m = default_mode
+        try:
+            st_p: Optional[os.stat_result] = os.lstat(str(fpath))
+        except FileNotFoundError:
+            st_p = None
+        except OSError as exc:
+            raise FilePathError(f"Could not inspect {flabel}: {fpath} ({exc})") from exc
+        if st_p is not None:
+            existed, orig_b = _snapshot_existing_regular_bytes(fpath, allow_oversized_identity_only=False)
+            if os.name == "posix":
+                orig_m = stat.S_IMODE(st_p.st_mode)
+        pre_snaps.append((fpath, flabel, existed, orig_b, orig_m))
+
+    try:
+        if pfh is None:
+            ensure_safe_dir_non_pfh(out_dir, label="dossier bundle output directory")
+        else:
+            authorize_output_dir(pfh, out_dir, label="Dossier Output Directory")
+        written_md = _write_text_safe(path_md, md_text, pfh=pfh, label="Dossier Markdown")
+        written_html = _write_text_safe(path_html, html_text, pfh=pfh, label="Dossier HTML")
+    except BaseException as orig_exc:
+        rb_errors: List[str] = []
+        for fpath, flabel, existed, orig_b, orig_m in reversed(pre_snaps):
+            try:
+                if existed and orig_b is not None:
+                    if not regular_file_matches_snapshot_strict(fpath, orig_b, label=flabel):
+                        _atomic_restore_bytes(fpath, orig_b, fmode=orig_m, label=flabel)
+                elif not existed:
+                    try:
+                        st_c: Optional[os.stat_result] = os.lstat(str(fpath))
+                    except FileNotFoundError:
+                        st_c = None
+                    except OSError as st_exc:
+                        raise FilePathError(
+                            f"Dossier bundle rollback failed for {flabel}: {st_exc}"
+                        ) from st_exc
+                    if st_c is not None:
+                        if stat.S_ISLNK(st_c.st_mode) or not stat.S_ISREG(st_c.st_mode):
+                            raise FilePathError(
+                                f"Dossier bundle rollback refusing non-regular/symlink {flabel}: {fpath}"
+                            )
+                        if os.name == "posix" and int(getattr(st_c, "st_nlink", 1)) > 1:
+                            raise FilePathError(
+                                f"Dossier bundle rollback refusing hardlinked {flabel}: {fpath}"
+                            )
+                        _safe_unlink_regular_file(fpath, label=flabel)
+            except Exception as rb_exc:
+                rb_errors.append(f"{flabel}: {rb_exc}")
+        if missing_dirs:
+            try:
+                _cleanup_missing_dirs(missing_dirs)
+            except Exception as rb_exc:
+                rb_errors.append(f"directory cleanup: {rb_exc}")
+        if rb_errors:
+            raise FilePathError(
+                f"Dossier bundle export failed ({orig_exc}) and rollback encountered errors: "
+                f"{'; '.join(rb_errors)}"
+            ) from orig_exc
+        raise
     return {"markdown": written_md, "html": written_html}

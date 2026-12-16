@@ -1670,11 +1670,10 @@ def test_gui_inspect_blocks_hardlink_toctou_and_supports_jsonl_nested_artifacts(
     too_deep_dir.mkdir(parents=True)
     (too_deep_dir / "too_deep.jsonl").write_text('{"depth":8}\n', encoding="utf-8")
 
-    # Symlink subdir inside artifacts/ -> MUST be skipped during listing and refused on direct read
+    # Prepare outside target for whole-bundle symlink fail-closed check (injected after clean-bundle parity checks)
     outside_leak_dir = tmp_path / "outside_leak_dir"
     outside_leak_dir.mkdir(parents=True)
     (outside_leak_dir / "leak.jsonl").write_text('{"secret":"nope"}\n', encoding="utf-8")
-    os.symlink(outside_leak_dir, bundle / "artifacts" / "linux-edge" / "sym_dir")
 
     # Build matching .tar.gz bundle to verify archive inspector parity for .jsonl + depth cap
     nested_tgz = ws_dir / "nested_bundle.tar.gz"
@@ -1733,14 +1732,29 @@ def test_gui_inspect_blocks_hardlink_toctou_and_supports_jsonl_nested_artifacts(
             )
             assert st_deep == 400 and body_deep["ok"] is False
 
-        # Direct inspect of symlinked artifact dir rejected fail-closed
-        st_sym, body_sym = _rpc_post(
-            port,
-            csrf,
-            "gui_inspect_triage_artifact",
-            {"bundle_dir": "nested_bundle", "rel_path": "artifacts/linux-edge/sym_dir/leak.jsonl"},
-        )
-        assert st_sym == 400 and body_sym["ok"] is False
+        # LENS-C-08: Symlink subdir inside artifacts/ fails closed whole-bundle (parity with .tar.gz & verify)
+        sym_dir = bundle / "artifacts" / "linux-edge" / "sym_dir"
+        os.symlink(outside_leak_dir, sym_dir)
+        try:
+            st_sib, body_sib = _rpc_post(
+                port,
+                csrf,
+                "gui_inspect_triage_artifact",
+                {"bundle_dir": "nested_bundle", "rel_path": "artifacts/linux-edge/sub/logs/events.jsonl"},
+            )
+            assert st_sib == 400 and body_sib["ok"] is False
+            assert "symlink" in body_sib["error"].lower()
+
+            st_sym, body_sym = _rpc_post(
+                port,
+                csrf,
+                "gui_inspect_triage_artifact",
+                {"bundle_dir": "nested_bundle", "rel_path": "artifacts/linux-edge/sym_dir/leak.jsonl"},
+            )
+            assert st_sym == 400 and body_sym["ok"] is False
+            assert "symlink" in body_sym["error"].lower()
+        finally:
+            sym_dir.unlink()
 
         # F-PR-01a: TOCTOU race — target gains a hardlink AFTER lstat and BEFORE os.open (same inode, nlink 1 -> 2)
         real_open = os.open

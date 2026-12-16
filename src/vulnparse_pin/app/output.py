@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import asdict, is_dataclass
 from copy import deepcopy
 from datetime import datetime, timezone
@@ -10,11 +11,17 @@ from hashlib import sha256
 import inspect
 import json
 import os
+import stat
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 
-from vulnparse_pin.app.runtime_helpers import authorize_output_dir, authorize_output_path
+from vulnparse_pin.app.runtime_helpers import (
+    authorize_output_dir,
+    authorize_output_path,
+    authorize_uncreated_output_path,
+    authorize_uncreated_overlay_dir,
+)
 from vulnparse_pin.cli.errors import VppError
 from vulnparse_pin.core.assets_context import compute_yaml_target_sha256
 from vulnparse_pin.core.classes.dataclass import Asset, Finding, ScanMetaData, ScanResult
@@ -79,11 +86,11 @@ def _json_payload_for_output(args: Any, scan_result: Any) -> Any:
 
 
 def _authorize_runmanifest_output(pfh: Any, raw_rm: Any) -> Path:
-    """Validate and authorize a RunManifest output path fail-closed before side effects."""
+    """Validate and authorize a RunManifest output path fail-closed before side effects without eager mkdir."""
     from vulnparse_pin.io.pfhandler import FilePathError
 
     if pfh is not None:
-        rm_path = authorize_output_path(pfh, raw_rm, label="RunManifest Output File")
+        rm_path = authorize_uncreated_output_path(pfh, raw_rm, label="RunManifest Output File")
     else:
         from vulnparse_pin.storage.db import _check_no_symlinks_or_loops
 
@@ -91,17 +98,272 @@ def _authorize_runmanifest_output(pfh: Any, raw_rm: Any) -> Path:
             raise FilePathError("RunManifest Output File path must not be empty.")
         rm_path = Path(raw_rm)
         _check_no_symlinks_or_loops(rm_path, label="RunManifest Output File")
-    if rm_path.exists() and rm_path.is_dir():
-        raise FilePathError(f"RunManifest Output File is a directory, not a file: {rm_path}")
+    if os.path.lexists(str(rm_path)):
+        st_rm = os.lstat(str(rm_path))
+        if stat.S_ISDIR(st_rm.st_mode):
+            raise FilePathError(f"RunManifest Output File is a directory, not a file: {rm_path}")
     return rm_path
 
 
+@contextmanager
+def rollback_safe_export_target(
+    pfh: Any,
+    raw_out: Any,
+    *,
+    label: str,
+    auth_out_fn: Optional[Callable[..., Path]] = None,
+) -> Iterator[Path]:
+    """Authorize export target without eager mkdir, snapshot pre-existing <=16 MiB file, and rollback partial writes/orphan dirs on BaseException."""
+    from vulnparse_pin.core.handoff import (
+        _atomic_restore_bytes,
+        _cleanup_missing_dirs,
+        _collect_missing_dirs,
+        _safe_unlink_regular_file,
+        _snapshot_existing_regular_bytes,
+        regular_file_matches_snapshot_strict,
+    )
+    from vulnparse_pin.io.pfhandler import FilePathError
+
+    norm_out = authorize_uncreated_output_path(pfh, raw_out, label=label)
+    forbid_sym = bool(getattr(pfh, "forbid_symlinks_write", True))
+    pre_existed = False
+    pre_bytes: Optional[bytes] = None
+    pre_mode = int(getattr(pfh, "file_mode", None) or 0o600)
+    try:
+        st_pre: Optional[os.stat_result] = os.lstat(str(norm_out))
+    except FileNotFoundError:
+        st_pre = None
+    except OSError as exc:
+        raise FilePathError(f"Could not inspect {label}: {norm_out} ({exc})") from exc
+    if st_pre is not None:
+        if stat.S_ISDIR(st_pre.st_mode):
+            raise FilePathError(f"{label} is a directory, not a file: {norm_out}")
+        if stat.S_ISLNK(st_pre.st_mode):
+            if forbid_sym:
+                raise FilePathError(f"Refusing symlink {label}: {norm_out}")
+        else:
+            pre_existed, pre_bytes = _snapshot_existing_regular_bytes(
+                norm_out, allow_oversized_identity_only=False
+            )
+            if os.name == "posix":
+                pre_mode = stat.S_IMODE(st_pre.st_mode)
+    missing_dirs = _collect_missing_dirs(norm_out.parent)
+    auth_fn = auth_out_fn or authorize_output_path
+    try:
+        target = auth_fn(pfh, raw_out, label=label)
+        yield target
+    except BaseException as orig_exc:
+        rb_errors: List[Tuple[Exception, str]] = []
+        try:
+            if pre_existed and pre_bytes is not None:
+                if not regular_file_matches_snapshot_strict(norm_out, pre_bytes, label=label):
+                    _atomic_restore_bytes(norm_out, pre_bytes, fmode=pre_mode, label=label)
+            elif not pre_existed:
+                try:
+                    st_cur: Optional[os.stat_result] = os.lstat(str(norm_out))
+                except FileNotFoundError:
+                    st_cur = None
+                except OSError as st_exc:
+                    raise FilePathError(
+                        f"Export rollback failed for {label}: cannot inspect '{norm_out}' ({st_exc})"
+                    ) from st_exc
+                if st_cur is not None:
+                    if stat.S_ISLNK(st_cur.st_mode) or not stat.S_ISREG(st_cur.st_mode):
+                        raise FilePathError(
+                            f"Export rollback failed for {label}: refusing non-regular or symlink artifact at '{norm_out}'"
+                        )
+                    if os.name == "posix" and int(getattr(st_cur, "st_nlink", 1)) > 1:
+                        raise FilePathError(
+                            f"Export rollback failed for {label}: refusing hardlinked artifact at '{norm_out}'"
+                        )
+                    _safe_unlink_regular_file(norm_out, label=label)
+        except Exception as file_rb_exc:
+            rb_errors.append(
+                (file_rb_exc, f"Export failed ({orig_exc}) and rollback file cleanup failed for {label}: {file_rb_exc}")
+            )
+        if missing_dirs:
+            try:
+                _cleanup_missing_dirs(missing_dirs)
+            except Exception as dir_rb_exc:
+                rb_errors.append(
+                    (dir_rb_exc, f"Export failed ({orig_exc}) and rollback directory cleanup failed for {label}: {dir_rb_exc}")
+                )
+        if rb_errors:
+            if len(rb_errors) == 1:
+                err_obj, err_msg = rb_errors[0]
+                if isinstance(err_obj, FilePathError):
+                    raise err_obj from orig_exc
+                raise RuntimeError(err_msg) from orig_exc
+            combined = "; ".join(msg for _, msg in rb_errors)
+            if any(isinstance(e, FilePathError) for e, _ in rb_errors):
+                raise FilePathError(combined) from orig_exc
+            raise RuntimeError(combined) from orig_exc
+        raise
+
+
+class _MultiExportRollbackSession:
+    """
+    Deduplicating multi-artifact export rollback coordinator.
+    Snapshots each distinct normalized file path ONCE before first write so duplicate flags
+    restore true pre-command state, and executes ALL LIFO rollbacks on failure without
+    aborting early on an intermediate rollback error.
+    """
+
+    def __init__(self, pfh: Any) -> None:
+        self.pfh = pfh
+        self._seen_files: Set[Path] = set()
+        self._missing_dirs: List[Path] = []
+        self._rollbacks: List[Tuple[str, Callable[[], None]]] = []
+
+    def _register_file_snapshot(self, norm_out: Path, *, label: str) -> None:
+        from vulnparse_pin.core.handoff import (
+            _atomic_restore_bytes,
+            _collect_missing_dirs,
+            _safe_unlink_regular_file,
+            _snapshot_existing_regular_bytes,
+            regular_file_matches_snapshot_strict,
+        )
+        from vulnparse_pin.io.pfhandler import FilePathError
+
+        key = Path(os.path.normpath(str(norm_out)))
+        if key in self._seen_files:
+            return
+        forbid_sym = bool(getattr(self.pfh, "forbid_symlinks_write", True))
+        pre_existed = False
+        pre_bytes: Optional[bytes] = None
+        pre_mode = int(getattr(self.pfh, "file_mode", None) or 0o600)
+        try:
+            st_pre: Optional[os.stat_result] = os.lstat(str(norm_out))
+        except FileNotFoundError:
+            st_pre = None
+        except OSError as exc:
+            raise FilePathError(f"Could not inspect {label}: {norm_out} ({exc})") from exc
+        if st_pre is not None:
+            if stat.S_ISDIR(st_pre.st_mode):
+                raise FilePathError(f"{label} is a directory, not a file: {norm_out}")
+            if stat.S_ISLNK(st_pre.st_mode):
+                if forbid_sym:
+                    raise FilePathError(f"Refusing symlink {label}: {norm_out}")
+            else:
+                pre_existed, pre_bytes = _snapshot_existing_regular_bytes(
+                    norm_out, allow_oversized_identity_only=False
+                )
+                if os.name == "posix":
+                    pre_mode = stat.S_IMODE(st_pre.st_mode)
+
+        for md in _collect_missing_dirs(norm_out.parent):
+            if md not in self._missing_dirs:
+                self._missing_dirs.append(md)
+
+        self._seen_files.add(key)
+
+        def _rollback_single(
+            _target: Path = norm_out,
+            _label: str = label,
+            _existed: bool = pre_existed,
+            _bytes: Optional[bytes] = pre_bytes,
+            _mode: int = pre_mode,
+        ) -> None:
+            if _existed and _bytes is not None:
+                if not regular_file_matches_snapshot_strict(_target, _bytes, label=_label):
+                    _atomic_restore_bytes(_target, _bytes, fmode=_mode, label=_label)
+            elif not _existed:
+                try:
+                    st_cur: Optional[os.stat_result] = os.lstat(str(_target))
+                except FileNotFoundError:
+                    st_cur = None
+                except OSError as st_exc:
+                    raise FilePathError(
+                        f"Export rollback failed for {_label}: cannot inspect '{_target}' ({st_exc})"
+                    ) from st_exc
+                if st_cur is not None:
+                    if stat.S_ISLNK(st_cur.st_mode) or not stat.S_ISREG(st_cur.st_mode):
+                        raise FilePathError(
+                            f"Export rollback failed for {_label}: refusing non-regular or symlink artifact at '{_target}'"
+                        )
+                    if os.name == "posix" and int(getattr(st_cur, "st_nlink", 1)) > 1:
+                        raise FilePathError(
+                            f"Export rollback failed for {_label}: refusing hardlinked artifact at '{_target}'"
+                        )
+                    _safe_unlink_regular_file(_target, label=_label)
+
+        self._rollbacks.append((label, _rollback_single))
+
+    def prepare_file(
+        self,
+        raw_out: Any,
+        *,
+        label: str,
+        auth_out_fn: Optional[Callable[..., Path]] = None,
+        authorize: bool = False,
+    ) -> Path:
+        norm_out = authorize_uncreated_output_path(self.pfh, raw_out, label=label)
+        self._register_file_snapshot(norm_out, label=label)
+        if authorize:
+            auth_fn = auth_out_fn or authorize_output_path
+            return auth_fn(self.pfh, raw_out, label=label)
+        return norm_out
+
+    def prepare_dir_files(
+        self,
+        raw_dir: Any,
+        rel_filenames: Sequence[str],
+        *,
+        label: str,
+    ) -> Path:
+        from vulnparse_pin.core.handoff import _collect_missing_dirs
+
+        dos_dir = authorize_uncreated_overlay_dir(self.pfh, raw_dir, label=label)
+        for md in _collect_missing_dirs(dos_dir):
+            if md not in self._missing_dirs:
+                self._missing_dirs.append(md)
+        for fname in rel_filenames:
+            self._register_file_snapshot(dos_dir / fname, label=f"{label} ({fname})")
+        return dos_dir
+
+    def rollback_all(self, orig_exc: BaseException) -> None:
+        from vulnparse_pin.core.handoff import _cleanup_missing_dirs
+        from vulnparse_pin.io.pfhandler import FilePathError
+
+        rb_errors: List[str] = []
+        for rb_label, rb_fn in reversed(self._rollbacks):
+            try:
+                rb_fn()
+            except Exception as rb_exc:
+                rb_errors.append(f"{rb_label}: {rb_exc}")
+        if self._missing_dirs:
+            uniq_dirs = sorted(
+                {Path(os.path.normpath(str(d))) for d in self._missing_dirs},
+                key=lambda p: len(p.parts),
+                reverse=True,
+            )
+            try:
+                _cleanup_missing_dirs(uniq_dirs)
+            except Exception as rb_exc:
+                rb_errors.append(f"directory cleanup: {rb_exc}")
+        if rb_errors:
+            raise FilePathError(
+                f"Multi-export failed ({orig_exc}) and rollback encountered errors: {'; '.join(rb_errors)}"
+            ) from orig_exc
+
+
+@contextmanager
+def rollback_safe_multi_export_session(pfh: Any) -> Iterator[_MultiExportRollbackSession]:
+    """Transactionally roll back all registered export artifacts and newly created dirs on any BaseException."""
+    session = _MultiExportRollbackSession(pfh)
+    try:
+        yield session
+    except BaseException as orig_exc:
+        session.rollback_all(orig_exc)
+        raise
+
+
 def write_text_via_pfh(pfh: Any, out_path: Path, text: str, *, label: str) -> Path:
-    """Write text report via PermFileHandler using authorized explicit output path."""
-    target = authorize_output_path(pfh, out_path, label=label)
-    with pfh.open_for_write(target, mode="w", encoding="utf-8", label=label) as fh:
-        fh.write(text)
-    return target
+    """Write text report via PermFileHandler using rollback-safe authorized output path."""
+    with rollback_safe_export_target(pfh, out_path, label=label) as target:
+        with pfh.open_for_write(target, mode="w", encoding="utf-8", label=label) as fh:
+            fh.write(text)
+        return target
 
 
 def _load_renderer():
@@ -671,184 +933,195 @@ def export_v2_outputs(
             if not eff_config_hashes.get("vex_sha256"):
                 eff_config_hashes["vex_sha256"] = vex_sha
 
-    if json_req:
-        json_path = authorize_output_path(pfh, json_req, label="JSON Output File")
-        pres_mode = (
-            str(getattr(args, "overlay_mode", "namespace") or "namespace")
-            if getattr(args, "presentation", False)
-            else "namespace"
-        )
-        if pres_mode == "flatten" and not getattr(args, "presentation", False):
-            pres_mode = "namespace"
-        export_json_fn = getattr(_reportgen, "export_duckdb_json", None)
-        if callable(export_json_fn):
-            invoke_duckdb_json_export(
-                export_json_fn,
-                db,
-                run_id,
-                json_path,
-                presentation=pres_mode,
-                pfh=pfh,
-                pretty_print=pretty_print,
+    with rollback_safe_multi_export_session(pfh) as exp_session:
+        if json_req:
+            pres_mode = (
+                str(getattr(args, "overlay_mode", "namespace") or "namespace")
+                if getattr(args, "presentation", False)
+                else "namespace"
             )
-        written["json"] = json_path
+            if pres_mode == "flatten" and not getattr(args, "presentation", False):
+                pres_mode = "namespace"
+            export_json_fn = getattr(_reportgen, "export_duckdb_json", None)
+            exp_session.prepare_file(json_req, label="JSON Output File")
+            with rollback_safe_export_target(pfh, json_req, label="JSON Output File") as json_path:
+                if callable(export_json_fn):
+                    invoke_duckdb_json_export(
+                        export_json_fn,
+                        db,
+                        run_id,
+                        json_path,
+                        presentation=pres_mode,
+                        pfh=pfh,
+                        pretty_print=pretty_print,
+                    )
+            written["json"] = json_path
 
-    if csv_req:
-        csv_path = authorize_output_path(pfh, csv_req, label="CSV Output File")
-        csv_profile = str(getattr(args, "csv_profile", "full") or "full")
-        export_csv_fn = getattr(_csv_exp, "export_duckdb_csv", None)
-        if callable(export_csv_fn):
-            invoke_duckdb_csv_export(
-                export_csv_fn,
-                db,
-                run_id,
-                csv_path,
-                profile=csv_profile,
-                pfh=pfh,
-                csv_sanitization=csv_sanitization,
-            )
-        written["csv"] = csv_path
+        if csv_req:
+            csv_profile = str(getattr(args, "csv_profile", "full") or "full")
+            export_csv_fn = getattr(_csv_exp, "export_duckdb_csv", None)
+            exp_session.prepare_file(csv_req, label="CSV Output File")
+            with rollback_safe_export_target(pfh, csv_req, label="CSV Output File") as csv_path:
+                if callable(export_csv_fn):
+                    invoke_duckdb_csv_export(
+                        export_csv_fn,
+                        db,
+                        run_id,
+                        csv_path,
+                        profile=csv_profile,
+                        pfh=pfh,
+                        csv_sanitization=csv_sanitization,
+                    )
+            written["csv"] = csv_path
 
-    if dossier_req:
-        _renderer = _load_renderer()
-        raw_dos = str(dossier_req)
-        dos_path = Path(raw_dos)
-        if raw_dos.endswith(("/", os.sep)) or (dos_path.exists() and dos_path.is_dir()):
-            dos_dir = authorize_output_dir(pfh, dos_path, label="Dossier Output Directory")
-            bundle = _renderer.export_dossier_bundle(
-                db,
-                run_id,
-                dos_dir,
-                diff_report=diff_report,
-                template_dir=template_dir,
-                pfh=pfh,
-            )
-            written["dossier_markdown"] = Path(bundle["markdown"])
-            written["dossier_html"] = Path(bundle["html"])
-        else:
-            md_target = dos_path.with_suffix(".md")
-            html_target = dos_path.with_suffix(".html")
-            md_text = _renderer.render_dossier_markdown(
-                db, run_id, diff_report=diff_report, template_dir=template_dir
-            )
+        if dossier_req:
+            _renderer = _load_renderer()
+            raw_dos = str(dossier_req)
+            dos_path = Path(raw_dos)
+            if raw_dos.endswith(("/", os.sep)) or (dos_path.exists() and dos_path.is_dir()):
+                dos_dir = exp_session.prepare_dir_files(
+                    dos_path, ("dossier.md", "dossier.html"), label="Dossier Output Directory"
+                )
+                bundle = _renderer.export_dossier_bundle(
+                    db,
+                    run_id,
+                    dos_dir,
+                    diff_report=diff_report,
+                    template_dir=template_dir,
+                    pfh=pfh,
+                )
+                written["dossier_markdown"] = Path(bundle["markdown"])
+                written["dossier_html"] = Path(bundle["html"])
+            else:
+                md_target = dos_path.with_suffix(".md")
+                html_target = dos_path.with_suffix(".html")
+                exp_session.prepare_file(md_target, label="Dossier Markdown")
+                exp_session.prepare_file(html_target, label="Dossier HTML")
+                md_text = _renderer.render_dossier_markdown(
+                    db, run_id, diff_report=diff_report, template_dir=template_dir
+                )
+                html_text = _renderer.render_dossier_html(
+                    db, run_id, diff_report=diff_report, template_dir=template_dir
+                )
+                written["dossier_markdown"] = write_text_via_pfh(
+                    pfh, md_target, md_text, label="Dossier Markdown"
+                )
+                written["dossier_html"] = write_text_via_pfh(
+                    pfh, html_target, html_text, label="Dossier HTML"
+                )
+
+        if html_req:
+            _renderer = _load_renderer()
+            exp_session.prepare_file(html_req, label="HTML Dossier Report")
             html_text = _renderer.render_dossier_html(
                 db, run_id, diff_report=diff_report, template_dir=template_dir
             )
-            written["dossier_markdown"] = write_text_via_pfh(
-                pfh, md_target, md_text, label="Dossier Markdown"
-            )
             written["dossier_html"] = write_text_via_pfh(
-                pfh, html_target, html_text, label="Dossier HTML"
+                pfh, Path(html_req), html_text, label="HTML Dossier Report"
             )
 
-    if html_req:
-        _renderer = _load_renderer()
-        html_text = _renderer.render_dossier_html(
-            db, run_id, diff_report=diff_report, template_dir=template_dir
-        )
-        written["dossier_html"] = write_text_via_pfh(
-            pfh, Path(html_req), html_text, label="HTML Dossier Report"
-        )
-
-    if md_req:
-        _renderer = _load_renderer()
-        md_text = _renderer.render_executive_roadmap_markdown(
-            db, run_id, diff_report=diff_report, template_dir=template_dir
-        )
-        written["executive_markdown"] = write_text_via_pfh(
-            pfh, Path(md_req), md_text, label="Markdown Report"
-        )
-
-    if md_tech_req:
-        _renderer = _load_renderer()
-        md_tech_text = _renderer.render_dossier_markdown(
-            db, run_id, diff_report=diff_report, template_dir=template_dir
-        )
-        written["technical_markdown"] = write_text_via_pfh(
-            pfh, Path(md_tech_req), md_tech_text, label="Markdown Technical Report"
-        )
-
-    webhook_cfg = getattr(services, "webhook_config", None) if services is not None else None
-    if webhook_cfg is not None and bool(getattr(webhook_cfg, "enabled", False)):
-        validate_webhook_runtime_config(ctx)
-        webhook_scan, scanner_input = _build_v2_webhook_scan_result(db, run_id, args)
-        webhook_outputs = {
-            "json": written["json"],
-            "csv": written["csv"],
-            "md": written["executive_markdown"] or written["dossier_markdown"],
-            "md_technical": written["technical_markdown"] or written["dossier_markdown"],
-            "runmanifest": rm_path,
-        }
-        webhook_summary = emit_configured_webhooks(
-            ctx=ctx,
-            scan_result=webhook_scan,
-            scanner_input=scanner_input,
-            output_paths=webhook_outputs,
-        )
-        ledger = getattr(services, "ledger", None)
-        if ledger is not None:
-            sent_n = int(webhook_summary.get("sent", 0) or 0)
-            failed_n = int(webhook_summary.get("failed", 0) or 0)
-            spooled_n = int(webhook_summary.get("spooled", 0) or 0)
-            skipped_n = int(webhook_summary.get("skipped", 0) or 0)
-            ledger.append_event(
-                component="Webhook",
-                event_type="WEBHOOK_DELIVERY",
-                subject_ref=f"run:{run_id}",
-                reason_code=(
-                    DecisionReasonCodes.WEBHOOK_EMIT_SUCCEEDED
-                    if failed_n == 0
-                    else DecisionReasonCodes.WEBHOOK_EMIT_FAILED
-                ),
-                reason_text=(
-                    f"Webhook delivery summary: sent={sent_n}, failed={failed_n}, "
-                    f"spooled={spooled_n}, skipped={skipped_n}."
-                ),
-                evidence={
-                    "sent": sent_n,
-                    "failed": failed_n,
-                    "spooled": spooled_n,
-                    "skipped": skipped_n,
-                },
+        if md_req:
+            _renderer = _load_renderer()
+            exp_session.prepare_file(md_req, label="Markdown Report")
+            md_text = _renderer.render_executive_roadmap_markdown(
+                db, run_id, diff_report=diff_report, template_dir=template_dir
             )
-            _flush_ledger_events_to_db(db, run_id, ctx)
-        if not bool(getattr(webhook_cfg, "allow_spool", True)) and int(webhook_summary.get("failed", 0) or 0) > 0:
-            raise VppError("Webhook delivery failed and spooling is disabled.", exit_code=1)
+            written["executive_markdown"] = write_text_via_pfh(
+                pfh, Path(md_req), md_text, label="Markdown Report"
+            )
 
-    if rm_path is not None:
-        outputs_meta = {
-            "json": str(written["json"]) if written["json"] else None,
-            "csv": str(written["csv"]) if written["csv"] else None,
-            "executive_markdown": str(written["executive_markdown"] or written["dossier_markdown"])
-            if (written["executive_markdown"] or written["dossier_markdown"])
-            else None,
-            "technical_markdown": str(written["technical_markdown"] or written["dossier_markdown"])
-            if (written["technical_markdown"] or written["dossier_markdown"])
-            else None,
-            "dossier_markdown": str(written["dossier_markdown"]) if written["dossier_markdown"] else None,
-            "dossier_html": str(written["dossier_html"]) if written["dossier_html"] else None,
-        }
-        build_rm_db = getattr(_rm, "build_runmanifest_from_db", None)
-        if callable(build_rm_db):
-            rm_kwargs: Dict[str, Any] = {
-                "config_hashes": eff_config_hashes,
-                "outputs": outputs_meta,
-                "mode": str(getattr(args, "runmanifest_mode", "compact") or "compact"),
+        if md_tech_req:
+            _renderer = _load_renderer()
+            exp_session.prepare_file(md_tech_req, label="Markdown Technical Report")
+            md_tech_text = _renderer.render_dossier_markdown(
+                db, run_id, diff_report=diff_report, template_dir=template_dir
+            )
+            written["technical_markdown"] = write_text_via_pfh(
+                pfh, Path(md_tech_req), md_tech_text, label="Markdown Technical Report"
+            )
+
+        webhook_cfg = getattr(services, "webhook_config", None) if services is not None else None
+        if webhook_cfg is not None and bool(getattr(webhook_cfg, "enabled", False)):
+            validate_webhook_runtime_config(ctx)
+            webhook_scan, scanner_input = _build_v2_webhook_scan_result(db, run_id, args)
+            webhook_outputs = {
+                "json": written["json"],
+                "csv": written["csv"],
+                "md": written["executive_markdown"] or written["dossier_markdown"],
+                "md_technical": written["technical_markdown"] or written["dossier_markdown"],
+                "runmanifest": rm_path,
             }
-            try:
-                rm_params = inspect.signature(build_rm_db).parameters
-                if "manifest_dir" in rm_params or any(
-                    p.kind == inspect.Parameter.VAR_KEYWORD for p in rm_params.values()
-                ):
-                    rm_kwargs["manifest_dir"] = rm_path.parent
-            except (TypeError, ValueError):
-                pass
-            manifest = build_rm_db(db, run_id, **rm_kwargs)
-            write_runmanifest(ctx, manifest, rm_path)
-            digest = (manifest.get("verification") or {}).get("manifest_digest")
-            if digest and not bool(getattr(db, "read_only", False)):
-                db.execute("UPDATE runs SET manifest_digest = ? WHERE run_id = ?", [digest, run_id])
-            written["runmanifest"] = rm_path
+            webhook_summary = emit_configured_webhooks(
+                ctx=ctx,
+                scan_result=webhook_scan,
+                scanner_input=scanner_input,
+                output_paths=webhook_outputs,
+            )
+            ledger = getattr(services, "ledger", None)
+            if ledger is not None:
+                sent_n = int(webhook_summary.get("sent", 0) or 0)
+                failed_n = int(webhook_summary.get("failed", 0) or 0)
+                spooled_n = int(webhook_summary.get("spooled", 0) or 0)
+                skipped_n = int(webhook_summary.get("skipped", 0) or 0)
+                ledger.append_event(
+                    component="Webhook",
+                    event_type="WEBHOOK_DELIVERY",
+                    subject_ref=f"run:{run_id}",
+                    reason_code=(
+                        DecisionReasonCodes.WEBHOOK_EMIT_SUCCEEDED
+                        if failed_n == 0
+                        else DecisionReasonCodes.WEBHOOK_EMIT_FAILED
+                    ),
+                    reason_text=(
+                        f"Webhook delivery summary: sent={sent_n}, failed={failed_n}, "
+                        f"spooled={spooled_n}, skipped={skipped_n}."
+                    ),
+                    evidence={
+                        "sent": sent_n,
+                        "failed": failed_n,
+                        "spooled": spooled_n,
+                        "skipped": skipped_n,
+                    },
+                )
+                _flush_ledger_events_to_db(db, run_id, ctx)
+            if not bool(getattr(webhook_cfg, "allow_spool", True)) and int(webhook_summary.get("failed", 0) or 0) > 0:
+                raise VppError("Webhook delivery failed and spooling is disabled.", exit_code=1)
+
+        if rm_path is not None:
+            exp_session.prepare_file(rm_path, label="RunManifest output")
+            outputs_meta = {
+                "json": str(written["json"]) if written["json"] else None,
+                "csv": str(written["csv"]) if written["csv"] else None,
+                "executive_markdown": str(written["executive_markdown"] or written["dossier_markdown"])
+                if (written["executive_markdown"] or written["dossier_markdown"])
+                else None,
+                "technical_markdown": str(written["technical_markdown"] or written["dossier_markdown"])
+                if (written["technical_markdown"] or written["dossier_markdown"])
+                else None,
+                "dossier_markdown": str(written["dossier_markdown"]) if written["dossier_markdown"] else None,
+                "dossier_html": str(written["dossier_html"]) if written["dossier_html"] else None,
+            }
+            build_rm_db = getattr(_rm, "build_runmanifest_from_db", None)
+            if callable(build_rm_db):
+                rm_kwargs: Dict[str, Any] = {
+                    "config_hashes": eff_config_hashes,
+                    "outputs": outputs_meta,
+                    "mode": str(getattr(args, "runmanifest_mode", "compact") or "compact"),
+                }
+                try:
+                    rm_params = inspect.signature(build_rm_db).parameters
+                    if "manifest_dir" in rm_params or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in rm_params.values()
+                    ):
+                        rm_kwargs["manifest_dir"] = rm_path.parent
+                except (TypeError, ValueError):
+                    pass
+                manifest = build_rm_db(db, run_id, **rm_kwargs)
+                write_runmanifest(ctx, manifest, rm_path)
+                digest = (manifest.get("verification") or {}).get("manifest_digest")
+                if digest and not bool(getattr(db, "read_only", False)):
+                    db.execute("UPDATE runs SET manifest_digest = ? WHERE run_id = ?", [digest, run_id])
+                written["runmanifest"] = rm_path
 
     _checkpoint_db_if_writable(db)
     return written

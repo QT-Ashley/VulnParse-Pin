@@ -337,6 +337,32 @@ def _purls_match(stmt_purl: str, finding_purl: str) -> bool:
     return s_raw.lower() == f_raw.lower()
 
 
+def is_container_image_purl(purl: Any) -> bool:
+    """Return True when `purl` is a container image PURL (`pkg:oci/`, `pkg://oci/`, `pkg:docker/`, `pkg://docker/`)."""
+    if not isinstance(purl, str):
+        return False
+    raw = purl.strip()
+    if not raw.lower().startswith("pkg:"):
+        return False
+    body = raw[4:].lstrip("/").lower()
+    return body.startswith("oci/") or body.startswith("docker/")
+
+
+def infer_requires_subcomponent_purl(
+    source_format: Optional[str],
+    product_purls: Sequence[Any],
+    asset_selectors: Sequence[Any],
+) -> bool:
+    """Canonical inference for legacy OpenVEX rows missing `requires_subcomponent_purl`."""
+    if str(source_format or "").strip().lower() != "openvex":
+        return False
+    clean_purls = [p.strip() for p in product_purls if isinstance(p, str) and p.strip()]
+    clean_assets = [a.strip() for a in asset_selectors if isinstance(a, str) and a.strip()]
+    if not clean_purls or not clean_assets:
+        return False
+    return any(not is_container_image_purl(p) for p in clean_purls)
+
+
 def _oci_purl_to_canonical_images(stmt_purl: str) -> Tuple[str, ...]:
     """Extract canonical normalized image references from an OCI/Docker PURL."""
     parsed = _normalize_purl_components(stmt_purl)
@@ -570,9 +596,9 @@ def _statement_matches_scope(
     if stmt.asset_selectors:
         if clean_img is not None and _scope_value_matches_candidates(clean_img, stmt.asset_selectors):
             asset_matched = True
-        elif clean_asset is not None and _scope_value_matches_candidates(clean_asset, stmt.asset_selectors):
+        if not asset_matched and clean_asset is not None and _scope_value_matches_candidates(clean_asset, stmt.asset_selectors):
             asset_matched = True
-        elif clean_purl is not None:
+        if not asset_matched and clean_purl is not None:
             for oci_img in _oci_purl_to_canonical_images(clean_purl):
                 if _scope_value_matches_candidates(oci_img, stmt.asset_selectors):
                     asset_matched = True
@@ -582,9 +608,9 @@ def _statement_matches_scope(
     if stmt.product_refs:
         if clean_purl is not None and any(_purls_match(ref, clean_purl) for ref in stmt.product_refs):
             ref_matched = True
-        elif clean_img is not None and _scope_value_matches_candidates(clean_img, stmt.product_refs):
+        if not ref_matched and clean_img is not None and _scope_value_matches_candidates(clean_img, stmt.product_refs):
             ref_matched = True
-        elif clean_asset is not None and _scope_value_matches_candidates(clean_asset, stmt.product_refs):
+        if not ref_matched and clean_asset is not None and _scope_value_matches_candidates(clean_asset, stmt.product_refs):
             ref_matched = True
 
     # Fail-closed constraint enforcement:
@@ -598,15 +624,15 @@ def _statement_matches_scope(
     if stmt.requires_subcomponent_purl:
         return clean_purl is not None and purl_matched
 
-    # 3. If the statement declares product_purls AND the finding has a package_purl, PURL MUST match.
-    if stmt.product_purls and clean_purl is not None and not purl_matched:
-        return False
+    # 3. Whenever the statement declares product_purls (standalone or paired with asset_selectors),
+    #    require a matching finding package_purl or matching pkg:oci container image identity;
+    #    never fall back to a bare asset_matched/ref_matched hit on a PURL-less finding.
+    if stmt.product_purls:
+        if clean_purl is not None:
+            return purl_matched
+        return oci_img_matched
 
-    # 4. If the statement declares product_purls with no asset_selectors, require PURL or OCI-image match.
-    if stmt.product_purls and not stmt.asset_selectors:
-        return purl_matched or oci_img_matched
-
-    return purl_matched or oci_img_matched or asset_matched or ref_matched
+    return asset_matched or ref_matched
 
 
 def _statement_is_valid_for_suppression(stmt: VexStatement) -> bool:
@@ -1923,8 +1949,8 @@ def load_vex_registry_from_db(conn: Any, run_id: str) -> Optional[VexRegistry]:
         if has_req_sub_col:
             requires_subcomponent_purl = bool(row[17])
         else:
-            requires_subcomponent_purl = (
-                source_format == "openvex" and bool(product_purls) and bool(asset_selectors)
+            requires_subcomponent_purl = infer_requires_subcomponent_purl(
+                source_format, product_purls, asset_selectors
             )
 
         stmt = VexStatement(
@@ -2012,6 +2038,8 @@ __all__ = [
     "VexRegistry",
     "VexStatement",
     "evaluate_vex_for_finding",
+    "infer_requires_subcomponent_purl",
+    "is_container_image_purl",
     "load_vex_files",
     "load_vex_registry_from_db",
     "normalize_purl_identity",

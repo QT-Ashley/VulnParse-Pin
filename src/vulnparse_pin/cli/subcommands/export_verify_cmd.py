@@ -21,11 +21,14 @@ from vulnparse_pin.app.output import (
     _append_rechained_ledger_events_to_db,
     invoke_duckdb_csv_export,
     invoke_duckdb_json_export,
+    rollback_safe_export_target,
     write_text_via_pfh,
 )
 from vulnparse_pin.app.runtime_helpers import (
     authorize_output_dir,
     authorize_output_path,
+    authorize_uncreated_output_path,
+    authorize_uncreated_overlay_dir,
     build_run_log,
 )
 from vulnparse_pin.cli.errors import VppError
@@ -42,10 +45,17 @@ from vulnparse_pin.core.assets_context import DecisionsRegistry, merge_decisions
 from vulnparse_pin.core.classes.decision_reasons import DecisionReasonCodes
 from vulnparse_pin.core.classes.execution_manifest import LedgerService
 from vulnparse_pin.core.config_validator import validate_webhook_https_url
+from vulnparse_pin.core.deferral_tx import (
+    restore_db_run_snapshot,
+    restore_db_run_snapshot_from_path,
+    snapshot_db_run_state,
+)
 from vulnparse_pin.core.diff_engine import DiffEngine, NoBaselineRunError
 from vulnparse_pin.core.handoff import (
+    assert_dir_write_targets_within_snapshot_cap,
     build_remediation_handoff,
     dispatch_handoff_webhook,
+    rollback_pack_fs_target_strict,
     write_agent_pr_bundle,
 )
 from vulnparse_pin.io.pfhandler import FilePathError, FilePermissionError, PermFileHandler
@@ -185,23 +195,33 @@ def run_export_command(args: Any) -> int:
         written_files: Dict[str, str] = {}
         status_stream = sys.stdout
 
+        export_fs_snap: Optional[Dict[str, Any]] = None
+        from vulnparse_pin.cli.subcommands.triage_cmd import _snapshot_pack_fs_target
+
         try:
             if fmt == "handoff-json":
                 handoff_text = (
                     json.dumps(handoff, indent=2, sort_keys=True, ensure_ascii=True, allow_nan=False) + "\n"
                 )
                 if out_arg:
-                    written_file = write_text_fn(
-                        pfh, Path(out_arg), handoff_text, label="Remediation Handoff JSON"
+                    raw_out = Path(out_arg).expanduser()
+                    export_fs_snap = _snapshot_pack_fs_target(
+                        raw_out, is_dir=False, label="Remediation Handoff JSON", allow_oversized_identity_only=False
                     )
+                    norm_out = authorize_uncreated_output_path(pfh, raw_out, label="Remediation Handoff JSON")
+                    written_file = write_text_fn(pfh, norm_out, handoff_text, label="Remediation Handoff JSON")
                     bundle_record_path = str(written_file)
                     written_files["handoff.json"] = str(written_file)
                 else:
                     print(handoff_text, end="")
                     status_stream = sys.stderr
             else:
-                bundle_target = out_arg or f"vpp_handoff_{run_id}"
-                bundle_dir = auth_dir_fn(pfh, bundle_target, label="Agent PR Bundle Directory")
+                bundle_target = Path(out_arg or f"vpp_handoff_{run_id}").expanduser()
+                export_fs_snap = _snapshot_pack_fs_target(bundle_target, is_dir=True, label="Agent PR Bundle Directory")
+                assert_dir_write_targets_within_snapshot_cap(
+                    export_fs_snap, ("handoff.json", "PR_BRIEF.md", "CHECKLIST.md", "SHA256SUMS"), label="Agent PR Bundle Directory"
+                )
+                bundle_dir = authorize_uncreated_overlay_dir(pfh, bundle_target, label="Agent PR Bundle Directory")
                 bundle_written = write_bundle_fn(
                     handoff,
                     bundle_dir,
@@ -211,97 +231,113 @@ def run_export_command(args: Any) -> int:
                 bundle_record_path = str(bundle_dir)
                 for fname, fpath in bundle_written.items():
                     written_files[fname] = str(fpath)
-        except VppError:
+        except BaseException as exc:
+            try:
+                rollback_pack_fs_target_strict(export_fs_snap)
+            except Exception as rb_exc:
+                raise VppError(f"Failed to write '{fmt}' export ({exc}) and rollback failed: {rb_exc}", exit_code=1) from exc
+            if isinstance(exc, VppError):
+                raise
+            if isinstance(exc, (FilePathError, FilePermissionError, ValueError, OSError)):
+                raise VppError(f"Failed to write '{fmt}' export: {exc}", exit_code=1) from exc
             raise
-        except (FilePathError, FilePermissionError, ValueError, OSError) as exc:
-            raise VppError(f"Failed to write '{fmt}' export: {exc}", exit_code=1) from exc
 
         recorded_in_db = False
         if not no_record_handoff:
             if is_writable_fn(db_path):
+                db_snapshot: Any = None
+                rolled_back = False
                 try:
                     rw_db_path = auth_db_fn(pfh, db_path, read_only=False)
-                    with db_cls(rw_db_path, read_only=False) as rw_db:
-                        existed_before = (
-                            rw_db.execute(
-                                "SELECT 1 FROM remediation_handoffs WHERE run_id = ? AND handoff_id = ? LIMIT 1",
-                                [run_id, handoff_id],
-                            ).fetchone()
-                            is not None
-                            if table_exists_fn(rw_db.conn, "remediation_handoffs")
-                            else False
-                        )
-                        save_handoff_fn(
-                            rw_db,
-                            handoff,
-                            bundle_path=bundle_record_path,
-                            metadata={
-                                "source": "cli_export",
-                                "format": fmt,
-                                "signed": is_signed,
-                                "written_paths": dict(written_files),
-                            },
-                        )
-                        try:
-                            ledger = LedgerService()
-                            impact = handoff.get("projected_impact") or {}
-                            ledger.append_event(
-                                component="CLI",
-                                event_type="REMEDIATION_HANDOFF_CREATED",
-                                subject_ref=f"handoff:{handoff_id}",
-                                reason_code=DecisionReasonCodes.PASS_EXECUTION_COMPLETED,
-                                reason_text=(
-                                    f"CLI exported RemediationHandoff@1.0 '{handoff_id}' ({fmt}) for run '{run_id}' "
-                                    f"({len(handoff.get('actions') or [])} action(s), "
-                                    f"{int(impact.get('findings_closed') or 0)} expected closed finding(s))."
-                                ),
-                                evidence={
-                                    "handoff_id": handoff_id,
-                                    "run_id": run_id,
-                                    "format": fmt,
-                                    "schema_version": handoff.get("schema_version"),
-                                    "payload_sha256": payload_sha256,
-                                    "signed": is_signed,
-                                    "action_ids": [a["action_id"] for a in (handoff.get("actions") or [])],
-                                    "projected_findings_closed": int(impact.get("findings_closed") or 0),
-                                    "projected_risk_reduced": float(impact.get("risk_reduced") or 0.0),
-                                    "written_paths": dict(written_files),
-                                },
+                    try:
+                        with db_cls(rw_db_path, read_only=False) as rw_db:
+                            db_snapshot = snapshot_db_run_state(
+                                rw_db, run_id, run_columns=(), tables=("remediation_handoffs", "ledger_events")
                             )
-                            ledger_ctx = SimpleNamespace(services=SimpleNamespace(ledger=ledger))
-                            append_ledger_fn(rw_db, run_id, ledger_ctx)
-                        except Exception:
-                            if not existed_before:
+                            try:
+                                save_handoff_fn(
+                                    rw_db,
+                                    handoff,
+                                    bundle_path=bundle_record_path,
+                                    metadata={
+                                        "source": "cli_export",
+                                        "format": fmt,
+                                        "signed": is_signed,
+                                        "written_paths": dict(written_files),
+                                    },
+                                )
+                                ledger = LedgerService()
+                                impact = handoff.get("projected_impact") or {}
+                                ledger.append_event(
+                                    component="CLI",
+                                    event_type="REMEDIATION_HANDOFF_CREATED",
+                                    subject_ref=f"handoff:{handoff_id}",
+                                    reason_code=DecisionReasonCodes.PASS_EXECUTION_COMPLETED,
+                                    reason_text=(
+                                        f"CLI exported RemediationHandoff@1.0 '{handoff_id}' ({fmt}) for run '{run_id}' "
+                                        f"({len(handoff.get('actions') or [])} action(s), "
+                                        f"{int(impact.get('findings_closed') or 0)} expected closed finding(s))."
+                                    ),
+                                    evidence={
+                                        "handoff_id": handoff_id,
+                                        "run_id": run_id,
+                                        "format": fmt,
+                                        "schema_version": handoff.get("schema_version"),
+                                        "payload_sha256": payload_sha256,
+                                        "signed": is_signed,
+                                        "action_ids": [a["action_id"] for a in (handoff.get("actions") or [])],
+                                        "projected_findings_closed": int(impact.get("findings_closed") or 0),
+                                        "projected_risk_reduced": float(impact.get("risk_reduced") or 0.0),
+                                        "written_paths": dict(written_files),
+                                    },
+                                )
+                                ledger_ctx = SimpleNamespace(services=SimpleNamespace(ledger=ledger))
+                                append_ledger_fn(rw_db, run_id, ledger_ctx)
+                            except BaseException as orig_exc:
                                 try:
-                                    rw_db.execute(
-                                        "DELETE FROM remediation_handoffs WHERE run_id = ? AND handoff_id = ?",
-                                        [run_id, handoff_id],
-                                    )
-                                except Exception:
-                                    pass
-                            raise
+                                    restore_db_run_snapshot(rw_db, db_snapshot)
+                                    rolled_back = True
+                                except Exception as db_rb_exc:
+                                    raise RuntimeError(
+                                        f"Handoff DB record failed ({orig_exc}) and DuckDB rollback failed: {db_rb_exc}"
+                                    ) from orig_exc
+                                raise
+                    except BaseException as close_exc:
+                        if db_snapshot is not None and not rolled_back:
+                            try:
+                                restore_db_run_snapshot_from_path(db_cls, rw_db_path, db_snapshot)
+                            except Exception as db_rb_exc:
+                                raise RuntimeError(
+                                    f"Handoff DB close failed ({close_exc}) and DuckDB rollback failed: {db_rb_exc}"
+                                ) from close_exc
+                        raise
                     recorded_in_db = True
                 except PermissionError:
                     print(
                         f"[WARN] DuckDB workspace is read-only; skipped recording handoff '{handoff_id}'.",
                         file=sys.stderr,
                     )
-                except VppError:
-                    raise
-                except duckdb.IOException as exc:
-                    low_msg = str(exc).lower()
-                    if "read-only" in low_msg or "permission" in low_msg:
+                except BaseException as exc:
+                    if isinstance(exc, duckdb.IOException) and any(
+                        tok in str(exc).lower() for tok in ("read-only", "permission")
+                    ):
                         print(
                             f"[WARN] DuckDB workspace is read-only; skipped recording handoff '{handoff_id}'.",
                             file=sys.stderr,
                         )
                     else:
-                        raise VppError(
-                            f"Failed to record handoff '{handoff_id}' in DuckDB: {exc}",
-                            exit_code=1,
-                        ) from exc
-                except (duckdb.Error, OSError, ValueError) as exc:
-                    raise VppError(f"Failed to record handoff '{handoff_id}' in DuckDB: {exc}", exit_code=1) from exc
+                        try:
+                            rollback_pack_fs_target_strict(export_fs_snap)
+                        except Exception as fs_rb_exc:
+                            raise VppError(
+                                f"Failed to record handoff '{handoff_id}' ({exc}) and export rollback failed: {fs_rb_exc}",
+                                exit_code=1,
+                            ) from exc
+                        if isinstance(exc, VppError):
+                            raise
+                        if isinstance(exc, (duckdb.Error, OSError, ValueError)):
+                            raise VppError(f"Failed to record handoff '{handoff_id}' in DuckDB: {exc}", exit_code=1) from exc
+                        raise
             else:
                 print(
                     f"[WARN] DuckDB workspace is read-only; skipped recording handoff '{handoff_id}'.",
@@ -427,32 +463,36 @@ def run_export_command(args: Any) -> int:
                 raise VppError(msg, exit_code=2)
             from vulnparse_pin.utils import csv_exporter as _csv_exp
 
-            target = auth_out_fn(pfh, out_arg or f"vpp_{run_id}.csv", label="CSV Export File")
-            invoke_csv_fn(
-                _csv_exp.export_duckdb_csv,
-                db,
-                run_id,
-                target,
-                profile=args.csv_profile,
-                pfh=pfh,
-                csv_sanitization=csv_sanitization,
-            )
+            with rollback_safe_export_target(
+                pfh, out_arg or f"vpp_{run_id}.csv", label="CSV Export File", auth_out_fn=auth_out_fn
+            ) as target:
+                invoke_csv_fn(
+                    _csv_exp.export_duckdb_csv,
+                    db,
+                    run_id,
+                    target,
+                    profile=args.csv_profile,
+                    pfh=pfh,
+                    csv_sanitization=csv_sanitization,
+                )
             print(f"[OK] Exported csv: {target}")
             return 0
 
         if fmt == "json":
             from vulnparse_pin.utils import reportgen as _reportgen
 
-            target = auth_out_fn(pfh, out_arg or f"vpp_{run_id}.json", label="JSON Export File")
-            invoke_json_fn(
-                _reportgen.export_duckdb_json,
-                db,
-                run_id,
-                target,
-                presentation=args.overlay_mode,
-                pfh=pfh,
-                pretty_print=bool(getattr(args, "pretty_print", False)),
-            )
+            with rollback_safe_export_target(
+                pfh, out_arg or f"vpp_{run_id}.json", label="JSON Export File", auth_out_fn=auth_out_fn
+            ) as target:
+                invoke_json_fn(
+                    _reportgen.export_duckdb_json,
+                    db,
+                    run_id,
+                    target,
+                    presentation=args.overlay_mode,
+                    pfh=pfh,
+                    pretty_print=bool(getattr(args, "pretty_print", False)),
+                )
             print(f"[OK] Exported json: {target}")
             return 0
 

@@ -32,6 +32,56 @@ DEFAULT_UNTRUSTED_FIELD_NAMES: FrozenSet[str] = frozenset(
         "vex_rationale",
         "impact_statement",
         "action_statement",
+        "location_uri",
+        "service_name",
+        "exploit_evidence",
+        "references",
+        "tags",
+        "target_key",
+        "hostname",
+        "target_uri",
+        "image_or_repo",
+        "os",
+        "canonical_key",
+        "env_tags",
+        "package_purl",
+        "package_purls",
+        "base_purl",
+        "package_name",
+        "solution_key",
+        "rule_key",
+        "vex_statement_id",
+        "statement_id",
+        "justification",
+        "document_id",
+        "author",
+        "ecosystem",
+        "cwe",
+        "protocol",
+        "cves",
+        "cwes",
+        "ghsa_ids",
+        "scanner_severity",
+        "scanner_cvss_vector",
+        "ip_address",
+        "owner",
+        "capabilities",
+        "chains",
+        "ml_capabilities",
+        "ml_attributions",
+        "matched_tokens",
+        "pre_kev_reasons",
+        "kev_required_action",
+        "override_reasons",
+        "source_file",
+        "score_trace",
+        "assumed_state",
+        "asset_aliases",
+        "primary_cve",
+        "reasons",
+        "escalation_reasons",
+        "_content_trust",
+        "_sanitization_audit",
     }
 )
 
@@ -193,6 +243,7 @@ def _sanitize_recursive(
     escape_markdown_fences: bool,
     totals: Dict[str, int],
     in_untrusted_field: bool = False,
+    sanitize_all_strings: bool = False,
     depth: int = 0,
     max_depth: int = DEFAULT_MAX_RECURSION_DEPTH,
 ) -> Any:
@@ -202,17 +253,36 @@ def _sanitize_recursive(
     if isinstance(obj, dict):
         if depth >= max_depth:
             raise ValueError("Structured payload exceeds maximum nesting depth.")
+        reserved_clean_keys: set[Any] = set()
+        for raw_k in obj.keys():
+            if not ((sanitize_all_strings or in_untrusted_field) and isinstance(raw_k, str)):
+                reserved_clean_keys.add(raw_k)
+            else:
+                probe_k, _ = sanitize_untrusted_text(
+                    raw_k,
+                    max_chars=max_chars,
+                    escape_markdown_fences=escape_markdown_fences,
+                )
+                if probe_k == raw_k:
+                    reserved_clean_keys.add(raw_k)
         cloned: Dict[Any, Any] = {}
         for k, v in obj.items():
             key_untrusted = isinstance(k, str) and k in field_names
-            effective_untrusted = in_untrusted_field or key_untrusted
-            if in_untrusted_field and isinstance(k, str):
+            effective_untrusted = sanitize_all_strings or in_untrusted_field or key_untrusted
+            if (sanitize_all_strings or in_untrusted_field) and isinstance(k, str):
                 out_key, key_delta = sanitize_untrusted_text(
                     k,
                     max_chars=max_chars,
                     escape_markdown_fences=escape_markdown_fences,
                 )
                 _merge_audit_counts(totals, key_delta)
+                if out_key != k and (out_key in reserved_clean_keys or out_key in cloned):
+                    col_idx = 1
+                    cand_key = f"{out_key}__sanitized_collision_{col_idx}"
+                    while cand_key in reserved_clean_keys or cand_key in cloned:
+                        col_idx += 1
+                        cand_key = f"{out_key}__sanitized_collision_{col_idx}"
+                    out_key = cand_key
             else:
                 out_key = k
 
@@ -232,6 +302,7 @@ def _sanitize_recursive(
                     escape_markdown_fences=escape_markdown_fences,
                     totals=totals,
                     in_untrusted_field=effective_untrusted,
+                    sanitize_all_strings=sanitize_all_strings,
                     depth=depth + 1,
                     max_depth=max_depth,
                 )
@@ -242,7 +313,7 @@ def _sanitize_recursive(
             raise ValueError("Structured payload exceeds maximum nesting depth.")
         out_list: List[Any] = []
         for item in obj:
-            if in_untrusted_field and isinstance(item, str):
+            if (sanitize_all_strings or in_untrusted_field) and isinstance(item, str):
                 clean_str, delta = sanitize_untrusted_text(
                     item,
                     max_chars=max_chars,
@@ -259,6 +330,7 @@ def _sanitize_recursive(
                         escape_markdown_fences=escape_markdown_fences,
                         totals=totals,
                         in_untrusted_field=in_untrusted_field,
+                        sanitize_all_strings=sanitize_all_strings,
                         depth=depth + 1,
                         max_depth=max_depth,
                     )
@@ -270,7 +342,7 @@ def _sanitize_recursive(
             raise ValueError("Structured payload exceeds maximum nesting depth.")
         out_items: List[Any] = []
         for item in obj:
-            if in_untrusted_field and isinstance(item, str):
+            if (sanitize_all_strings or in_untrusted_field) and isinstance(item, str):
                 clean_str, delta = sanitize_untrusted_text(
                     item,
                     max_chars=max_chars,
@@ -287,13 +359,14 @@ def _sanitize_recursive(
                         escape_markdown_fences=escape_markdown_fences,
                         totals=totals,
                         in_untrusted_field=in_untrusted_field,
+                        sanitize_all_strings=sanitize_all_strings,
                         depth=depth + 1,
                         max_depth=max_depth,
                     )
                 )
         return tuple(out_items)
 
-    if in_untrusted_field and isinstance(obj, str):
+    if (sanitize_all_strings or in_untrusted_field) and isinstance(obj, str):
         clean_str, delta = sanitize_untrusted_text(
             obj,
             max_chars=max_chars,
@@ -312,11 +385,12 @@ def sanitize_structured_fields(
     max_chars: int = 8192,
     escape_markdown_fences: bool = False,
     max_depth: int = DEFAULT_MAX_RECURSION_DEPTH,
+    sanitize_all_strings: bool = False,
 ) -> Tuple[Any, Dict[str, int]]:
     """
     Recursively clone dicts/lists/tuples, sanitizing string values whose dict key is in
-    ``field_names`` (and all nested keys/values inside untrusted subtrees) while leaving
-    canonical identifiers untouched.
+    ``field_names`` (and all nested keys/values inside untrusted subtrees, or every string
+    leaf across the payload when ``sanitize_all_strings=True``).
 
     Returns ``(cloned_sanitized_obj, aggregated_audit_counts)``.
     """
@@ -332,6 +406,7 @@ def sanitize_structured_fields(
         max_chars=max_chars,
         escape_markdown_fences=escape_markdown_fences,
         totals=totals,
+        sanitize_all_strings=sanitize_all_strings,
         depth=0,
         max_depth=max_depth,
     )
@@ -345,12 +420,17 @@ def frame_untrusted_payload(
     max_depth: int = DEFAULT_MAX_RECURSION_DEPTH,
 ) -> Dict[str, Any]:
     """
-    Sanitize untrusted scanner fields in ``payload`` and attach explicit trust metadata
-    (``_content_trust`` and ``_sanitization_audit``) on a cloned dict.
+    Sanitize every untrusted string leaf/key across ``payload`` and attach authoritative
+    ``_content_trust`` and ``_sanitization_audit`` on a cloned dict.
     """
     if not isinstance(payload, dict):
         raise TypeError(f"Expected dict payload for untrusted framing, got {type(payload).__name__}.")
-    sanitized, counts = sanitize_structured_fields(payload, max_chars=max_chars, max_depth=max_depth)
+    sanitized, counts = sanitize_structured_fields(
+        payload,
+        max_chars=max_chars,
+        max_depth=max_depth,
+        sanitize_all_strings=True,
+    )
     sanitized["_content_trust"] = UNTRUSTED_CONTENT_TRUST_TAG
     sanitized["_sanitization_audit"] = counts
     return sanitized

@@ -404,17 +404,16 @@ class PermFileHandler:
         if not parent.exists():
             if create_parents:
                 try:
+                    from vulnparse_pin.storage.db import mkdir_parents_pinned
+
                     dir_mode = getattr(self, "dir_mode", None)
-                    if os.name == "posix" and dir_mode is not None:
-                        dmode = int(dir_mode)
-                        with _UMASK_LOCK:
-                            old_umask = os.umask(0o777 & ~dmode)
-                            try:
-                                parent.mkdir(mode=dmode, parents=True, exist_ok=True)
-                            finally:
-                                os.umask(old_umask)
-                    else:
-                        parent.mkdir(parents=True, exist_ok=True)
+                    dmode = int(dir_mode) if (os.name == "posix" and dir_mode is not None) else None
+                    mkdir_parents_pinned(
+                        parent,
+                        mode=dmode,
+                        label=f"{label} parent directory",
+                        error_cls=FilePathError,
+                    )
                     self._apply_dir_mode(parent)
                 except Exception as exc:
                     raise FilePathError(
@@ -430,15 +429,63 @@ class PermFileHandler:
         if not os.access(parent, os.W_OK | os.X_OK):
             raise FilePermissionError(f"Parent directory is not writable for {label}: {self.format_for_log(parent)}")
 
-        if p.exists() and not overwrite:
-            raise FilePathError(f"{label.capitalize()} already exists and overwrite=False: {self.format_for_log(p)}")
+        def _lstat_write_target(target_path: Path) -> Optional[os.stat_result]:
+            try:
+                return os.lstat(target_path)
+            except FileNotFoundError:
+                return None
+            except OSError as exc:
+                raise FilePathError(
+                    f"Unable to inspect {label}: {self.format_for_log(target_path)} ({exc})"
+                ) from exc
 
         raw_unresolved = self._to_unresolved_abs_path(path)
-        if not overwrite and os.path.lexists(raw_unresolved):
-            raise FilePathError(f"{label.capitalize()} already exists and overwrite=False: {self.format_for_log(raw_unresolved)}")
-
-        if self.forbid_symlinks_write and p.exists() and p.is_symlink():
-            raise FilePathError(f"{label.capitalize()} is a forbidden symlink: {self.format_for_log(p)}")
+        seen_targets: set[str] = set()
+        for cand_p in (p, raw_unresolved):
+            key = str(cand_p)
+            if key in seen_targets:
+                continue
+            seen_targets.add(key)
+            st_cand = _lstat_write_target(cand_p)
+            if st_cand is None:
+                continue
+            if not overwrite:
+                raise FilePathError(
+                    f"{label.capitalize()} already exists and overwrite=False: {self.format_for_log(cand_p)}"
+                )
+            if stat.S_ISLNK(st_cand.st_mode):
+                if self.forbid_symlinks_write:
+                    raise FilePathError(
+                        f"{label.capitalize()} is a forbidden symlink: {self.format_for_log(cand_p)}"
+                    )
+                try:
+                    st_resolved = os.stat(cand_p)
+                except FileNotFoundError:
+                    st_resolved = None
+                except OSError as exc:
+                    raise FilePathError(
+                        f"Unable to inspect symlink target for {label}: {self.format_for_log(cand_p)} ({exc})"
+                    ) from exc
+                if st_resolved is not None:
+                    if not stat.S_ISREG(st_resolved.st_mode):
+                        raise FilePathError(
+                            f"{label.capitalize()} is not a regular file: {self.format_for_log(cand_p)}"
+                        )
+                    if int(getattr(st_resolved, "st_nlink", 1)) > 1:
+                        raise FilePathError(
+                            f"Refusing to overwrite hardlinked {label} (nlink={st_resolved.st_nlink}): "
+                            f"{self.format_for_log(cand_p)}"
+                        )
+            else:
+                if not stat.S_ISREG(st_cand.st_mode):
+                    raise FilePathError(
+                        f"{label.capitalize()} is not a regular file: {self.format_for_log(cand_p)}"
+                    )
+                if int(getattr(st_cand, "st_nlink", 1)) > 1:
+                    raise FilePathError(
+                        f"Refusing to overwrite hardlinked {label} (nlink={st_cand.st_nlink}): "
+                        f"{self.format_for_log(cand_p)}"
+                    )
 
         if log:
             self.logger.debug("Validated writable %s: %s",
@@ -464,12 +511,45 @@ class PermFileHandler:
             open_flags = flags | getattr(os, "O_NONBLOCK", 0)
             if self.forbid_symlinks_read:
                 open_flags |= getattr(os, "O_NOFOLLOW", 0)
+                from vulnparse_pin.storage.db import _dir_fd_supported, open_dir_pinned_nofollow
+
+                fp_obj = Path(fpath)
+                parent_fd = open_dir_pinned_nofollow(
+                    fp_obj.parent, label=f"{label} parent", error_cls=FilePathError
+                )
+                st_parent = os.fstat(parent_fd)
+                try:
+                    if _dir_fd_supported(os.open):
+                        fd = os.open(fp_obj.name, open_flags, dir_fd=parent_fd)
+                    else:
+                        fd = os.open(fpath, open_flags)
+                finally:
+                    os.close(parent_fd)
+                try:
+                    chk_fd = open_dir_pinned_nofollow(
+                        fp_obj.parent, label=f"{label} parent", error_cls=FilePathError
+                    )
+                    try:
+                        st_cur = os.fstat(chk_fd)
+                    finally:
+                        os.close(chk_fd)
+                    if (st_cur.st_dev, st_cur.st_ino) != (st_parent.st_dev, st_parent.st_ino):
+                        raise FilePathError(
+                            f"Refusing {label}: parent directory changed during open: {self.format_for_log(p)}"
+                        )
+                    st = os.fstat(fd)
+                    if not stat.S_ISREG(st.st_mode):
+                        raise FilePathError(f"{label.capitalize()} is not a regular file: {self.format_for_log(p)}")
+                except BaseException:
+                    os.close(fd)
+                    raise
+                return fd
             fd = os.open(fpath, open_flags)
             try:
                 st = os.fstat(fd)
                 if not stat.S_ISREG(st.st_mode):
                     raise FilePathError(f"{label.capitalize()} is not a regular file: {self.format_for_log(p)}")
-            except Exception:
+            except BaseException:
                 os.close(fd)
                 raise
             return fd
@@ -506,15 +586,77 @@ class PermFileHandler:
         fmode_val = getattr(self, "file_mode", None)
 
         def _safe_write_opener(fpath: str, flags: int) -> int:
-            open_flags = flags
+            o_trunc = getattr(os, "O_TRUNC", 0)
+            o_nonblock = getattr(os, "O_NONBLOCK", 0)
+            want_trunc = bool(flags & o_trunc)
+            open_flags = (flags & ~o_trunc) | o_nonblock
+            if not overwrite:
+                open_flags |= getattr(os, "O_CREAT", 0) | getattr(os, "O_EXCL", 0)
+            create_mode = int(fmode_val) if fmode_val is not None else 0o666
+
+            from vulnparse_pin.storage.db import _dir_fd_supported, open_dir_pinned_nofollow
+
+            fp_obj = Path(fpath)
+            st_parent: Optional[os.stat_result] = None
             if self.forbid_symlinks_write:
                 open_flags |= getattr(os, "O_NOFOLLOW", 0)
-            create_mode = int(fmode_val) if fmode_val is not None else 0o666
-            fd = os.open(fpath, open_flags, create_mode)
+                parent_fd = open_dir_pinned_nofollow(
+                    fp_obj.parent, label=f"{label} parent", error_cls=FilePathError
+                )
+                st_parent = os.fstat(parent_fd)
+                try:
+                    if _dir_fd_supported(os.open):
+                        fd = os.open(fp_obj.name, open_flags, create_mode, dir_fd=parent_fd)
+                    else:
+                        fd = os.open(fpath, open_flags, create_mode)
+                finally:
+                    os.close(parent_fd)
+            else:
+                if _dir_fd_supported(os.open):
+                    real_parent = os.path.realpath(str(fp_obj.parent))
+                    parent_fd = os.open(real_parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+                    st_parent = os.fstat(parent_fd)
+                    try:
+                        fd = os.open(fp_obj.name, open_flags, create_mode, dir_fd=parent_fd)
+                    finally:
+                        os.close(parent_fd)
+                else:
+                    fd = os.open(fpath, open_flags, create_mode)
+
             try:
+                if st_parent is not None:
+                    if self.forbid_symlinks_write:
+                        chk_fd = open_dir_pinned_nofollow(
+                            fp_obj.parent, label=f"{label} parent", error_cls=FilePathError
+                        )
+                    else:
+                        chk_fd = os.open(
+                            os.path.realpath(str(fp_obj.parent)),
+                            os.O_RDONLY | getattr(os, "O_DIRECTORY", 0),
+                        )
+                    try:
+                        st_cur = os.fstat(chk_fd)
+                    finally:
+                        os.close(chk_fd)
+                    if (st_cur.st_dev, st_cur.st_ino) != (st_parent.st_dev, st_parent.st_ino):
+                        raise FilePathError(
+                            f"Refusing {label}: parent directory changed during open: {self.format_for_log(p)}"
+                        )
                 st = os.fstat(fd)
                 if not stat.S_ISREG(st.st_mode):
                     raise FilePathError(f"{label.capitalize()} is not a regular file: {self.format_for_log(p)}")
+                if int(getattr(st, "st_nlink", 1)) > 1:
+                    raise FilePathError(
+                        f"Refusing hardlinked {label} (st_nlink={st.st_nlink}): {self.format_for_log(p)}"
+                    )
+                if os.name == "posix" and o_nonblock:
+                    import fcntl
+
+                    cur_fl = fcntl.fcntl(fd, fcntl.F_GETFL)
+                    if cur_fl & o_nonblock:
+                        fcntl.fcntl(fd, fcntl.F_SETFL, cur_fl & ~o_nonblock)
+                if want_trunc:
+                    os.ftruncate(fd, 0)
                 if fmode_val is not None:
                     try:
                         os.fchmod(fd, int(fmode_val))
@@ -524,7 +666,7 @@ class PermFileHandler:
                             int(fmode_val),
                             self.format_for_log(p),
                         )
-            except Exception:
+            except BaseException:
                 os.close(fd)
                 raise
             return fd
@@ -557,6 +699,12 @@ class PermFileHandler:
         except OSError as e:
             if e.errno == errno.ELOOP:
                 raise FilePathError(f"{label.capitalize()} is a forbidden symlink: {self.format_for_log(p)}") from e
+            if e.errno == errno.ENXIO:
+                raise FilePathError(f"{label.capitalize()} is a non-regular special file/FIFO: {self.format_for_log(p)}") from e
+            if e.errno == errno.EEXIST:
+                raise FilePathError(f"{label.capitalize()} already exists and overwrite=False: {self.format_for_log(p)}") from e
+            if e.errno == errno.EISDIR:
+                raise FilePathError(f"{label.capitalize()} is a directory, not a regular file: {self.format_for_log(p)}") from e
             raise FilePermissionError(
                 f"Failed to open {label} for writing: {self.format_for_log(p)} ({e})"
             ) from e

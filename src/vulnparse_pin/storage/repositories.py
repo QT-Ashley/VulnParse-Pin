@@ -25,6 +25,7 @@ from vulnparse_pin.core.id import (
     normalize_ip_value,
     normalize_target_uri,
 )
+from vulnparse_pin.core.vex import infer_requires_subcomponent_purl
 from vulnparse_pin.utils.cvss_utils import resolve_effective_cvss_fields
 
 _CVE_RE = re.compile(r"^CVE-\d{4}-\d{4,}$", re.IGNORECASE)
@@ -580,9 +581,8 @@ def ensure_v21_schema(db: Any) -> None:
                         assets = _json_loads_safe(l_assets_j, [])
                         if (
                             isinstance(purls, list)
-                            and any(isinstance(x, str) and x.strip() for x in purls)
                             and isinstance(assets, list)
-                            and any(isinstance(x, str) and x.strip() for x in assets)
+                            and infer_requires_subcomponent_purl("openvex", purls, assets)
                         ):
                             conn.execute(
                                 "UPDATE vex_statements SET requires_subcomponent_purl = TRUE WHERE run_id = ? AND statement_id = ?",
@@ -2395,16 +2395,10 @@ def list_vex_statements(
         if has_req_sub_col:
             item["requires_subcomponent_purl"] = bool(item.get("requires_subcomponent_purl"))
         else:
-            has_nonempty_purls = isinstance(item["product_purls"], list) and any(
-                isinstance(x, str) and x.strip() for x in item["product_purls"]
-            )
-            has_nonempty_assets = isinstance(item["asset_selectors"], list) and any(
-                isinstance(x, str) and x.strip() for x in item["asset_selectors"]
-            )
-            item["requires_subcomponent_purl"] = (
-                str(item.get("source_format") or "").strip().lower() == "openvex"
-                and has_nonempty_purls
-                and has_nonempty_assets
+            raw_purls = item["product_purls"] if isinstance(item["product_purls"], list) else []
+            raw_assets = item["asset_selectors"] if isinstance(item["asset_selectors"], list) else []
+            item["requires_subcomponent_purl"] = infer_requires_subcomponent_purl(
+                item.get("source_format"), raw_purls, raw_assets
             )
         out.append(item)
     return out

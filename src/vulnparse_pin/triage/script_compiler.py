@@ -15,7 +15,9 @@ import secrets
 import stat
 from typing import Any, Dict, List, Optional, Tuple, Union
 
-from vulnparse_pin.io.pfhandler import PermFileHandler, _UMASK_LOCK
+from vulnparse_pin.core.handoff import atomic_write_bytes_pinned
+from vulnparse_pin.io.pfhandler import FilePathError, PermFileHandler, _UMASK_LOCK
+from vulnparse_pin.storage.db import mkdir_parents_pinned
 from vulnparse_pin.triage.playbook_loader import (
     ALLOWED_COLLECTOR_KINDS,
     check_no_symlinks_or_loops,
@@ -1473,12 +1475,17 @@ def _safe_atomic_write_bytes(
 
     requested_mode = int(file_mode) & 0o777
     if pfh is not None:
-        authorized = pfh.ensure_writable_file(
-            target_path,
-            label=label,
-            create_parents=True,
-            overwrite=True,
-        )
+        try:
+            authorized = pfh.ensure_writable_file(
+                target_path,
+                label=label,
+                create_parents=True,
+                overwrite=True,
+            )
+        except FilePathError as exc:
+            if "hardlink" in str(exc).lower():
+                raise ValueError(str(exc)) from exc
+            raise
         if (requested_mode & 0o100) != 0:
             effective_mode = requested_mode
         else:
@@ -1490,93 +1497,19 @@ def _safe_atomic_write_bytes(
         parent = authorized.parent
         check_no_symlinks_or_loops(parent, label=f"{label} parent directory")
         if not parent.exists():
-            if os.name == "posix":
-                with _UMASK_LOCK:
-                    prev_umask = os.umask(0o777 & ~dir_mode)
-                    try:
-                        parent.mkdir(mode=dir_mode, parents=True, exist_ok=True)
-                    finally:
-                        os.umask(prev_umask)
-            else:
-                parent.mkdir(parents=True, exist_ok=True)
+            mkdir_parents_pinned(parent, mode=dir_mode, label=f"{label} parent directory")
         effective_mode = requested_mode
 
-    check_no_symlinks_or_loops(authorized, label=label)
-    if os.path.lexists(str(authorized)):
-        st_ex = os.lstat(str(authorized))
-        if stat.S_ISLNK(st_ex.st_mode) or not stat.S_ISREG(st_ex.st_mode):
-            raise ValueError(f"Refusing non-regular or symlink {label}: {authorized}")
-        if (
-            os.name == "posix"
-            and stat.S_ISREG(st_ex.st_mode)
-            and int(getattr(st_ex, "st_nlink", 1)) > 1
-        ):
-            raise ValueError(
-                f"Refusing hardlinked regular destination for {label} "
-                f"(st_nlink={st_ex.st_nlink}): {authorized}"
-            )
-
-    tmp_path = authorized.with_name(f".{authorized.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp")
-    open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-    fd = -1
-    unlink_tmp = True
-    try:
-        if os.name == "posix":
-            with _UMASK_LOCK:
-                prev_umask = os.umask(0o777 & ~effective_mode)
-                try:
-                    fd = os.open(str(tmp_path), open_flags, effective_mode)
-                finally:
-                    os.umask(prev_umask)
-        else:
-            fd = os.open(str(tmp_path), open_flags, effective_mode)
-        st_tmp = os.fstat(fd)
-        if not stat.S_ISREG(st_tmp.st_mode):
-            raise ValueError(f"Refusing non-regular staging file for {label}: {tmp_path}")
-        if (
-            os.name == "posix"
-            and stat.S_ISREG(st_tmp.st_mode)
-            and int(getattr(st_tmp, "st_nlink", 1)) > 1
-        ):
-            raise ValueError(
-                f"Refusing hardlinked staging file for {label} "
-                f"(st_nlink={st_tmp.st_nlink}): {tmp_path}"
-            )
-        if os.name == "posix" and hasattr(os, "fchmod"):
-            os.fchmod(fd, effective_mode)
-        with os.fdopen(fd, "wb") as fh:
-            fd = -1
-            fh.write(payload)
-            fh.flush()
-        check_no_symlinks_or_loops(authorized, label=label)
-        if os.path.lexists(str(authorized)):
-            st_final = os.lstat(str(authorized))
-            if stat.S_ISLNK(st_final.st_mode) or not stat.S_ISREG(st_final.st_mode):
-                raise ValueError(f"Refusing non-regular or symlink {label}: {authorized}")
-            if (
-                os.name == "posix"
-                and stat.S_ISREG(st_final.st_mode)
-                and int(getattr(st_final, "st_nlink", 1)) > 1
-            ):
-                raise ValueError(
-                    f"Refusing hardlinked regular destination for {label} "
-                    f"(st_nlink={st_final.st_nlink}): {authorized}"
-                )
-        os.replace(str(tmp_path), str(authorized))
-        unlink_tmp = False
-    finally:
-        if fd >= 0:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-        if unlink_tmp:
-            try:
-                if os.path.lexists(str(tmp_path)):
-                    os.unlink(str(tmp_path))
-            except OSError:
-                pass
-    return authorized
+    return atomic_write_bytes_pinned(
+        authorized,
+        payload,
+        file_mode=effective_mode,
+        label=label,
+        pfh=pfh,
+        error_cls=ValueError,
+        fsync_file=True,
+        fsync_parent=True,
+    )
 
 
 def compile_triage_plan_kit_blobs(

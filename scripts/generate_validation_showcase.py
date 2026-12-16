@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import hashlib
 import html
 from html.parser import HTMLParser
 import json
@@ -27,7 +28,8 @@ import sys
 import tempfile
 import urllib.parse
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Sequence, Tuple
+from typing import Any, Dict, FrozenSet, Iterable, List, Optional, Sequence, Tuple
+from xml.parsers import expat
 
 from lxml import etree as lxml_etree
 
@@ -36,9 +38,10 @@ _SRC_DIR = REPO_ROOT / "src"
 if _SRC_DIR.is_dir() and str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
 
+from vulnparse_pin import __version__ as _VPP_VERSION
 from vulnparse_pin.cli.args import SUBCOMMANDS, build_parser
 from vulnparse_pin.main import main as cli_main
-from vulnparse_pin.mcp.ui_app import WORKBENCH_BRAND_SVG
+from vulnparse_pin.mcp.ui_app import WORKBENCH_BRAND_SVG, _WORKBENCH_JS
 from vulnparse_pin.storage.db import VppDatabase
 from vulnparse_pin.storage.repositories import get_run_summary_counts
 
@@ -198,30 +201,395 @@ _DOMAIN_SECRET_SUBS: Tuple[Tuple[re.Pattern[str], str], ...] = (
     ),
 )
 
-_PROSE_HTML_TAG_NAMES = (
-    r"svg|script|textarea|iframe|object|embed|math|style|a|span|div|img|"
-    r"html|head|body|title|table|tr|td|th|h[1-6]|br|p|form|input|button|link|meta"
-)
-_ESCAPED_HTML_TAG_RE = re.compile(
-    rf"&lt;/?(?:{_PROSE_HTML_TAG_NAMES})\b[^&]*?&gt;",
-    re.IGNORECASE,
-)
-_RAW_HTML_TAG_RE = re.compile(
-    rf"</?(?:{_PROSE_HTML_TAG_NAMES})\b[^>]*>",
-    re.IGNORECASE,
-)
-_UNCLOSED_DANGEROUS_TAG_RE = re.compile(
-    r"</?(?:svg|script|textarea|iframe|object|embed|math|style)\b",
-    re.IGNORECASE,
-)
 _EVENT_HANDLER_RE = re.compile(
     r"\bon[a-z]+\s*=\s*(?:\"[^\"]*\"|'[^']*'|[^\s<>`]+)",
     re.IGNORECASE,
 )
 _EVENT_HANDLER_BARE_RE = re.compile(r"\bon[a-z]+\s*=", re.IGNORECASE)
-_DANGEROUS_URI_RE = re.compile(r"(?:javascript:|data:text/html)", re.IGNORECASE)
-_NUMERIC_OR_ANGLE_ENTITY_RE = re.compile(r"&(?:lt|gt|#x[0-9a-f]+|#\d+);", re.IGNORECASE)
+_DANGEROUS_URI_RE = re.compile(
+    r"(?:"
+    r"j[\s\x00-\x1f]*a[\s\x00-\x1f]*v[\s\x00-\x1f]*a[\s\x00-\x1f]*"
+    r"s[\s\x00-\x1f]*c[\s\x00-\x1f]*r[\s\x00-\x1f]*i[\s\x00-\x1f]*"
+    r"p[\s\x00-\x1f]*t[\s\x00-\x1f]*:"
+    r"|"
+    r"d[\s\x00-\x1f]*a[\s\x00-\x1f]*t[\s\x00-\x1f]*a[\s\x00-\x1f]*:"
+    r"[\s\x00-\x1f]*t[\s\x00-\x1f]*e[\s\x00-\x1f]*x[\s\x00-\x1f]*t"
+    r"[\s\x00-\x1f]*/[\s\x00-\x1f]*h[\s\x00-\x1f]*t[\s\x00-\x1f]*m[\s\x00-\x1f]*l"
+    r")",
+    re.IGNORECASE,
+)
 _FENCE_CHARS_RE = re.compile(r"```+|~~~+")
+
+_MARKDOWN_DANGEROUS_TAGS: FrozenSet[str] = frozenset(
+    {
+        "svg",
+        "script",
+        "textarea",
+        "iframe",
+        "object",
+        "embed",
+        "math",
+        "style",
+        "details",
+        "template",
+        "base",
+        "noscript",
+        "xmp",
+        "applet",
+        "frame",
+        "frameset",
+        "noembed",
+        "noframes",
+        "plaintext",
+    }
+)
+_HTML_DANGEROUS_TAGS: FrozenSet[str] = frozenset(
+    {
+        "svg",
+        "textarea",
+        "iframe",
+        "object",
+        "embed",
+        "math",
+        "template",
+        "base",
+        "noscript",
+        "xmp",
+        "applet",
+        "frame",
+        "frameset",
+        "noembed",
+        "noframes",
+        "plaintext",
+        "image",
+        "portal",
+        "fencedframe",
+        "bgsound",
+        "marquee",
+        "keygen",
+    }
+)
+_HTML_EXTERNAL_ATTR_RULES: Dict[Tuple[str, str], str] = {
+    ("script", "src"): "external_script_src",
+    ("link", "href"): "external_link_href",
+    ("img", "src"): "external_img_src",
+    ("a", "href"): "external_anchor_href",
+    ("area", "href"): "external_area_href",
+    ("input", "src"): "external_input_src",
+    ("body", "background"): "external_body_background",
+    ("table", "background"): "external_table_background",
+    ("td", "background"): "external_td_background",
+    ("th", "background"): "external_th_background",
+    ("blockquote", "cite"): "external_blockquote_cite",
+    ("q", "cite"): "external_q_cite",
+    ("del", "cite"): "external_del_cite",
+    ("ins", "cite"): "external_ins_cite",
+    ("video", "src"): "external_media_src",
+    ("audio", "src"): "external_media_src",
+    ("source", "src"): "external_media_src",
+    ("track", "src"): "external_media_src",
+    ("video", "poster"): "external_media_poster",
+    ("form", "action"): "external_form_action",
+}
+_HTML_GLOBAL_EXTERNAL_ATTRS: Dict[str, str] = {
+    "src": "external_global_src",
+    "href": "external_global_href",
+    "xlink:href": "external_global_xlink_href",
+    "action": "external_global_action",
+    "formaction": "external_formaction",
+    "srcset": "external_srcset",
+    "imagesrcset": "external_imagesrcset",
+    "ping": "external_ping",
+    "poster": "external_global_poster",
+    "background": "external_global_background",
+    "cite": "external_global_cite",
+    "data": "external_global_data",
+    "codebase": "external_global_codebase",
+    "archive": "external_global_archive",
+    "classid": "external_global_classid",
+    "longdesc": "external_global_longdesc",
+    "manifest": "external_global_manifest",
+    "profile": "external_global_profile",
+    "usemap": "external_global_usemap",
+    "icon": "external_global_icon",
+    "dynsrc": "external_global_dynsrc",
+    "lowsrc": "external_global_lowsrc",
+}
+
+
+def _consume_amp_entity_token(text: str, pos: int) -> Optional[int]:
+    """Consume one ampersand-encoding token after '&' ('amp[;]', '#0*38[;]', or '#x0*26[;]')."""
+    n = len(text)
+    if pos >= n:
+        return None
+    if text[pos : pos + 3].lower() == "amp":
+        nxt = pos + 3
+        if nxt < n and text[nxt] == ";":
+            nxt += 1
+        return nxt
+    if text[pos] == "#":
+        if (pos + 1) < n and text[pos + 1] in ("x", "X"):
+            j = pos + 2
+            start = j
+            while j < n and text[j] in "0123456789abcdefABCDEF":
+                j += 1
+            if j > start:
+                digits = text[start:j].lstrip("0") or "0"
+                if digits.lower() == "26":
+                    if j < n and text[j] == ";":
+                        j += 1
+                    return j
+        else:
+            j = pos + 1
+            start = j
+            while j < n and text[j].isdigit():
+                j += 1
+            if j > start:
+                digits = text[start:j].lstrip("0") or "0"
+                if digits == "38":
+                    if j < n and text[j] == ";":
+                        j += 1
+                    return j
+    return None
+
+
+def _decode_angle_and_numeric_entities_once(text: str) -> str:
+    """Deterministically decode angle/colon/slash/whitespace/numeric HTML character references."""
+    out: List[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch != "&":
+            out.append(ch)
+            i += 1
+            continue
+        rem = text[i + 1 :]
+        rem_low = rem.lower()
+        # Unwrap arbitrarily deep &amp; / &#38; / &#x26; chains before any HTML5/numeric entity in O(N)
+        first_amp = _consume_amp_entity_token(text, i + 1)
+        if first_amp is not None:
+            after_amp = first_amp
+            while True:
+                chained = _consume_amp_entity_token(text, after_amp)
+                if chained is None:
+                    break
+                after_amp = chained
+            tail_slice = text[after_amp : after_amp + 36]
+            if tail_slice and (
+                tail_slice[0] in ("#", "&")
+                or html.unescape("&" + tail_slice) != ("&" + tail_slice)
+            ):
+                out.append("&")
+                i = after_amp
+                continue
+        # Decode any stdlib HTML5 named entity (&name;) whose unescaped value is pure ASCII
+        if i + 2 < n and text[i + 1].isascii() and text[i + 1].isalpha():
+            semi_idx = text.find(";", i + 2, min(n, i + 35))
+            if semi_idx != -1:
+                entity_tok = text[i : semi_idx + 1]
+                if entity_tok[1:-1].isascii() and entity_tok[1:-1].isalnum():
+                    unesc = html.unescape(entity_tok)
+                    if unesc != entity_tok and all(ord(c) < 128 for c in unesc):
+                        cleaned_unesc = "".join(
+                            c if (ord(c) >= 0x20 or c in ("\t", "\n", "\r")) else " "
+                            for c in unesc
+                        )
+                        out.append(cleaned_unesc)
+                        i = semi_idx + 1
+                        continue
+        if rem_low.startswith("lt"):
+            j = i + 3
+            if j < n and text[j] == ";":
+                j += 1
+            out.append("<")
+            i = j
+            continue
+        if rem_low.startswith("gt"):
+            j = i + 3
+            if j < n and text[j] == ";":
+                j += 1
+            out.append(">")
+            i = j
+            continue
+        if rem_low.startswith("colon"):
+            j = i + 6
+            if j < n and text[j] == ";":
+                out.append(":")
+                i = j + 1
+                continue
+            if j >= n or not (text[j].isascii() and text[j].isalpha()):
+                out.append(":")
+                i = j
+                continue
+        if rem_low.startswith("sol"):
+            j = i + 4
+            if j < n and text[j] == ";":
+                out.append("/")
+                i = j + 1
+                continue
+            if j >= n or not (text[j].isascii() and text[j].isalpha()):
+                out.append("/")
+                i = j
+                continue
+        if rem_low.startswith("tab"):
+            j = i + 4
+            if j < n and text[j] == ";":
+                out.append("\t")
+                i = j + 1
+                continue
+        if rem_low.startswith("newline"):
+            j = i + 8
+            if j < n and text[j] == ";":
+                out.append("\n")
+                i = j + 1
+                continue
+        if rem_low.startswith("#x"):
+            j = i + 3
+            start_digits = j
+            while j < n and text[j] in "0123456789abcdefABCDEF":
+                j += 1
+            if j > start_digits:
+                code = int(text[start_digits:j], 16)
+                if j < n and text[j] == ";":
+                    j += 1
+                if 0x20 <= code <= 0x10FFFF and not (0xD800 <= code <= 0xDFFF):
+                    out.append(chr(code))
+                else:
+                    out.append(" ")
+                i = j
+                continue
+        if rem.startswith("#"):
+            j = i + 2
+            start_digits = j
+            while j < n and text[j].isdigit():
+                j += 1
+            if j > start_digits:
+                code = int(text[start_digits:j], 10)
+                if j < n and text[j] == ";":
+                    j += 1
+                if 0x20 <= code <= 0x10FFFF and not (0xD800 <= code <= 0xDFFF):
+                    out.append(chr(code))
+                else:
+                    out.append(" ")
+                i = j
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+_RESIDUAL_NESTED_AMP_RE = re.compile(
+    r"&(?:amp|#0*38|#x0*26);?(?:amp|lt|gt|colon|sol|num|bsol|tab|newline|#x[0-9a-f]+|#\d+)(?:;|(?![a-z0-9]))",
+    re.IGNORECASE,
+)
+
+
+def _decode_angle_and_numeric_entities(text: str, *, max_rounds: int = 64) -> str:
+    cur = text
+    for _ in range(max_rounds):
+        nxt = _decode_angle_and_numeric_entities_once(cur)
+        if nxt == cur:
+            break
+        cur = nxt
+    if _RESIDUAL_NESTED_AMP_RE.search(cur):
+        cur = _RESIDUAL_NESTED_AMP_RE.sub("[sanitized-entity]", cur)
+    return cur
+
+
+class _ProseHtmlNeutralizer(HTMLParser):
+    """HTMLParser that replaces every HTML/XML tag, comment, declaration, and PI in prose."""
+
+    CDATA_CONTENT_ELEMENTS = ()
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=False)
+        self.parts: List[str] = []
+
+    def handle_starttag(self, tag: str, attrs: List[Tuple[str, str | None]]) -> None:
+        self.parts.append("[sanitized-html]")
+
+    def handle_startendtag(self, tag: str, attrs: List[Tuple[str, str | None]]) -> None:
+        self.parts.append("[sanitized-html]")
+
+    def handle_endtag(self, tag: str) -> None:
+        self.parts.append("[sanitized-html]")
+
+    def handle_comment(self, data: str) -> None:
+        self.parts.append("[sanitized-html]")
+
+    def handle_decl(self, decl: str) -> None:
+        self.parts.append("[sanitized-html]")
+
+    def handle_pi(self, data: str) -> None:
+        self.parts.append("[sanitized-html]")
+
+    def unknown_decl(self, data: str) -> None:
+        self.parts.append("[sanitized-html]")
+
+    def handle_data(self, data: str) -> None:
+        self.parts.append(data)
+
+    def handle_entityref(self, name: str) -> None:
+        if name.lower() in ("lt", "gt"):
+            self.parts.append(" ")
+        else:
+            self.parts.append(f"&{name};")
+
+    def handle_charref(self, name: str) -> None:
+        self.parts.append(" ")
+
+
+def _is_html_tag_opener(text: str, idx: int) -> bool:
+    """Return True when text[idx] == '<' starts an HTML/XML tag, declaration, or PI (not math '< 5')."""
+    n = len(text)
+    nxt = idx + 1
+    if nxt >= n:
+        return False
+    c1 = text[nxt]
+    if c1.isascii() and c1.isalpha():
+        return True
+    if c1 in ("/", "!", "?") and (nxt + 1) < n:
+        c2 = text[nxt + 1]
+        if (c2.isascii() and c2.isalpha()) or (c1 == "!" and c2 in ("-", "[")):
+            return True
+    return False
+
+
+def _neutralize_unclosed_html_tags(text: str) -> str:
+    """Deterministically neutralize any unclosed or malformed '<tag...' fragments without regexes."""
+    out: List[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        if text[i] == "<" and _is_html_tag_opener(text, i):
+            j = i + 1
+            quote: Optional[str] = None
+            while j < n:
+                ch = text[j]
+                if quote is not None:
+                    if ch == quote:
+                        quote = None
+                elif ch in ("'", '"'):
+                    quote = ch
+                elif ch == ">":
+                    j += 1
+                    break
+                j += 1
+            out.append("[sanitized-html]")
+            i = j
+            continue
+        out.append(text[i])
+        i += 1
+    return "".join(out)
+
+
+def _neutralize_html_in_prose(text: str) -> str:
+    decoded = _decode_angle_and_numeric_entities(text)
+    parser = _ProseHtmlNeutralizer()
+    parser.feed(decoded)
+    parser.close()
+    return _neutralize_unclosed_html_tags("".join(parser.parts))
 
 
 def sanitize_showcase_text(text: str, *, mode: str = "generic") -> str:
@@ -279,13 +647,10 @@ def sanitize_showcase_text(text: str, *, mode: str = "generic") -> str:
 
     # VAL-08 & VAL-02: Untrusted scanner prose HTML/XSS/Markdown-fence neutralization
     if mode == "untrusted_prose":
-        out = _ESCAPED_HTML_TAG_RE.sub("[sanitized-html]", out)
-        out = _RAW_HTML_TAG_RE.sub("[sanitized-html]", out)
-        out = _UNCLOSED_DANGEROUS_TAG_RE.sub("[sanitized-html]", out)
+        out = _neutralize_html_in_prose(out)
         out = _EVENT_HANDLER_RE.sub("[event-handler-redacted]", out)
         out = _EVENT_HANDLER_BARE_RE.sub("[event-handler-redacted]", out)
         out = _DANGEROUS_URI_RE.sub("[unsafe-uri-redacted]", out)
-        out = _NUMERIC_OR_ANGLE_ENTITY_RE.sub(" ", out)
         out = _FENCE_CHARS_RE.sub("'", out)
 
     return out
@@ -306,18 +671,105 @@ def _sanitize_json_value(obj: Any, *, mode: str = "untrusted_prose") -> Any:
     return obj
 
 
-_XML_ENTITY_RE = re.compile(r"<!\s*ENTITY\b", re.IGNORECASE)
-_XML_DOCTYPE_RE = re.compile(r"<!\s*DOCTYPE\b[^>]*>", re.IGNORECASE | re.DOTALL)
-_BENIGN_NMAP_DOCTYPE_RE = re.compile(r"^<!DOCTYPE\s+nmaprun\s*>$")
+def _validate_xml_doctype_and_entities(raw_text: str, src: Path) -> None:
+    """Reject XML DTD/ENTITY declarations (except plain '<!DOCTYPE nmaprun>') via lexical scan + Expat."""
+    if "\x00" in raw_text:
+        raise ValueError(f"Refusing XML input containing NUL byte: {src}")
+    i = 0
+    n = len(raw_text)
+    while i < n:
+        idx = raw_text.find("<", i)
+        if idx == -1:
+            break
+        if raw_text.startswith("<!--", idx):
+            end_comment = raw_text.find("-->", idx + 4)
+            if end_comment == -1:
+                raise ValueError(f"Refusing XML input containing unclosed comment / DTD/ENTITY construct: {src}")
+            i = end_comment + 3
+            continue
+        if raw_text.startswith("<![CDATA[", idx):
+            end_cdata = raw_text.find("]]>", idx + 9)
+            if end_cdata == -1:
+                raise ValueError(f"Refusing XML input containing unclosed CDATA / DTD/ENTITY construct: {src}")
+            i = end_cdata + 3
+            continue
+        if raw_text.startswith("<?", idx):
+            end_pi = raw_text.find("?>", idx + 2)
+            if end_pi == -1:
+                raise ValueError(
+                    f"Refusing XML input containing unclosed processing instruction / DTD/ENTITY construct: {src}"
+                )
+            i = end_pi + 2
+            continue
+        if not raw_text.startswith("<!", idx):
+            i = idx + 1
+            continue
+        j = idx + 2
+        while j < n and raw_text[j] in " \t\r\n":
+            j += 1
+        kw_start = j
+        while j < n and raw_text[j].isascii() and raw_text[j].isalpha():
+            j += 1
+        keyword = raw_text[kw_start:j].upper()
+        if keyword == "ENTITY":
+            raise ValueError(f"Refusing XML input containing DTD/ENTITY declaration: {src}")
+        if keyword == "DOCTYPE":
+            k = j
+            quote: Optional[str] = None
+            bracket_depth = 0
+            found_end = -1
+            while k < n:
+                ch = raw_text[k]
+                if quote is not None:
+                    if ch == quote:
+                        quote = None
+                elif ch in ("'", '"'):
+                    quote = ch
+                elif ch == "[":
+                    bracket_depth += 1
+                elif ch == "]":
+                    bracket_depth = max(0, bracket_depth - 1)
+                elif ch == ">" and bracket_depth == 0:
+                    found_end = k
+                    break
+                k += 1
+            if found_end == -1:
+                raise ValueError(f"Refusing XML input containing non-standard DTD/ENTITY declaration: {src}")
+            dt_inner = raw_text[idx + 2 : found_end]
+            if "[" in dt_inner or "]" in dt_inner or "'" in dt_inner or '"' in dt_inner:
+                raise ValueError(f"Refusing XML input containing non-standard DTD/ENTITY declaration: {src}")
+            if dt_inner.split() != ["DOCTYPE", "nmaprun"]:
+                raise ValueError(f"Refusing XML input containing non-standard DTD/ENTITY declaration: {src}")
+            i = found_end + 1
+            continue
+        raise ValueError(f"Refusing XML input containing non-standard DTD/ENTITY declaration: {src}")
+
+    # Pass 2: Expat lexical-parity verification before lxml_etree.fromstring
+    parser = expat.ParserCreate()
+
+    def _on_doctype(doctype_name: str, system_id: Optional[str], public_id: Optional[str], has_internal_subset: int) -> None:
+        if doctype_name != "nmaprun" or system_id is not None or public_id is not None or has_internal_subset:
+            raise ValueError(f"Refusing XML input containing non-standard DTD/ENTITY declaration: {src}")
+
+    def _reject_dtd(*_args: Any, **_kwargs: Any) -> Any:
+        raise ValueError(f"Refusing XML input containing DTD/ENTITY declaration: {src}")
+
+    parser.StartDoctypeDeclHandler = _on_doctype
+    parser.EntityDeclHandler = _reject_dtd
+    parser.UnparsedEntityDeclHandler = _reject_dtd
+    parser.NotationDeclHandler = _reject_dtd
+    parser.ExternalEntityRefHandler = _reject_dtd
+    try:
+        parser.Parse(raw_text.encode("utf-8"), True)
+    except ValueError:
+        raise
+    except expat.ExpatError as exc:
+        raise ValueError(f"Refusing malformed XML input ({src}): {exc}") from exc
 
 
 def _sanitize_xml_file(src: Path, dst: Path) -> None:
     raw_text = src.read_text(encoding="utf-8")
-    if _XML_ENTITY_RE.search(raw_text):
-        raise ValueError(f"Refusing XML input containing DTD/ENTITY declaration: {src}")
-    for dt_match in _XML_DOCTYPE_RE.finditer(raw_text):
-        if not _BENIGN_NMAP_DOCTYPE_RE.fullmatch(dt_match.group(0).strip()):
-            raise ValueError(f"Refusing XML input containing non-standard DTD/ENTITY declaration: {src}")
+    _validate_xml_doctype_and_entities(raw_text, src)
     parser = lxml_etree.XMLParser(
         resolve_entities=False,
         no_network=True,
@@ -465,32 +917,2346 @@ _COMMON_FORBIDDEN_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     ("file_uri", re.compile(r"file://", re.IGNORECASE)),
     ("dotted_scanner_cache", re.compile(r"opt\.scanner-cache\.", re.IGNORECASE)),
     ("inline_event_handler", re.compile(r"\bon[a-z]+\s*=", re.IGNORECASE)),
-    ("dangerous_uri_scheme", re.compile(r"(?:javascript:|data:text/html)", re.IGNORECASE)),
+    ("dangerous_uri_scheme", _DANGEROUS_URI_RE),
 )
 
-_MARKDOWN_DANGEROUS_TAG_RE = re.compile(
-    r"</?(?:svg|script|textarea|iframe|object|embed|math|style)\b",
+_CSS_EXTERNAL_RESOURCE_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
+    (
+        "external_css_url",
+        re.compile(r"url[\s\x00-\x1f]*\([\s\x00-\x1f]*(?:['\"][\s\x00-\x1f]*)?(?:https?:[/\\]|//)", re.IGNORECASE),
+    ),
+    (
+        "external_css_import",
+        re.compile(
+            r"@import[\s\x00-\x1f]*(?:url[\s\x00-\x1f]*\([\s\x00-\x1f]*)?(?:['\"][\s\x00-\x1f]*)?(?:https?:[/\\]|//)",
+            re.IGNORECASE,
+        ),
+    ),
+)
+_CSS_IMAGE_FUNC_START_RE = re.compile(
+    r"(?:-(?:webkit|moz)-)?image(?:-set)?[\s\x00-\x1f]*\(",
     re.IGNORECASE,
 )
-_HTML_DANGEROUS_TAG_RE = re.compile(
-    r"</?(?:svg|textarea|iframe|object|embed|math)\b",
-    re.IGNORECASE,
-)
-_HTML_SCRIPT_TAG_RE = re.compile(r"<script\b", re.IGNORECASE)
+_CSS_EXTERNAL_REF_RE = re.compile(r"(?:https?:[/\\]|//)", re.IGNORECASE)
 _HTML_EXTERNAL_RESOURCE_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
-    ("external_script_src", re.compile(r"<script\b[^>]*\bsrc\s*=", re.IGNORECASE)),
-    ("external_link_href", re.compile(r"<link\b[^>]*\bhref\s*=", re.IGNORECASE)),
-    ("external_img_src", re.compile(r"<img\b[^>]*\bsrc\s*=", re.IGNORECASE)),
-    ("external_anchor_href", re.compile(r"<a\b[^>]*\bhref\s*=", re.IGNORECASE)),
-    ("external_css_url", re.compile(r"url\(\s*['\"]?https?://", re.IGNORECASE)),
+    *_CSS_EXTERNAL_RESOURCE_PATTERNS,
     (
         "unsafe_dom_sink",
         re.compile(r"\b(?:innerHTML|outerHTML|insertAdjacentHTML|document\.write)\b"),
     ),
-    ("double_encoded_entity", re.compile(r"&amp;(?:lt|gt|#x[0-9a-f]+|#\d+);", re.IGNORECASE)),
+    (
+        "double_encoded_entity",
+        re.compile(r"&amp;(?:amp|lt|gt|colon|sol|num|bsol|tab|newline|#x[0-9a-f]+|#\d+)(?:;|(?![a-z0-9]))", re.IGNORECASE),
+    ),
 )
-_ANY_HTTP_URL_RE = re.compile(r"https?://", re.IGNORECASE)
+_ANY_HTTP_URL_RE = re.compile(r"https?:[/\\]", re.IGNORECASE)
+_SIMULATOR_EXTERNAL_URL_RE = re.compile(
+    r"(?:https?:[/\\]|//[^\s\"'`<>()\\;/]+)",
+    re.IGNORECASE,
+)
+_WHATWG_EXTERNAL_AUTHORITY_RE = re.compile(
+    r"(?:https?:[/\\]|(?://|/\\|\\/|\\\\)[^\s\"'`<>()\\;/]+)",
+    re.IGNORECASE,
+)
+_RAW_JS_PROTO_REL_RE = re.compile(
+    r"(?://|/\\|\\/|\\\\)[^\s\"'`<>()\\;/*|]+",
+    re.IGNORECASE,
+)
+_JS_BENIGN_LINE_CMT_RE = re.compile(r"(?m)(^|[ \t;])(//[^\r\n\u2028\u2029]*)")
+_JS_CMT_UNIT = r"""(?:/\*[\s\S]*?\*/|//[^\r\n\u2028\u2029]*(?:\r\n|[\r\n\u2028\u2029]))"""
+_JS_TMPL_OPEN_GLUE_RE = re.compile(rf"""\$\{{[\s(]*(?:{_JS_CMT_UNIT}[\s(]*)*["'`]""")
+_JS_TMPL_CLOSE_GLUE_RE = re.compile(rf"""["'`][\s)]*(?:{_JS_CMT_UNIT}[\s)]*)*\}}""")
+_JS_STR_CONCAT_GLUE_RE = re.compile(
+    rf"""["'`][\s)]*(?:{_JS_CMT_UNIT}[\s)]*)*\+[\s(]*(?:{_JS_CMT_UNIT}[\s(]*)*["'`]"""
+)
+_WHATWG_TAB_NL_TABLE = str.maketrans("", "", "\t\r\n")
+_CANONICAL_WORKBENCH_RAW_NORM = _WORKBENCH_JS.replace("\r\n", "\n").strip()
+_CANONICAL_WORKBENCH_RENDERED_TMPL = "\n".join(
+    ln.lstrip(" ") for ln in _WORKBENCH_JS.splitlines() if ln.strip()
+)
+_CANONICAL_WORKBENCH_VER_RE = re.compile(r"\A[\w.+-]{1,32}\Z")
+_LEGACY_COMMITTED_WORKBENCH_JS_SHA256S: FrozenSet[str] = frozenset(
+    {
+        # Audited v2.1.x static-simulator workbench script committed in examples/validation-reports/wave2_remediation_simulator.html
+        "2723d2edc2f48960d5ce7b3fa08a64568933b94546a845bcfc68d4f0d8522b51",
+    }
+)
+
+
+def _find_simulator_external_url(text: str, *, allow_multiline_proto_rel_strip: bool = False) -> Optional[str]:
+    """Return offending snippet if text contains any http(s)://, //authority, IPv6/IDN/userinfo, \\\\, or tab/NL-obfuscated URL."""
+    active_rxs = (
+        (_ANY_HTTP_URL_RE, _WHATWG_EXTERNAL_AUTHORITY_RE)
+        if allow_multiline_proto_rel_strip
+        else (_ANY_HTTP_URL_RE, _SIMULATOR_EXTERNAL_URL_RE)
+    )
+    for rx in active_rxs:
+        m = rx.search(text)
+        if m:
+            return text[max(0, m.start() - 20) : m.end() + 40]
+    no_tab_nl = text.translate(_WHATWG_TAB_NL_TABLE)
+    m_http = _ANY_HTTP_URL_RE.search(no_tab_nl)
+    if m_http:
+        return no_tab_nl[max(0, m_http.start() - 20) : m_http.end() + 40]
+    if allow_multiline_proto_rel_strip:
+        m_rel = _WHATWG_EXTERNAL_AUTHORITY_RE.search(no_tab_nl)
+        if m_rel:
+            return no_tab_nl[max(0, m_rel.start() - 20) : m_rel.end() + 40]
+    else:
+        no_tab = text.replace("\t", "")
+        if no_tab != text:
+            m_rel = _SIMULATOR_EXTERNAL_URL_RE.search(no_tab)
+            if m_rel:
+                return no_tab[max(0, m_rel.start() - 20) : m_rel.end() + 40]
+    return None
 _FENCED_BLOCK_RE = re.compile(r"```[^\n]*\n([\s\S]*?)```")
+
+
+def _find_css_image_func_external_resource(css_text: str) -> Optional[str]:
+    """Balanced-parenthesis scan of CSS image()/image-set() arguments for external URLs or dangerous URIs."""
+    n = len(css_text)
+    for m in _CSS_IMAGE_FUNC_START_RE.finditer(css_text):
+        i = m.end()
+        depth = 1
+        in_quote: Optional[str] = None
+        while i < n and depth > 0:
+            ch = css_text[i]
+            if in_quote is not None:
+                if ch == "\\" and (i + 1) < n:
+                    i += 2
+                    continue
+                if ch == in_quote or ch in ("\n", "\r", "\f"):
+                    in_quote = None
+                i += 1
+                continue
+            if ch == "\\" and (i + 1) < n:
+                i += 2
+                continue
+            if ch in ("'", '"'):
+                in_quote = ch
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+            i += 1
+        arg_body = css_text[m.end() : (i - 1 if depth == 0 else n)]
+        for cand in (arg_body, arg_body.translate(_WHATWG_TAB_NL_TABLE)):
+            hit = _CSS_EXTERNAL_REF_RE.search(cand) or _DANGEROUS_URI_RE.search(cand)
+            if hit:
+                return css_text[m.start() : min(n, m.start() + 120)]
+    return None
+
+
+_JS_REGEX_PREFIX_KEYWORDS = frozenset(
+    {
+        "return",
+        "case",
+        "throw",
+        "in",
+        "typeof",
+        "void",
+        "delete",
+        "new",
+        "else",
+        "do",
+        "debugger",
+    }
+)
+_JS_PAREN_STMT_KEYWORDS = frozenset({"if", "while", "for", "with"})
+_JS_EXPR_BRACE_PREFIX_KEYWORDS = frozenset(
+    {
+        "return",
+        "case",
+        "throw",
+        "in",
+        "typeof",
+        "void",
+        "delete",
+        "new",
+        "yield",
+        "await",
+    }
+)
+_JS_LINE_TERMINATORS = frozenset({"\n", "\r", "\u2028", "\u2029"})
+
+
+def _decode_js_string_escape(js_source: str, idx: int) -> Tuple[str, int]:
+    """Decode one JS string/template escape starting at backslash index `idx`; returns (decoded, next_idx)."""
+    n = len(js_source)
+    if (idx + 1) >= n:
+        return ("\\", idx + 1)
+    nxt = js_source[idx + 1]
+    if nxt == "\r":
+        return ("", idx + (3 if (idx + 2 < n and js_source[idx + 2] == "\n") else 2))
+    if nxt in ("\n", "\u2028", "\u2029"):
+        return ("", idx + 2)
+    if nxt == "t":
+        return ("\t", idx + 2)
+    if nxt == "n":
+        return ("\n", idx + 2)
+    if nxt == "r":
+        return ("\r", idx + 2)
+    if nxt == "b":
+        return ("\x08", idx + 2)
+    if nxt == "f":
+        return ("\x0c", idx + 2)
+    if nxt == "v":
+        return ("\x0b", idx + 2)
+    if nxt == "x" and (idx + 3) < n:
+        hx = js_source[idx + 2 : idx + 4]
+        if all(c in "0123456789abcdefABCDEF" for c in hx):
+            return (chr(int(hx, 16)), idx + 4)
+    if nxt == "u":
+        if (idx + 2) < n and js_source[idx + 2] == "{":
+            close = js_source.find("}", idx + 3)
+            if close != -1 and close > (idx + 3):
+                hx = js_source[idx + 3 : close]
+                if all(c in "0123456789abcdefABCDEF" for c in hx):
+                    cp = int(hx, 16)
+                    if 0 <= cp <= 0x10FFFF and not (0xD800 <= cp <= 0xDFFF):
+                        return (chr(cp), close + 1)
+                    return ("", close + 1)
+        elif (idx + 5) < n:
+            hx = js_source[idx + 2 : idx + 6]
+            if all(c in "0123456789abcdefABCDEF" for c in hx):
+                cp = int(hx, 16)
+                if not (0xD800 <= cp <= 0xDFFF):
+                    return (chr(cp), idx + 6)
+    if nxt in "01234567":
+        max_len = 3 if nxt in "0123" else 2
+        j = idx + 2
+        limit = min(n, idx + 1 + max_len)
+        while j < limit and js_source[j] in "01234567":
+            j += 1
+        oct_val = int(js_source[idx + 1 : j], 8)
+        if 0 <= oct_val <= 0xFF:
+            return (chr(oct_val), j)
+    return (nxt, idx + 2)
+
+
+def _extract_quoted_literals_from_span(span: str) -> List[str]:
+    """Extract closed single/double/backtick JS string literals (decoding escapes) from an ambiguous /.../ span."""
+    lits: List[str] = []
+    i = 0
+    n = len(span)
+    while i < n:
+        ch = span[i]
+        if ch in ("'", '"', "`"):
+            quote = ch
+            i += 1
+            buf: List[str] = []
+            closed = False
+            while i < n:
+                c = span[i]
+                if c == "\\":
+                    dec, i = _decode_js_string_escape(span, i)
+                    buf.append(dec)
+                    continue
+                if c == quote:
+                    i += 1
+                    closed = True
+                    break
+                if quote in ("'", '"') and c in ("\n", "\r"):
+                    i += 1
+                    break
+                buf.append(c)
+                i += 1
+            if buf:
+                lits.append("".join(buf))
+            continue
+        i += 1
+    return lits
+
+
+def _is_strictly_benign_js_line_comment(comment_body: str) -> bool:
+    """Allow stripping `// ...` only when the tail contains no escapes, quotes, URLs, or block-comment delimiters."""
+    tail = comment_body[2:]
+    low = tail.lower()
+    if "http" in low or "/*" in tail or "*/" in tail:
+        return False
+    return not any(ch in tail for ch in ("\\", "'", '"', "`", ".", "[", "@", ":"))
+
+
+def _scan_js_single_line_regex_with_cc_comment(src: str, start_idx: int) -> Optional[int]:
+    """If `src[start_idx]` begins a single-line regex literal containing `/*` inside `[...]`, return its end index."""
+    n = len(src)
+    if start_idx >= n or src[start_idx] != "/" or (start_idx + 1) >= n or src[start_idx + 1] in ("/", "*"):
+        return None
+    j = start_idx + 1
+    in_cc = False
+    saw_cc_cmt = False
+    while j < n:
+        rc = src[j]
+        if rc == "\\" and (j + 1) < n:
+            if src[j + 1] in _JS_LINE_TERMINATORS:
+                return None
+            j += 2
+            continue
+        if rc in _JS_LINE_TERMINATORS:
+            return None
+        if not in_cc:
+            if rc == "/" and (j + 1) < n and src[j + 1] in ("/", "*"):
+                return None
+            if rc == "[":
+                in_cc = True
+            elif rc == "/":
+                return (j + 1) if saw_cc_cmt else None
+        else:
+            if rc == "/" and (j + 1) < n and src[j + 1] == "*":
+                saw_cc_cmt = True
+            elif rc == "]":
+                in_cc = False
+        j += 1
+    return None
+
+
+def _scan_js_single_line_regex_end(src: str, start_idx: int) -> Optional[int]:
+    """If `src[start_idx]` begins a closed single-line JS regex literal `/pattern/flags`, return its end index."""
+    n = len(src)
+    if start_idx >= n or src[start_idx] != "/" or (start_idx + 1) >= n or src[start_idx + 1] in ("/", "*"):
+        return None
+    j = start_idx + 1
+    in_cc = False
+    while j < n:
+        rc = src[j]
+        if rc == "\\" and (j + 1) < n:
+            if src[j + 1] in _JS_LINE_TERMINATORS:
+                return None
+            j += 2
+            continue
+        if rc in _JS_LINE_TERMINATORS:
+            return None
+        if not in_cc:
+            if rc == "[":
+                in_cc = True
+            elif rc == "/":
+                j += 1
+                while j < n and src[j].isalpha():
+                    j += 1
+                return j
+        else:
+            if rc == "]":
+                in_cc = False
+        j += 1
+    return None
+
+
+def _is_canonical_workbench_js(body: str) -> bool:
+    """Return True strictly when `body` matches the canonical offline `_WORKBENCH_JS` template (raw or rendered) or a SHA-256-pinned audited workbench release."""
+    body_norm = body.replace("\r\n", "\n").strip()
+    if hashlib.sha256(body_norm.encode("utf-8")).hexdigest() in _LEGACY_COMMITTED_WORKBENCH_JS_SHA256S:
+        return True
+    if body_norm == _CANONICAL_WORKBENCH_RAW_NORM:
+        return True
+    cur_ver = html.escape(_VPP_VERSION, quote=True)
+    if body_norm == _CANONICAL_WORKBENCH_RENDERED_TMPL.replace("__VPP_VERSION__", cur_ver):
+        return True
+    if body_norm == _CANONICAL_WORKBENCH_RAW_NORM.replace("__VPP_VERSION__", cur_ver):
+        return True
+    for tmpl in (_CANONICAL_WORKBENCH_RENDERED_TMPL, _CANONICAL_WORKBENCH_RAW_NORM):
+        if "__VPP_VERSION__" not in tmpl:
+            continue
+        prefix = tmpl.split("__VPP_VERSION__", 1)[0]
+        if not body_norm.startswith(prefix):
+            continue
+        end_quote = body_norm.find('"', len(prefix))
+        if end_quote == -1:
+            continue
+        cand_ver = body_norm[len(prefix) : end_quote]
+        if _CANONICAL_WORKBENCH_VER_RE.fullmatch(cand_ver) and body_norm == tmpl.replace("__VPP_VERSION__", cand_ver):
+            return True
+    return False
+
+
+def _fold_js_concat_and_templates(s: str) -> str:
+    """Iteratively collapse adjacent JS string/template concatenations and simple `${("...")}` wrappers."""
+    for _ in range(4):
+        s2 = _JS_STR_CONCAT_GLUE_RE.sub("", s)
+        s2 = _JS_TMPL_OPEN_GLUE_RE.sub("", s2)
+        s2 = _JS_TMPL_CLOSE_GLUE_RE.sub("", s2)
+        if s2 == s:
+            break
+        s = s2
+    return s
+
+
+def _skip_js_ws_and_comments(src: str, pos: int) -> int:
+    """Advance past JS whitespace, // line comments, and /* ... */ block comments."""
+    n = len(src)
+    while pos < n:
+        ch = src[pos]
+        if ch in " \t\r\n\f\v\u2028\u2029":
+            pos += 1
+            continue
+        if ch == "/" and (pos + 1) < n and src[pos + 1] == "/":
+            j = pos + 2
+            while j < n and src[j] not in _JS_LINE_TERMINATORS:
+                j += 1
+            pos = n if j >= n else j + 1
+            continue
+        if ch == "/" and (pos + 1) < n and src[pos + 1] == "*":
+            end_c = src.find("*/", pos + 2)
+            pos = n if end_c == -1 else end_c + 2
+            continue
+        break
+    return pos
+
+
+def _peek_js_arrow_after(src: str, pos: int) -> bool:
+    """Return True if the next non-whitespace/comment token starting at `pos` is `=>`."""
+    p = _skip_js_ws_and_comments(src, pos)
+    return (p + 1) < len(src) and src[p] == "=" and src[p + 1] == ">"
+
+
+def _extract_js_param_idents_from_paren(
+    src: str, open_paren_pos: int, *, require_arrow: bool = False
+) -> set[str]:
+    """Extract parameter binding identifiers from `(...)`, optionally requiring trailing `=>`."""
+    n = len(src)
+    if open_paren_pos >= n or src[open_paren_pos] != "(":
+        return set()
+    p = open_paren_pos + 1
+    paren_d = 1
+    bracket_d = 0
+    brace_d = 0
+    in_default = False
+    expect_prop_val = False
+    idents: set[str] = set()
+    pending_ident: Optional[str] = None
+
+    while p < n and paren_d > 0:
+        p = _skip_js_ws_and_comments(src, p)
+        if p >= n:
+            return set()
+        ch = src[p]
+        if ch in ("'", '"', "`"):
+            q = ch
+            p += 1
+            while p < n:
+                if src[p] == "\\" and (p + 1) < n:
+                    p += 2
+                    continue
+                if src[p] == q:
+                    p += 1
+                    break
+                p += 1
+            continue
+        if ch == "(":
+            paren_d += 1
+            p += 1
+            continue
+        if ch == ")":
+            paren_d -= 1
+            if paren_d == 0:
+                if pending_ident is not None:
+                    idents.add(pending_ident)
+                    pending_ident = None
+                p += 1
+                break
+            p += 1
+            continue
+        if ch == "[":
+            bracket_d += 1
+            p += 1
+            continue
+        if ch == "]":
+            if bracket_d > 0:
+                bracket_d -= 1
+            p += 1
+            continue
+        if ch == "{":
+            brace_d += 1
+            p += 1
+            continue
+        if ch == "}":
+            if brace_d > 0:
+                brace_d -= 1
+            p += 1
+            continue
+        if paren_d == 1:
+            if ch == "," and not in_default:
+                if pending_ident is not None:
+                    idents.add(pending_ident)
+                    pending_ident = None
+                expect_prop_val = False
+                p += 1
+                continue
+            if ch == "," and in_default and bracket_d == 0 and brace_d == 0:
+                in_default = False
+                expect_prop_val = False
+                p += 1
+                continue
+            if ch == "=" and (p + 1) < n and src[p + 1] not in ("=", ">"):
+                if pending_ident is not None:
+                    idents.add(pending_ident)
+                    pending_ident = None
+                in_default = True
+                p += 1
+                continue
+            if ch == ":" and not in_default and brace_d > 0:
+                # Object destructuring `{key: localName}`: discard key, capture localName
+                pending_ident = None
+                expect_prop_val = True
+                p += 1
+                continue
+            if not in_default and (ch.isalpha() or ch in ("_", "$")):
+                j = p + 1
+                while j < n and (src[j].isalnum() or src[j] in ("_", "$")):
+                    j += 1
+                w = src[p:j]
+                if brace_d > 0 and not expect_prop_val:
+                    pending_ident = w
+                else:
+                    idents.add(w)
+                    pending_ident = None
+                    expect_prop_val = False
+                p = j
+                continue
+        p += 1
+
+    if paren_d != 0:
+        return set()
+    if require_arrow and not _peek_js_arrow_after(src, p):
+        return set()
+    return idents
+
+
+def _extract_js_fn_or_catch_param_idents(src: str, kw_end: int, kw: str) -> set[str]:
+    """Extract parameter identifiers following `function [*][name](...)` or `catch(...)`."""
+    p = _skip_js_ws_and_comments(src, kw_end)
+    n = len(src)
+    if kw == "function":
+        if p < n and src[p] == "*":
+            p = _skip_js_ws_and_comments(src, p + 1)
+        if p < n and (src[p].isalpha() or src[p] in ("_", "$")):
+            j = p + 1
+            while j < n and (src[j].isalnum() or src[j] in ("_", "$")):
+                j += 1
+            p = _skip_js_ws_and_comments(src, j)
+    if p < n and src[p] == "(":
+        return _extract_js_param_idents_from_paren(src, p, require_arrow=False)
+    return set()
+
+
+def _peek_js_bare_assign_after(src: str, ident_end: int) -> bool:
+    """Return True if the next non-ws/comment token after `ident_end` is a bare `=` assignment (not `==` / `=>`)."""
+    p = _skip_js_ws_and_comments(src, ident_end)
+    n = len(src)
+    if p >= n or src[p] != "=":
+        return False
+    if (p + 1) < n and src[p + 1] in ("=", ">"):
+        return False
+    return True
+
+
+def _extract_js_destructuring_idents(src: str, open_pos: int) -> set[str]:
+    """Extract bound identifiers from an ES6 array `[...]` or object `{...}` destructuring pattern starting at `open_pos`."""
+    n = len(src)
+    if open_pos >= n or src[open_pos] not in ("[", "{"):
+        return set()
+    idents: set[str] = set()
+    # Stack entries: (kind: '[' or '{', expect_prop_val: bool, in_default: bool, default_nest: int, pending_ident: Optional[str])
+    stack: List[List[Any]] = [[src[open_pos], False, False, 0, None]]
+    p = open_pos + 1
+    while p < n and stack:
+        p = _skip_js_ws_and_comments(src, p)
+        if p >= n:
+            break
+        ch = src[p]
+        top = stack[-1]
+        if ch in ("'", '"', "`"):
+            q = ch
+            p += 1
+            while p < n:
+                if src[p] == "\\" and (p + 1) < n:
+                    p += 2
+                    continue
+                if src[p] == q:
+                    p += 1
+                    break
+                p += 1
+            continue
+        if top[2]:  # inside default initializer `= expr`
+            if ch in ("(", "[", "{"):
+                top[3] += 1
+                p += 1
+                continue
+            if ch in (")", "]", "}"):
+                if top[3] > 0:
+                    top[3] -= 1
+                    p += 1
+                    continue
+                if (top[0] == "[" and ch == "]") or (top[0] == "{" and ch == "}"):
+                    stack.pop()
+                    p += 1
+                    continue
+                break
+            if ch == "," and top[3] == 0:
+                top[2] = False
+                top[1] = False
+                p += 1
+                continue
+            p += 1
+            continue
+        if ch == "[" and top[0] == "{" and not top[1]:
+            # Computed property key `{[expr]: target}`: skip balanced `[...]`
+            d_comp = 1
+            p += 1
+            while p < n and d_comp > 0:
+                if src[p] == "[":
+                    d_comp += 1
+                elif src[p] == "]":
+                    d_comp -= 1
+                p += 1
+            continue
+        if ch in ("[", "{"):
+            top[4] = None
+            top[1] = False
+            stack.append([ch, False, False, 0, None])
+            p += 1
+            continue
+        if (top[0] == "[" and ch == "]") or (top[0] == "{" and ch == "}"):
+            if top[4] is not None:
+                idents.add(top[4])
+                top[4] = None
+            stack.pop()
+            p += 1
+            continue
+        if ch == ",":
+            if top[4] is not None:
+                idents.add(top[4])
+                top[4] = None
+            top[1] = False
+            p += 1
+            continue
+        if ch == ":" and top[0] == "{":
+            # `{key: target}`: discard property key in top[4], capture target
+            top[4] = None
+            top[1] = True
+            p += 1
+            continue
+        if ch == "=" and ((p + 1) >= n or src[p + 1] not in ("=", ">")):
+            if top[4] is not None:
+                idents.add(top[4])
+                top[4] = None
+            top[2] = True
+            top[3] = 0
+            p += 1
+            continue
+        if ch == "." and src[p : p + 3] == "...":
+            p += 3
+            continue
+        if ch.isalpha() or ch in ("_", "$"):
+            j = p + 1
+            while j < n and (src[j].isalnum() or src[j] in ("_", "$")):
+                j += 1
+            w = src[p:j]
+            if top[0] == "{" and not top[1]:
+                top[4] = w
+            else:
+                idents.add(w)
+                top[4] = None
+                top[1] = False
+            p = j
+            continue
+        p += 1
+    return idents
+
+
+def _scan_simulator_js_raw_unskipped(js_source: str) -> Optional[str]:
+    """
+    Grammar-independent raw `<script>` scanner that NEVER skips `/* ... */` or `/.../` spans:
+    decodes all JS escapes, folds quoted template/string concatenations (including parenthesized
+    `${("...")}` and inline `/*...*/` / `// ...` comments around `+`), strips WHATWG tab/CR/LF
+    inside source quoted/template runs (immune to quotes inside `//`, `/*...*/`, and `/.../`
+    regex literals) AND in a quote-independent raw-whitespace pass, failing closed on any
+    `https?:[/\\]` or WHATWG protocol-relative authority.
+    """
+    cleaned = _JS_BENIGN_LINE_CMT_RE.sub(
+        lambda m: m.group(1) if _is_strictly_benign_js_line_comment(m.group(2)) else m.group(0),
+        js_source,
+    )
+    # Pass 1: unskipped raw escape decode (never skips /* */ or /.../)
+    dec_buf: List[str] = []
+    # Pass 2: same unskipped decode, stripping \t\r\n inside source '...' / "..." / `...`
+    # while preventing quotes inside `// ...`, `/* ... */`, and single-line `/.../` regexes from inverting `in_q`.
+    qws_buf: List[str] = []
+    # Pass 3: quote-independent pass stripping all raw source \t\r\n and hex/unicode/octal
+    # whitespace escapes everywhere (preserving 2-char \t/\r/\n from JS regexes like /\r\n/g).
+    no_raw_ws_buf: List[str] = []
+    i = 0
+    n = len(cleaned)
+    in_q: Optional[str] = None
+    last_sig_ch = ""
+    last_word = ""
+    raw_declared_locals: set[str] = set()
+    raw_in_var_decl = False
+    raw_expect_decl = False
+    raw_decl_depth = 0
+    _RE_ALLOW_PREV = frozenset("=([,:;!&|?{}+-*%<>^~")
+    while i < n:
+        ch = cleaned[i]
+        if in_q is None and ch == "/" and (i + 1) < n and cleaned[i + 1] == "/":
+            # ECMAScript `//` single-line comments NEVER honor `\` line continuation:
+            # always terminate at the very next LineTerminator while still decoding & emitting every char.
+            j = i
+            while j < n and cleaned[j] not in _JS_LINE_TERMINATORS:
+                if cleaned[j] == "\\":
+                    if (j + 1) < n and cleaned[j + 1] in _JS_LINE_TERMINATORS:
+                        dec_buf.append("\\")
+                        qws_buf.append("\\")
+                        no_raw_ws_buf.append("\\")
+                        j += 1
+                        break
+                    is_two_char_ws = (j + 1) < n and cleaned[j + 1] in ("t", "r", "n")
+                    dec, j = _decode_js_string_escape(cleaned, j)
+                    dec_buf.append(dec)
+                    qws_buf.append(dec)
+                    no_raw_ws_buf.append(dec if is_two_char_ws else dec.translate(_WHATWG_TAB_NL_TABLE))
+                    continue
+                c_cmt = cleaned[j]
+                dec_buf.append(c_cmt)
+                qws_buf.append(c_cmt)
+                if c_cmt not in ("\t", "\r", "\n"):
+                    no_raw_ws_buf.append(c_cmt)
+                j += 1
+            if j < n:
+                nl = cleaned[j]
+                dec_buf.append(nl)
+                qws_buf.append(nl)
+                if nl not in ("\t", "\r", "\n"):
+                    no_raw_ws_buf.append(nl)
+                j += 1
+            i = j
+            continue
+        if in_q is None and ch == "/":
+            re_end = _scan_js_single_line_regex_with_cc_comment(cleaned, i)
+            if re_end is None and (
+                last_sig_ch == ""
+                or last_sig_ch in _RE_ALLOW_PREV
+                or last_word in _JS_REGEX_PREFIX_KEYWORDS
+                or (last_word in ("await", "yield") and last_word not in raw_declared_locals)
+            ):
+                cand_end = _scan_js_single_line_regex_end(cleaned, i)
+                if cand_end is not None and any(q in cleaned[i + 1 : cand_end] for q in ("'", '"', "`")):
+                    re_end = cand_end
+            if re_end is not None:
+                j = i
+                while j < re_end:
+                    if cleaned[j] == "\\":
+                        if (j + 1) < re_end and cleaned[j + 1] in _JS_LINE_TERMINATORS:
+                            dec_buf.append("\\")
+                            qws_buf.append("\\")
+                            no_raw_ws_buf.append("\\")
+                            j += 1
+                            continue
+                        is_two_char_ws = (j + 1) < re_end and cleaned[j + 1] in ("t", "r", "n")
+                        dec, j = _decode_js_string_escape(cleaned, j)
+                        dec_buf.append(dec)
+                        qws_buf.append(dec)
+                        no_raw_ws_buf.append(dec if is_two_char_ws else dec.translate(_WHATWG_TAB_NL_TABLE))
+                        continue
+                    c_re = cleaned[j]
+                    dec_buf.append(c_re)
+                    qws_buf.append(c_re)
+                    if c_re not in ("\t", "\r", "\n"):
+                        no_raw_ws_buf.append(c_re)
+                    j += 1
+                last_sig_ch = "/"
+                last_word = ""
+                i = re_end
+                continue
+        if in_q is None and ch == "/" and (i + 1) < n and cleaned[i + 1] == "*":
+            end_cmt = cleaned.find("*/", i + 2)
+            stop = n if end_cmt == -1 else (end_cmt + 2)
+            j = i
+            while j < stop:
+                if cleaned[j] == "\\":
+                    is_two_char_ws = (j + 1) < stop and cleaned[j + 1] in ("t", "r", "n")
+                    dec, j = _decode_js_string_escape(cleaned, j)
+                    dec_buf.append(dec)
+                    qws_buf.append(dec)
+                    no_raw_ws_buf.append(dec if is_two_char_ws else dec.translate(_WHATWG_TAB_NL_TABLE))
+                    continue
+                c_bc = cleaned[j]
+                dec_buf.append(c_bc)
+                qws_buf.append(c_bc)
+                if c_bc not in ("\t", "\r", "\n"):
+                    no_raw_ws_buf.append(c_bc)
+                j += 1
+            i = stop
+            continue
+        if ch == "\\":
+            is_two_char_ws = (i + 1) < n and cleaned[i + 1] in ("t", "r", "n")
+            dec, i = _decode_js_string_escape(cleaned, i)
+            dec_buf.append(dec)
+            if in_q is not None:
+                qws_buf.append(dec.translate(_WHATWG_TAB_NL_TABLE))
+            else:
+                qws_buf.append(dec)
+            no_raw_ws_buf.append(dec if is_two_char_ws else dec.translate(_WHATWG_TAB_NL_TABLE))
+            continue
+        dec_buf.append(ch)
+        if ch not in ("\t", "\r", "\n"):
+            no_raw_ws_buf.append(ch)
+        if in_q is not None:
+            if ch == in_q:
+                in_q = None
+                last_sig_ch = ch
+                last_word = ""
+                qws_buf.append(ch)
+            elif in_q in ("'", '"') and ch in ("\n", "\r"):
+                in_q = None
+                last_sig_ch = ch
+                last_word = ""
+                qws_buf.append(ch)
+            elif ch not in ("\t", "\r", "\n"):
+                qws_buf.append(ch)
+        else:
+            if ch in ("'", '"', "`"):
+                in_q = ch
+            elif ch.isalpha() or ch in ("_", "$"):
+                # Peek full word for regex-prefix keyword & local/param declaration tracking
+                if not last_word or (i > 0 and not (cleaned[i - 1].isalnum() or cleaned[i - 1] in ("_", "$"))):
+                    k = i + 1
+                    while k < n and (cleaned[k].isalnum() or cleaned[k] in ("_", "$")):
+                        k += 1
+                    last_word = cleaned[i:k]
+                    if raw_expect_decl:
+                        raw_declared_locals.add(last_word)
+                        raw_expect_decl = False
+                    elif last_word in ("const", "let", "var"):
+                        raw_in_var_decl = True
+                        raw_expect_decl = True
+                        raw_decl_depth = 0
+                    elif last_word in ("function", "catch"):
+                        raw_declared_locals.update(
+                            _extract_js_fn_or_catch_param_idents(cleaned, k, last_word)
+                        )
+                    elif _peek_js_arrow_after(cleaned, k):
+                        raw_declared_locals.add(last_word)
+                    elif last_word in ("await", "yield") and _peek_js_bare_assign_after(cleaned, k):
+                        raw_declared_locals.add(last_word)
+                last_sig_ch = ch
+            elif ch not in " \t\r\n\f\v\u2028\u2029":
+                if ch == "(" and last_word not in _JS_PAREN_STMT_KEYWORDS:
+                    raw_declared_locals.update(
+                        _extract_js_param_idents_from_paren(cleaned, i, require_arrow=True)
+                    )
+                if raw_in_var_decl:
+                    if raw_expect_decl and ch in ("[", "{"):
+                        raw_declared_locals.update(_extract_js_destructuring_idents(cleaned, i))
+                        raw_expect_decl = False
+                    if ch in ("(", "[", "{"):
+                        raw_decl_depth += 1
+                    elif ch in (")", "]", "}"):
+                        if raw_decl_depth > 0:
+                            raw_decl_depth -= 1
+                        else:
+                            raw_in_var_decl = False
+                            raw_expect_decl = False
+                    elif ch == "," and raw_decl_depth == 0:
+                        raw_expect_decl = True
+                    elif ch == ";" and raw_decl_depth == 0:
+                        raw_in_var_decl = False
+                        raw_expect_decl = False
+                    elif ch != ",":
+                        raw_expect_decl = False
+                last_sig_ch = ch
+                last_word = ""
+            qws_buf.append(ch)
+        i += 1
+
+    folded = _fold_js_concat_and_templates("".join(dec_buf))
+    folded_no_qws = _fold_js_concat_and_templates("".join(qws_buf))
+    folded_no_raw_ws = _fold_js_concat_and_templates("".join(no_raw_ws_buf))
+    folded_no_ws = _fold_js_concat_and_templates(folded.translate(_WHATWG_TAB_NL_TABLE))
+
+    for cand in (folded, folded_no_qws, folded_no_raw_ws, folded_no_ws):
+        m_http = _ANY_HTTP_URL_RE.search(cand)
+        if m_http:
+            return cand[max(0, m_http.start() - 20) : m_http.end() + 40]
+    for cand in (folded, folded_no_qws, folded_no_raw_ws):
+        m_rel = _RAW_JS_PROTO_REL_RE.search(cand)
+        if m_rel:
+            return cand[max(0, m_rel.start() - 20) : m_rel.end() + 40]
+    return None
+
+
+def _strip_js_comments_and_decode_escapes_for_scan(js_source: str) -> str:
+    """Defense-in-depth pass: strip JS comments (honoring line terminators & regex char classes) and decode JS escapes."""
+    out: List[str] = []
+    i = 0
+    n = len(js_source)
+    in_quote: Optional[str] = None
+    while i < n:
+        ch = js_source[i]
+        if in_quote is not None:
+            if ch == "\\":
+                dec, i = _decode_js_string_escape(js_source, i)
+                out.append(dec)
+                continue
+            out.append(ch)
+            if ch == in_quote or (in_quote in ("'", '"') and ch in ("\n", "\r")):
+                in_quote = None
+            i += 1
+            continue
+        if ch == "/" and (i + 1) < n and js_source[i + 1] == "/":
+            j = i + 2
+            while j < n and js_source[j] not in _JS_LINE_TERMINATORS:
+                j += 1
+            if j < n:
+                out.append("\n")
+                i = j + 1
+            else:
+                i = n
+            continue
+        if ch == "/" and (i + 1) < n and js_source[i + 1] == "*":
+            end = js_source.find("*/", i + 2)
+            out.append(" ")
+            i = n if end == -1 else end + 2
+            continue
+        # Do not let `/*` inside a single-line regex character class `/a[/*]/` swallow downstream script as a comment
+        if ch == "/":
+            re_end = _scan_js_single_line_regex_with_cc_comment(js_source, i)
+            if re_end is not None:
+                out.append(js_source[i:re_end])
+                i = re_end
+                continue
+        if ch == "\\":
+            dec, i = _decode_js_string_escape(js_source, i)
+            out.append(dec)
+            continue
+        if ch in ("'", '"', "`"):
+            in_quote = ch
+            out.append(ch)
+            i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+_LIVE_URL_PREFIX_SUFFIXES: Tuple[str, ...] = (
+    "https://",
+    "http://",
+    "https:/\\",
+    "http:/\\",
+    "https:\\/",
+    "http:\\/",
+    "https:\\\\",
+    "http:\\\\",
+    "https:/",
+    "http:/",
+    "https:\\",
+    "http:\\",
+    "https:",
+    "http:",
+    "https",
+    "http",
+    "htt",
+    "ht",
+    "h",
+    "//",
+    "/\\",
+    "\\/",
+    "\\\\",
+    "/",
+    "\\",
+)
+_UNCLOSED_IPV6_TAIL_RE = re.compile(
+    r"(?:https?:[/\\]{1,2}|[/\\]{2})\[[0-9a-fA-F:.%a-zA-Z]{0,45}$",
+    re.IGNORECASE,
+)
+
+
+def _prev_char_kind(cleaned_s: str, tail_start: int) -> str:
+    if tail_start <= 0:
+        return "start"
+    ch = cleaned_s[tail_start - 1]
+    if ch.isalnum():
+        return "alnum"
+    if ch == ":":
+        return "colon"
+    if ch in ("/", "\\"):
+        return "slash"
+    return "other"
+
+
+def _url_tail_equiv_key(s: str) -> Tuple[str, str]:
+    """
+    Exact finite-state DFA equivalence key over URL-forming suffixes at the end of `s`:
+    - Already-matching external URLs collapse to single sentinel `("MATCHED", "")`.
+    - Non-matching mid-string dead prefixes (e.g. `"https:d000"`) are discarded so decoys
+      collapse into `<= 130` exact `(prev_char_kind, live_suffix)` DFA states (`< 512`),
+      making decoy eviction of live URL prefixes mathematically impossible.
+    """
+    if _find_simulator_external_url(s, allow_multiline_proto_rel_strip=True) is not None:
+        return ("MATCHED", "")
+    cleaned_s = s.translate(_WHATWG_TAB_NL_TABLE)
+    low = cleaned_s.lower()
+    m_v6 = _UNCLOSED_IPV6_TAIL_RE.search(cleaned_s)
+    if m_v6:
+        return (f"IPV6:{_prev_char_kind(cleaned_s, m_v6.start())}", cleaned_s[m_v6.start() :])
+    for suf in _LIVE_URL_PREFIX_SUFFIXES:
+        if low.endswith(suf):
+            idx_s = len(cleaned_s) - len(suf)
+            return (_prev_char_kind(cleaned_s, idx_s), suf)
+    return (_prev_char_kind(cleaned_s, len(cleaned_s)), "")
+
+
+def _url_tail_priority(s: str) -> int:
+    """Rank candidates with active URL scheme/authority tails highest when pruning."""
+    kind, tail = _url_tail_equiv_key(s)
+    if kind == "MATCHED" or kind.startswith("IPV6:"):
+        return 0
+    if tail.startswith(("https:", "http:", "//", "/\\", "\\/", "\\\\")):
+        return 0
+    if tail.startswith(("https", "http")):
+        return 1
+    if tail.startswith(("htt", "ht")):
+        return 2
+    if tail.startswith(("/", "\\")):
+        return 3
+    if tail.startswith("h"):
+        return 4
+    return 5
+
+
+def _eval_js_expr_tokens_for_urls(run_tokens: List[Tuple[str, str]]) -> List[str]:
+    """
+    Recursive-descent ECMAScript expression string-option evaluator over `run_tokens` with full
+    operator precedence (Comma -> Assign/Cond -> Logical -> Binary -> Add -> Unary -> Postfix -> Primary),
+    exact DFA URL-tail equivalence pruning (`<= 147` states, decoy-eviction-proof), iterative redundant
+    parenthesis unwrapping, and fail-closed grouping depth cap.
+    """
+    lit_count = sum(1 for tk, _ in run_tokens if tk == "LIT")
+    if lit_count < 2:
+        return []
+
+    emitted_set: set[str] = set()
+    emitted_list: List[str] = []
+    m_toks = len(run_tokens)
+    pos = 0
+    _MAX_CANDS = 512
+    _PRUNE_TRIGGER = 256
+    _MAX_GROUP_DEPTH = 96
+    _MAX_IPV6_SLOTS = 16
+
+    # Precompute matching `(` -> `)` indices in O(m_toks) for O(1)-depth redundant paren unwrapping
+    match_close: Dict[int, int] = {}
+    paren_stack: List[int] = []
+    for idx_t, tok_t in enumerate(run_tokens):
+        if tok_t == ("OP", "("):
+            paren_stack.append(idx_t)
+        elif tok_t == ("OP", ")") and paren_stack:
+            match_close[paren_stack.pop()] = idx_t
+
+    def _record_cand(s: str) -> None:
+        if s and s not in emitted_set:
+            emitted_set.add(s)
+            emitted_list.append(s)
+
+    def _prune_opts(opts: List[str]) -> List[str]:
+        dedup: List[str] = []
+        seen: set[str] = set()
+        for item in opts:
+            if item not in seen:
+                seen.add(item)
+                dedup.append(item)
+                if _find_simulator_external_url(item, allow_multiline_proto_rel_strip=True):
+                    _record_cand(item)
+        if len(dedup) <= _PRUNE_TRIGGER:
+            return dedup
+        by_key: Dict[Tuple[str, str], str] = {}
+        ipv6_slots = 0
+        for item in dedup:
+            k = _url_tail_equiv_key(item)
+            if k[0].startswith("IPV6:"):
+                if k not in by_key:
+                    if ipv6_slots >= _MAX_IPV6_SLOTS:
+                        continue
+                    ipv6_slots += 1
+                    by_key[k] = item
+            elif k not in by_key:
+                by_key[k] = item
+        pruned = list(by_key.values())
+        if len(pruned) > _MAX_CANDS:
+            pruned.sort(key=_url_tail_priority)
+            pruned = pruned[:_MAX_CANDS]
+        return pruned
+
+    def _union_opts(a: List[str], b: List[str]) -> List[str]:
+        if not a:
+            return b
+        if not b:
+            return a
+        return _prune_opts(a + b)
+
+    def _concat_opts(left: List[str], right: List[str]) -> List[str]:
+        if not left:
+            return right
+        if not right:
+            return left
+        out: List[str] = []
+        seen: set[str] = set()
+        seen_keys: Dict[Tuple[str, str], str] = {}
+        ipv6_slots = 0
+        l_in = _prune_opts(left)
+        r_in = _prune_opts(right)
+        use_key_dedup = (len(l_in) * len(r_in)) > _PRUNE_TRIGGER
+        for a in l_in:
+            for b in r_in:
+                c = a + b
+                if _find_simulator_external_url(c, allow_multiline_proto_rel_strip=True):
+                    _record_cand(c)
+                if use_key_dedup:
+                    ek = _url_tail_equiv_key(c)
+                    if ek[0].startswith("IPV6:"):
+                        if ek not in seen_keys:
+                            if ipv6_slots >= _MAX_IPV6_SLOTS:
+                                continue
+                            ipv6_slots += 1
+                            seen_keys[ek] = c
+                    elif ek not in seen_keys:
+                        seen_keys[ek] = c
+                else:
+                    if c not in seen:
+                        seen.add(c)
+                        out.append(c)
+        if use_key_dedup:
+            out = list(seen_keys.values())
+            if len(out) > _MAX_CANDS:
+                out.sort(key=_url_tail_priority)
+                out = out[:_MAX_CANDS]
+        return out
+
+    # ExprVal = (opts: List[str], array_elems: Optional[List[List[str]]], num_int: Optional[int])
+    _EMPTY_VAL: Tuple[List[str], Optional[List[List[str]]], Optional[int]] = ([], None, None)
+
+    def _check_group_depth(depth: int) -> None:
+        if depth > _MAX_GROUP_DEPTH:
+            raise ValueError(
+                f"Strict zero-URL policy violated (simulator JS expression exceeds maximum nesting depth {_MAX_GROUP_DEPTH})"
+            )
+
+    def _peek() -> Optional[Tuple[str, str]]:
+        return run_tokens[pos] if pos < m_toks else None
+
+    def _parse_comma(depth: int) -> Tuple[List[str], Optional[List[List[str]]], Optional[int]]:
+        nonlocal pos
+        val = _parse_cond(depth)
+        while pos < m_toks and run_tokens[pos] == ("OP", ","):
+            for s in val[0]:
+                _record_cand(s)
+            pos += 1
+            val = _parse_cond(depth)
+        return val
+
+    def _parse_cond(depth: int) -> Tuple[List[str], Optional[List[List[str]]], Optional[int]]:
+        nonlocal pos
+        accum_opts: Optional[List[str]] = None
+        while True:
+            cond_val = _parse_logical(depth)
+            if pos < m_toks and run_tokens[pos] == ("OP", "="):
+                for s in cond_val[0]:
+                    _record_cand(s)
+                pos += 1
+                continue
+            if pos < m_toks and run_tokens[pos] == ("OP", "?"):
+                # Yield standalone strings inside condition WITHOUT concatenating them into branches
+                for s in cond_val[0]:
+                    _record_cand(s)
+                pos += 1
+                then_val = _parse_comma(depth)
+                accum_opts = then_val[0] if accum_opts is None else _union_opts(accum_opts, then_val[0])
+                if pos < m_toks and run_tokens[pos] == ("OP", ":"):
+                    pos += 1
+                    continue
+                return (accum_opts, None, None)
+            if accum_opts is not None:
+                return (_union_opts(accum_opts, cond_val[0]), None, None)
+            return cond_val
+
+    def _parse_logical(depth: int) -> Tuple[List[str], Optional[List[List[str]]], Optional[int]]:
+        nonlocal pos
+        val = _parse_binary(depth)
+        while pos < m_toks and run_tokens[pos][0] == "OP" and run_tokens[pos][1] in ("||", "&&", "??"):
+            pos += 1
+            rhs = _parse_binary(depth)
+            val = (_union_opts(val[0], rhs[0]), None, None)
+        return val
+
+    _BINARY_OP_SET = frozenset(
+        {"===", "!==", "==", "!=", "<=", ">=", "<", ">", "<<", ">>", ">>>", "&", "|", "^", "-", "*", "/", "%", "**"}
+    )
+
+    def _parse_binary(depth: int) -> Tuple[List[str], Optional[List[List[str]]], Optional[int]]:
+        nonlocal pos
+        val = _parse_add(depth)
+        while pos < m_toks and (
+            (run_tokens[pos][0] == "OP" and run_tokens[pos][1] in _BINARY_OP_SET)
+            or (run_tokens[pos][0] == "IDENT" and run_tokens[pos][1] in ("in", "instanceof"))
+        ):
+            for s in val[0]:
+                _record_cand(s)
+            pos += 1
+            rhs = _parse_add(depth)
+            for s in rhs[0]:
+                _record_cand(s)
+            val = _EMPTY_VAL
+        return val
+
+    def _parse_add(depth: int) -> Tuple[List[str], Optional[List[List[str]]], Optional[int]]:
+        nonlocal pos
+        val = _parse_unary(depth)
+        while pos < m_toks and run_tokens[pos] == ("OP", "+"):
+            pos += 1
+            rhs = _parse_unary(depth)
+            val = (_concat_opts(val[0], rhs[0]), None, None)
+        return val
+
+    def _parse_unary(depth: int) -> Tuple[List[str], Optional[List[List[str]]], Optional[int]]:
+        nonlocal pos
+        unary_ops: List[str] = []
+        while pos < m_toks:
+            tok = run_tokens[pos]
+            if (tok[0] == "OP" and tok[1] in ("!", "~", "+", "-")) or (
+                tok[0] == "IDENT" and tok[1] in ("typeof", "void", "delete")
+            ):
+                unary_ops.append(tok[1])
+                pos += 1
+                continue
+            break
+        val = _parse_postfix(depth)
+        if not unary_ops:
+            return val
+        for s in val[0]:
+            _record_cand(s)
+        num = val[2]
+        for op in reversed(unary_ops):
+            if op == "-" and num is not None:
+                num = -num
+            elif op == "+" and num is not None:
+                num = +num
+            else:
+                num = None
+        return ([], None, num)
+
+    def _parse_call_args(depth: int) -> List[Tuple[List[str], Optional[List[List[str]]], Optional[int]]]:
+        nonlocal pos
+        args: List[Tuple[List[str], Optional[List[List[str]]], Optional[int]]] = []
+        if pos < m_toks and run_tokens[pos] == ("OP", ")"):
+            pos += 1
+            return args
+        while pos < m_toks:
+            arg_val = _parse_cond(depth)
+            args.append(arg_val)
+            if pos < m_toks and run_tokens[pos] == ("OP", ","):
+                pos += 1
+                if pos < m_toks and run_tokens[pos] == ("OP", ")"):
+                    pos += 1
+                    break
+                continue
+            if pos < m_toks and run_tokens[pos] == ("OP", ")"):
+                pos += 1
+            break
+        return args
+
+    def _parse_postfix(depth: int) -> Tuple[List[str], Optional[List[List[str]]], Optional[int]]:
+        nonlocal pos
+        val = _parse_primary(depth)
+        while pos < m_toks:
+            tok = run_tokens[pos]
+            if tok[0] == "DOT_IDENT":
+                meth = tok[1]
+                pos += 1
+                if pos < m_toks and run_tokens[pos] == ("OP", "("):
+                    _check_group_depth(depth + 1)
+                    pos += 1
+                    call_args = _parse_call_args(depth + 1)
+                    if meth == "concat":
+                        acc = val[0]
+                        for a_opts, _, _ in call_args:
+                            acc = _concat_opts(acc, a_opts)
+                        val = (acc, None, None)
+                    elif meth == "join" and val[1] is not None:
+                        elems = val[1]
+                        if not call_args:
+                            sep_opts = [","]
+                        else:
+                            sep_opts = call_args[0][0] or [","]
+                        joined_all: List[str] = []
+                        for sep in sep_opts[:8]:
+                            if not elems:
+                                joined_all.append("")
+                                continue
+                            acc = elems[0] if elems[0] else [""]
+                            for el in elems[1:]:
+                                acc = _concat_opts(acc, [sep])
+                                acc = _concat_opts(acc, el if el else [""])
+                            joined_all.extend(acc)
+                        val = (_prune_opts(joined_all), None, None)
+                    elif meth == "toLowerCase":
+                        val = (_prune_opts([s.lower() for s in val[0]]), None, None)
+                    elif meth == "toUpperCase":
+                        val = (_prune_opts([s.upper() for s in val[0]]), None, None)
+                    elif meth == "trim":
+                        val = (_prune_opts([s.strip() for s in val[0]]), None, None)
+                    elif meth == "replace" and len(call_args) >= 2 and val[0] and call_args[0][0] and call_args[1][0]:
+                        out_r: List[str] = []
+                        for s_src in val[0][:32]:
+                            for s_pat in call_args[0][0][:8]:
+                                for s_rep in call_args[1][0][:8]:
+                                    out_r.append(s_src.replace(s_pat, s_rep, 1))
+                        val = (_prune_opts(out_r), None, None)
+                    elif meth == "replaceAll" and len(call_args) >= 2 and val[0] and call_args[0][0] and call_args[1][0]:
+                        out_ra: List[str] = []
+                        for s_src in val[0][:32]:
+                            for s_pat in call_args[0][0][:8]:
+                                for s_rep in call_args[1][0][:8]:
+                                    out_ra.append(s_src.replace(s_pat, s_rep))
+                        val = (_prune_opts(out_ra), None, None)
+                    elif meth == "slice" and val[0] and len(call_args) >= 1 and call_args[0][2] is not None:
+                        s_start = call_args[0][2]
+                        s_end: Optional[int] = None
+                        valid_slice = True
+                        if len(call_args) >= 2:
+                            if call_args[1][2] is not None:
+                                s_end = call_args[1][2]
+                            else:
+                                valid_slice = False
+                        if valid_slice:
+                            val = (_prune_opts([s[s_start:s_end] for s in val[0]]), None, None)
+                        else:
+                            for s in val[0]:
+                                _record_cand(s)
+                            val = _EMPTY_VAL
+                    elif meth == "substring" and val[0] and len(call_args) >= 1 and call_args[0][2] is not None:
+                        sub_a = max(0, call_args[0][2])
+                        sub_b: Optional[int] = None
+                        valid_sub = True
+                        if len(call_args) >= 2:
+                            if call_args[1][2] is not None:
+                                sub_b = max(0, call_args[1][2])
+                            else:
+                                valid_sub = False
+                        if valid_sub:
+                            out_sub: List[str] = []
+                            for s_src in val[0]:
+                                if sub_b is None:
+                                    out_sub.append(s_src[sub_a:])
+                                else:
+                                    lo_i, hi_i = (sub_a, sub_b) if sub_a <= sub_b else (sub_b, sub_a)
+                                    out_sub.append(s_src[lo_i:hi_i])
+                            val = (_prune_opts(out_sub), None, None)
+                        else:
+                            for s in val[0]:
+                                _record_cand(s)
+                            val = _EMPTY_VAL
+                    else:
+                        for a_opts, _, _ in call_args:
+                            for s in a_opts:
+                                _record_cand(s)
+                        for s in val[0]:
+                            _record_cand(s)
+                        val = _EMPTY_VAL
+                else:
+                    val = _EMPTY_VAL
+                continue
+            if tok == ("OP", "["):
+                _check_group_depth(depth + 1)
+                pos += 1
+                idx_val = _parse_comma(depth + 1)
+                if pos < m_toks and run_tokens[pos] == ("OP", "]"):
+                    pos += 1
+                for s in idx_val[0]:
+                    _record_cand(s)
+                if val[1] is not None:
+                    elems = val[1]
+                    if idx_val[2] is not None and 0 <= idx_val[2] < len(elems):
+                        val = (elems[idx_val[2]], None, None)
+                    else:
+                        merged: List[str] = []
+                        for el in elems:
+                            merged.extend(el)
+                        val = (_prune_opts(merged), None, None)
+                else:
+                    val = _EMPTY_VAL
+                continue
+            if tok == ("OP", "("):
+                _check_group_depth(depth + 1)
+                pos += 1
+                call_args = _parse_call_args(depth + 1)
+                for a_opts, _, _ in call_args:
+                    for s in a_opts:
+                        _record_cand(s)
+                for s in val[0]:
+                    _record_cand(s)
+                val = _EMPTY_VAL
+                continue
+            break
+        return val
+
+    def _parse_primary(depth: int) -> Tuple[List[str], Optional[List[List[str]]], Optional[int]]:
+        nonlocal pos
+        if pos >= m_toks:
+            return _EMPTY_VAL
+        tk, tv = run_tokens[pos]
+        if tk == "LIT":
+            pos += 1
+            return ([tv], None, None)
+        if tk == "TPL_START":
+            _check_group_depth(depth + 1)
+            pos += 1
+            acc: List[str] = [""]
+            while pos < m_toks:
+                ctk, ctv = run_tokens[pos]
+                if ctk == "TPL_END":
+                    pos += 1
+                    break
+                if ctk == "LIT":
+                    pos += 1
+                    acc = _concat_opts(acc, [ctv])
+                elif ctk == "TPL_EXPR_START":
+                    pos += 1
+                    inner = _parse_comma(depth + 1)
+                    if pos < m_toks and run_tokens[pos][0] == "TPL_EXPR_END":
+                        pos += 1
+                    if inner[0]:
+                        acc = _concat_opts(acc, inner[0])
+                else:
+                    pos += 1
+            return (acc, None, None)
+        if tk == "OP" and tv == "(":
+            orig_close = match_close.get(pos)
+            close_idx = orig_close
+            unwrapped = 0
+            while (
+                close_idx is not None
+                and (pos + 1) < m_toks
+                and run_tokens[pos + 1] == ("OP", "(")
+                and match_close.get(pos + 1) == close_idx - 1
+            ):
+                pos += 1
+                close_idx -= 1
+                unwrapped += 1
+            _check_group_depth(depth + 1)
+            pos += 1
+            inner = _parse_comma(depth + 1)
+            if orig_close is not None and pos == close_idx:
+                pos = orig_close + 1
+            else:
+                consumed = 0
+                while consumed <= unwrapped and pos < m_toks and run_tokens[pos] == ("OP", ")"):
+                    pos += 1
+                    consumed += 1
+            return inner
+        if tk == "OP" and tv == "[":
+            _check_group_depth(depth + 1)
+            pos += 1
+            elems: List[List[str]] = []
+            while pos < m_toks:
+                if run_tokens[pos] == ("OP", "]"):
+                    pos += 1
+                    break
+                if run_tokens[pos] == ("OP", ","):
+                    elems.append([""])
+                    pos += 1
+                    continue
+                el_val = _parse_cond(depth + 1)
+                elems.append(el_val[0])
+                if pos < m_toks and run_tokens[pos] == ("OP", ","):
+                    pos += 1
+                    continue
+                if pos < m_toks and run_tokens[pos] == ("OP", "]"):
+                    pos += 1
+                break
+            return ([], elems, None)
+        if tk == "NUM":
+            pos += 1
+            n_int: Optional[int] = None
+            raw_clean = tv.replace("_", "")
+            if raw_clean.isdigit():
+                try:
+                    n_int = int(raw_clean)
+                except ValueError:
+                    n_int = None
+            return ([], None, n_int)
+        if tk in ("IDENT", "GLUE"):
+            pos += 1
+            return _EMPTY_VAL
+        return _EMPTY_VAL
+
+    # Parse sequence of expressions in run_tokens (defensively advancing past unexpected tokens)
+    while pos < m_toks:
+        start_pos = pos
+        res = _parse_comma(0)
+        for s in res[0]:
+            _record_cand(s)
+        if pos == start_pos:
+            pos += 1
+    return emitted_list
+
+
+def _iter_js_string_and_template_literals(js_source: str) -> Iterable[str]:
+    """Deterministically extract JS string ('...', \"...\") and template (`...`) literal contents, concatenated template quasis, division-safe regex spans, and recursive-descent expression-evaluated literal compositions."""
+    i = 0
+    n = len(js_source)
+    expect_regex = True
+    prev_was_dot = False
+    expr_brace_next = False
+    stmt_start = True
+    just_saw_stmt_ident = False
+    pending_stmt_paren = False
+    pending_fn_class_stack: List[int] = []
+    template_brace_stack: List[int] = []
+    template_quasis_stack: List[List[str]] = []
+    brace_is_expr_stack: List[bool] = []
+    paren_is_stmt_stack: List[bool] = []
+    declared_locals: set[str] = set()
+    in_var_decl = False
+    expect_decl_ident = False
+    decl_depth = 0
+    run_paren_depth = 0
+    run_bracket_depth = 0
+    run_ternary_depth = 0
+    _GLUE_WORDS = frozenset({"true", "false", "null", "undefined"})
+    _STMT_FLUSH_KEYWORDS = frozenset(
+        {
+            "return", "throw", "case", "var", "let", "const", "function", "class",
+            "if", "else", "for", "while", "do", "switch", "break", "continue",
+            "try", "catch", "finally", "debugger",
+        }
+    )
+    run_tokens: List[Tuple[str, str]] = []
+
+    def _flush_literal_run() -> Iterable[str]:
+        nonlocal run_tokens, run_paren_depth, run_bracket_depth, run_ternary_depth
+        if not run_tokens:
+            return
+        toks = run_tokens
+        run_tokens = []
+        run_paren_depth = 0
+        run_bracket_depth = 0
+        run_ternary_depth = 0
+        for cand in _eval_js_expr_tokens_for_urls(toks):
+            yield cand
+
+    while i < n:
+        ch = js_source[i]
+        if ch in " \t\r\n\f\v\u2028\u2029":
+            i += 1
+            continue
+        # Skip // single-line comments up to ANY ECMAScript LineTerminator (\n, \r, \u2028, \u2029)
+        if ch == "/" and (i + 1) < n and js_source[i + 1] == "/":
+            j = i + 2
+            while j < n and js_source[j] not in _JS_LINE_TERMINATORS:
+                j += 1
+            i = n if j >= n else j + 1
+            continue
+        # Preserve single-line regex with `[/*]` so `/*` inside `[...]` never starts a block comment
+        if ch == "/":
+            re_cc_end = _scan_js_single_line_regex_with_cc_comment(js_source, i)
+            if re_cc_end is not None:
+                for out_s in _flush_literal_run():
+                    yield out_s
+                i = re_cc_end
+                while i < n and js_source[i].isalpha():
+                    i += 1
+                expect_regex = False
+                prev_was_dot = False
+                expr_brace_next = False
+                stmt_start = False
+                just_saw_stmt_ident = False
+                pending_stmt_paren = False
+                continue
+        # Skip /* ... */ block comments
+        if ch == "/" and (i + 1) < n and js_source[i + 1] == "*":
+            end = js_source.find("*/", i + 2)
+            i = n if end == -1 else end + 2
+            continue
+        # Skip JS RegExp literals /pattern/flags when `/` occurs in expression-start position,
+        # ALSO inspecting any closed quoted literals inside the span so division/regex ambiguities cannot hide URLs
+        if ch == "/" and expect_regex:
+            j = i + 1
+            in_cc = False
+            closed = False
+            while j < n:
+                rc = js_source[j]
+                if rc == "\\" and (j + 1) < n:
+                    if js_source[j + 1] in _JS_LINE_TERMINATORS:
+                        break
+                    j += 2
+                    continue
+                if rc in _JS_LINE_TERMINATORS:
+                    break
+                if rc == "[":
+                    in_cc = True
+                elif rc == "]":
+                    in_cc = False
+                elif rc == "/" and not in_cc:
+                    j += 1
+                    while j < n and js_source[j].isalpha():
+                        j += 1
+                    closed = True
+                    break
+                j += 1
+            if closed:
+                for out_s in _flush_literal_run():
+                    yield out_s
+                span_body = js_source[i + 1 : j]
+                inner_lits = _extract_quoted_literals_from_span(span_body)
+                for inner_lit in inner_lits:
+                    yield inner_lit
+                if len(inner_lits) >= 2:
+                    yield "".join(inner_lits)
+                i = j
+                expect_regex = False
+                prev_was_dot = False
+                expr_brace_next = False
+                stmt_start = False
+                just_saw_stmt_ident = False
+                pending_stmt_paren = False
+                continue
+            for out_s in _flush_literal_run():
+                yield out_s
+            i += 1
+            expect_regex = True
+            prev_was_dot = False
+            expr_brace_next = True
+            stmt_start = False
+            just_saw_stmt_ident = False
+            pending_stmt_paren = False
+            continue
+        # JS single/double-quoted string literals
+        if ch in ("'", '"'):
+            quote = ch
+            i += 1
+            buf: List[str] = []
+            while i < n:
+                c = js_source[i]
+                if c == "\\":
+                    dec, i = _decode_js_string_escape(js_source, i)
+                    buf.append(dec)
+                    continue
+                if c == quote:
+                    i += 1
+                    break
+                if c in ("\n", "\r"):
+                    i += 1
+                    break
+                buf.append(c)
+                i += 1
+            lit_val = "".join(buf)
+            yield lit_val
+            run_tokens.append(("LIT", lit_val.translate(_WHATWG_TAB_NL_TABLE)))
+            expect_regex = False
+            prev_was_dot = False
+            expr_brace_next = False
+            stmt_start = False
+            just_saw_stmt_ident = False
+            pending_stmt_paren = False
+            continue
+        # JS template literals (`...` with nested ${...} expression support and concatenated quasi emission)
+        if ch == "`" or (ch == "}" and template_brace_stack and template_brace_stack[-1] == 0):
+            if ch == "`":
+                template_quasis_stack.append([])
+                run_tokens.append(("TPL_START", ""))
+            else:
+                template_brace_stack.pop()
+                run_tokens.append(("TPL_EXPR_END", ""))
+            i += 1
+            buf = []
+            hit_interp = False
+            while i < n:
+                c = js_source[i]
+                if c == "\\":
+                    dec, i = _decode_js_string_escape(js_source, i)
+                    buf.append(dec)
+                    continue
+                if c == "$" and (i + 1) < n and js_source[i + 1] == "{":
+                    template_brace_stack.append(0)
+                    i += 2
+                    expect_regex = True
+                    prev_was_dot = False
+                    expr_brace_next = True
+                    stmt_start = False
+                    just_saw_stmt_ident = False
+                    pending_stmt_paren = False
+                    hit_interp = True
+                    break
+                if c == "`":
+                    i += 1
+                    expect_regex = False
+                    prev_was_dot = False
+                    expr_brace_next = False
+                    stmt_start = False
+                    just_saw_stmt_ident = False
+                    pending_stmt_paren = False
+                    break
+                buf.append(c)
+                i += 1
+            chunk = "".join(buf)
+            yield chunk
+            run_tokens.append(("LIT", chunk.translate(_WHATWG_TAB_NL_TABLE)))
+            if hit_interp:
+                run_tokens.append(("TPL_EXPR_START", ""))
+            else:
+                run_tokens.append(("TPL_END", ""))
+            if template_quasis_stack:
+                template_quasis_stack[-1].append(chunk)
+                if not hit_interp:
+                    joined_quasis = "".join(template_quasis_stack.pop())
+                    if joined_quasis != chunk:
+                        yield joined_quasis
+            continue
+        if ch == "{":
+            if in_var_decl and expect_decl_ident:
+                declared_locals.update(_extract_js_destructuring_idents(js_source, i))
+                expect_decl_ident = False
+            if not template_brace_stack:
+                for out_s in _flush_literal_run():
+                    yield out_s
+            else:
+                template_brace_stack[-1] += 1
+            if in_var_decl:
+                decl_depth += 1
+            fn_class_body = bool(pending_fn_class_stack and pending_fn_class_stack[-1] == 0)
+            if fn_class_body:
+                pending_fn_class_stack.pop()
+                is_expr = True
+            else:
+                is_expr = expr_brace_next
+            brace_is_expr_stack.append(is_expr)
+            i += 1
+            expect_regex = True
+            prev_was_dot = False
+            expr_brace_next = False if fn_class_body else is_expr
+            stmt_start = True if fn_class_body else (not is_expr)
+            just_saw_stmt_ident = False
+            pending_stmt_paren = False
+            expect_decl_ident = False
+            continue
+        if ch == "}":
+            if not template_brace_stack:
+                for out_s in _flush_literal_run():
+                    yield out_s
+            else:
+                template_brace_stack[-1] -= 1
+            if in_var_decl:
+                if decl_depth > 0:
+                    decl_depth -= 1
+                else:
+                    in_var_decl = False
+                    expect_decl_ident = False
+            was_expr_brace = brace_is_expr_stack.pop() if brace_is_expr_stack else False
+            i += 1
+            expect_regex = not was_expr_brace
+            prev_was_dot = False
+            expr_brace_next = False
+            stmt_start = not was_expr_brace
+            just_saw_stmt_ident = False
+            pending_stmt_paren = False
+            continue
+        # Postfix/prefix ++ and -- operators preserve prior expression-end vs expression-start state
+        if (ch == "+" and (i + 1) < n and js_source[i + 1] == "+") or (
+            ch == "-" and (i + 1) < n and js_source[i + 1] == "-"
+        ):
+            prev_was_dot = False
+            expr_brace_next = expect_regex
+            stmt_start = False
+            just_saw_stmt_ident = False
+            pending_stmt_paren = False
+            i += 2
+            continue
+        # Arrow function => starts an expression/block
+        if ch == "=" and (i + 1) < n and js_source[i + 1] == ">":
+            if not template_brace_stack and run_paren_depth == 0 and run_bracket_depth == 0:
+                for out_s in _flush_literal_run():
+                    yield out_s
+            expect_regex = True
+            prev_was_dot = False
+            expr_brace_next = False
+            stmt_start = False
+            just_saw_stmt_ident = False
+            pending_stmt_paren = False
+            i += 2
+            continue
+        # Dot property access: record DOT_IDENT on next identifier without flushing active expression
+        if ch == ".":
+            prev_was_dot = True
+            expect_regex = False
+            expr_brace_next = False
+            stmt_start = False
+            just_saw_stmt_ident = False
+            pending_stmt_paren = False
+            expect_decl_ident = False
+            i += 1
+            continue
+        # Identifiers / keywords
+        if ch.isalpha() or ch in ("_", "$"):
+            j = i + 1
+            while j < n and (js_source[j].isalnum() or js_source[j] in ("_", "$")):
+                j += 1
+            word = js_source[i:j]
+            if prev_was_dot:
+                run_tokens.append(("DOT_IDENT", word))
+                expect_regex = False
+                expr_brace_next = False
+                just_saw_stmt_ident = False
+                pending_stmt_paren = False
+                expect_decl_ident = False
+            else:
+                if word in _STMT_FLUSH_KEYWORDS and not template_brace_stack and run_paren_depth == 0 and run_bracket_depth == 0:
+                    for out_s in _flush_literal_run():
+                        yield out_s
+                if word in _GLUE_WORDS:
+                    run_tokens.append(("GLUE", word))
+                elif word not in _STMT_FLUSH_KEYWORDS:
+                    run_tokens.append(("IDENT", word))
+                if expect_decl_ident:
+                    declared_locals.add(word)
+                    expect_decl_ident = False
+                elif word in ("const", "let", "var"):
+                    in_var_decl = True
+                    expect_decl_ident = True
+                    decl_depth = 0
+                elif word in ("function", "catch"):
+                    declared_locals.update(_extract_js_fn_or_catch_param_idents(js_source, j, word))
+                elif _peek_js_arrow_after(js_source, j):
+                    declared_locals.add(word)
+                elif word in ("await", "yield") and _peek_js_bare_assign_after(js_source, j):
+                    declared_locals.add(word)
+                if word in ("function", "class") and expr_brace_next:
+                    pending_fn_class_stack.append(0)
+                if word == "async" and expr_brace_next:
+                    expect_regex = False
+                    expr_brace_next = True
+                else:
+                    expect_regex = (word in _JS_REGEX_PREFIX_KEYWORDS) or (
+                        word in ("await", "yield") and word not in declared_locals
+                    )
+                    expr_brace_next = word in _JS_EXPR_BRACE_PREFIX_KEYWORDS
+                just_saw_stmt_ident = stmt_start and word not in _JS_REGEX_PREFIX_KEYWORDS and word not in _JS_PAREN_STMT_KEYWORDS
+                pending_stmt_paren = word in _JS_PAREN_STMT_KEYWORDS
+            stmt_start = word in ("else", "do", "debugger")
+            prev_was_dot = False
+            i = j
+            continue
+        # Numbers
+        if ch.isdigit():
+            j = i + 1
+            while j < n and (js_source[j].isalnum() or js_source[j] in (".", "_")):
+                j += 1
+            run_tokens.append(("NUM", js_source[i:j]))
+            expect_regex = False
+            prev_was_dot = False
+            expr_brace_next = False
+            stmt_start = False
+            just_saw_stmt_ident = False
+            pending_stmt_paren = False
+            i = j
+            continue
+        # Track balanced parens for nested `function(...) { ... }` expressions, arrow params, and statement headers (`if`/`while`/`for`/`with`)
+        prev_was_dot = False
+        if ch == "(":
+            if not pending_stmt_paren:
+                declared_locals.update(_extract_js_param_idents_from_paren(js_source, i, require_arrow=True))
+            run_tokens.append(("OP", "("))
+            run_paren_depth += 1
+            if in_var_decl:
+                decl_depth += 1
+            paren_is_stmt_stack.append(pending_stmt_paren)
+            pending_stmt_paren = False
+            if pending_fn_class_stack:
+                pending_fn_class_stack[-1] += 1
+            expect_regex = True
+            expr_brace_next = True
+            stmt_start = False
+            just_saw_stmt_ident = False
+        elif ch == ")":
+            run_tokens.append(("OP", ")"))
+            if run_paren_depth > 0:
+                run_paren_depth -= 1
+            if in_var_decl and decl_depth > 0:
+                decl_depth -= 1
+            was_stmt_paren = paren_is_stmt_stack.pop() if paren_is_stmt_stack else False
+            if pending_fn_class_stack and pending_fn_class_stack[-1] > 0:
+                pending_fn_class_stack[-1] -= 1
+            if was_stmt_paren:
+                expect_regex = True
+                expr_brace_next = False
+                stmt_start = True
+            else:
+                expect_regex = False
+                expr_brace_next = False
+                stmt_start = False
+            just_saw_stmt_ident = False
+            pending_stmt_paren = False
+        elif ch == "[":
+            if in_var_decl and expect_decl_ident:
+                declared_locals.update(_extract_js_destructuring_idents(js_source, i))
+                expect_decl_ident = False
+            run_tokens.append(("OP", "["))
+            run_bracket_depth += 1
+            if in_var_decl:
+                decl_depth += 1
+            expect_regex = True
+            expr_brace_next = True
+            stmt_start = False
+            just_saw_stmt_ident = False
+            pending_stmt_paren = False
+            expect_decl_ident = False
+        elif ch == "]":
+            run_tokens.append(("OP", "]"))
+            if run_bracket_depth > 0:
+                run_bracket_depth -= 1
+            if in_var_decl and decl_depth > 0:
+                decl_depth -= 1
+            expect_regex = False
+            expr_brace_next = False
+            stmt_start = False
+            just_saw_stmt_ident = False
+            pending_stmt_paren = False
+            expect_decl_ident = False
+        elif ch == ";":
+            for out_s in _flush_literal_run():
+                yield out_s
+            while pending_fn_class_stack and pending_fn_class_stack[-1] == 0:
+                pending_fn_class_stack.pop()
+            in_var_decl = False
+            decl_depth = 0
+            expect_regex = True
+            expr_brace_next = False
+            stmt_start = True
+            just_saw_stmt_ident = False
+            pending_stmt_paren = False
+            expect_decl_ident = False
+        elif ch == ":":
+            run_tokens.append(("OP", ":"))
+            if run_ternary_depth > 0:
+                run_ternary_depth -= 1
+            expect_regex = True
+            if just_saw_stmt_ident and not paren_is_stmt_stack:
+                expr_brace_next = False
+                stmt_start = True
+            else:
+                expr_brace_next = True
+                stmt_start = False
+            just_saw_stmt_ident = False
+            pending_stmt_paren = False
+            expect_decl_ident = False
+        elif (i + 2) < n and js_source[i : i + 3] in ("===", "!==", ">>>"):
+            run_tokens.append(("OP", js_source[i : i + 3]))
+            expect_regex = True
+            expr_brace_next = True
+            stmt_start = False
+            just_saw_stmt_ident = False
+            pending_stmt_paren = False
+            expect_decl_ident = False
+            i += 3
+            continue
+        elif (
+            ch == "?"
+            and (i + 1) < n
+            and js_source[i + 1] == "."
+            and ((i + 2) >= n or not js_source[i + 2].isdigit())
+        ):
+            nxt_oc = _skip_js_ws_and_comments(js_source, i + 2)
+            if nxt_oc < n and js_source[nxt_oc] in ("[", "("):
+                prev_was_dot = False
+            else:
+                prev_was_dot = True
+            expect_regex = False
+            expr_brace_next = False
+            stmt_start = False
+            just_saw_stmt_ident = False
+            pending_stmt_paren = False
+            expect_decl_ident = False
+            i += 2
+            continue
+        elif (i + 1) < n and js_source[i : i + 2] in ("&&", "||", "??", "==", "!=", "<=", ">=", "<<", ">>", "**"):
+            run_tokens.append(("OP", js_source[i : i + 2]))
+            expect_regex = True
+            expr_brace_next = True
+            stmt_start = False
+            just_saw_stmt_ident = False
+            pending_stmt_paren = False
+            expect_decl_ident = False
+            i += 2
+            continue
+        elif ch == "=":
+            if not template_brace_stack and run_paren_depth == 0 and run_bracket_depth == 0 and run_ternary_depth == 0:
+                for out_s in _flush_literal_run():
+                    yield out_s
+            else:
+                run_tokens.append(("OP", "="))
+            expect_regex = True
+            expr_brace_next = True
+            stmt_start = False
+            just_saw_stmt_ident = False
+            pending_stmt_paren = False
+            expect_decl_ident = False
+        elif ch in ("+", ",", "?", "!", "~", "&", "|", "^", "-", "*", "%", "<", ">", "/"):
+            run_tokens.append(("OP", ch))
+            if ch == "?":
+                run_ternary_depth += 1
+            if ch == "," and in_var_decl and decl_depth == 0:
+                expect_decl_ident = True
+            elif ch != ",":
+                expect_decl_ident = False
+            expect_regex = True
+            expr_brace_next = True
+            stmt_start = False
+            just_saw_stmt_ident = False
+            pending_stmt_paren = False
+        i += 1
+    for out_s in _flush_literal_run():
+        yield out_s
+
+
+def _normalize_css_for_security_scan(text: str, *, max_hex_digits: int = 6) -> str:
+    """Strip CSS /*...*/ comments (string-quote aware) and decode CSS Syntax L3 escapes for external-URL checks."""
+    # 1. Strip /* ... */ comments deterministically while honoring '...' / "..." CSS strings and backslash escapes
+    no_comments: List[str] = []
+    i = 0
+    n = len(text)
+    in_quote: Optional[str] = None
+    while i < n:
+        ch = text[i]
+        if in_quote is not None:
+            if ch == "\\" and (i + 1) < n:
+                if text[i + 1] == "\r" and (i + 2) < n and text[i + 2] == "\n":
+                    no_comments.append(text[i : i + 3])
+                    i += 3
+                else:
+                    no_comments.append(text[i : i + 2])
+                    i += 2
+                continue
+            no_comments.append(ch)
+            if ch == in_quote or ch in ("\n", "\r", "\f"):
+                in_quote = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            in_quote = ch
+            no_comments.append(ch)
+            i += 1
+            continue
+        if ch == "\\" and (i + 1) < n:
+            if text[i + 1] == "\r" and (i + 2) < n and text[i + 2] == "\n":
+                no_comments.append(text[i : i + 3])
+                i += 3
+            else:
+                no_comments.append(text[i : i + 2])
+                i += 2
+            continue
+        if ch == "/" and (i + 1) < n and text[i + 1] == "*":
+            end = text.find("*/", i + 2)
+            if end == -1:
+                break
+            i = end + 2
+            continue
+        no_comments.append(ch)
+        i += 1
+    cleaned = "".join(no_comments)
+
+    # 2. Decode CSS backslash escapes (\H{1,max_hex_digits}[ws]?, \<newline> line continuation, or \<char>)
+    out: List[str] = []
+    i = 0
+    n = len(cleaned)
+    while i < n:
+        ch = cleaned[i]
+        if ch != "\\" or (i + 1) >= n:
+            out.append(ch)
+            i += 1
+            continue
+        nxt = cleaned[i + 1]
+        if nxt in "0123456789abcdefABCDEF":
+            j = i + 1
+            limit = min(n, i + 1 + max_hex_digits)
+            while j < limit and cleaned[j] in "0123456789abcdefABCDEF":
+                j += 1
+            code = int(cleaned[i + 1 : j], 16)
+            if j < n and cleaned[j] in " \t\f":
+                j += 1
+            elif j < n and cleaned[j] == "\r":
+                j += 2 if (j + 1 < n and cleaned[j + 1] == "\n") else 1
+            elif j < n and cleaned[j] == "\n":
+                j += 1
+            if code in (0x09, 0x0A, 0x0D) or (0x20 <= code <= 0x10FFFF and not (0xD800 <= code <= 0xDFFF)):
+                out.append(chr(code))
+            else:
+                out.append(" ")
+            i = j
+            continue
+        if nxt == "\r":
+            i += 3 if (i + 2 < n and cleaned[i + 2] == "\n") else 2
+            continue
+        if nxt in ("\n", "\f"):
+            i += 2
+            continue
+        out.append(nxt)
+        i += 2
+    return "".join(out)
+
+
+def _scan_raw_tag_starts(text: str, *, disallowed_tags: FrozenSet[str]) -> Optional[str]:
+    """Deterministic non-regex scan for raw/unclosed '<tag' or '</tag' starts matching disallowed_tags."""
+    i = 0
+    n = len(text)
+    while i < n:
+        idx = text.find("<", i)
+        if idx == -1:
+            return None
+        j = idx + 1
+        is_end = False
+        if j < n and text[j] == "/":
+            is_end = True
+            j += 1
+        name_start = j
+        if j < n and text[j].isascii() and text[j].isalpha():
+            j += 1
+            while j < n and (text[j].isascii() and (text[j].isalnum() or text[j] in ("-", "_"))):
+                j += 1
+            tag_name = text[name_start:j].lower()
+            if tag_name in disallowed_tags:
+                if j >= n or not (text[j].isascii() and text[j].isalnum()):
+                    return f"</{tag_name}>" if is_end else f"<{tag_name}>"
+        i = idx + 1
+    return None
+
+
+def _find_disallowed_html_tag(
+    text: str,
+    *,
+    disallowed_tags: FrozenSet[str],
+    respect_cdata: bool = False,
+) -> Optional[str]:
+    """Inspect HTML/Markdown text with stdlib HTMLParser plus unclosed-tag start scanning."""
+
+    class _DisallowedTagParser(HTMLParser):
+        CDATA_CONTENT_ELEMENTS = ("script", "style") if respect_cdata else ()
+
+        def __init__(self) -> None:
+            super().__init__(convert_charrefs=False)
+            self.found: Optional[str] = None
+
+        def handle_starttag(self, tag: str, attrs: List[Tuple[str, str | None]]) -> None:
+            if self.found is None and tag.lower() in disallowed_tags:
+                self.found = f"<{tag.lower()}>"
+
+        def handle_startendtag(self, tag: str, attrs: List[Tuple[str, str | None]]) -> None:
+            if self.found is None and tag.lower() in disallowed_tags:
+                self.found = f"<{tag.lower()}/>"
+
+        def handle_endtag(self, tag: str) -> None:
+            if self.found is None and tag.lower() in disallowed_tags:
+                self.found = f"</{tag.lower()}>"
+
+    parser = _DisallowedTagParser()
+    parser.feed(text)
+    parser.close()
+    if parser.found is not None:
+        return parser.found
+    return _scan_raw_tag_starts(text, disallowed_tags=disallowed_tags)
+
+
+def _validate_css_snippet(
+    css_raw: str,
+    *,
+    source_label: str,
+    context: str,
+    strict_zero_url: bool,
+) -> None:
+    """Validate an individual <style> block or style attribute independently across decoded + CSS-normalized layers."""
+    if not css_raw:
+        return
+    for layer_name, cand in _iter_decoded_layers(css_raw, context):
+        norm6 = _normalize_css_for_security_scan(cand, max_hex_digits=6)
+        norm2 = _normalize_css_for_security_scan(cand, max_hex_digits=2)
+        variants: List[Tuple[str, str]] = [(layer_name, cand)]
+        if norm6 != cand:
+            variants.append((f"{layer_name}:css_norm", norm6))
+        if norm2 not in (cand, norm6):
+            variants.append((f"{layer_name}:css_norm2", norm2))
+        expanded_variants: List[Tuple[str, str]] = []
+        seen_css_texts: set[str] = set()
+        for check_label, text_to_scan in variants:
+            if text_to_scan not in seen_css_texts:
+                seen_css_texts.add(text_to_scan)
+                expanded_variants.append((check_label, text_to_scan))
+            stripped_ws = text_to_scan.translate(_WHATWG_TAB_NL_TABLE)
+            if stripped_ws not in seen_css_texts:
+                seen_css_texts.add(stripped_ws)
+                expanded_variants.append((f"{check_label}:whatwg_strip", stripped_ws))
+        for check_label, text_to_scan in expanded_variants:
+            for rule_name, rx in _CSS_EXTERNAL_RESOURCE_PATTERNS:
+                match = rx.search(text_to_scan)
+                if match:
+                    raise ValueError(
+                        f"[{source_label}] Disallowed HTML construct ({rule_name}, {check_label}): "
+                        f"{match.group(0)!r}"
+                    )
+            img_hit = _find_css_image_func_external_resource(text_to_scan)
+            if img_hit is not None:
+                raise ValueError(
+                    f"[{source_label}] Disallowed HTML construct (external_css_image_set, {check_label}): "
+                    f"{img_hit!r}"
+                )
+            uri_match = _DANGEROUS_URI_RE.search(text_to_scan)
+            if uri_match:
+                raise ValueError(
+                    f"[{source_label}] Disallowed CSS URI scheme (dangerous_uri_scheme, {check_label}): "
+                    f"{uri_match.group(0)!r}"
+                )
+            bad_snippet = _find_simulator_external_url(
+                text_to_scan, allow_multiline_proto_rel_strip=True
+            )
+            if bad_snippet is not None:
+                if strict_zero_url:
+                    raise ValueError(
+                        f"[{source_label}] Strict zero-URL policy violated in simulator CSS "
+                        f"({check_label}): {bad_snippet!r}"
+                    )
+                raise ValueError(
+                    f"[{source_label}] Disallowed HTML construct (external_css_url, {check_label}): "
+                    f"{bad_snippet!r}"
+                )
+
+
+def _inspect_rendered_html_with_parser(
+    html_text: str,
+    *,
+    source_label: str,
+    strict_zero_url: bool = False,
+) -> None:
+    """Validate rendered HTML elements, attributes, and per-block CSS via HTMLParser(convert_charrefs=False)."""
+
+    class _HtmlSecurityParser(HTMLParser):
+        def __init__(self) -> None:
+            super().__init__(convert_charrefs=False)
+            self._in_style = False
+            self._style_chunks: List[str] = []
+
+        def _flush_style_block(self) -> None:
+            if not self._in_style:
+                return
+            css_body = "".join(self._style_chunks)
+            self._in_style = False
+            self._style_chunks = []
+            _validate_css_snippet(
+                css_body,
+                source_label=source_label,
+                context="style_element",
+                strict_zero_url=strict_zero_url,
+            )
+
+        def _check_element(self, tag: str, attrs: List[Tuple[str, str | None]]) -> None:
+            tag_low = tag.lower()
+            for raw_attr_name, raw_attr_val in attrs:
+                attr_low = (raw_attr_name or "").strip().lower()
+                if not attr_low:
+                    continue
+                if attr_low.startswith("on") and len(attr_low) > 2 and attr_low[2:].isascii() and attr_low[2:].isalpha():
+                    raise ValueError(
+                        f"[{source_label}] Disallowed HTML construct (inline_event_handler): "
+                        f"<{tag_low} {attr_low}=...>"
+                    )
+                if tag_low == "meta" and attr_low == "http-equiv" and raw_attr_val is not None:
+                    if html.unescape(raw_attr_val).strip().lower() == "refresh":
+                        raise ValueError(
+                            f"[{source_label}] Disallowed HTML construct (meta_refresh): "
+                            f"<meta http-equiv={raw_attr_val!r}>"
+                        )
+                ext_rule = _HTML_EXTERNAL_ATTR_RULES.get((tag_low, attr_low))
+                if ext_rule is not None:
+                    raise ValueError(
+                        f"[{source_label}] Disallowed HTML construct ({ext_rule}): "
+                        f"<{tag_low} {attr_low}={raw_attr_val!r}>"
+                    )
+                global_ext_rule = _HTML_GLOBAL_EXTERNAL_ATTRS.get(attr_low)
+                if global_ext_rule is not None:
+                    raise ValueError(
+                        f"[{source_label}] Disallowed HTML construct ({global_ext_rule}): "
+                        f"<{tag_low} {attr_low}={raw_attr_val!r}>"
+                    )
+                if attr_low == "style" and raw_attr_val is not None:
+                    _validate_css_snippet(
+                        raw_attr_val,
+                        source_label=source_label,
+                        context=f"{tag_low}@style",
+                        strict_zero_url=strict_zero_url,
+                    )
+                if raw_attr_val is not None:
+                    unesc_attr = html.unescape(raw_attr_val)
+                    compact_val = "".join(
+                        ch for ch in unesc_attr if ord(ch) > 0x20 and ord(ch) != 0x7F
+                    ).lower()
+                    if "javascript:" in compact_val or "data:text/html" in compact_val:
+                        raise ValueError(
+                            f"[{source_label}] Disallowed HTML construct (dangerous_uri_scheme): "
+                            f"<{tag_low} {attr_low}=...>"
+                        )
+                    if strict_zero_url:
+                        for cand_attr in (raw_attr_val, unesc_attr):
+                            bad_attr_url = _find_simulator_external_url(
+                                cand_attr, allow_multiline_proto_rel_strip=True
+                            )
+                            if bad_attr_url is not None:
+                                raise ValueError(
+                                    f"[{source_label}] Strict zero-URL policy violated in simulator attribute "
+                                    f"(<{tag_low} {attr_low}>): {bad_attr_url!r}"
+                                )
+
+        def handle_starttag(self, tag: str, attrs: List[Tuple[str, str | None]]) -> None:
+            self._check_element(tag, attrs)
+            if tag.lower() == "style":
+                self._flush_style_block()
+                self._in_style = True
+                self._style_chunks = []
+
+        def handle_startendtag(self, tag: str, attrs: List[Tuple[str, str | None]]) -> None:
+            tag_low = tag.lower()
+            if tag_low in ("style", "script"):
+                raise ValueError(
+                    f"[{source_label}] Disallowed self-closing rawtext HTML tag: <{tag_low}/>"
+                )
+            self._check_element(tag, attrs)
+
+        def handle_data(self, data: str) -> None:
+            if self._in_style:
+                self._style_chunks.append(data)
+
+        def handle_endtag(self, tag: str) -> None:
+            if tag.lower() == "style":
+                self._flush_style_block()
+
+        def close(self) -> None:
+            super().close()
+            self._flush_style_block()
+
+    parser = _HtmlSecurityParser()
+    parser.feed(html_text)
+    parser.close()
+
+
+def _count_script_start_tokens(html_text: str) -> int:
+    """Count raw lowercase '<script' start-tag tokens outside tag-name continuations without regexes."""
+    lower = html_text.lower()
+    count = 0
+    i = 0
+    n = len(lower)
+    while i < n:
+        idx = lower.find("<script", i)
+        if idx == -1:
+            break
+        end_idx = idx + 7
+        if end_idx >= n or not (lower[end_idx].isascii() and (lower[end_idx].isalnum() or lower[end_idx] in ("-", "_", ":"))):
+            count += 1
+        i = end_idx
+    return count
 
 
 def _extract_script_blocks(html_text: str) -> List[Tuple[Dict[str, str], str, int, int]]:
@@ -617,14 +3383,20 @@ def _iter_decoded_layers(text: str, layer_prefix: str) -> List[Tuple[str, str]]:
         layers.append((f"{layer_prefix}:url_unquoted", url_unquoted))
 
     cur = text
-    for round_idx in range(1, 4):
+    converged = False
+    for round_idx in range(1, 65):
         nxt = html.unescape(urllib.parse.unquote(cur))
         if nxt == cur:
+            converged = True
             break
         if nxt not in seen:
             seen.add(nxt)
             layers.append((f"{layer_prefix}:iterative_decode_r{round_idx}", nxt))
         cur = nxt
+    if not converged and html.unescape(urllib.parse.unquote(cur)) != cur:
+        raise ValueError(
+            f"[{layer_prefix}] Excessive nested HTML/URL entity encoding (>64 decode rounds)"
+        )
 
     return layers
 
@@ -646,11 +3418,11 @@ def _check_layers_for_common_markers(
                     f"({layer_name}): {match.group(0)!r}"
                 )
         if forbid_md_tags:
-            tag_match = _MARKDOWN_DANGEROUS_TAG_RE.search(candidate)
-            if tag_match:
+            bad_tag = _find_disallowed_html_tag(candidate, disallowed_tags=_MARKDOWN_DANGEROUS_TAGS)
+            if bad_tag is not None:
                 raise ValueError(
                     f"[{source_label}] Dangerous HTML tag blocked ({layer_name}): "
-                    f"{tag_match.group(0)!r}"
+                    f"{bad_tag!r}"
                 )
 
 
@@ -768,13 +3540,15 @@ def assert_zero_sensitive_markers(
         forbid_md_tags=False,
     )
 
-    for rule_name, rx in _HTML_EXTERNAL_RESOURCE_PATTERNS:
-        match = rx.search(content)
-        if match:
-            raise ValueError(
-                f"[{source_label}] Disallowed HTML construct ({rule_name}): {match.group(0)!r}"
-            )
+    for layer_name, candidate in _iter_decoded_layers(content, kind):
+        for rule_name, rx in _HTML_EXTERNAL_RESOURCE_PATTERNS:
+            match = rx.search(candidate)
+            if match:
+                raise ValueError(
+                    f"[{source_label}] Disallowed HTML construct ({rule_name}, {layer_name}): {match.group(0)!r}"
+                )
 
+    strict_zero_url = kind == "simulator_html"
     if kind == "simulator_html":
         tag_check_html = content.replace(_SIMULATOR_BUILTIN_TEXTAREA, "", 1).replace(
             WORKBENCH_BRAND_SVG, "", 1
@@ -782,10 +3556,20 @@ def assert_zero_sensitive_markers(
     else:
         tag_check_html = content.replace(_REPORT_BRAND_SVG, "", 1)
     for layer_name, candidate in _iter_decoded_layers(tag_check_html, kind):
-        bad_tag = _HTML_DANGEROUS_TAG_RE.search(candidate)
-        if bad_tag:
+        bad_tag = _find_disallowed_html_tag(
+            candidate,
+            disallowed_tags=_HTML_DANGEROUS_TAGS,
+            respect_cdata=(kind == "simulator_html"),
+        )
+        if bad_tag is not None:
             raise ValueError(
-                f"[{source_label}] Disallowed embedded HTML tag ({layer_name}): {bad_tag.group(0)!r}"
+                f"[{source_label}] Disallowed embedded HTML tag ({layer_name}): {bad_tag!r}"
+            )
+    _inspect_rendered_html_with_parser(content, source_label=source_label, strict_zero_url=strict_zero_url)
+    for layer_name, candidate in _iter_decoded_layers(tag_check_html, kind):
+        if layer_name != f"{kind}:raw":
+            _inspect_rendered_html_with_parser(
+                candidate, source_label=source_label, strict_zero_url=strict_zero_url
             )
 
     # Check any <script type="application/json"> (including #vpp-sim-snapshot) via HTMLParser
@@ -794,7 +3578,7 @@ def assert_zero_sensitive_markers(
     except ValueError as exc:
         raise ValueError(f"[{source_label}] Malformed <script> tag structure: {exc}") from exc
 
-    raw_script_count = len(_HTML_SCRIPT_TAG_RE.findall(content))
+    raw_script_count = _count_script_start_tokens(content)
     if len(script_blocks) != raw_script_count:
         raise ValueError(
             f"[{source_label}] Malformed <script> tag count mismatch "
@@ -815,12 +3599,38 @@ def assert_zero_sensitive_markers(
                     layer_prefix=f"embedded_json:{jpath}",
                     forbid_md_tags=True,
                 )
-                if kind == "simulator_html" and _ANY_HTTP_URL_RE.search(val):
+                if kind == "simulator_html" and _find_simulator_external_url(
+                    val, allow_multiline_proto_rel_strip=True
+                ) is not None:
                     raise ValueError(
                         f"[{source_label}] External URL disallowed inside simulator snapshot ({jpath}): {val!r}"
                     )
             if attrs.get("id") == "vpp-sim-snapshot":
                 sim_snapshot_bodies.append(body)
+        elif kind == "simulator_html":
+            for js_lit in _iter_js_string_and_template_literals(body):
+                bad_js_url = _find_simulator_external_url(js_lit, allow_multiline_proto_rel_strip=True)
+                if bad_js_url is not None:
+                    raise ValueError(
+                        f"[{source_label}] Strict zero-URL policy violated in simulator JS literal: {bad_js_url!r}"
+                    )
+            decoded_js_body = _strip_js_comments_and_decode_escapes_for_scan(body)
+            bad_js_decoded = _find_simulator_external_url(
+                decoded_js_body, allow_multiline_proto_rel_strip=False
+            )
+            if bad_js_decoded is not None:
+                raise ValueError(
+                    f"[{source_label}] Strict zero-URL policy violated in simulator JS decoded pass: {bad_js_decoded!r}"
+                )
+            bad_js_raw = _scan_simulator_js_raw_unskipped(body)
+            if bad_js_raw is not None:
+                raise ValueError(
+                    f"[{source_label}] Strict zero-URL policy violated in simulator JS raw pass: {bad_js_raw!r}"
+                )
+            if not _is_canonical_workbench_js(body):
+                raise ValueError(
+                    f"[{source_label}] Strict zero-URL policy: non-canonical <script> disallowed in simulator_html"
+                )
 
     script_count = len(script_blocks)
     if kind == "html":
@@ -830,14 +3640,13 @@ def assert_zero_sensitive_markers(
             )
         return
 
-    # simulator_html strict offline checks
-    if _ANY_HTTP_URL_RE.search(content):
-        bad_url = _ANY_HTTP_URL_RE.search(content)
-        assert bad_url is not None
-        snippet = content[max(0, bad_url.start() - 20) : bad_url.end() + 40]
-        raise ValueError(
-            f"[{source_label}] Strict zero-URL policy violated in simulator HTML: {snippet!r}"
-        )
+    # simulator_html strict offline checks (https?://, protocol-relative //host, IPv6, WHATWG tab/NL)
+    for layer_name, candidate in _iter_decoded_layers(content, kind):
+        bad_snippet = _find_simulator_external_url(candidate, allow_multiline_proto_rel_strip=False)
+        if bad_snippet is not None:
+            raise ValueError(
+                f"[{source_label}] Strict zero-URL policy violated in simulator HTML ({layer_name}): {bad_snippet!r}"
+            )
 
     if len(sim_snapshot_bodies) != 1:
         raise ValueError(
@@ -956,7 +3765,7 @@ def _atomic_write_bytes(target: Path, data: bytes) -> None:
             os.fsync(handle.fileno())
         os.chmod(tmp_path, 0o644)
         os.replace(tmp_path, target)
-    except Exception:
+    except BaseException:
         if tmp_path.exists():
             tmp_path.unlink()
         raise

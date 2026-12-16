@@ -11,6 +11,7 @@ import math
 import os
 import re
 import stat
+import unicodedata
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Tuple, Union
@@ -97,9 +98,11 @@ def _sanitize_tui_text(value: Any, *, single_line: bool = True) -> str:
     text = _ESC_SEQ_RE.sub("", text)
     if single_line:
         text = text.replace("\r", " ").replace("\n", " ").replace("\t", " ")
-        return _SINGLE_LINE_CTRL_RE.sub("", text)
+        text = _SINGLE_LINE_CTRL_RE.sub("", text)
+        return "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
     text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\t", "  ")
-    return _MULTI_LINE_CTRL_RE.sub("", text)
+    text = _MULTI_LINE_CTRL_RE.sub("", text)
+    return "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
 
 _DEFAULT_CSS = """
 Screen {

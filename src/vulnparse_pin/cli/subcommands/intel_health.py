@@ -50,7 +50,7 @@ def _open_regular_ro_stream(path: Path) -> Any:
             raise ValueError(f"Non-regular file refused: {path}")
         if os.name == "posix" and (st.st_mode & 0o444) == 0:
             raise PermissionError(f"File is not readable: {path}")
-    except Exception:
+    except BaseException:
         os.close(fd)
         raise
     return os.fdopen(fd, "rb")

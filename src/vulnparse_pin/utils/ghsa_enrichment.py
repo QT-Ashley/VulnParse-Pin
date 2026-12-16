@@ -746,7 +746,7 @@ class GHSAEnrichmentSource:
                     f.write(serialized)
                     f.flush()
                 os.replace(str(tmp_path), str(sig_path))
-            except Exception:
+            except BaseException:
                 if fd >= 0:
                     try:
                         os.close(fd)

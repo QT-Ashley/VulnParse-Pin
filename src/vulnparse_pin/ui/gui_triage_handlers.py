@@ -17,9 +17,12 @@ import stat
 import tarfile
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Tuple
+import zipfile
 import zlib
 
+from vulnparse_pin import __version__
 from vulnparse_pin.app.output import _append_rechained_ledger_events_to_db
+from vulnparse_pin.core.apppaths import AppPaths
 from vulnparse_pin.cli.subcommands.triage_pack_verify_cmd import (
     _build_decision_entries_from_clean_bundle,
     _normalize_digest_hex,
@@ -27,28 +30,39 @@ from vulnparse_pin.cli.subcommands.triage_pack_verify_cmd import (
 )
 from vulnparse_pin.core.assets_context import (
     assert_fragment_target_not_protected,
+    load_cfg_yaml_protected_targets_from_dir,
+    safe_unlink_lockfile_if_unheld,
     upsert_decision,
     validate_safe_fragment_id,
     write_decision_fragment,
 )
 from vulnparse_pin.core.classes.decision_reasons import DecisionReasonCodes
 from vulnparse_pin.core.classes.execution_manifest import LedgerService
-from vulnparse_pin.core.deferral_tx import snapshot_db_run_state
+from vulnparse_pin.core.deferral_tx import restore_db_run_snapshot, snapshot_db_run_state
 from vulnparse_pin.core.handoff import (
     _atomic_restore_bytes,
     _cleanup_missing_dirs,
+    _cleanup_shared_missing_dirs,
     _collect_missing_dirs,
     _safe_unlink_regular_file,
     _snapshot_existing_regular_bytes,
+    regular_file_matches_snapshot_strict,
+    safe_rmdir_pinned,
 )
 from vulnparse_pin.io.pfhandler import FilePathError, _UMASK_LOCK
 from vulnparse_pin.mcp.handlers.common import (
     _HANDOFF_ID_RE,
     _parse_bool_strict,
     _parse_bounded_int,
+    _parse_future_iso_expiry,
     _resolve_run_id,
 )
-from vulnparse_pin.storage.db import _check_no_symlinks_or_loops
+from vulnparse_pin.storage.db import (
+    _check_no_symlinks_or_loops,
+    _dir_fd_supported,
+    mkdir_parents_pinned,
+    open_dir_pinned_nofollow,
+)
 from vulnparse_pin.storage.repositories import (
     _table_exists,
     get_triage_run,
@@ -65,10 +79,13 @@ from vulnparse_pin.triage import (
 )
 from vulnparse_pin.triage.packager import (
     MAX_ARCHIVE_MEMBERS,
+    MAX_COMPRESSION_RATIO,
     VALID_FAIL_ON_MODES,
+    _COPY_CHUNK_BYTES,
     _MAX_SEALED_BUNDLE_FILES,
     _check_decompression_limits,
     _open_regular_archive_fd,
+    _record_archive_member_collision_free,
     _validate_archive_member_relpath,
 )
 from vulnparse_pin.triage.playbook_loader import safe_read_regular_bytes
@@ -247,14 +264,38 @@ def _assert_no_hardlink(st: os.stat_result, path: Path, *, label: str) -> None:
         )
 
 
+def _verify_parent_dir_unchanged(
+    parent_path: Path,
+    expected_parent_stat: Optional[os.stat_result],
+    *,
+    label: str,
+) -> None:
+    if expected_parent_stat is None or os.name != "posix":
+        return
+    chk_fd = open_dir_pinned_nofollow(parent_path, label=f"{label} parent", error_cls=FilePathError)
+    try:
+        st_cur = os.fstat(chk_fd)
+    finally:
+        os.close(chk_fd)
+    if not stat.S_ISDIR(st_cur.st_mode) or (st_cur.st_dev, st_cur.st_ino) != (
+        expected_parent_stat.st_dev,
+        expected_parent_stat.st_ino,
+    ):
+        raise FilePathError(
+            f"Refusing {label}: ancestor directory changed or became a symlink during open."
+        )
+
+
 def _read_bundle_regular_file_no_hardlink(
     target_file: Path,
     *,
+    parent_fd: Optional[int] = None,
+    expected_parent_stat: Optional[os.stat_result] = None,
     expected_stat: Optional[os.stat_result] = None,
     max_bytes: int,
     label: str,
 ) -> bytes:
-    """Open with O_NOFOLLOW, verify fstat regular/no-hardlink/same-inode, and read bounded bytes."""
+    """Open with dir_fd + O_NOFOLLOW, verify parent stability + fstat regular/no-hardlink/same-inode, and read bounded bytes."""
     open_flags = (
         os.O_RDONLY
         | getattr(os, "O_NOFOLLOW", 0)
@@ -262,8 +303,14 @@ def _read_bundle_regular_file_no_hardlink(
         | getattr(os, "O_CLOEXEC", 0)
         | getattr(os, "O_BINARY", 0)
     )
+    use_dir_fd = parent_fd is not None and parent_fd >= 0 and os.open in os.supports_dir_fd
+    if not use_dir_fd:
+        _verify_parent_dir_unchanged(target_file.parent, expected_parent_stat, label=label)
     try:
-        fd = os.open(str(target_file), open_flags)
+        if use_dir_fd:
+            fd = os.open(target_file.name, open_flags, dir_fd=parent_fd)
+        else:
+            fd = os.open(str(target_file), open_flags)
     except OSError as exc:
         if exc.errno in (errno.ELOOP, getattr(errno, "EMLINK", errno.ELOOP)):
             raise FilePathError(f"Refusing symlink {label}: {target_file.name}") from exc
@@ -272,6 +319,7 @@ def _read_bundle_regular_file_no_hardlink(
         raise FilePathError(f"Unable to open {label} '{target_file.name}': {exc}") from exc
 
     try:
+        _verify_parent_dir_unchanged(target_file.parent, expected_parent_stat, label=label)
         fst = os.fstat(fd)
         if not stat.S_ISREG(fst.st_mode):
             raise FilePathError(f"Refusing non-regular {label}: {target_file.name}")
@@ -526,6 +574,16 @@ class _BoundedDecompressReader:
         return bytes(out)
 
 
+def _lstat_or_none_file_path_err(path: Path, *, label: str) -> Optional[os.stat_result]:
+    """Perform os.lstat returning None only on FileNotFoundError; normalize other OSErrors to FilePathError."""
+    try:
+        return os.lstat(str(path))
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise FilePathError(f"Could not inspect {label}: {path.name} ({exc})") from exc
+
+
 class GuiTriageHandlersMixin:
     """Mixin adding BOD 26-04 Forensic Triage RPCs to ``VppGuiApp``."""
 
@@ -538,7 +596,46 @@ class GuiTriageHandlersMixin:
             cand = self._default_config_dir() / cand
         return cand
 
-    def _gui_triage_protected_sets(self) -> Tuple[set[Path], set[Path]]:
+    def _gui_triage_active_cfg_dirs(self) -> List[Path]:
+        db_res = Path(self.config.db_path).expanduser().resolve(strict=False)
+        base_res = self._default_config_dir().resolve(strict=False)
+        cands: List[Optional[Path]] = [
+            base_res,
+            db_res.parent,
+            self.config.workspace_root,
+            getattr(self.pfh, "root_dir", None),
+            self.dispatcher._resolve_active_app_paths().config_dir,
+            AppPaths.resolve(portable=bool(getattr(self.dispatcher.config, "portable", False))).config_dir,
+            AppPaths.resolve(portable=True).config_dir,
+            db_res.parent / "data" / "versions" / __version__ / "config",
+        ]
+        if self.config.workspace_root is not None:
+            ws_res = Path(self.config.workspace_root).expanduser().resolve(strict=False)
+            cands.append(ws_res / "data" / "versions" / __version__ / "config")
+        seen: set[Path] = set()
+        out: List[Path] = []
+        for item in cands:
+            if item is None:
+                continue
+            r = Path(item).expanduser().resolve(strict=False)
+            if r not in seen:
+                seen.add(r)
+                out.append(r)
+        return out
+
+    def _gui_triage_cfg_yaml_protected(self) -> Tuple[set[Path], set[Path], set[Path]]:
+        cfg_dirs = self._gui_triage_active_cfg_dirs()
+        p_paths, p_dirs, dec_dirs = load_cfg_yaml_protected_targets_from_dir(
+            search_dirs=cfg_dirs,
+            anchor_bases=cfg_dirs,
+        )
+        return set(p_paths), set(p_dirs), set(dec_dirs)
+
+    def _gui_triage_protected_sets(
+        self,
+        *,
+        cfg_targets: Optional[Tuple[set[Path], set[Path], set[Path]]] = None,
+    ) -> Tuple[set[Path], set[Path]]:
         db_res = Path(self.config.db_path).expanduser().resolve(strict=False)
         protected_paths: set[Path] = {
             db_res,
@@ -559,12 +656,22 @@ class GuiTriageHandlersMixin:
             protected_paths.add(base_res / name)
         protected_dirs.add(base_res / "assets.d")
         protected_dirs.add(base_res / "decisions.d")
+        for cfg_dir in self._gui_triage_active_cfg_dirs():
+            for name in ("config.yaml", "scoring.json", "tn_triage.json"):
+                protected_paths.add(cfg_dir / name)
         for cfg_p in (self.config.assets_path, self.config.decisions_path):
             if cfg_p is not None:
                 c_res = Path(cfg_p).expanduser().resolve(strict=False)
                 protected_paths.add(c_res)
-                if c_res.is_dir() or c_res.name.endswith(".d"):
+                st_c = _lstat_or_none_file_path_err(c_res, label="workspace config path")
+                if (st_c is not None and stat.S_ISDIR(st_c.st_mode)) or c_res.name.endswith(".d"):
                     protected_dirs.add(c_res)
+        cfg_prot_paths, cfg_prot_dirs, cfg_dec_dirs = (
+            cfg_targets if cfg_targets is not None else self._gui_triage_cfg_yaml_protected()
+        )
+        protected_paths.update(cfg_prot_paths)
+        protected_dirs.update(cfg_prot_dirs)
+        protected_dirs.update(cfg_dec_dirs)
         return protected_paths, protected_dirs
 
     def _assert_not_protected_triage_target(
@@ -575,11 +682,28 @@ class GuiTriageHandlersMixin:
         allow_decisions_d: bool = False,
     ) -> None:
         resolved = candidate.expanduser().resolve(strict=False)
-        protected_paths, protected_dirs = self._gui_triage_protected_sets()
+        cfg_targets = self._gui_triage_cfg_yaml_protected()
+        cfg_prot_paths, cfg_prot_dirs, cfg_dec_dirs = cfg_targets
+        protected_paths, protected_dirs = self._gui_triage_protected_sets(cfg_targets=cfg_targets)
         if resolved in protected_paths:
             raise FilePathError(f"Refusing protected workspace path for {label}: {candidate.name}")
+        for anc in (resolved, *resolved.parents):
+            anc_low = anc.name.lower()
+            if anc_low == "assets.d":
+                raise FilePathError(
+                    f"Refusing protected workspace directory for {label}: {anc.name}"
+                )
+            if not allow_decisions_d and anc_low == "decisions.d":
+                raise FilePathError(
+                    f"Refusing protected workspace directory for {label}: {anc.name}"
+                )
         for pdir in protected_dirs:
-            if allow_decisions_d and pdir.name.lower() == "decisions.d":
+            if (
+                allow_decisions_d
+                and pdir not in cfg_prot_paths
+                and pdir not in cfg_prot_dirs
+                and (pdir.name.lower() == "decisions.d" or pdir in cfg_dec_dirs)
+            ):
                 continue
             if resolved == pdir or resolved.is_relative_to(pdir):
                 raise FilePathError(
@@ -606,8 +730,8 @@ class GuiTriageHandlersMixin:
         norm = self.pfh.normalize(raw_path)
         if self.pfh.enforce_roots_on_write:
             self.pfh._assert_within_roots(norm, label)
-        if os.path.lexists(str(norm)):
-            st = os.lstat(str(norm))
+        st = _lstat_or_none_file_path_err(norm, label=label)
+        if st is not None:
             if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
                 raise FilePathError(f"{label} exists and is not a directory: {norm.name}")
         self._assert_not_protected_triage_target(norm, label=label, allow_decisions_d=False)
@@ -619,8 +743,8 @@ class GuiTriageHandlersMixin:
         norm = self.pfh.normalize(raw_path)
         if self.pfh.enforce_roots_on_write:
             self.pfh._assert_within_roots(norm, label)
-        if os.path.lexists(str(norm)):
-            st = os.lstat(str(norm))
+        st = _lstat_or_none_file_path_err(norm, label=label)
+        if st is not None:
             if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
                 raise FilePathError(f"Refusing non-regular or symlink file for {label}: {norm.name}")
         self._assert_not_protected_triage_target(norm, label=label, allow_decisions_d=False)
@@ -658,6 +782,30 @@ class GuiTriageHandlersMixin:
             return None
         return None
 
+    def _resolve_effective_triage_run_id(self, args: Dict[str, Any]) -> Any:
+        raw = args.get("run_id")
+        if raw is None:
+            return self.config.run_id
+        if isinstance(raw, str) and not raw.strip():
+            return self.config.run_id if self.config.run_id is not None else raw
+        return raw
+
+    def _resolve_strict_run_scope(self, args: Dict[str, Any]) -> Optional[str]:
+        """Return strict run_id scope from explicit request arg or pinned GuiServerConfig.run_id."""
+        raw_explicit = args.get("run_id") if "run_id" in args else None
+        if raw_explicit is not None and str(raw_explicit).strip():
+            return str(raw_explicit).strip()
+        cfg_run = getattr(self.config, "run_id", None)
+        if isinstance(cfg_run, str) and cfg_run.strip():
+            return cfg_run.strip()
+        return None
+
+    def _resolve_expected_run_id_in_db(self, strict_run_id: str) -> str:
+        with self._exec_lock:
+            with self.dispatcher._open_db_ro() as db:
+                resolved, _, _ = _resolve_run_id(db, strict_run_id)
+                return str(resolved)
+
     def _lookup_triage_bundle_path_by_id(
         self,
         triage_id: str,
@@ -675,9 +823,9 @@ class GuiTriageHandlersMixin:
                 if run_id is not None and str(run_id).strip():
                     resolved_run_id, _, _ = _resolve_run_id(db, str(run_id).strip())
                 row = get_triage_run(db, triage_id=tid, run_id=resolved_run_id)
-                if row is None and resolved_run_id is not None:
-                    row = get_triage_run(db, triage_id=tid)
         if row is None:
+            if resolved_run_id is not None:
+                raise FileNotFoundError(f"Triage run '{tid}' not found in run '{resolved_run_id}'.")
             raise FileNotFoundError(f"Triage run '{tid}' not found in DuckDB workspace.")
         raw_bundle = str(row.get("bundle_path") or "").strip()
         if not raw_bundle:
@@ -699,9 +847,12 @@ class GuiTriageHandlersMixin:
         self.pfh._assert_not_forbidden_symlink(bundle_path, "triage bundle path", op="read")
         if getattr(self.pfh, "allowed_roots", None):
             self.pfh._assert_within_roots(self.pfh.normalize(bundle_path), "triage bundle path")
-        if not os.path.lexists(str(bundle_path)):
-            raise FileNotFoundError(f"Triage bundle path does not exist: {bundle_path}")
-        st = os.lstat(str(bundle_path))
+        try:
+            st = os.lstat(str(bundle_path))
+        except FileNotFoundError as exc:
+            raise FileNotFoundError(f"Triage bundle path does not exist: {bundle_path}") from exc
+        except OSError as exc:
+            raise FilePathError(f"Could not inspect triage bundle path: {exc}") from exc
         if stat.S_ISLNK(st.st_mode):
             raise FilePathError(f"Refusing symlink triage bundle path: {bundle_path}")
 
@@ -710,7 +861,10 @@ class GuiTriageHandlersMixin:
                 bundle_path = self._authorize_gui_read_path(
                     bundle_path.parent, label="triage bundle directory"
                 )
-                st = os.lstat(str(bundle_path))
+                try:
+                    st = os.lstat(str(bundle_path))
+                except OSError as exc:
+                    raise FilePathError(f"Could not inspect triage bundle directory: {exc}") from exc
             elif _is_targz_path(bundle_path):
                 return self._inspect_targz_bundle(bundle_path, requested_rel=requested_rel)
             elif bundle_path.name.lower().endswith((".tar", ".zip")):
@@ -729,76 +883,74 @@ class GuiTriageHandlersMixin:
         available: List[str] = []
         walk_visited = 0
         regular_file_count = 0
-        for top_name in sorted(_INSPECT_TOP_FILES):
-            cand = auth_dir / top_name
-            if os.path.lexists(str(cand)):
+        # Bounded full-tree integrity walk across 100% of subdirectories and depths:
+        # enforces whole-bundle fail-closed rejection of symlinks, hardlinks, and special files
+        # (100% parity with _inspect_targz_bundle and packager._list_bundle_dir_files_safe) while
+        # populating `available` strictly per the allowlisted layout and depth cap.
+        walk_stack: List[Tuple[Path, Tuple[str, ...], bool]] = [(auth_dir, (), False)]
+        while walk_stack:
+            cur_dir, rel_parts, allow_art_branch = walk_stack.pop()
+            try:
+                entries = sorted(os.listdir(cur_dir))
+            except OSError as exc:
+                scope_lbl = "/".join(rel_parts) if rel_parts else "triage bundle directory"
+                raise FilePathError(f"Could not list triage bundle directory '{scope_lbl}': {exc}") from exc
+            subdirs_to_push: List[Tuple[Path, Tuple[str, ...], bool]] = []
+            for entry in entries:
                 walk_visited += 1
                 if walk_visited > _MAX_INSPECT_WALK_ENTRIES:
                     raise ValueError("Bundle directory exceeds maximum member count for inspection.")
-                st_c = os.lstat(str(cand))
-                if stat.S_ISREG(st_c.st_mode) and not stat.S_ISLNK(st_c.st_mode):
+                child = cur_dir / entry
+                child_parts = rel_parts + (entry,)
+                rel_str = "/".join(child_parts)
+                try:
+                    st_ch = os.lstat(str(child))
+                except OSError as exc:
+                    raise FilePathError(
+                        f"Could not inspect triage bundle entry '{rel_str}': {exc}"
+                    ) from exc
+                if stat.S_ISLNK(st_ch.st_mode):
+                    raise FilePathError(f"Refusing symlink inside triage bundle: {rel_str}")
+                if stat.S_ISREG(st_ch.st_mode):
+                    if len(rel_parts) == 0 and entry in ("guides", "scripts", "artifacts"):
+                        raise FilePathError(f"Refusing non-directory '{entry}' inside triage bundle.")
+                    _assert_no_hardlink(st_ch, child, label=f"triage artifact '{rel_str}'")
                     regular_file_count += 1
                     if regular_file_count > _MAX_INSPECT_REGULAR_FILES:
                         raise ValueError("Bundle directory exceeds maximum member count for inspection.")
-                    available.append(top_name)
-        for sub_name in ("guides", "scripts"):
-            sub_dir = auth_dir / sub_name
-            if os.path.lexists(str(sub_dir)):
-                st_s = os.lstat(str(sub_dir))
-                if stat.S_ISDIR(st_s.st_mode) and not stat.S_ISLNK(st_s.st_mode):
-                    for fname in sorted(os.listdir(sub_dir)):
-                        walk_visited += 1
-                        if walk_visited > _MAX_INSPECT_WALK_ENTRIES:
-                            raise ValueError("Bundle directory exceeds maximum member count for inspection.")
-                        child = sub_dir / fname
-                        st_ch = os.lstat(str(child))
-                        if stat.S_ISREG(st_ch.st_mode) and not stat.S_ISLNK(st_ch.st_mode):
-                            regular_file_count += 1
-                            if regular_file_count > _MAX_INSPECT_REGULAR_FILES:
-                                raise ValueError("Bundle directory exceeds maximum member count for inspection.")
-                            rel = f"{sub_name}/{fname}"
-                            if _is_allowed_inspect_rel_path(rel):
-                                available.append(rel)
-
-        art_root = auth_dir / "artifacts"
-        if os.path.lexists(str(art_root)):
-            st_art = os.lstat(str(art_root))
-            if stat.S_ISDIR(st_art.st_mode) and not stat.S_ISLNK(st_art.st_mode):
-                walk_stack: List[Tuple[Path, Tuple[str, ...]]] = [(art_root, ("artifacts",))]
-                while walk_stack:
-                    cur_dir, rel_parts = walk_stack.pop()
-                    if len(rel_parts) >= _MAX_ARTIFACT_INSPECT_PARTS:
-                        continue
-                    try:
-                        entries = sorted(os.listdir(cur_dir))
-                    except OSError:
-                        continue
-                    subdirs_to_push: List[Tuple[Path, Tuple[str, ...]]] = []
-                    for entry in entries:
-                        walk_visited += 1
-                        if walk_visited > _MAX_INSPECT_WALK_ENTRIES:
-                            raise ValueError("Bundle directory exceeds maximum member count for inspection.")
-                        child = cur_dir / entry
-                        try:
-                            st_ch = os.lstat(str(child))
-                        except OSError:
-                            continue
-                        if stat.S_ISLNK(st_ch.st_mode):
-                            continue
-                        if stat.S_ISREG(st_ch.st_mode):
-                            regular_file_count += 1
-                            if regular_file_count > _MAX_INSPECT_REGULAR_FILES:
-                                raise ValueError("Bundle directory exceeds maximum member count for inspection.")
-                            if _SAFE_SUB_FILENAME_RE.fullmatch(entry):
-                                rel = "/".join(rel_parts + (entry,))
-                                if _is_allowed_inspect_rel_path(rel):
-                                    available.append(rel)
-                        elif stat.S_ISDIR(st_ch.st_mode) and _SAFE_SUB_FILENAME_RE.fullmatch(entry):
-                            child_parts = rel_parts + (entry,)
-                            if len(child_parts) < _MAX_ARTIFACT_INSPECT_PARTS:
-                                subdirs_to_push.append((child, child_parts))
-                    for item in reversed(subdirs_to_push):
-                        walk_stack.append(item)
+                    if len(rel_parts) == 0:
+                        if entry in _INSPECT_TOP_FILES:
+                            available.append(entry)
+                    elif len(rel_parts) == 1 and rel_parts[0] in ("guides", "scripts"):
+                        if _is_allowed_inspect_rel_path(rel_str):
+                            available.append(rel_str)
+                    elif (
+                        allow_art_branch
+                        and len(child_parts) <= _MAX_ARTIFACT_INSPECT_PARTS
+                        and _SAFE_SUB_FILENAME_RE.fullmatch(entry)
+                    ):
+                        if _is_allowed_inspect_rel_path(rel_str):
+                            available.append(rel_str)
+                elif stat.S_ISDIR(st_ch.st_mode):
+                    if len(rel_parts) == 0 and entry in _INSPECT_TOP_FILES:
+                        raise FilePathError(
+                            f"Refusing directory at expected triage bundle file '{entry}'."
+                        )
+                    if len(rel_parts) == 1 and rel_parts[0] in ("guides", "scripts"):
+                        raise FilePathError(
+                            f"Refusing non-regular entry inside triage bundle '{rel_parts[0]}': {entry}"
+                        )
+                    if len(rel_parts) == 0:
+                        next_allow_art = entry == "artifacts"
+                    else:
+                        next_allow_art = allow_art_branch and bool(_SAFE_SUB_FILENAME_RE.fullmatch(entry))
+                    subdirs_to_push.append((child, child_parts, next_allow_art))
+                else:
+                    raise FilePathError(
+                        f"Refusing non-regular special file inside triage bundle: {rel_str}"
+                    )
+            for item in reversed(subdirs_to_push):
+                walk_stack.append(item)
 
         available = _sort_inspect_available_files(available)
 
@@ -814,10 +966,15 @@ class GuiTriageHandlersMixin:
                 cand_p = auth_dir / Path(*cand_rel.split("/"))
                 try:
                     st_cand = os.lstat(str(cand_p))
-                except OSError:
+                except FileNotFoundError:
                     continue
+                except OSError as exc:
+                    raise FilePathError(
+                        f"Could not inspect triage artifact '{cand_rel}': {exc}"
+                    ) from exc
                 if stat.S_ISLNK(st_cand.st_mode) or not stat.S_ISREG(st_cand.st_mode):
-                    continue
+                    raise FilePathError(f"Refusing symlink or non-regular triage artifact: {cand_rel}")
+                _assert_no_hardlink(st_cand, cand_p, label=f"triage artifact '{cand_rel}'")
                 if int(st_cand.st_size) <= _MAX_INSPECT_BYTES:
                     selected_rel = cand_rel
                     break
@@ -839,19 +996,52 @@ class GuiTriageHandlersMixin:
             self.pfh._assert_within_roots(
                 self.pfh.normalize(target_file), f"triage artifact '{selected_rel}'"
             )
-        if not os.path.lexists(str(target_file)):
-            raise FileNotFoundError(f"Triage artifact '{selected_rel}' not found in bundle.")
-        st_tf = os.lstat(str(target_file))
-        if stat.S_ISLNK(st_tf.st_mode) or not stat.S_ISREG(st_tf.st_mode):
-            raise FilePathError(f"Refusing non-regular or symlink triage artifact: {selected_rel}")
-        _assert_no_hardlink(st_tf, target_file, label=f"triage artifact '{selected_rel}'")
+        parent_fd = -1
+        st_parent: Optional[os.stat_result] = None
+        try:
+            if os.name == "posix":
+                try:
+                    parent_fd = open_dir_pinned_nofollow(
+                        target_file.parent,
+                        label=f"triage artifact '{selected_rel}' parent",
+                        error_cls=FilePathError,
+                    )
+                except FileNotFoundError as exc:
+                    raise FileNotFoundError(f"Triage artifact '{selected_rel}' not found in bundle.") from exc
+                except OSError as exc:
+                    raise FilePathError(
+                        f"Could not access triage artifact '{selected_rel}' parent: {exc}"
+                    ) from exc
+                st_parent = os.fstat(parent_fd)
+            try:
+                if parent_fd >= 0 and _dir_fd_supported(os.lstat):
+                    st_tf = os.lstat(target_file.name, dir_fd=parent_fd)
+                else:
+                    st_tf = os.lstat(str(target_file))
+            except FileNotFoundError as exc:
+                raise FileNotFoundError(f"Triage artifact '{selected_rel}' not found in bundle.") from exc
+            except OSError as exc:
+                raise FilePathError(
+                    f"Could not inspect triage artifact '{selected_rel}': {exc}"
+                ) from exc
+            if stat.S_ISLNK(st_tf.st_mode) or not stat.S_ISREG(st_tf.st_mode):
+                raise FilePathError(f"Refusing non-regular or symlink triage artifact: {selected_rel}")
+            _assert_no_hardlink(st_tf, target_file, label=f"triage artifact '{selected_rel}'")
 
-        raw_bytes = _read_bundle_regular_file_no_hardlink(
-            target_file,
-            expected_stat=st_tf,
-            max_bytes=_MAX_INSPECT_BYTES,
-            label=f"triage artifact '{selected_rel}'",
-        )
+            raw_bytes = _read_bundle_regular_file_no_hardlink(
+                target_file,
+                parent_fd=parent_fd if parent_fd >= 0 else None,
+                expected_parent_stat=st_parent,
+                expected_stat=st_tf,
+                max_bytes=_MAX_INSPECT_BYTES,
+                label=f"triage artifact '{selected_rel}'",
+            )
+        finally:
+            if parent_fd >= 0:
+                try:
+                    os.close(parent_fd)
+                except OSError:
+                    pass
         return {
             "bundle_path": str(auth_dir),
             "available_files": available,
@@ -880,7 +1070,8 @@ class GuiTriageHandlersMixin:
                         f"Archive exceeds {_MAX_ARCHIVE_INSPECT_BYTES} byte inspector cap: {archive_path.name}"
                     )
                 available: List[str] = []
-                seen_rel: set[str] = set()
+                seen_files_cf: set[str] = set()
+                seen_dirs_cf: set[str] = set()
                 best_rel: Optional[str] = None
                 best_rank: Optional[int] = None
                 best_data: Optional[bytes] = None
@@ -919,11 +1110,18 @@ class GuiTriageHandlersMixin:
                             rel = _validate_archive_member_relpath(
                                 member.name, allow_empty_dir=member.isdir()
                             )
-                            if rel is None or member.isdir() or not _is_allowed_inspect_rel_path(rel):
+                            if rel is None:
                                 continue
-                            if rel not in seen_rel:
-                                seen_rel.add(rel)
-                                available.append(rel)
+                            _record_archive_member_collision_free(
+                                rel,
+                                is_dir=member.isdir(),
+                                raw_name=member.name,
+                                seen_files_cf=seen_files_cf,
+                                seen_dirs_cf=seen_dirs_cf,
+                            )
+                            if member.isdir() or not _is_allowed_inspect_rel_path(rel):
+                                continue
+                            available.append(rel)
 
                             want_read = False
                             cand_rank = 0
@@ -1000,232 +1198,197 @@ class GuiTriageHandlersMixin:
     ) -> int:
         status_u = str(status or "").strip().upper()
         with self._exec_lock:
-            with self.dispatcher._open_db_rw() as rw_db:
-                db_snapshot = snapshot_db_run_state(
-                    rw_db,
-                    run_id,
-                    run_columns=(),
-                    tables=("ledger_events",),
-                )
-                prev_row: Optional[Tuple[Tuple[str, ...], Tuple[Any, ...]]] = None
-                if _table_exists(rw_db.conn, "triage_runs"):
-                    cur_prev = rw_db.execute(
-                        "SELECT * FROM triage_runs WHERE run_id = ? AND triage_id = ?",
-                        [run_id, triage_id],
-                    )
-                    raw_prev = cur_prev.fetchone()
-                    if raw_prev is not None and cur_prev.description:
-                        prev_row = (
-                            tuple(str(d[0]) for d in cur_prev.description),
-                            tuple(raw_prev),
-                        )
-
-                incoming_integrity = (
-                    manifest.get("integrity") if isinstance(manifest.get("integrity"), dict) else {}
-                )
-                existing = get_triage_run(rw_db, triage_id=triage_id, run_id=run_id)
-                if existing is None:
-                    if plan is None:
-                        raise ValueError(
-                            f"Triage run '{triage_id}' (run '{run_id}') not found in DuckDB and no sealed plan is available."
-                        )
-                    if status_u == "VERIFIED" and (
-                        incoming_integrity.get("signature_alg") != "hmac-sha256"
-                        or not hmac_verified
-                        or not _normalize_digest_hex(incoming_integrity.get("hmac_sha256"))
-                    ):
-                        raise ValueError(
-                            f"Refusing to record VERIFIED status for unregistered triage run '{triage_id}' "
-                            f"(run '{run_id}') without a verified HMAC-SHA256 signature "
-                            f"(configure {TRIAGE_HMAC_ENV} or pre-register the triage plan in DuckDB)."
-                        )
-                    _validate_unregistered_triage_backfill(
+            self.dispatcher._prevalidate_db_run(run_id, require_runs=True)
+            db_snapshot = None
+            mutated_in_db = False
+            rolled_back = False
+            appended_count = 0
+            try:
+                with self.dispatcher._open_db_rw() as rw_db:
+                    db_snapshot = snapshot_db_run_state(
                         rw_db,
-                        run_id=run_id,
-                        triage_id=triage_id,
-                        plan=plan,
-                        manifest=manifest,
-                    )
-                else:
-                    if status_u == "VERIFIED" and not isinstance(plan, dict):
-                        raise ValueError(
-                            "Refusing to record VERIFIED status without verified sealed triage_plan.json."
-                        )
-                    stored_assets = {
-                        str(x).strip()
-                        for x in (existing.get("target_asset_ids") or [])
-                        if str(x or "").strip()
-                    }
-                    stored_findings = {
-                        str(x).strip()
-                        for x in (existing.get("target_finding_ids") or [])
-                        if str(x or "").strip()
-                    }
-                    incoming_scope = manifest.get("scope") if isinstance(manifest.get("scope"), dict) else {}
-                    incoming_assets = {
-                        str(x).strip()
-                        for x in (incoming_scope.get("asset_ids") or [])
-                        if str(x or "").strip()
-                    }
-                    incoming_findings = {
-                        str(x).strip()
-                        for x in (incoming_scope.get("finding_ids") or [])
-                        if str(x or "").strip()
-                    }
-                    if incoming_assets != stored_assets or incoming_findings != stored_findings:
-                        raise ValueError(
-                            f"Refusing to update triage run '{triage_id}' (run '{run_id}'): "
-                            "manifest scope asset_ids/finding_ids do not match stored triage plan scope."
-                        )
-
-                    existing_status = str(existing.get("status") or "").strip().upper()
-                    if status_u == "PACKED" and existing_status in ("PACKED", "VERIFIED"):
-                        raise ValueError(
-                            f"Refusing to overwrite already-{existing_status} triage run '{triage_id}' "
-                            f"(run '{run_id}'): compile a new triage plan for subsequent collection waves."
-                        )
-
-                    existing_manifest = (
-                        existing.get("manifest") if isinstance(existing.get("manifest"), dict) else {}
-                    )
-                    existing_integrity = (
-                        existing_manifest.get("integrity")
-                        if isinstance(existing_manifest.get("integrity"), dict)
-                        else {}
+                        run_id,
+                        run_columns=(),
+                        tables=("triage_runs", "ledger_events"),
                     )
 
-                    if require_existing_digest_match or status_u == "VERIFIED":
-                        stored_sha = _normalize_digest_hex(existing.get("manifest_sha256"))
-                        incoming_sha = _normalize_digest_hex(incoming_integrity.get("payload_sha256"))
-                        if stored_sha:
-                            if not incoming_sha or not hmac.compare_digest(stored_sha, incoming_sha):
-                                raise ValueError(
-                                    f"Refusing to overwrite already-packed triage run '{triage_id}' "
-                                    f"(run '{run_id}'): verified manifest payload_sha256 disagrees with "
-                                    "stored manifest_sha256."
-                                )
-                        if (
-                            existing_integrity.get("signature_alg") == "hmac-sha256"
-                            and incoming_integrity.get("signature_alg") != "hmac-sha256"
+                    incoming_integrity = (
+                        manifest.get("integrity") if isinstance(manifest.get("integrity"), dict) else {}
+                    )
+                    existing = get_triage_run(rw_db, triage_id=triage_id, run_id=run_id)
+                    if existing is None:
+                        if plan is None:
+                            raise ValueError(
+                                f"Triage run '{triage_id}' (run '{run_id}') not found in DuckDB and no sealed plan is available."
+                            )
+                        if status_u == "VERIFIED" and (
+                            incoming_integrity.get("signature_alg") != "hmac-sha256"
+                            or not hmac_verified
+                            or not _normalize_digest_hex(incoming_integrity.get("hmac_sha256"))
                         ):
                             raise ValueError(
-                                f"Refusing to overwrite signed triage run '{triage_id}' "
-                                f"(run '{run_id}') with an unsigned manifest."
+                                f"Refusing to record VERIFIED status for unregistered triage run '{triage_id}' "
+                                f"(run '{run_id}') without a verified HMAC-SHA256 signature "
+                                f"(configure {TRIAGE_HMAC_ENV} or pre-register the triage plan in DuckDB)."
                             )
-                        if (
-                            existing_integrity.get("signature_alg") == "hmac-sha256"
-                            or incoming_integrity.get("signature_alg") == "hmac-sha256"
-                        ):
-                            if not hmac_verified:
-                                raise ValueError(
-                                    f"Refusing to record VERIFIED status for HMAC-signed triage run '{triage_id}' "
-                                    f"(run '{run_id}') without verifying its HMAC signature (configure {TRIAGE_HMAC_ENV})."
-                                )
-                            existing_mac = _normalize_digest_hex(existing_integrity.get("hmac_sha256"))
-                            incoming_mac = _normalize_digest_hex(incoming_integrity.get("hmac_sha256"))
-                            if existing_mac and (
-                                not incoming_mac or not hmac.compare_digest(existing_mac, incoming_mac)
+                        _validate_unregistered_triage_backfill(
+                            rw_db,
+                            run_id=run_id,
+                            triage_id=triage_id,
+                            plan=plan,
+                            manifest=manifest,
+                        )
+                    else:
+                        if status_u == "VERIFIED" and not isinstance(plan, dict):
+                            raise ValueError(
+                                "Refusing to record VERIFIED status without verified sealed triage_plan.json."
+                            )
+                        stored_assets = {
+                            str(x).strip()
+                            for x in (existing.get("target_asset_ids") or [])
+                            if str(x or "").strip()
+                        }
+                        stored_findings = {
+                            str(x).strip()
+                            for x in (existing.get("target_finding_ids") or [])
+                            if str(x or "").strip()
+                        }
+                        incoming_scope = manifest.get("scope") if isinstance(manifest.get("scope"), dict) else {}
+                        incoming_assets = {
+                            str(x).strip()
+                            for x in (incoming_scope.get("asset_ids") or [])
+                            if str(x or "").strip()
+                        }
+                        incoming_findings = {
+                            str(x).strip()
+                            for x in (incoming_scope.get("finding_ids") or [])
+                            if str(x or "").strip()
+                        }
+                        if incoming_assets != stored_assets or incoming_findings != stored_findings:
+                            raise ValueError(
+                                f"Refusing to update triage run '{triage_id}' (run '{run_id}'): "
+                                "manifest scope asset_ids/finding_ids do not match stored triage plan scope."
+                            )
+
+                        existing_status = str(existing.get("status") or "").strip().upper()
+                        if status_u == "PACKED" and existing_status in ("PACKED", "VERIFIED"):
+                            raise ValueError(
+                                f"Refusing to overwrite already-{existing_status} triage run '{triage_id}' "
+                                f"(run '{run_id}'): compile a new triage plan for subsequent collection waves."
+                            )
+
+                        existing_manifest = (
+                            existing.get("manifest") if isinstance(existing.get("manifest"), dict) else {}
+                        )
+                        existing_integrity = (
+                            existing_manifest.get("integrity")
+                            if isinstance(existing_manifest.get("integrity"), dict)
+                            else {}
+                        )
+
+                        if require_existing_digest_match or status_u == "VERIFIED":
+                            stored_sha = _normalize_digest_hex(existing.get("manifest_sha256"))
+                            incoming_sha = _normalize_digest_hex(incoming_integrity.get("payload_sha256"))
+                            if stored_sha:
+                                if not incoming_sha or not hmac.compare_digest(stored_sha, incoming_sha):
+                                    raise ValueError(
+                                        f"Refusing to overwrite already-packed triage run '{triage_id}' "
+                                        f"(run '{run_id}'): verified manifest payload_sha256 disagrees with "
+                                        "stored manifest_sha256."
+                                    )
+                            if (
+                                existing_integrity.get("signature_alg") == "hmac-sha256"
+                                and incoming_integrity.get("signature_alg") != "hmac-sha256"
                             ):
                                 raise ValueError(
                                     f"Refusing to overwrite signed triage run '{triage_id}' "
-                                    f"(run '{run_id}'): incoming HMAC digest disagrees with stored HMAC."
+                                    f"(run '{run_id}') with an unsigned manifest."
                                 )
+                            if (
+                                existing_integrity.get("signature_alg") == "hmac-sha256"
+                                or incoming_integrity.get("signature_alg") == "hmac-sha256"
+                            ):
+                                if not hmac_verified:
+                                    raise ValueError(
+                                        f"Refusing to record VERIFIED status for HMAC-signed triage run '{triage_id}' "
+                                        f"(run '{run_id}') without verifying its HMAC signature (configure {TRIAGE_HMAC_ENV})."
+                                    )
+                                existing_mac = _normalize_digest_hex(existing_integrity.get("hmac_sha256"))
+                                incoming_mac = _normalize_digest_hex(incoming_integrity.get("hmac_sha256"))
+                                if existing_mac and (
+                                    not incoming_mac or not hmac.compare_digest(existing_mac, incoming_mac)
+                                ):
+                                    raise ValueError(
+                                        f"Refusing to overwrite signed triage run '{triage_id}' "
+                                        f"(run '{run_id}'): incoming HMAC digest disagrees with stored HMAC."
+                                    )
 
-                try:
-                    if existing is None and plan is not None:
-                        save_triage_run(
+                    try:
+                        mutated_in_db = True
+                        if existing is None and plan is not None:
+                            save_triage_run(
+                                rw_db,
+                                run_id=run_id,
+                                plan=plan,
+                                bundle_path=bundle_path,
+                                metadata={"source": "gui_triage_backfill"},
+                            )
+                        update_triage_run_evidence(
                             rw_db,
                             run_id=run_id,
-                            plan=plan,
+                            triage_id=triage_id,
+                            manifest=manifest,
+                            status=status,
                             bundle_path=bundle_path,
-                            metadata={"source": "gui_triage_backfill"},
                         )
-                    update_triage_run_evidence(
-                        rw_db,
-                        run_id=run_id,
-                        triage_id=triage_id,
-                        manifest=manifest,
-                        status=status,
-                        bundle_path=bundle_path,
-                    )
 
-                    analysis = manifest.get("analysis") if isinstance(manifest.get("analysis"), dict) else {}
-                    integrity = manifest.get("integrity") if isinstance(manifest.get("integrity"), dict) else {}
-                    verdict = str(analysis.get("verdict") or "")
-                    hits = analysis.get("hits") if isinstance(analysis.get("hits"), list) else []
+                        analysis = manifest.get("analysis") if isinstance(manifest.get("analysis"), dict) else {}
+                        integrity = manifest.get("integrity") if isinstance(manifest.get("integrity"), dict) else {}
+                        verdict = str(analysis.get("verdict") or "")
+                        hits = analysis.get("hits") if isinstance(analysis.get("hits"), list) else []
 
-                    ledger = LedgerService()
-                    ledger.append_event(
-                        component="GUI",
-                        event_type=event_type,
-                        subject_ref=f"triage:{triage_id}",
-                        reason_code=DecisionReasonCodes.PASS_EXECUTION_COMPLETED,
-                        reason_text=(
-                            f"GUI recorded {event_type} for triage '{triage_id}' (run '{run_id}', "
-                            f"status={status}, verdict={verdict or 'UNKNOWN'}, hits={len(hits)})."
-                        ),
-                        evidence={
-                            "triage_id": triage_id,
-                            "run_id": run_id,
-                            "status": status,
-                            "verdict": verdict,
-                            "ioc_hit_count": len(hits),
-                            "manifest_sha256": integrity.get("payload_sha256"),
-                            "bundle_path": bundle_path,
-                        },
-                    )
-                    ledger_ctx = SimpleNamespace(services=SimpleNamespace(ledger=ledger))
-                    return int(_append_rechained_ledger_events_to_db(rw_db, run_id, ledger_ctx) or 0)
-                except Exception as orig_exc:
+                        ledger = LedgerService()
+                        ledger.append_event(
+                            component="GUI",
+                            event_type=event_type,
+                            subject_ref=f"triage:{triage_id}",
+                            reason_code=DecisionReasonCodes.PASS_EXECUTION_COMPLETED,
+                            reason_text=(
+                                f"GUI recorded {event_type} for triage '{triage_id}' (run '{run_id}', "
+                                f"status={status}, verdict={verdict or 'UNKNOWN'}, hits={len(hits)})."
+                            ),
+                            evidence={
+                                "triage_id": triage_id,
+                                "run_id": run_id,
+                                "status": status,
+                                "verdict": verdict,
+                                "ioc_hit_count": len(hits),
+                                "manifest_sha256": integrity.get("payload_sha256"),
+                                "bundle_path": bundle_path,
+                            },
+                        )
+                        ledger_ctx = SimpleNamespace(services=SimpleNamespace(ledger=ledger))
+                        appended_count = int(_append_rechained_ledger_events_to_db(rw_db, run_id, ledger_ctx) or 0)
+                    except BaseException as orig_exc:
+                        try:
+                            restore_db_run_snapshot(rw_db, db_snapshot)
+                            rolled_back = True
+                        except Exception as db_rb_exc:
+                            raise RuntimeError(
+                                f"Triage DB update failed ({orig_exc}) and DuckDB rollback failed: {db_rb_exc}"
+                            ) from orig_exc
+                        raise
+            except BaseException as close_exc:
+                if mutated_in_db and db_snapshot is not None and not rolled_back:
                     try:
-                        with rw_db.transaction():
-                            for tbl_snap in reversed(db_snapshot.table_snapshots):
-                                if tbl_snap.table_name != "ledger_events":
-                                    raise ValueError(
-                                        f"Unexpected snapshot table during triage rollback: {tbl_snap.table_name!r}"
-                                    )
-                                if _table_exists(rw_db.conn, tbl_snap.table_name):
-                                    rw_db.execute(
-                                        "DELETE FROM ledger_events WHERE run_id = ?",
-                                        [db_snapshot.run_id],
-                                    )
-                            for tbl_snap in db_snapshot.table_snapshots:
-                                if (
-                                    tbl_snap.existed_before
-                                    and tbl_snap.columns
-                                    and tbl_snap.rows
-                                    and _table_exists(rw_db.conn, tbl_snap.table_name)
-                                ):
-                                    if not all(
-                                        re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", c) for c in tbl_snap.columns
-                                    ):
-                                        raise ValueError("Unsafe column identifier during ledger rollback.")
-                                    qmarks = ", ".join(["?"] * len(tbl_snap.columns))
-                                    col_list = ", ".join(tbl_snap.columns)
-                                    rw_db.conn.executemany(
-                                        f"INSERT INTO ledger_events ({col_list}) VALUES ({qmarks})",
-                                        list(tbl_snap.rows),
-                                    )
-                            if _table_exists(rw_db.conn, "triage_runs"):
-                                rw_db.execute(
-                                    "DELETE FROM triage_runs WHERE run_id = ? AND triage_id = ?",
-                                    [run_id, triage_id],
-                                )
-                                if prev_row is not None:
-                                    p_cols, p_vals = prev_row
-                                    if not all(re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", c) for c in p_cols):
-                                        raise ValueError("Unsafe column identifier during triage_runs rollback.")
-                                    qmarks = ", ".join(["?"] * len(p_cols))
-                                    col_list = ", ".join(p_cols)
-                                    rw_db.execute(
-                                        f"INSERT INTO triage_runs ({col_list}) VALUES ({qmarks})",
-                                        list(p_vals),
-                                    )
+                        with self.dispatcher._open_db_rw() as rb_db:
+                            restore_db_run_snapshot(rb_db, db_snapshot)
                     except Exception as db_rb_exc:
                         raise RuntimeError(
-                            f"Triage DB update failed ({orig_exc}) and DuckDB rollback failed: {db_rb_exc}"
-                        ) from orig_exc
-                    raise
+                            f"Triage DB close failed ({close_exc}) and DuckDB rollback failed: {db_rb_exc}"
+                        ) from close_exc
+                raise
+            return appended_count
 
     # ------------------------------------------------------------------
     # Read-only GUI Forensic Triage RPCs
@@ -1251,7 +1414,7 @@ class GuiTriageHandlersMixin:
                 f"Unexpected parameter(s) for gui_preview_triage_plan: {', '.join(sorted(extra))}."
             )
 
-        req_run = args.get("run_id") if "run_id" in args else self.config.run_id
+        req_run = self._resolve_effective_triage_run_id(args)
         if req_run is not None and (not isinstance(req_run, str) or not req_run.strip()):
             raise ValueError("'run_id' must be a non-empty string when provided.")
 
@@ -1347,6 +1510,290 @@ class GuiTriageHandlersMixin:
             "files": files_list,
         }
 
+    def _read_scope_json_members_from_tar(self, archive_path: Path) -> Dict[str, Dict[str, Any]]:
+        """Safely inspect triage_evidence_manifest.json & triage_plan.json inside a .tar archive without extraction."""
+        _check_no_symlinks_or_loops(archive_path, label="triage archive")
+        self.pfh._assert_not_forbidden_symlink(archive_path, "triage archive", op="read")
+        targets = {"triage_evidence_manifest.json", "triage_plan.json"}
+        found: Dict[str, Dict[str, Any]] = {}
+        seen_files_cf: set[str] = set()
+        seen_dirs_cf: set[str] = set()
+        header_count = 0
+        reg_count = 0
+        try:
+            fh, archive_size = _open_regular_archive_fd(archive_path, pfh=self.pfh)
+            with fh:
+                if archive_size > _MAX_ARCHIVE_INSPECT_BYTES:
+                    raise ValueError(
+                        f"Archive '{archive_path.name}' exceeds {_MAX_ARCHIVE_INSPECT_BYTES} byte cap."
+                    )
+                with tarfile.open(fileobj=fh, mode="r|") as tf:
+                    for member in tf:
+                        header_count += 1
+                        if header_count > _MAX_INSPECT_WALK_ENTRIES:
+                            raise ValueError("Archive exceeds maximum entry count for scope check.")
+                        if (
+                            member.issym()
+                            or member.islnk()
+                            or member.ischr()
+                            or member.isblk()
+                            or member.isfifo()
+                            or member.isdev()
+                        ):
+                            raise ValueError(
+                                f"Refusing unsafe non-regular tar member during scope check: {member.name!r}"
+                            )
+                        if not (member.isreg() or member.isdir()):
+                            raise ValueError(f"Refusing unsupported tar member type: {member.name!r}")
+                        if member.isreg():
+                            reg_count += 1
+                            if reg_count > _MAX_INSPECT_REGULAR_FILES:
+                                raise ValueError("Archive exceeds maximum member count for scope check.")
+                        rel = _validate_archive_member_relpath(member.name, allow_empty_dir=member.isdir())
+                        if rel is None:
+                            continue
+                        _record_archive_member_collision_free(
+                            rel,
+                            is_dir=member.isdir(),
+                            raw_name=member.name,
+                            seen_files_cf=seen_files_cf,
+                            seen_dirs_cf=seen_dirs_cf,
+                        )
+                        if member.isreg() and rel in targets:
+                            if member.size < 0 or member.size > _MAX_PLAN_JSON_BYTES:
+                                raise ValueError(f"Archive member '{rel}' exceeds JSON size cap.")
+                            ext = tf.extractfile(member)
+                            if ext is None:
+                                raise ValueError(f"Unable to read archive member '{rel}'.")
+                            raw_b = ext.read(_MAX_PLAN_JSON_BYTES + 1)
+                            if len(raw_b) > _MAX_PLAN_JSON_BYTES:
+                                raise ValueError(f"Archive member '{rel}' exceeds JSON size cap.")
+                            try:
+                                parsed = json.loads(raw_b.decode("utf-8"), parse_constant=_reject_non_finite_json)
+                            except Exception as exc:
+                                raise ValueError(f"Malformed JSON in '{rel}' inside '{archive_path.name}': {exc}") from exc
+                            if not isinstance(parsed, dict):
+                                raise ValueError(f"Expected JSON object in '{rel}' inside '{archive_path.name}'.")
+                            found[rel] = parsed
+        except (ValueError, FileNotFoundError, FilePathError):
+            raise
+        except (tarfile.TarError, EOFError, OSError) as exc:
+            raise ValueError(f"Failed reading triage tar archive '{archive_path.name}': {exc}") from exc
+        return found
+
+    def _read_scope_json_members_from_zip(self, archive_path: Path) -> Dict[str, Dict[str, Any]]:
+        """Safely inspect triage_evidence_manifest.json & triage_plan.json inside a .zip archive without extraction."""
+        _check_no_symlinks_or_loops(archive_path, label="triage archive")
+        self.pfh._assert_not_forbidden_symlink(archive_path, "triage archive", op="read")
+        targets = {"triage_evidence_manifest.json", "triage_plan.json"}
+        found: Dict[str, Dict[str, Any]] = {}
+        seen_files_cf: set[str] = set()
+        seen_dirs_cf: set[str] = set()
+        reg_count = 0
+        total_extracted = 0
+        try:
+            fh, archive_size = _open_regular_archive_fd(archive_path, pfh=self.pfh)
+            with fh:
+                if archive_size > _MAX_ARCHIVE_INSPECT_BYTES:
+                    raise ValueError(
+                        f"Archive '{archive_path.name}' exceeds {_MAX_ARCHIVE_INSPECT_BYTES} byte cap."
+                    )
+                with zipfile.ZipFile(fh, mode="r") as zf:
+                    infos = zf.infolist()
+                    if len(infos) > _MAX_INSPECT_WALK_ENTRIES:
+                        raise ValueError("Archive exceeds maximum entry count for scope check.")
+                    for info in infos:
+                        mode = info.external_attr >> 16
+                        mode_is_reg = False
+                        mode_is_dir = False
+                        if stat.S_IFMT(mode) != 0:
+                            if stat.S_ISLNK(mode):
+                                raise ValueError(
+                                    f"Refusing symlink member in zip archive during scope check: {info.filename!r}"
+                                )
+                            if not (stat.S_ISREG(mode) or stat.S_ISDIR(mode)):
+                                raise ValueError(
+                                    f"Refusing unsafe non-regular zip member during scope check: {info.filename!r}"
+                                )
+                            mode_is_reg = stat.S_ISREG(mode)
+                            mode_is_dir = stat.S_ISDIR(mode)
+                        if mode_is_reg and info.filename.endswith("/"):
+                            raise ValueError(
+                                f"Refusing regular zip member with trailing slash: {info.filename!r}"
+                            )
+                        is_dir = info.is_dir() or mode_is_dir
+                        rel = _validate_archive_member_relpath(info.filename, allow_empty_dir=is_dir)
+                        if rel is None:
+                            continue
+                        _record_archive_member_collision_free(
+                            rel,
+                            is_dir=is_dir,
+                            raw_name=info.filename,
+                            seen_files_cf=seen_files_cf,
+                            seen_dirs_cf=seen_dirs_cf,
+                        )
+                        if is_dir or info.filename.endswith("/"):
+                            if info.file_size > 0 or (
+                                info.compress_type == zipfile.ZIP_STORED and info.compress_size > 0
+                            ):
+                                raise ValueError(f"Refusing non-empty directory zip member: {info.filename!r}")
+                            with zf.open(info, "r") as zdir_fh:
+                                if zdir_fh.read(1):
+                                    raise ValueError(
+                                        f"Refusing directory zip member with payload bytes: {info.filename!r}"
+                                    )
+                            continue
+                        reg_count += 1
+                        if reg_count > _MAX_INSPECT_REGULAR_FILES:
+                            raise ValueError("Archive exceeds maximum member count for scope check.")
+                        if rel in targets:
+                            if info.file_size < 0 or info.file_size > _MAX_PLAN_JSON_BYTES:
+                                raise ValueError(f"Archive member '{rel}' exceeds JSON size cap.")
+                            effective_compressed = max(1, int(info.compress_size))
+                            if info.file_size > 0:
+                                _check_decompression_limits(
+                                    total_extracted=total_extracted + int(info.file_size),
+                                    archive_size=archive_size,
+                                    member_extracted=int(info.file_size),
+                                    member_compressed=effective_compressed,
+                                )
+                            chunks: List[bytes] = []
+                            member_extracted = 0
+                            with zf.open(info, "r") as zf_entry:
+                                while True:
+                                    chunk = zf_entry.read(_COPY_CHUNK_BYTES)
+                                    if not chunk:
+                                        break
+                                    member_extracted += len(chunk)
+                                    total_extracted += len(chunk)
+                                    if member_extracted > _MAX_PLAN_JSON_BYTES:
+                                        raise ValueError(f"Archive member '{rel}' exceeds JSON size cap.")
+                                    _check_decompression_limits(
+                                        total_extracted=total_extracted,
+                                        archive_size=archive_size,
+                                        member_extracted=member_extracted,
+                                        member_compressed=effective_compressed,
+                                    )
+                                    if (
+                                        member_extracted > 4096
+                                        and (float(member_extracted) / float(effective_compressed))
+                                        > MAX_COMPRESSION_RATIO
+                                    ):
+                                        raise ValueError(
+                                            f"Archive rejected: member '{rel}' decompression ratio exceeds "
+                                            f"{MAX_COMPRESSION_RATIO:.1f}:1 (potential decompression bomb)."
+                                        )
+                                    chunks.append(chunk)
+                            raw_b = b"".join(chunks)
+                            try:
+                                parsed = json.loads(raw_b.decode("utf-8"), parse_constant=_reject_non_finite_json)
+                            except Exception as exc:
+                                raise ValueError(f"Malformed JSON in '{rel}' inside '{archive_path.name}': {exc}") from exc
+                            if not isinstance(parsed, dict):
+                                raise ValueError(f"Expected JSON object in '{rel}' inside '{archive_path.name}'.")
+                            found[rel] = parsed
+        except (ValueError, FileNotFoundError, FilePathError):
+            raise
+        except (zipfile.BadZipFile, zipfile.LargeZipFile, zlib.error, EOFError, OSError) as exc:
+            raise ValueError(f"Failed reading triage zip archive '{archive_path.name}': {exc}") from exc
+        return found
+
+    @staticmethod
+    def _reconcile_manifest_and_plan_run_id(
+        docs: Dict[str, Dict[str, Any]],
+        *,
+        bundle_label: str,
+    ) -> Optional[str]:
+        """Require manifest and plan run_id parity whenever triage_evidence_manifest.json is present."""
+        has_manifest = "triage_evidence_manifest.json" in docs
+        has_plan = "triage_plan.json" in docs
+        manifest_rid = (
+            str(docs["triage_evidence_manifest.json"].get("run_id") or "").strip()
+            if has_manifest
+            else ""
+        )
+        plan_rid = str(docs["triage_plan.json"].get("run_id") or "").strip() if has_plan else ""
+        if has_manifest:
+            if not has_plan:
+                raise ValueError(
+                    f"Triage bundle '{bundle_label}' contains triage_evidence_manifest.json "
+                    "without required triage_plan.json for run scope verification."
+                )
+            if not manifest_rid or not plan_rid:
+                raise ValueError(
+                    f"Triage bundle '{bundle_label}' is missing required non-empty 'run_id' "
+                    "in triage_evidence_manifest.json or triage_plan.json."
+                )
+            if manifest_rid != plan_rid:
+                raise ValueError(
+                    f"Inconsistent run_id metadata inside triage bundle '{bundle_label}': "
+                    f"{sorted({manifest_rid, plan_rid})}."
+                )
+            return manifest_rid
+        return plan_rid or None
+
+    def _extract_bundle_run_id_for_scope_check(self, bundle_path: Path) -> Optional[str]:
+        """Extract authoritative run_id from manifest/plan metadata (dir, manifest file, .tar.gz, .tar, or .zip)."""
+        _check_no_symlinks_or_loops(bundle_path, label="triage bundle path")
+        self.pfh._assert_not_forbidden_symlink(bundle_path, "triage bundle path", op="read")
+        st = _lstat_or_none_file_path_err(bundle_path, label="triage bundle path")
+        if st is None:
+            raise FileNotFoundError(f"Triage bundle path does not exist: {bundle_path}")
+        if stat.S_ISLNK(st.st_mode):
+            raise FilePathError(f"Refusing symlink triage bundle path: {bundle_path}")
+
+        if stat.S_ISREG(st.st_mode):
+            low_name = bundle_path.name.lower()
+            if bundle_path.name == "triage_evidence_manifest.json":
+                dir_p = self._authorize_gui_read_path(bundle_path.parent, label="triage bundle directory")
+            elif _is_targz_path(bundle_path):
+                arc_docs: Dict[str, Dict[str, Any]] = {}
+                for rel_name in ("triage_evidence_manifest.json", "triage_plan.json"):
+                    try:
+                        insp = self._inspect_targz_bundle(bundle_path, requested_rel=rel_name)
+                    except FileNotFoundError:
+                        continue
+                    try:
+                        parsed = json.loads(str(insp.get("content") or ""), parse_constant=_reject_non_finite_json)
+                    except Exception as exc:
+                        raise ValueError(f"Malformed JSON in '{rel_name}' inside '{bundle_path.name}': {exc}") from exc
+                    if not isinstance(parsed, dict):
+                        raise ValueError(f"Expected JSON object in '{rel_name}' inside '{bundle_path.name}'.")
+                    arc_docs[rel_name] = parsed
+                return self._reconcile_manifest_and_plan_run_id(arc_docs, bundle_label=bundle_path.name)
+            elif low_name.endswith(".tar"):
+                tar_docs = self._read_scope_json_members_from_tar(bundle_path)
+                return self._reconcile_manifest_and_plan_run_id(tar_docs, bundle_label=bundle_path.name)
+            elif low_name.endswith(".zip"):
+                zip_docs = self._read_scope_json_members_from_zip(bundle_path)
+                return self._reconcile_manifest_and_plan_run_id(zip_docs, bundle_label=bundle_path.name)
+            else:
+                return None
+        elif stat.S_ISDIR(st.st_mode):
+            dir_p = self.pfh.ensure_readable_dir(bundle_path, label="triage bundle directory", log=False)
+        else:
+            raise FilePathError(f"Triage bundle path is not a directory or archive: {bundle_path}")
+
+        dir_docs: Dict[str, Dict[str, Any]] = {}
+        for fname in ("triage_evidence_manifest.json", "triage_plan.json"):
+            cand = dir_p / fname
+            if _lstat_or_none_file_path_err(cand, label=fname) is None:
+                continue
+            raw_b = safe_read_regular_bytes(
+                cand,
+                max_bytes=_MAX_PLAN_JSON_BYTES,
+                label=fname,
+                pfh=self.pfh,
+            )
+            try:
+                parsed = json.loads(raw_b.decode("utf-8"), parse_constant=_reject_non_finite_json)
+            except Exception as exc:
+                raise ValueError(f"Malformed JSON in '{fname}': {exc}") from exc
+            if not isinstance(parsed, dict):
+                raise ValueError(f"Expected JSON object in '{fname}'.")
+            dir_docs[fname] = parsed
+        return self._reconcile_manifest_and_plan_run_id(dir_docs, bundle_label=dir_p.name)
+
     def _handle_inspect_triage_artifact(self, args: Dict[str, Any]) -> Dict[str, Any]:
         allowed_keys = {"triage_id", "run_id", "bundle_dir", "rel_path"}
         extra = set(args.keys()) - allowed_keys
@@ -1358,16 +1805,21 @@ class GuiTriageHandlersMixin:
         raw_tid = args.get("triage_id")
         raw_dir = args.get("bundle_dir")
         raw_rel = args.get("rel_path")
-        req_run = args.get("run_id") if "run_id" in args else self.config.run_id
+        strict_run_id = self._resolve_strict_run_scope(args)
 
         requested_rel: Optional[str] = None
         if raw_rel is not None and str(raw_rel).strip():
             requested_rel = _validate_inspect_rel_path(raw_rel)
 
         triage_id_out: Optional[str] = None
+        expected_run_id: Optional[str] = (
+            self._resolve_expected_run_id_in_db(strict_run_id)
+            if strict_run_id is not None
+            else None
+        )
         if raw_tid is not None and str(raw_tid).strip():
             bundle_path, row = self._lookup_triage_bundle_path_by_id(
-                str(raw_tid).strip(), run_id=req_run
+                str(raw_tid).strip(), run_id=strict_run_id
             )
             triage_id_out = str(row.get("triage_id") or str(raw_tid).strip())
         elif raw_dir is not None and str(raw_dir).strip():
@@ -1375,6 +1827,25 @@ class GuiTriageHandlersMixin:
             bundle_path = self._authorize_gui_read_path(anchored, label="triage bundle directory")
         else:
             raise ValueError("Provide either 'triage_id' or 'bundle_dir' to inspect a triage artifact.")
+
+        if expected_run_id is not None:
+            st_bp = _lstat_or_none_file_path_err(bundle_path, label="triage bundle path")
+            if (
+                st_bp is not None
+                and stat.S_ISREG(st_bp.st_mode)
+                and bundle_path.name != "triage_evidence_manifest.json"
+                and not _is_targz_path(bundle_path)
+                and bundle_path.name.lower().endswith((".tar", ".zip"))
+            ):
+                raise _PreviewUnsupportedOrOversizedError(
+                    f"Expected a triage bundle directory or .tar.gz archive for preview, got file '{bundle_path.name}'."
+                )
+            bundle_rid = self._extract_bundle_run_id_for_scope_check(bundle_path)
+            if not bundle_rid or bundle_rid != expected_run_id:
+                raise ValueError(
+                    f"Triage bundle run_id '{bundle_rid or 'unknown'}' does not match "
+                    f"requested run scope '{expected_run_id}'."
+                )
 
         inspected = self._inspect_bundle_path(bundle_path, requested_rel=requested_rel)
         if triage_id_out is not None:
@@ -1424,7 +1895,12 @@ class GuiTriageHandlersMixin:
 
         raw_target = args.get("target")
         raw_tid = args.get("triage_id")
-        req_run = args.get("run_id") if "run_id" in args else self.config.run_id
+        strict_run_id = self._resolve_strict_run_scope(args)
+        expected_run_id: Optional[str] = (
+            self._resolve_expected_run_id_in_db(strict_run_id)
+            if strict_run_id is not None
+            else None
+        )
 
         if raw_target is not None and str(raw_target).strip():
             anchored = self._anchor_gui_triage_path(raw_target, field_name="target")
@@ -1433,10 +1909,18 @@ class GuiTriageHandlersMixin:
             )
         elif raw_tid is not None and str(raw_tid).strip():
             target_path, _ = self._lookup_triage_bundle_path_by_id(
-                str(raw_tid).strip(), run_id=req_run
+                str(raw_tid).strip(), run_id=expected_run_id
             )
         else:
             raise ValueError("Provide either 'target' path or 'triage_id' to verify a triage bundle.")
+
+        if expected_run_id is not None:
+            pre_scope_rid = self._extract_bundle_run_id_for_scope_check(target_path)
+            if not pre_scope_rid or pre_scope_rid != expected_run_id:
+                raise ValueError(
+                    f"Triage bundle run_id '{pre_scope_rid or 'unknown'}' does not match "
+                    f"requested run scope '{expected_run_id}'."
+                )
 
         ver_res = verify_triage_evidence_bundle(
             target_path,
@@ -1447,6 +1931,33 @@ class GuiTriageHandlersMixin:
         )
 
         manifest = ver_res.get("manifest") if isinstance(ver_res.get("manifest"), dict) else None
+        ver_plan = ver_res.get("plan") if isinstance(ver_res.get("plan"), dict) else None
+        if expected_run_id is not None:
+            candidate_rids = [
+                str(val).strip()
+                for val in (
+                    ver_res.get("run_id"),
+                    manifest.get("run_id") if isinstance(manifest, dict) else None,
+                    ver_plan.get("run_id") if isinstance(ver_plan, dict) else None,
+                )
+                if val is not None and str(val).strip()
+            ]
+            if not candidate_rids:
+                raise ValueError(
+                    f"Triage bundle run_id 'unknown' does not match "
+                    f"requested run scope '{expected_run_id}'."
+                )
+            if len(set(candidate_rids)) > 1:
+                raise ValueError(
+                    f"Inconsistent run_id metadata inside triage bundle '{target_path.name}': "
+                    f"{sorted(set(candidate_rids))}."
+                )
+            bundle_rid = candidate_rids[0]
+            if bundle_rid != expected_run_id:
+                raise ValueError(
+                    f"Triage bundle run_id '{bundle_rid}' does not match "
+                    f"requested run scope '{expected_run_id}'."
+                )
         analysis = (
             manifest.get("analysis")
             if isinstance(manifest, dict) and isinstance(manifest.get("analysis"), dict)
@@ -1550,7 +2061,7 @@ class GuiTriageHandlersMixin:
             )
 
         mcp_args: Dict[str, Any] = {}
-        req_run = args.get("run_id") if "run_id" in args else self.config.run_id
+        req_run = self._resolve_effective_triage_run_id(args)
         if req_run is not None:
             mcp_args["run_id"] = req_run
 
@@ -1618,21 +2129,31 @@ class GuiTriageHandlersMixin:
         sc["files"] = files_list
         return sc
 
-    def _load_plan_for_gui_pack(self, raw_plan: Any, *, run_id: Optional[str]) -> Dict[str, Any]:
+    def _load_plan_for_gui_pack(
+        self,
+        raw_plan: Any,
+        *,
+        run_id: Optional[str],
+        explicit_run_requested: bool = False,
+    ) -> Dict[str, Any]:
+        del explicit_run_requested  # Strict scope is always enforced whenever run_id is non-empty.
         if not isinstance(raw_plan, str) or not raw_plan.strip():
             raise ValueError("'plan' is required (triage_id or path to triage_plan.json).")
         ref = _reject_control_chars(raw_plan.strip(), field_name="plan")
 
+        expected_run_id: Optional[str] = None
+        if run_id is not None and str(run_id).strip():
+            expected_run_id = self._resolve_expected_run_id_in_db(str(run_id).strip())
+
         if _TRIAGE_ID_RE.fullmatch(ref):
             with self._exec_lock:
                 with self.dispatcher._open_db_ro() as db:
-                    resolved_run: Optional[str] = None
-                    if run_id is not None and str(run_id).strip():
-                        resolved_run, _, _ = _resolve_run_id(db, str(run_id).strip())
-                    row = get_triage_run(db, triage_id=ref, run_id=resolved_run)
-                    if row is None and resolved_run is not None:
-                        row = get_triage_run(db, triage_id=ref)
+                    row = get_triage_run(db, triage_id=ref, run_id=expected_run_id)
             if row is None or not isinstance(row.get("plan"), dict):
+                if expected_run_id is not None:
+                    raise FileNotFoundError(
+                        f"Triage plan '{ref}' not found in run '{expected_run_id}'."
+                    )
                 raise FileNotFoundError(f"Triage plan '{ref}' not found in DuckDB workspace.")
             return dict(row["plan"])
 
@@ -1651,6 +2172,13 @@ class GuiTriageHandlersMixin:
         parsed = json.loads(raw_bytes.decode("utf-8"), parse_constant=_reject_non_finite_json)
         if not isinstance(parsed, dict) or parsed.get("schema_version") != "TriagePlan@1.0":
             raise ValueError(f"File '{norm_plan.name}' does not contain a valid TriagePlan@1.0 JSON object.")
+        if expected_run_id is not None:
+            plan_rid = str(parsed.get("run_id") or "").strip()
+            if not plan_rid or plan_rid != expected_run_id:
+                raise ValueError(
+                    f"Triage plan file '{norm_plan.name}' belongs to run '{plan_rid or 'unknown'}', "
+                    f"which does not match requested run scope '{expected_run_id}'."
+                )
         return parsed
 
     def _prevalidate_emit_fragment_target(self, raw_emit: Any) -> Tuple[Path, bool, List[Any], List[Any], Optional[Path]]:
@@ -1661,7 +2189,9 @@ class GuiTriageHandlersMixin:
         if self.pfh.enforce_roots_on_write:
             self.pfh._assert_within_roots(norm, "Decision Fragment Target")
 
-        protected_paths_set, protected_dirs_set = self._gui_triage_protected_sets()
+        cfg_targets = self._gui_triage_cfg_yaml_protected()
+        cfg_prot_paths, cfg_prot_dirs, cfg_dec_dirs = cfg_targets
+        protected_paths_set, protected_dirs_set = self._gui_triage_protected_sets(cfg_targets=cfg_targets)
         dec_cfg_res = (
             Path(self.config.decisions_path).expanduser().resolve(strict=False)
             if self.config.decisions_path is not None
@@ -1678,12 +2208,18 @@ class GuiTriageHandlersMixin:
                 return False
             if assets_cfg_res is not None and path_obj == assets_cfg_res:
                 return False
+            if path_obj in cfg_prot_paths or path_obj in cfg_prot_dirs:
+                return False
             if path_obj.name.lower() == "decisions.d":
                 return True
-            if dec_cfg_res is not None and path_obj == dec_cfg_res and (
-                path_obj.name.endswith(".d") or (os.path.lexists(str(path_obj)) and path_obj.is_dir())
-            ):
+            if path_obj in cfg_dec_dirs:
                 return True
+            if dec_cfg_res is not None and path_obj == dec_cfg_res:
+                if path_obj.name.endswith(".d"):
+                    return True
+                st_dc = _lstat_or_none_file_path_err(path_obj, label="Decisions Config")
+                if st_dc is not None and stat.S_ISDIR(st_dc.st_mode):
+                    return True
             return False
 
         protected_paths: List[Any] = [
@@ -1709,8 +2245,8 @@ class GuiTriageHandlersMixin:
                 base_dir = root_abs
 
         is_dir_target = False
-        if os.path.lexists(str(norm)):
-            st_t = os.lstat(str(norm))
+        st_t = _lstat_or_none_file_path_err(norm, label="decision fragment target")
+        if st_t is not None:
             if stat.S_ISLNK(st_t.st_mode):
                 raise FilePathError(f"Refusing symlink decision fragment target: {norm.name}")
             if stat.S_ISDIR(st_t.st_mode):
@@ -1753,7 +2289,6 @@ class GuiTriageHandlersMixin:
                 f"Unexpected parameter(s) for gui_pack_triage_evidence: {', '.join(sorted(extra))}."
             )
 
-        req_run = args.get("run_id") if "run_id" in args else self.config.run_id
         hash_only = (
             False
             if args.get("hash_only_artifacts") is None
@@ -1781,10 +2316,7 @@ class GuiTriageHandlersMixin:
             )
         raw_dec_exp = args.get("decision_expires")
         if raw_dec_exp is not None and str(raw_dec_exp).strip():
-            dec_exp = str(raw_dec_exp).strip()
-            if not _ISO_DATE_RE.fullmatch(dec_exp):
-                raise ValueError("'decision_expires' must be a UTC date formatted as YYYY-MM-DD.")
-            datetime.strptime(dec_exp, "%Y-%m-%d")
+            dec_exp, _ = _parse_future_iso_expiry(raw_dec_exp)
         else:
             dec_exp = (datetime.now(timezone.utc) + timedelta(days=30)).strftime("%Y-%m-%d")
 
@@ -1798,7 +2330,11 @@ class GuiTriageHandlersMixin:
         if raw_emit is not None and str(raw_emit).strip():
             emit_cfg = self._prevalidate_emit_fragment_target(raw_emit)
 
-        plan = self._load_plan_for_gui_pack(args.get("plan"), run_id=req_run)
+        strict_run_id = self._resolve_strict_run_scope(args)
+        plan = self._load_plan_for_gui_pack(
+            args.get("plan"),
+            run_id=strict_run_id,
+        )
         triage_id = str(plan.get("triage_id") or "").strip()
         run_id = str(plan.get("run_id") or "").strip()
         if not _TRIAGE_ID_RE.fullmatch(triage_id) or not run_id:
@@ -1806,7 +2342,7 @@ class GuiTriageHandlersMixin:
 
         art_anchored = self._anchor_gui_triage_path(args.get("artifacts_dir"), field_name="artifacts_dir")
         artifacts_src = self._authorize_gui_read_path(art_anchored, label="collected artifacts source")
-        if not os.path.lexists(str(artifacts_src)):
+        if _lstat_or_none_file_path_err(artifacts_src, label="collected artifacts source") is None:
             raise FileNotFoundError(f"Collected artifacts source does not exist: {artifacts_src}")
 
         raw_out = args.get("output_dir")
@@ -1829,8 +2365,9 @@ class GuiTriageHandlersMixin:
             archive_path = self._authorize_gui_write_file(arch_anchored, label="triage evidence archive")
 
         with self._exec_lock:
-            # Pre-check immutability before touching output_dir or archive_path on disk
+            # Pre-validate run_id & immutability via RO DB BEFORE touching output_dir or archive_path on disk
             with self.dispatcher._open_db_ro() as ro_db:
+                _resolve_run_id(ro_db, run_id)
                 pre_existing = get_triage_run(ro_db, triage_id=triage_id, run_id=run_id)
                 if pre_existing is not None:
                     pre_status = str(pre_existing.get("status") or "").strip().upper()
@@ -1848,29 +2385,39 @@ class GuiTriageHandlersMixin:
             out_preexisting_dirs: set[Path] = set()
             out_preexisting_bytes: Dict[Path, Tuple[Optional[bytes], int]] = {}
             snap_total = 0
-            if os.path.lexists(str(out_dir)):
-                st_top = os.lstat(str(out_dir))
+            st_top = _lstat_or_none_file_path_err(out_dir, label="triage evidence output directory")
+            if st_top is not None:
                 if stat.S_ISLNK(st_top.st_mode) or not stat.S_ISDIR(st_top.st_mode):
                     raise FilePathError(f"Refusing symlink or non-directory output_dir: {out_dir.name}")
-                for root_s, dnames, fnames in os.walk(out_dir, followlinks=False):
+
+                def _raise_pack_walk_err(walk_err: OSError) -> None:
+                    raise FilePathError(
+                        f"Could not inspect triage evidence output directory '{out_dir.name}': {walk_err}"
+                    ) from walk_err
+
+                for root_s, dnames, fnames in os.walk(
+                    out_dir, followlinks=False, onerror=_raise_pack_walk_err
+                ):
                     for dn in dnames:
                         dp = Path(root_s) / dn
-                        st_d = os.lstat(str(dp))
-                        if stat.S_ISLNK(st_d.st_mode) or not stat.S_ISDIR(st_d.st_mode):
+                        st_d = _lstat_or_none_file_path_err(dp, label=f"output_dir subdirectory '{dn}'")
+                        if st_d is None or stat.S_ISLNK(st_d.st_mode) or not stat.S_ISDIR(st_d.st_mode):
                             raise FilePathError(f"Refusing symlink or non-directory inside output_dir: {dn}")
                         out_preexisting_dirs.add(dp)
                     for fn in fnames:
                         fp = Path(root_s) / fn
                         out_preexisting_paths.add(fp)
-                        st_p = os.lstat(str(fp))
-                        if stat.S_ISLNK(st_p.st_mode) or not stat.S_ISREG(st_p.st_mode):
+                        st_p = _lstat_or_none_file_path_err(fp, label=f"output_dir file '{fn}'")
+                        if st_p is None or stat.S_ISLNK(st_p.st_mode) or not stat.S_ISREG(st_p.st_mode):
                             raise FilePathError(f"Refusing symlink or non-regular file in output_dir: {fn}")
                         _assert_no_hardlink(st_p, fp, label=f"pre-existing output_dir file '{fn}'")
                         if snap_total + st_p.st_size > _MAX_ROLLBACK_SNAPSHOT_BYTES:
                             raise ValueError(
                                 f"Pre-existing files in '{out_dir.name}' exceed 16 MiB rollback snapshot cap."
                             )
-                        existed, orig_b = _snapshot_existing_regular_bytes(fp)
+                        existed, orig_b = _snapshot_existing_regular_bytes(
+                            fp, allow_oversized_identity_only=False
+                        )
                         if existed:
                             if orig_b is None:
                                 raise ValueError(
@@ -1885,14 +2432,16 @@ class GuiTriageHandlersMixin:
             arch_orig_mode = fmode
             if archive_path is not None:
                 arch_missing_dirs = _collect_missing_dirs(archive_path.parent)
-                if os.path.lexists(str(archive_path)):
-                    st_a = os.lstat(str(archive_path))
+                st_a = _lstat_or_none_file_path_err(archive_path, label="triage evidence archive")
+                if st_a is not None:
                     if stat.S_ISLNK(st_a.st_mode) or not stat.S_ISREG(st_a.st_mode):
                         raise FilePathError(f"Refusing symlink archive_path: {archive_path.name}")
                     _assert_no_hardlink(st_a, archive_path, label="pre-existing archive")
                     if snap_total + st_a.st_size > _MAX_ROLLBACK_SNAPSHOT_BYTES:
                         raise ValueError("Pre-existing archive exceeds 16 MiB rollback snapshot cap.")
-                    arch_existed, arch_orig_bytes = _snapshot_existing_regular_bytes(archive_path)
+                    arch_existed, arch_orig_bytes = _snapshot_existing_regular_bytes(
+                        archive_path, allow_oversized_identity_only=False
+                    )
                     arch_orig_mode = stat.S_IMODE(st_a.st_mode) or fmode
 
             frag_missing_dirs: List[Path] = []
@@ -1905,8 +2454,8 @@ class GuiTriageHandlersMixin:
                 emit_norm, is_dir_target, _, _, _ = emit_cfg
                 _check_no_symlinks_or_loops(emit_norm, label="Decision Fragment Target")
                 self.pfh._assert_not_forbidden_symlink(emit_norm, "Decision Fragment Target", op="write")
-                if os.path.lexists(str(emit_norm)):
-                    st_e = os.lstat(str(emit_norm))
+                st_e = _lstat_or_none_file_path_err(emit_norm, label="decision fragment target")
+                if st_e is not None:
                     if stat.S_ISLNK(st_e.st_mode):
                         raise FilePathError(f"Refusing symlink decision fragment target: {emit_norm.name}")
                     if is_dir_target and not stat.S_ISDIR(st_e.st_mode):
@@ -1918,9 +2467,14 @@ class GuiTriageHandlersMixin:
                             f"Decision fragment target is not a regular file: {emit_norm.name}"
                         )
                 frag_dir_existed = (
-                    os.path.lexists(str(emit_norm))
+                    (st_e is not None)
                     if is_dir_target
-                    else os.path.lexists(str(emit_norm.parent))
+                    else (
+                        _lstat_or_none_file_path_err(
+                            emit_norm.parent, label="decision fragment parent directory"
+                        )
+                        is not None
+                    )
                 )
                 frag_missing_dirs = _collect_missing_dirs(emit_norm if is_dir_target else emit_norm.parent)
                 frag_lock_path = (
@@ -1928,16 +2482,20 @@ class GuiTriageHandlersMixin:
                     if is_dir_target
                     else (emit_norm.parent / f".{emit_norm.name}.lock")
                 )
-                frag_lock_preexisted = os.path.lexists(str(frag_lock_path))
-                if not is_dir_target and os.path.lexists(str(emit_norm)):
-                    st_ef = os.lstat(str(emit_norm))
-                    _assert_no_hardlink(st_ef, emit_norm, label="pre-existing decision fragment")
-                    if snap_total + st_ef.st_size > _MAX_ROLLBACK_SNAPSHOT_BYTES:
+                frag_lock_preexisted = (
+                    _lstat_or_none_file_path_err(frag_lock_path, label="decision fragment lockfile")
+                    is not None
+                )
+                if not is_dir_target and st_e is not None:
+                    _assert_no_hardlink(st_e, emit_norm, label="pre-existing decision fragment")
+                    if snap_total + st_e.st_size > _MAX_ROLLBACK_SNAPSHOT_BYTES:
                         raise ValueError("Pre-existing decision fragment exceeds 16 MiB rollback snapshot cap.")
-                    ex_f, orig_fb = _snapshot_existing_regular_bytes(emit_norm)
+                    ex_f, orig_fb = _snapshot_existing_regular_bytes(
+                        emit_norm, allow_oversized_identity_only=False
+                    )
                     if ex_f and orig_fb is not None:
                         snap_total += len(orig_fb)
-                        frag_preexisting_bytes[emit_norm] = (orig_fb, stat.S_IMODE(st_ef.st_mode) or fmode)
+                        frag_preexisting_bytes[emit_norm] = (orig_fb, stat.S_IMODE(st_e.st_mode) or fmode)
 
             emitted_fragments: List[str] = []
             try:
@@ -1990,8 +2548,8 @@ class GuiTriageHandlersMixin:
                                 base_dir=base_dir,
                                 allow_dir_target=False,
                             )
-                            if os.path.lexists(str(cand_frag)):
-                                st_cf = os.lstat(str(cand_frag))
+                            st_cf = _lstat_or_none_file_path_err(cand_frag, label="decision fragment")
+                            if st_cf is not None:
                                 if stat.S_ISLNK(st_cf.st_mode) or not stat.S_ISREG(st_cf.st_mode):
                                     raise FilePathError(
                                         f"Refusing symlink/non-regular decision fragment: {cand_frag.name}"
@@ -1999,7 +2557,9 @@ class GuiTriageHandlersMixin:
                                 _assert_no_hardlink(st_cf, cand_frag, label="pre-existing decision fragment")
                                 if snap_total + st_cf.st_size > _MAX_ROLLBACK_SNAPSHOT_BYTES:
                                     raise ValueError("Pre-existing decision fragments exceed 16 MiB cap.")
-                                ex_cf, orig_cfb = _snapshot_existing_regular_bytes(cand_frag)
+                                ex_cf, orig_cfb = _snapshot_existing_regular_bytes(
+                                    cand_frag, allow_oversized_identity_only=False
+                                )
                                 if ex_cf and orig_cfb is not None:
                                     snap_total += len(orig_cfb)
                                     frag_preexisting_bytes[cand_frag] = (
@@ -2008,20 +2568,20 @@ class GuiTriageHandlersMixin:
                                     )
                         if not os.path.lexists(str(emit_norm)):
                             dmode = int(self.pfh.dir_mode) if self.pfh.dir_mode is not None else 0o700
-                            if os.name == "posix":
-                                with _UMASK_LOCK:
-                                    old_umask = os.umask(0o777 & ~dmode)
-                                    try:
-                                        emit_norm.mkdir(mode=dmode, parents=True, exist_ok=True)
-                                    finally:
-                                        os.umask(old_umask)
-                            else:
-                                emit_norm.mkdir(parents=True, exist_ok=True)
+                            mkdir_parents_pinned(
+                                emit_norm,
+                                mode=dmode if os.name == "posix" else None,
+                                label="Decision Fragment Directory",
+                                error_cls=FilePathError,
+                            )
                             self.pfh._apply_dir_mode(emit_norm)
                         auth_frag_dir = self.pfh.ensure_readable_dir(
                             emit_norm, label="Decision Fragment Directory", log=False
                         )
                         for entry in entries:
+                            pred_frag = Path(auth_frag_dir) / f"{validate_safe_fragment_id(entry['id'])}.yaml"
+                            if pred_frag not in frag_written_paths:
+                                frag_written_paths.append(pred_frag)
                             wpath, _, _ = write_decision_fragment(
                                 None,
                                 entry,
@@ -2030,7 +2590,8 @@ class GuiTriageHandlersMixin:
                                 overwrite=True,
                             )
                             wp = Path(wpath)
-                            frag_written_paths.append(wp)
+                            if wp not in frag_written_paths:
+                                frag_written_paths.append(wp)
                             emitted_fragments.append(str(wp))
                     else:
                         auth_frag_file = self.pfh.ensure_writable_file(
@@ -2058,19 +2619,27 @@ class GuiTriageHandlersMixin:
                     require_existing_digest_match=False,
                     hmac_verified=hmac_bytes is not None,
                 )
-            except Exception as orig_exc:
+            except BaseException as orig_exc:
                 rb_errors: List[str] = []
-                if frag_written_paths or frag_preexisting_bytes or frag_missing_dirs:
-                    try:
-                        for fp in reversed(frag_written_paths):
-                            if fp not in frag_preexisting_bytes and os.path.lexists(str(fp)):
+                if (
+                    frag_written_paths
+                    or frag_preexisting_bytes
+                    or frag_missing_dirs
+                    or (frag_lock_path is not None and not frag_lock_preexisted)
+                ):
+                    for fp in reversed(frag_written_paths):
+                        if fp not in frag_preexisting_bytes and os.path.lexists(str(fp)):
+                            try:
                                 st_fr = os.lstat(str(fp))
                                 if stat.S_ISLNK(st_fr.st_mode) or not stat.S_ISREG(st_fr.st_mode):
                                     raise FilePathError(
                                         f"Refusing symlink/non-regular fragment during rollback: {fp.name}"
                                     )
                                 _safe_unlink_regular_file(fp, label=f"decision fragment '{fp.name}'")
-                        for orig_fp, (orig_fb, orig_fm) in frag_preexisting_bytes.items():
+                            except Exception as frag_rb_exc:
+                                rb_errors.append(f"decision fragment rollback failed ({fp.name}): {frag_rb_exc}")
+                    for orig_fp, (orig_fb, orig_fm) in frag_preexisting_bytes.items():
+                        try:
                             _check_no_symlinks_or_loops(orig_fp.parent, label="rollback fragment parent")
                             self.pfh._assert_not_forbidden_symlink(
                                 orig_fp.parent, "rollback fragment parent", op="write"
@@ -2079,55 +2648,77 @@ class GuiTriageHandlersMixin:
                             self.pfh._assert_not_forbidden_symlink(
                                 orig_fp, f"rollback fragment '{orig_fp.name}'", op="write"
                             )
-                            orig_fp.parent.mkdir(parents=True, exist_ok=True)
-                            _atomic_restore_bytes(orig_fp, orig_fb, fmode=orig_fm, label=orig_fp.name)
-                        if (
-                            frag_lock_path is not None
-                            and not frag_lock_preexisted
-                            and (not frag_dir_existed or bool(frag_missing_dirs))
-                            and os.path.lexists(str(frag_lock_path))
-                        ):
-                            st_lk = os.lstat(str(frag_lock_path))
-                            if stat.S_ISLNK(st_lk.st_mode) or not stat.S_ISREG(st_lk.st_mode):
-                                raise FilePathError(
-                                    f"Refusing symlink/non-regular lock file during rollback: {frag_lock_path.name}"
+                            if not regular_file_matches_snapshot_strict(
+                                orig_fp, orig_fb, label=orig_fp.name
+                            ):
+                                dmode_rb = int(self.pfh.dir_mode) if self.pfh.dir_mode is not None else 0o700
+                                mkdir_parents_pinned(
+                                    orig_fp.parent,
+                                    mode=dmode_rb if os.name == "posix" else None,
+                                    label="rollback fragment parent",
+                                    error_cls=FilePathError,
                                 )
-                            _safe_unlink_regular_file(
+                                _atomic_restore_bytes(orig_fp, orig_fb, fmode=orig_fm, label=orig_fp.name)
+                        except Exception as frag_rb_exc:
+                            rb_errors.append(f"decision fragment restore failed ({orig_fp.name}): {frag_rb_exc}")
+                    if (
+                        frag_lock_path is not None
+                        and not frag_lock_preexisted
+                        and os.path.lexists(str(frag_lock_path))
+                    ):
+                        try:
+                            safe_unlink_lockfile_if_unheld(
                                 frag_lock_path, label=f"decision lock '{frag_lock_path.name}'"
                             )
-                        _cleanup_missing_dirs(frag_missing_dirs)
-                    except Exception as frag_rb_exc:
-                        rb_errors.append(f"decision fragment rollback failed: {frag_rb_exc}")
+                        except Exception as lock_rb_exc:
+                            rb_errors.append(f"decision lock rollback failed ({frag_lock_path.name}): {lock_rb_exc}")
 
                 try:
                     _check_no_symlinks_or_loops(out_dir, label="rollback output_dir")
                     self.pfh._assert_not_forbidden_symlink(out_dir, "rollback output_dir", op="write")
-                    if os.path.lexists(str(out_dir)):
+                    out_dir_ok = os.path.lexists(str(out_dir))
+                    if out_dir_ok:
                         st_top_rb = os.lstat(str(out_dir))
                         if stat.S_ISLNK(st_top_rb.st_mode) or not stat.S_ISDIR(st_top_rb.st_mode):
                             raise FilePathError(
                                 f"Refusing symlink/non-directory output_dir during rollback: {out_dir.name}"
                             )
-                        for root_s, dirs, fnames in os.walk(out_dir, topdown=False, followlinks=False):
-                            for fn in fnames:
-                                fp = Path(root_s) / fn
-                                if fp not in out_preexisting_paths and os.path.lexists(str(fp)):
+                except Exception as fs_rb_exc:
+                    rb_errors.append(f"output_dir rollback failed: {fs_rb_exc}")
+                    out_dir_ok = False
+                if out_dir_ok:
+                    for root_s, dirs, fnames in os.walk(out_dir, topdown=False, followlinks=False):
+                        for fn in fnames:
+                            fp = Path(root_s) / fn
+                            if fp not in out_preexisting_paths and os.path.lexists(str(fp)):
+                                try:
                                     st_f = os.lstat(str(fp))
                                     if stat.S_ISLNK(st_f.st_mode) or not stat.S_ISREG(st_f.st_mode):
                                         raise FilePathError(
                                             f"Refusing symlink/non-regular file during rollback: {fn}"
                                         )
                                     _safe_unlink_regular_file(fp, label=f"triage bundle '{fn}'")
-                            for dn in dirs:
-                                dp = Path(root_s) / dn
-                                if dp not in out_preexisting_dirs and os.path.lexists(str(dp)):
+                                except Exception as fn_rb_exc:
+                                    rb_errors.append(f"output_dir file rollback failed ({fn}): {fn_rb_exc}")
+                        for dn in dirs:
+                            dp = Path(root_s) / dn
+                            if os.path.lexists(str(dp)):
+                                try:
                                     st_d = os.lstat(str(dp))
                                     if stat.S_ISLNK(st_d.st_mode) or not stat.S_ISDIR(st_d.st_mode):
                                         raise FilePathError(
                                             f"Refusing symlink/non-dir during rollback: {dn}"
                                         )
-                                    dp.rmdir()
-                        for orig_p, (orig_b, orig_m) in out_preexisting_bytes.items():
+                                    if dp not in out_preexisting_dirs:
+                                        safe_rmdir_pinned(
+                                            dp,
+                                            allow_concurrent_nonempty=False,
+                                            label="rollback output_dir subdirectory",
+                                        )
+                                except Exception as dn_rb_exc:
+                                    rb_errors.append(f"output_dir subdir rollback failed ({dn}): {dn_rb_exc}")
+                    for orig_p, (orig_b, orig_m) in out_preexisting_bytes.items():
+                        try:
                             if orig_b is None:
                                 raise ValueError(
                                     f"Missing rollback snapshot bytes for pre-existing file: {orig_p.name}"
@@ -2142,11 +2733,19 @@ class GuiTriageHandlersMixin:
                             )
                             if self.pfh.enforce_roots_on_write:
                                 self.pfh._assert_within_roots(orig_p, f"rollback file '{orig_p.name}'")
-                            orig_p.parent.mkdir(parents=True, exist_ok=True)
-                            _atomic_restore_bytes(orig_p, orig_b, fmode=orig_m, label=orig_p.name)
-                    _cleanup_missing_dirs(out_missing_dirs)
-                except Exception as fs_rb_exc:
-                    rb_errors.append(f"output_dir rollback failed: {fs_rb_exc}")
+                            if not regular_file_matches_snapshot_strict(
+                                orig_p, orig_b, label=orig_p.name
+                            ):
+                                dmode_rb = int(self.pfh.dir_mode) if self.pfh.dir_mode is not None else 0o700
+                                mkdir_parents_pinned(
+                                    orig_p.parent,
+                                    mode=dmode_rb if os.name == "posix" else None,
+                                    label="rollback parent directory",
+                                    error_cls=FilePathError,
+                                )
+                                _atomic_restore_bytes(orig_p, orig_b, fmode=orig_m, label=orig_p.name)
+                        except Exception as orig_rb_exc:
+                            rb_errors.append(f"output_dir restore failed ({orig_p.name}): {orig_rb_exc}")
 
                 if archive_path is not None:
                     try:
@@ -2163,9 +2762,19 @@ class GuiTriageHandlersMixin:
                                     f"Refusing symlink/non-regular archive during rollback: {archive_path.name}"
                                 )
                             _safe_unlink_regular_file(archive_path, label=archive_path.name)
-                        _cleanup_missing_dirs(arch_missing_dirs)
                     except Exception as arch_rb_exc:
                         rb_errors.append(f"archive rollback failed: {arch_rb_exc}")
+
+                try:
+                    _cleanup_shared_missing_dirs(
+                        (
+                            frag_missing_dirs,
+                            out_missing_dirs,
+                            arch_missing_dirs if archive_path is not None else (),
+                        )
+                    )
+                except Exception as dir_rb_exc:
+                    rb_errors.append(f"directory rollback failed: {dir_rb_exc}")
 
                 if rb_errors:
                     raise RuntimeError(

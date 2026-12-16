@@ -16,8 +16,17 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 import duckdb
 
 from vulnparse_pin.core.assets_context import DecisionEvaluation, DecisionsRegistry
+from vulnparse_pin.core.config_validator import normalize_triage_profile
 from vulnparse_pin.core.handoff import load_handoff_file, verify_handoff_integrity
-from vulnparse_pin.core.passes.Triage.triage_pass import TriageDecisionPass
+from vulnparse_pin.core.passes.Triage.triage_pass import (
+    TriageDecisionPass,
+    _evaluate_vex_across_asset_candidates,
+)
+from vulnparse_pin.core.vex import (
+    VexEvaluation,
+    VexRegistry,
+    load_vex_registry_from_db,
+)
 from vulnparse_pin.storage.repositories import (
     _db_transaction,
     _table_columns,
@@ -40,6 +49,16 @@ _FORENSIC_SHA256_RE = re.compile(r"^(?:sha256:)?[0-9a-fA-F]{64}$")
 
 def _is_3day_sla_bucket(sla_bucket: Optional[str]) -> bool:
     return str(sla_bucket or "").strip().lower().startswith("3-day")
+
+
+def _normalize_profile_safe(raw_profile: Any) -> str:
+    """Normalize profile aliases ('bod_26_04'/'ssvc' -> 'bod-26-04', 'oal'/'legacy_oal' -> 'default')."""
+    if raw_profile is None or not str(raw_profile).strip():
+        return "default"
+    try:
+        return normalize_triage_profile(raw_profile)
+    except RuntimeError:
+        return str(raw_profile).strip().lower()
 
 
 class NoBaselineRunError(ValueError):
@@ -92,6 +111,7 @@ _FINDING_RUN_CTE_PRE_KEV_TEMPLATE = """
             f.primary_cve
         ) AS primary_cve,
         f.cves_json,
+        {finding_vex_cols_sql}
         f.title,
         f.scanner_severity,
         f.scanner_cvss_score,
@@ -628,6 +648,56 @@ def _validate_bod_3day_forensic_waiver(
     return violated, reasons
 
 
+def _evaluate_db_vex_fallback(
+    vex_registry: Optional[VexRegistry],
+    *,
+    primary_cve: Optional[str],
+    cves: Sequence[str],
+    ghsa_ids: Sequence[str] = (),
+    finding_cves: Sequence[str] = (),
+    package_purl: Optional[str],
+    image_or_repo: Optional[str],
+    asset_candidates: Sequence[Optional[str]],
+    in_kev: bool,
+    profile: Optional[str],
+    priority_tier: Optional[str],
+    sla_bucket: Optional[str],
+    detection_mode: Optional[str],
+    exploit_evidence: bool,
+) -> Optional[VexEvaluation]:
+    """Evaluate persisted DB VEX statements using TriageDecisionPass conservative/KEV/BOD semantics."""
+    if vex_registry is None or not getattr(vex_registry, "statements", ()):
+        return None
+    cand_vuln_ids: List[str] = []
+    seen_vids: Set[str] = set()
+    for raw_vid in (primary_cve, *cves, *ghsa_ids, *finding_cves):
+        if isinstance(raw_vid, str) and raw_vid.strip():
+            u_vid = raw_vid.strip().upper()
+            if u_vid not in seen_vids:
+                seen_vids.add(u_vid)
+                cand_vuln_ids.append(u_vid)
+    if not cand_vuln_ids:
+        return None
+    eff_profile = _normalize_profile_safe(profile)
+    tier_up = str(priority_tier or "").strip().upper()
+    would_be_bod_p1 = eff_profile == "bod-26-04" and (
+        tier_up in ("P1", "P1B") or _is_3day_sla_bucket(sla_bucket)
+    )
+    det_mode = str(detection_mode or "").strip().lower()
+    return _evaluate_vex_across_asset_candidates(
+        vex_registry,
+        cve_ids=cand_vuln_ids,
+        package_purl=package_purl,
+        image_or_repo=image_or_repo,
+        asset_candidates=asset_candidates,
+        in_kev=bool(in_kev),
+        profile=eff_profile,
+        would_be_bod_p1=would_be_bod_p1,
+        detection_mode=det_mode,
+        exploit_evidence=bool(exploit_evidence),
+    )
+
+
 def _resolve_target_decision_state(
     *,
     r: Dict[str, Any],
@@ -646,6 +716,9 @@ def _resolve_target_decision_state(
     run_profile: Optional[str] = None,
     triage_runs_by_id: Optional[Dict[str, Dict[str, Any]]] = None,
     run_id_label: str = "",
+    vex_registry: Optional[VexRegistry] = None,
+    target_fc_cves_by_finding: Optional[Dict[str, List[str]]] = None,
+    t_score_trace: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Optional[str], Optional[str], bool, bool, List[str], List[str], Dict[str, Any]]:
     """
     Resolve effective decision status, active flag, and any explicit invalidation details
@@ -736,9 +809,43 @@ def _resolve_target_decision_state(
     explicit_assumed: Dict[str, Any] = dict(eval_assumed)
     is_explicit_invalidated = False
 
-    eff_profile = str(run_profile or r.get("t_run_profile") or "").strip().lower()
+    eff_profile = _normalize_profile_safe(run_profile or r.get("t_run_profile"))
     sla_bucket = r.get("t_sla_bucket")
     require_bod_3day = eff_profile == "bod-26-04" and _is_3day_sla_bucket(sla_bucket)
+
+    def _has_valid_db_vex_suppression() -> bool:
+        if vex_registry is None or not getattr(vex_registry, "statements", ()):
+            return False
+        t_ghsa_raw = _json_loads_safe(r.get("t_ghsa_ids_json"), [])
+        t_ghsa = [str(x) for x in t_ghsa_raw if isinstance(x, str)] if isinstance(t_ghsa_raw, list) else []
+        fc_cves = (target_fc_cves_by_finding or {}).get(finding_id, ())
+        det_mode = str(
+            r.get("t_detection_mode") or (t_score_trace or {}).get("detection_mode") or ""
+        ).strip().lower()
+        asset_cands: Tuple[Optional[str], ...] = (
+            r.get("t_hostname"),
+            r.get("t_ip_address"),
+            r.get("t_target_uri"),
+            r.get("t_canonical_key"),
+            asset_id,
+        ) + tuple(target_aliases_by_asset.get(asset_id, ()))
+        vex_eval = _evaluate_db_vex_fallback(
+            vex_registry,
+            primary_cve=r.get("t_primary_cve"),
+            cves=t_cves,
+            ghsa_ids=t_ghsa,
+            finding_cves=fc_cves,
+            package_purl=r.get("t_package_purl"),
+            image_or_repo=r.get("t_image_or_repo"),
+            asset_candidates=asset_cands,
+            in_kev=t_in_kev,
+            profile=eff_profile or "default",
+            priority_tier=r.get("t_priority_tier"),
+            sla_bucket=sla_bucket,
+            detection_mode=det_mode,
+            exploit_evidence=bool(r.get("t_exploit_evidence")),
+        )
+        return bool(vex_eval is not None and vex_eval.matched and vex_eval.suppress and not vex_eval.conflict_override)
 
     if reg_eval is not None and reg_eval.matched:
         effective_id = reg_eval.decision_id
@@ -763,35 +870,51 @@ def _resolve_target_decision_state(
                 if fr not in reasons:
                     reasons.append(fr)
         if reg_eval.status == "invalidated" or violated:
-            effective_status = f"{base_stat}_invalidated"
-            explicit_violated = violated or ["decision_invalidated"]
-            explicit_reasons = reasons or [f"Decision status is {effective_status}"]
-            is_explicit_invalidated = True
+            vex_fallback_applies = _has_valid_db_vex_suppression()
+            if vex_fallback_applies:
+                effective_status = "vex_not_affected"
+                effective_id = r["t_decision_id"] or (
+                    str(t_assumed_state_db["decision_id"]).strip()
+                    if t_assumed_state_db.get("decision_id")
+                    else None
+                )
+                is_explicit_invalidated = False
+            else:
+                effective_status = f"{base_stat}_invalidated"
+                explicit_violated = violated or ["decision_invalidated"]
+                explicit_reasons = reasons or [f"Decision status is {effective_status}"]
+                is_explicit_invalidated = True
         else:
             effective_status = "mitigated" if base_stat == "mitigated" else f"{base_stat}_valid"
     else:
         db_stat_low = (db_decision_status or "").lower()
         if db_stat_low in _EXPLICIT_INVALIDATED_STATUSES:
-            is_explicit_invalidated = True
-            v_preds, v_reasons = _evaluate_assumed_state_predicates(
-                eval_assumed,
-                target_in_kev=t_in_kev,
-                target_epss=t_epss,
-                target_epss_pct=t_epss_pct,
-                target_facing=t_facing,
-                target_cvss=t_cvss,
-                now_dt=now_dt,
-            )
-            if corrupt_db_assumed:
-                if "corrupt_assumed_state_json" not in v_preds:
-                    v_preds.append("corrupt_assumed_state_json")
-                v_reasons.append("Stored assumed_state_json in triage_decisions is malformed JSON")
-            explicit_violated = v_preds or ["decision_invalidated"]
-            explicit_reasons = v_reasons or (
-                [str(r["t_rationale_summary"])]
-                if r["t_rationale_summary"]
-                else [f"Decision status is {db_decision_status}"]
-            )
+            if _has_valid_db_vex_suppression():
+                effective_status = "vex_not_affected"
+                is_explicit_invalidated = False
+                explicit_violated = []
+                explicit_reasons = []
+            else:
+                is_explicit_invalidated = True
+                v_preds, v_reasons = _evaluate_assumed_state_predicates(
+                    eval_assumed,
+                    target_in_kev=t_in_kev,
+                    target_epss=t_epss,
+                    target_epss_pct=t_epss_pct,
+                    target_facing=t_facing,
+                    target_cvss=t_cvss,
+                    now_dt=now_dt,
+                )
+                if corrupt_db_assumed:
+                    if "corrupt_assumed_state_json" not in v_preds:
+                        v_preds.append("corrupt_assumed_state_json")
+                    v_reasons.append("Stored assumed_state_json in triage_decisions is malformed JSON")
+                explicit_violated = v_preds or ["decision_invalidated"]
+                explicit_reasons = v_reasons or (
+                    [str(r["t_rationale_summary"])]
+                    if r["t_rationale_summary"]
+                    else [f"Decision status is {db_decision_status}"]
+                )
         elif db_stat_low in _VALID_SUPPRESSED_STATUSES and db_stat_low != "vex_not_affected":
             v_preds, v_reasons = (
                 _evaluate_assumed_state_predicates(
@@ -825,11 +948,21 @@ def _resolve_target_decision_state(
                     if fr not in v_reasons:
                         v_reasons.append(fr)
             if v_preds:
-                is_explicit_invalidated = True
-                base_stat = "mitigated" if db_stat_low == "mitigated" else db_stat_low.removesuffix("_valid")
-                effective_status = f"{base_stat}_invalidated"
-                explicit_violated = v_preds
-                explicit_reasons = v_reasons
+                if _has_valid_db_vex_suppression():
+                    effective_status = "vex_not_affected"
+                    is_explicit_invalidated = False
+                    explicit_violated = []
+                    explicit_reasons = []
+                else:
+                    is_explicit_invalidated = True
+                    base_stat = "mitigated" if db_stat_low == "mitigated" else db_stat_low.removesuffix("_valid")
+                    effective_status = f"{base_stat}_invalidated"
+                    explicit_violated = v_preds
+                    explicit_reasons = v_reasons
+        elif db_stat_low == "vex_not_affected":
+            if not _has_valid_db_vex_suppression():
+                effective_status = "open"
+                effective_id = None
 
     is_valid_suppressed = (not is_explicit_invalidated) and _is_validly_suppressed_status(effective_status)
     return (
@@ -1924,29 +2057,48 @@ class DiffEngine:
         self,
         target_run_id: str,
         registry: Optional[DecisionsRegistry],
-    ) -> Tuple[Dict[str, List[str]], Dict[str, List[str]]]:
+        *,
+        vex_registry: Optional[VexRegistry] = None,
+    ) -> Tuple[Dict[str, List[str]], Dict[str, List[str]], Dict[str, List[str]]]:
         aliases_by_asset: Dict[str, List[str]] = {}
         sigs_by_finding: Dict[str, List[str]] = {}
-        if registry is None or not registry.entries:
-            return aliases_by_asset, sigs_by_finding
-        for aid, aval in self.conn.execute(
-            "SELECT asset_id, alias_value FROM asset_aliases WHERE run_id = ? ORDER BY asset_id, alias_value",
-            [target_run_id],
-        ).fetchall():
-            if aid and aval:
-                aliases_by_asset.setdefault(str(aid), []).append(str(aval))
-        for fid, sig in self.conn.execute(
-            """
-            SELECT DISTINCT finding_id, scanner_sig
-            FROM finding_evidence
-            WHERE run_id = ? AND scanner_sig IS NOT NULL AND scanner_sig <> ''
-            ORDER BY finding_id, scanner_sig
-            """,
-            [target_run_id],
-        ).fetchall():
-            if fid and sig:
-                sigs_by_finding.setdefault(str(fid), []).append(str(sig))
-        return aliases_by_asset, sigs_by_finding
+        fc_cves_by_finding: Dict[str, List[str]] = {}
+        need_reg = bool(registry is not None and registry.entries)
+        need_vex = bool(vex_registry is not None and getattr(vex_registry, "statements", ()))
+        if not need_reg and not need_vex:
+            return aliases_by_asset, sigs_by_finding, fc_cves_by_finding
+        if _table_exists(self.conn, "asset_aliases"):
+            for aid, aval in self.conn.execute(
+                "SELECT asset_id, alias_value FROM asset_aliases WHERE run_id = ? ORDER BY asset_id, alias_value",
+                [target_run_id],
+            ).fetchall():
+                if aid and aval:
+                    aliases_by_asset.setdefault(str(aid), []).append(str(aval))
+        if need_reg and _table_exists(self.conn, "finding_evidence"):
+            for fid, sig in self.conn.execute(
+                """
+                SELECT DISTINCT finding_id, scanner_sig
+                FROM finding_evidence
+                WHERE run_id = ? AND scanner_sig IS NOT NULL AND scanner_sig <> ''
+                ORDER BY finding_id, scanner_sig
+                """,
+                [target_run_id],
+            ).fetchall():
+                if fid and sig:
+                    sigs_by_finding.setdefault(str(fid), []).append(str(sig))
+        if need_vex and _table_exists(self.conn, "finding_cves"):
+            for fid, cve in self.conn.execute(
+                """
+                SELECT DISTINCT finding_id, UPPER(TRIM(cve_id))
+                FROM finding_cves
+                WHERE run_id = ? AND cve_id IS NOT NULL AND TRIM(cve_id) <> ''
+                ORDER BY finding_id, 2
+                """,
+                [target_run_id],
+            ).fetchall():
+                if fid and cve:
+                    fc_cves_by_finding.setdefault(str(fid), []).append(str(cve))
+        return aliases_by_asset, sigs_by_finding, fc_cves_by_finding
 
     def _query_joined_findings(self, base_run_id: str, target_run_id: str) -> List[Dict[str, Any]]:
         snap_cols = {
@@ -1954,6 +2106,21 @@ class DiffEngine:
             for row in self.conn.execute("PRAGMA table_info('enrichment_snapshots')").fetchall()
             if row and len(row) > 1
         }
+        finding_cols = {
+            str(row[1]).lower()
+            for row in self.conn.execute("PRAGMA table_info('findings')").fetchall()
+            if row and len(row) > 1
+        }
+        finding_vex_cols_sql = "\n".join(
+            [
+                "f.package_purl," if "package_purl" in finding_cols else "CAST(NULL AS VARCHAR) AS package_purl,",
+                "f.ghsa_ids_json," if "ghsa_ids_json" in finding_cols else "'[]' AS ghsa_ids_json,",
+                "f.detection_mode," if "detection_mode" in finding_cols else "CAST(NULL AS VARCHAR) AS detection_mode,",
+                "COALESCE(f.exploit_evidence, FALSE) AS exploit_evidence,"
+                if "exploit_evidence" in finding_cols
+                else "FALSE AS exploit_evidence,",
+            ]
+        )
         has_pre_kev = "pre_kev_flag" in snap_cols
         if has_pre_kev:
             pre_kev_cols_sql = """
@@ -1977,6 +2144,7 @@ class DiffEngine:
             fc_pre_kev_agg_sql = ""
 
         cte_sql = _FINDING_RUN_CTE_PRE_KEV_TEMPLATE.format(
+            finding_vex_cols_sql=finding_vex_cols_sql,
             pre_kev_cols_sql=pre_kev_cols_sql,
             fc_pre_kev_agg_sql=fc_pre_kev_agg_sql,
         )
@@ -2030,6 +2198,10 @@ class DiffEngine:
                 t.scoring_track AS t_scoring_track,
                 t.primary_cve AS t_primary_cve,
                 t.cves_json AS t_cves_json,
+                t.package_purl AS t_package_purl,
+                t.ghsa_ids_json AS t_ghsa_ids_json,
+                t.detection_mode AS t_detection_mode,
+                t.exploit_evidence AS t_exploit_evidence,
                 t.title AS t_title,
                 t.scanner_cvss_score AS t_scanner_cvss_score,
                 t.scanner_cvss_vector AS t_scanner_cvss_vector,
@@ -2551,8 +2723,15 @@ class DiffEngine:
             else datetime.now(timezone.utc)
         )
 
-        target_aliases_by_asset, target_sigs_by_finding = self._load_target_decision_lookups(
-            resolved_target, registry
+        target_vex_registry = load_vex_registry_from_db(self.conn, resolved_target)
+        (
+            target_aliases_by_asset,
+            target_sigs_by_finding,
+            target_fc_cves_by_finding,
+        ) = self._load_target_decision_lookups(
+            resolved_target,
+            registry,
+            vex_registry=target_vex_registry,
         )
         target_profile_row = self.conn.execute(
             "SELECT profile FROM runs WHERE run_id = ?",
@@ -2714,6 +2893,9 @@ class DiffEngine:
                 run_profile=r.get("t_run_profile") or target_run_profile,
                 triage_runs_by_id=target_triage_runs_by_id,
                 run_id_label=resolved_target,
+                vex_registry=target_vex_registry,
+                target_fc_cves_by_finding=target_fc_cves_by_finding,
+                t_score_trace=t_score_trace,
             )
 
             target_state_by_fid[finding_id] = (

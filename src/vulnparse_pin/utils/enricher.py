@@ -297,7 +297,7 @@ class _SignedSQLiteFeedCache:
                 if tighten_mode and os.name == "posix" and hasattr(os, "fchmod"):
                     if (fst.st_mode & 0o077) != 0:
                         os.fchmod(fd_num, 0o600)
-            except Exception:
+            except BaseException:
                 try:
                     os.close(fd_num)
                 except OSError:
@@ -403,7 +403,7 @@ class _SignedSQLiteFeedCache:
                 if fd is not None:
                     lock_op = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
                     fcntl.flock(fd, lock_op)
-            except Exception:
+            except BaseException:
                 if fd is not None:
                     try:
                         os.close(fd)
@@ -553,7 +553,7 @@ class _SignedSQLiteFeedCache:
                     f.write(serialized)
                     f.flush()
                 os.replace(str(tmp_path), str(sig_path))
-            except Exception:
+            except BaseException:
                 if fd >= 0:
                     try:
                         os.close(fd)

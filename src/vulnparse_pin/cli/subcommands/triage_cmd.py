@@ -33,13 +33,18 @@ from vulnparse_pin.cli.subcommands.triage_pack_verify_cmd import (
 )
 from vulnparse_pin.core.classes.decision_reasons import DecisionReasonCodes
 from vulnparse_pin.core.classes.execution_manifest import LedgerService
-from vulnparse_pin.core.deferral_tx import restore_db_run_snapshot, snapshot_db_run_state
+from vulnparse_pin.core.deferral_tx import (
+    restore_db_run_snapshot,
+    restore_db_run_snapshot_from_path,
+    snapshot_db_run_state,
+)
 from vulnparse_pin.core.handoff import (
-    _atomic_restore_bytes,
-    _cleanup_missing_dirs,
+    _cleanup_shared_missing_dirs,
     _collect_missing_dirs,
-    _safe_unlink_regular_file,
     _snapshot_existing_regular_bytes,
+    assert_dir_write_targets_within_snapshot_cap,
+    restore_preexisting_regular_file_strict,
+    rollback_pack_fs_target_strict,
 )
 from vulnparse_pin.io.pfhandler import FilePathError, FilePermissionError
 from vulnparse_pin.storage.db import VppDatabase
@@ -211,18 +216,59 @@ def _validate_triage_backfill_targets(
         )
 
 
-def _snapshot_pack_fs_target(raw_path: Path, *, is_dir: bool, label: str) -> Dict[str, Any]:
+def _prevalidate_emit_decision_target(
+    emit_target: Any,
+    *,
+    runtime: Any,
+    pfh: Any,
+    db_arg: Optional[str],
+    check_sym_fn: Any,
+    assert_frag_fn: Any,
+    authorize_write: bool = True,
+) -> Tuple[Path, bool, List[Any], List[Any], Optional[Path]]:
+    from vulnparse_pin.core.assets_context import prevalidate_emit_decision_target
+
+    try:
+        return prevalidate_emit_decision_target(
+            emit_target, runtime=runtime, pfh=pfh, db_arg=db_arg,
+            check_sym_fn=check_sym_fn, assert_frag_fn=assert_frag_fn, authorize_write=authorize_write,
+        )
+    except VppError:
+        raise
+    except (OSError, ValueError, FilePathError, FilePermissionError) as exc:
+        raise VppError(f"Invalid --emit-decision-fragment target: {exc}", exit_code=1) from exc
+
+
+def _snapshot_pack_fs_target(
+    raw_path: Path,
+    *,
+    is_dir: bool,
+    label: str,
+    track_lock: bool = False,
+    allow_oversized_identity_only: bool = True,
+) -> Dict[str, Any]:
     """Capture pre-mutation filesystem state for a directory or regular file without following symlinks."""
+    from vulnparse_pin.storage.db import _check_no_symlinks_or_loops
+
     abs_p = raw_path if raw_path.is_absolute() else (Path.cwd() / raw_path)
     root = Path(os.path.normpath(str(abs_p)))
-    if os.path.lexists(str(root)):
-        st_root = os.lstat(str(root))
+    try:
+        _check_no_symlinks_or_loops(root, label=label)
+    except ValueError as exc:
+        raise FilePathError(str(exc)) from exc
+    try:
+        st_root: Optional[os.stat_result] = os.lstat(str(root))
+    except FileNotFoundError:
+        st_root = None
+    except OSError as exc:
+        raise FilePathError(f"Could not inspect {label}: {root} ({exc})") from exc
+    if st_root is not None:
         if stat.S_ISLNK(st_root.st_mode):
-            return {"skip": True, "root": root, "is_dir": is_dir, "label": label}
+            raise FilePathError(f"Refusing symlink {label}: {root}")
         if is_dir and not stat.S_ISDIR(st_root.st_mode):
-            return {"skip": True, "root": root, "is_dir": is_dir, "label": label}
+            raise FilePathError(f"Refusing non-directory {label}: {root}")
         if (not is_dir) and not stat.S_ISREG(st_root.st_mode):
-            return {"skip": True, "root": root, "is_dir": is_dir, "label": label}
+            raise FilePathError(f"Refusing non-regular file for {label}: {root}")
 
     pre_dirs: Set[Path] = set()
     pre_files: Set[Path] = set()
@@ -230,45 +276,52 @@ def _snapshot_pack_fs_target(raw_path: Path, *, is_dir: bool, label: str) -> Dic
     pre_identities: Dict[Path, Tuple[int, int, int, int]] = {}
     if is_dir:
         missing_dirs = _collect_missing_dirs(root)
-        if os.path.lexists(str(root)) and stat.S_ISDIR(os.lstat(str(root)).st_mode):
-            for dirpath, dnames, fnames in os.walk(root, followlinks=False):
+        if st_root is not None:
+            def _raise_walk_err(exc: OSError) -> None:
+                raise FilePathError(f"Could not inspect {label} directory: {exc}") from exc
+
+            for dirpath, dnames, fnames in os.walk(root, followlinks=False, onerror=_raise_walk_err):
                 dp = Path(dirpath)
                 for dn in dnames:
                     cand_d = dp / dn
-                    if os.path.lexists(str(cand_d)) and not stat.S_ISLNK(os.lstat(str(cand_d)).st_mode):
-                        pre_dirs.add(cand_d)
+                    try:
+                        st_d = os.lstat(str(cand_d))
+                    except OSError as exc:
+                        raise FilePathError(f"Could not inspect subdirectory in {label}: {cand_d} ({exc})") from exc
+                    if stat.S_ISLNK(st_d.st_mode) or not stat.S_ISDIR(st_d.st_mode):
+                        raise FilePathError(f"Refusing symlink or non-directory subdirectory in {label}: {cand_d}")
+                    pre_dirs.add(cand_d)
                 for fn in fnames:
                     cand_f = dp / fn
-                    if not os.path.lexists(str(cand_f)):
-                        continue
-                    st_f = os.lstat(str(cand_f))
+                    try:
+                        st_f = os.lstat(str(cand_f))
+                    except OSError as exc:
+                        raise FilePathError(f"Could not inspect file in {label}: {cand_f} ({exc})") from exc
+                    if stat.S_ISLNK(st_f.st_mode) or not stat.S_ISREG(st_f.st_mode):
+                        raise FilePathError(f"Refusing symlink or non-regular file in {label}: {cand_f}")
                     pre_files.add(cand_f)
-                    if not stat.S_ISLNK(st_f.st_mode) and stat.S_ISREG(st_f.st_mode):
-                        _, orig_b = _snapshot_existing_regular_bytes(cand_f)
-                        pre_bytes[cand_f] = (orig_b, stat.S_IMODE(st_f.st_mode))
-                        if orig_b is None:
-                            pre_identities[cand_f] = (st_f.st_dev, st_f.st_ino, st_f.st_size, st_f.st_mtime_ns)
+                    _, orig_b = _snapshot_existing_regular_bytes(cand_f, allow_oversized_identity_only=True)
+                    pre_bytes[cand_f] = (orig_b, stat.S_IMODE(st_f.st_mode))
+                    if orig_b is None:
+                        pre_identities[cand_f] = (st_f.st_dev, st_f.st_ino, st_f.st_size, st_f.st_mtime_ns)
     else:
         missing_dirs = _collect_missing_dirs(root.parent)
-        if os.path.lexists(str(root)):
-            st_f = os.lstat(str(root))
+        if st_root is not None:
             pre_files.add(root)
-            if stat.S_ISREG(st_f.st_mode):
-                _, orig_b = _snapshot_existing_regular_bytes(root)
-                pre_bytes[root] = (orig_b, stat.S_IMODE(st_f.st_mode))
-                if orig_b is None:
-                    pre_identities[root] = (st_f.st_dev, st_f.st_ino, st_f.st_size, st_f.st_mtime_ns)
+            _, orig_b = _snapshot_existing_regular_bytes(
+                root, allow_oversized_identity_only=allow_oversized_identity_only
+            )
+            pre_bytes[root] = (orig_b, stat.S_IMODE(st_root.st_mode))
+            if orig_b is None:
+                pre_identities[root] = (st_root.st_dev, st_root.st_ino, st_root.st_size, st_root.st_mtime_ns)
 
+    lock_path = ((root / ".vpp.lock") if is_dir else (root.parent / f".{root.name}.lock")) if track_lock else None
+    lock_existed = bool(lock_path is not None and os.path.lexists(str(lock_path)))
     return {
-        "skip": False,
-        "root": root,
-        "is_dir": is_dir,
-        "label": label,
-        "missing_dirs": missing_dirs,
-        "pre_dirs": pre_dirs,
-        "pre_files": pre_files,
-        "pre_bytes": pre_bytes,
-        "pre_identities": pre_identities,
+        "skip": False, "root": root, "is_dir": is_dir, "label": label,
+        "missing_dirs": missing_dirs, "pre_dirs": pre_dirs, "pre_files": pre_files,
+        "pre_bytes": pre_bytes, "pre_identities": pre_identities,
+        "lock_path": lock_path, "lock_existed": lock_existed,
     }
 
 
@@ -279,73 +332,17 @@ def _restore_preexisting_regular_file(
     orig_ident: Optional[Tuple[int, int, int, int]],
     label: str,
 ) -> None:
-    """Restore a pre-existing regular file; treat an untouched >16 MiB file as a clean no-op."""
-    if orig_b is None:
-        if orig_ident is not None and os.path.lexists(str(orig_path)):
-            st_cur = os.lstat(str(orig_path))
-            if (
-                not stat.S_ISLNK(st_cur.st_mode)
-                and stat.S_ISREG(st_cur.st_mode)
-                and (st_cur.st_dev, st_cur.st_ino, st_cur.st_size, st_cur.st_mtime_ns) == orig_ident
-            ):
-                return
-        raise ValueError(f"Missing rollback snapshot bytes for pre-existing {label}: {orig_path.name}")
-    needs_restore = not os.path.lexists(str(orig_path))
-    if not needs_restore:
-        st_cur = os.lstat(str(orig_path))
-        if stat.S_ISLNK(st_cur.st_mode) or not stat.S_ISREG(st_cur.st_mode):
-            raise ValueError(f"Refusing to restore non-regular or symlink {label}: {orig_path.name}")
-        needs_restore = orig_path.read_bytes() != orig_b
-    if needs_restore:
-        orig_path.parent.mkdir(parents=True, exist_ok=True)
-        _atomic_restore_bytes(orig_path, orig_b, fmode=orig_mode, label=label)
+    """Restore a pre-existing regular file fail-closed via shared handoff rollback helper."""
+    restore_preexisting_regular_file_strict(orig_path, orig_b, orig_mode, orig_ident, label)
 
 
-def _rollback_pack_fs_target(snap: Optional[Dict[str, Any]]) -> None:
-    """Restore a snapshotted file or directory target, removing newly created files and directories."""
-    if not snap or snap.get("skip"):
-        return
-    root: Path = snap["root"]
-    label: str = snap["label"]
-    pre_dirs: Set[Path] = snap["pre_dirs"]
-    pre_files: Set[Path] = snap["pre_files"]
-    pre_bytes: Dict[Path, Tuple[Optional[bytes], int]] = snap["pre_bytes"]
-    pre_identities: Dict[Path, Tuple[int, int, int, int]] = snap.get("pre_identities") or {}
-    if snap["is_dir"]:
-        if os.path.lexists(str(root)):
-            st_r = os.lstat(str(root))
-            if not stat.S_ISLNK(st_r.st_mode) and stat.S_ISDIR(st_r.st_mode):
-                for dirpath, dnames, fnames in os.walk(root, topdown=False, followlinks=False):
-                    dp = Path(dirpath)
-                    for fn in fnames:
-                        fpath = dp / fn
-                        if fpath not in pre_files and os.path.lexists(str(fpath)):
-                            st_f = os.lstat(str(fpath))
-                            if not stat.S_ISLNK(st_f.st_mode) and stat.S_ISREG(st_f.st_mode):
-                                _safe_unlink_regular_file(fpath, label=f"{label} '{fn}'")
-                    for dn in dnames:
-                        dpath = dp / dn
-                        if dpath not in pre_dirs and os.path.lexists(str(dpath)):
-                            st_d = os.lstat(str(dpath))
-                            if not stat.S_ISLNK(st_d.st_mode) and stat.S_ISDIR(st_d.st_mode):
-                                try:
-                                    dpath.rmdir()
-                                except OSError:
-                                    pass
-                for orig_path, (orig_b, orig_mode) in pre_bytes.items():
-                    _restore_preexisting_regular_file(
-                        orig_path, orig_b, orig_mode, pre_identities.get(orig_path), label
-                    )
-        _cleanup_missing_dirs(snap["missing_dirs"])
-    else:
-        if root in pre_bytes:
-            orig_b, orig_mode = pre_bytes[root]
-            _restore_preexisting_regular_file(root, orig_b, orig_mode, pre_identities.get(root), label)
-        elif root not in pre_files and os.path.lexists(str(root)):
-            st_f = os.lstat(str(root))
-            if not stat.S_ISLNK(st_f.st_mode) and stat.S_ISREG(st_f.st_mode):
-                _safe_unlink_regular_file(root, label=label)
-        _cleanup_missing_dirs(snap["missing_dirs"])
+def _rollback_pack_fs_target(
+    snap: Optional[Dict[str, Any]],
+    *,
+    defer_dir_cleanup: bool = False,
+) -> None:
+    """Strict symlink/FIFO/hardlink-rejecting rollback for snapshotted file or directory targets."""
+    rollback_pack_fs_target_strict(snap, defer_dir_cleanup=defer_dir_cleanup)
 
 
 def _capture_pack_db_snapshot(db_path: Path, run_id: str, *, db_cls: Any) -> Any:
@@ -371,11 +368,19 @@ def _rollback_pack_transaction(
 ) -> None:
     """Atomically roll back packed bundle outputs, partial fragments, and DuckDB triage_runs/ledger_events."""
     rb_errors: List[str] = []
+    shared_dir_lists: List[Sequence[Path]] = []
     for snap in fs_snaps:
         try:
-            _rollback_pack_fs_target(snap)
+            _rollback_pack_fs_target(snap, defer_dir_cleanup=True)
+            if snap and not snap.get("skip") and snap.get("missing_dirs"):
+                shared_dir_lists.append(snap["missing_dirs"])
         except Exception as fs_exc:
             rb_errors.append(f"Filesystem rollback failed: {fs_exc}")
+    if shared_dir_lists:
+        try:
+            _cleanup_shared_missing_dirs(shared_dir_lists)
+        except Exception as dir_exc:
+            rb_errors.append(f"Directory rollback failed: {dir_exc}")
     if db_path is not None and db_snapshot is not None:
         try:
             rw_db_path = auth_db_fn(pfh, db_path, read_only=False)
@@ -451,67 +456,69 @@ def _record_triage_plan_to_db(
         )
         return False
 
+    db_snapshot: Any = None
+    rolled_back = False
     try:
         rw_db_path = auth_db_fn(pfh, db_path, read_only=False)
-        with db_cls(rw_db_path, read_only=False) as rw_db:
-            existed_before = (
-                rw_db.execute(
-                    "SELECT 1 FROM triage_runs WHERE run_id = ? AND triage_id = ? LIMIT 1",
-                    [run_id, triage_id],
-                ).fetchone()
-                is not None
-                if table_exists_fn(rw_db.conn, "triage_runs")
-                else False
-            )
-            save_tr_fn(
-                rw_db,
-                run_id=run_id,
-                plan=plan,
-                bundle_path=str(bundle_dir),
-                metadata={
-                    "source": "cli_triage_plan",
-                    "written_files": sorted(written_files.keys()),
-                },
-            )
-            try:
-                ledger = LedgerService()
-                summary = plan.get("summary") or {}
-                ledger.append_event(
-                    component="CLI",
-                    event_type="TRIAGE_PLAN_CREATED",
-                    subject_ref=f"triage:{triage_id}",
-                    reason_code=DecisionReasonCodes.PASS_EXECUTION_COMPLETED,
-                    reason_text=(
-                        f"CLI generated BOD 26-04 TriagePlan@1.0 '{triage_id}' for run '{run_id}' "
-                        f"({int(summary.get('target_count') or 0)} asset target(s), "
-                        f"{int(summary.get('finding_count') or 0)} finding(s))."
-                    ),
-                    evidence={
-                        "triage_id": triage_id,
-                        "run_id": run_id,
-                        "plan_sha256": plan.get("plan_sha256"),
-                        "status": plan.get("status"),
-                        "target_count": int(summary.get("target_count") or 0),
-                        "finding_count": int(summary.get("finding_count") or 0),
-                        "playbook_ids": list(plan.get("playbook_ids") or []),
-                        "bundle_dir": str(bundle_dir),
-                    },
+        try:
+            with db_cls(rw_db_path, read_only=False) as rw_db:
+                db_snapshot = snapshot_db_run_state(
+                    rw_db, run_id, run_columns=(), tables=("triage_runs", "ledger_events")
                 )
-                ledger_ctx = SimpleNamespace(services=SimpleNamespace(ledger=ledger))
-                append_ledger_fn(rw_db, run_id, ledger_ctx)
-            except Exception as orig_exc:
-                if not existed_before:
+                try:
+                    save_tr_fn(
+                        rw_db,
+                        run_id=run_id,
+                        plan=plan,
+                        bundle_path=str(bundle_dir),
+                        metadata={
+                            "source": "cli_triage_plan",
+                            "written_files": sorted(written_files.keys()),
+                        },
+                    )
+                    ledger = LedgerService()
+                    summary = plan.get("summary") or {}
+                    ledger.append_event(
+                        component="CLI",
+                        event_type="TRIAGE_PLAN_CREATED",
+                        subject_ref=f"triage:{triage_id}",
+                        reason_code=DecisionReasonCodes.PASS_EXECUTION_COMPLETED,
+                        reason_text=(
+                            f"CLI generated BOD 26-04 TriagePlan@1.0 '{triage_id}' for run '{run_id}' "
+                            f"({int(summary.get('target_count') or 0)} asset target(s), "
+                            f"{int(summary.get('finding_count') or 0)} finding(s))."
+                        ),
+                        evidence={
+                            "triage_id": triage_id,
+                            "run_id": run_id,
+                            "plan_sha256": plan.get("plan_sha256"),
+                            "status": plan.get("status"),
+                            "target_count": int(summary.get("target_count") or 0),
+                            "finding_count": int(summary.get("finding_count") or 0),
+                            "playbook_ids": list(plan.get("playbook_ids") or []),
+                            "bundle_dir": str(bundle_dir),
+                        },
+                    )
+                    ledger_ctx = SimpleNamespace(services=SimpleNamespace(ledger=ledger))
+                    append_ledger_fn(rw_db, run_id, ledger_ctx)
+                except BaseException as orig_exc:
                     try:
-                        with rw_db.transaction():
-                            rw_db.execute(
-                                "DELETE FROM triage_runs WHERE run_id = ? AND triage_id = ?",
-                                [run_id, triage_id],
-                            )
+                        restore_db_run_snapshot(rw_db, db_snapshot)
+                        rolled_back = True
                     except Exception as rb_exc:
                         raise RuntimeError(
                             f"Triage plan DB record failed ({orig_exc}) and DuckDB rollback failed: {rb_exc}"
                         ) from orig_exc
-                raise
+                    raise
+        except BaseException as close_exc:
+            if db_snapshot is not None and not rolled_back:
+                try:
+                    restore_db_run_snapshot_from_path(db_cls, rw_db_path, db_snapshot)
+                except Exception as rb_exc:
+                    raise RuntimeError(
+                        f"Triage plan DB close failed ({close_exc}) and DuckDB rollback failed: {rb_exc}"
+                    ) from close_exc
+            raise
         return True
     except PermissionError:
         print(
@@ -572,22 +579,49 @@ def _run_triage_plan(args: Any, runtime: Any) -> int:
         raise VppError(f"Failed to build triage plan: {exc}", exit_code=1) from exc
 
     raw_out_dir = getattr(args, "output_dir", None) or f"vpp_triage_plan_{_sanitize_path_segment(run_id)}"
+    plan_fs_snap: Optional[Dict[str, Any]] = None
     try:
+        plan_fs_snap = _snapshot_pack_fs_target(
+            Path(raw_out_dir).expanduser(), is_dir=True, label="Triage plan output directory"
+        )
+        from vulnparse_pin.triage import compile_triage_plan_kit_blobs
+
+        assert_dir_write_targets_within_snapshot_cap(
+            plan_fs_snap,
+            compile_triage_plan_kit_blobs(plan, playbooks=custom_playbooks).keys(),
+            label="Triage plan output directory",
+        )
         out_dir = auth_dir_fn(pfh, Path(raw_out_dir).expanduser(), label="Triage plan output directory")
         written = write_kit_fn(plan, out_dir, pfh=pfh, playbooks=custom_playbooks)
-    except (OSError, ValueError, FilePathError, FilePermissionError) as exc:
-        raise VppError(f"Failed to write triage plan kit: {exc}", exit_code=1) from exc
+    except BaseException as exc:
+        if plan_fs_snap is not None:
+            try:
+                _rollback_pack_fs_target(plan_fs_snap)
+            except Exception as rb_exc:
+                raise VppError(
+                    f"Failed to write triage plan kit ({exc}) and kit rollback failed: {rb_exc}",
+                    exit_code=1,
+                ) from exc
+        if isinstance(exc, VppError):
+            raise
+        if isinstance(exc, (OSError, ValueError, FilePathError, FilePermissionError)):
+            raise VppError(f"Failed to write triage plan kit: {exc}", exit_code=1) from exc
+        raise
 
     recorded = False
     if not bool(getattr(args, "no_record", False)):
-        recorded = _record_triage_plan_to_db(
-            db_path=db_path,
-            run_id=run_id,
-            plan=plan,
-            bundle_dir=out_dir,
-            written_files=written,
-            pfh=pfh,
-        )
+        try:
+            recorded = _record_triage_plan_to_db(
+                db_path=db_path, run_id=run_id, plan=plan, bundle_dir=out_dir, written_files=written, pfh=pfh
+            )
+        except BaseException as rec_exc:
+            try:
+                _rollback_pack_fs_target(plan_fs_snap)
+            except Exception as fs_rb_exc:
+                raise VppError(
+                    f"Failed to record triage plan ({rec_exc}) and kit rollback failed: {fs_rb_exc}", exit_code=1
+                ) from rec_exc
+            raise
 
     summary = plan.get("summary") or {}
     print(

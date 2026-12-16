@@ -5,13 +5,21 @@ from __future__ import annotations
 
 import os
 import re
+import stat
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Optional, Tuple
 
+from vulnparse_pin.cli.errors import VppError
 from vulnparse_pin.core.classes.dataclass import FeedCachePolicy
 from vulnparse_pin.core.classes.scoring_pol import ScoringPolicyV1
-from vulnparse_pin.io.pfhandler import _UMASK_LOCK, FilePathError, PathLike
+from vulnparse_pin.io.pfhandler import (
+    _UMASK_LOCK,
+    FilePathError,
+    FilePermissionError,
+    PathLike,
+    _is_trusted_darwin_root_symlink,
+)
 
 NVD_MIN_YEAR = 2002
 
@@ -84,12 +92,221 @@ def authorize_output_path(
             )
         pfh.allow_workspace_root(anc)
 
-    return pfh.ensure_writable_file(
+    if hasattr(pfh, "ensure_writable_file"):
+        return pfh.ensure_writable_file(
+            unresolved,
+            label=label,
+            create_parents=True,
+            overwrite=overwrite,
+        )
+
+    from vulnparse_pin.storage.db import _check_no_symlinks_or_loops, mkdir_parents_pinned
+
+    try:
+        _check_no_symlinks_or_loops(unresolved, label=label)
+    except ValueError as exc:
+        raise FilePathError(str(exc)) from exc
+
+    parent = unresolved.parent
+    if not parent.exists():
+        dir_mode = getattr(pfh, "dir_mode", None)
+        dmode = int(dir_mode) if (os.name == "posix" and dir_mode is not None) else None
+        mkdir_parents_pinned(
+            parent,
+            mode=dmode,
+            label=f"{label} parent directory",
+            error_cls=FilePathError,
+        )
+    elif not parent.is_dir():
+        raise FilePathError(f"{label} parent is not a directory: {parent}")
+
+    try:
+        st_target = os.lstat(str(unresolved))
+    except FileNotFoundError:
+        st_target = None
+    except OSError as exc:
+        raise FilePathError(f"Could not inspect {label}: {unresolved}") from exc
+
+    if st_target is not None:
+        if not overwrite:
+            raise FilePathError(f"{label} already exists and overwrite is disabled: {unresolved}")
+        if getattr(pfh, "forbid_symlinks_write", True) and stat.S_ISLNK(st_target.st_mode):
+            raise FilePathError(f"Refusing symlink for {label}: {unresolved}")
+        if not stat.S_ISREG(st_target.st_mode):
+            raise FilePathError(f"Refusing non-regular file for {label}: {unresolved}")
+        if os.name == "posix" and getattr(st_target, "st_nlink", 1) > 1:
+            raise FilePathError(
+                f"Refusing hardlinked file for {label} (st_nlink={st_target.st_nlink}): {unresolved}"
+            )
+
+    return pfh.normalize(unresolved) if hasattr(pfh, "normalize") else unresolved
+
+
+def validate_uncreated_ancestor(
+    raw_path: PathLike,
+    *,
+    label: str,
+    require_write: bool = True,
+    forbid_symlinks: bool = True,
+    is_dir_target: bool = False,
+) -> Tuple[Path, Path]:
+    """
+    Walk up to the nearest existing ancestor of an uncreated path without calling ``mkdir``.
+
+    Recognizes macOS's three immutable Signed System Volume root symlinks
+    (``/var``, ``/tmp``, ``/etc``) strictly via ``_is_trusted_darwin_root_symlink`` while
+    rejecting all other symlinks, filesystem roots, non-directories, and non-writable/non-readable dirs.
+    """
+    p = raw_path if isinstance(raw_path, Path) else Path(raw_path)
+    p = p.expanduser()
+    abs_path = p if p.is_absolute() else (Path(os.getcwd()) / p)
+    norm_abs = Path(os.path.normpath(str(abs_path)))
+    anc = norm_abs if is_dir_target else norm_abs.parent
+    while not os.path.lexists(str(anc)):
+        parent = anc.parent
+        if parent == anc:
+            break
+        anc = parent
+    if anc.parent == anc:
+        raise FilePathError(
+            f"{label} parent directory cannot be authorized at filesystem root: {norm_abs}"
+        )
+    if not os.path.lexists(str(anc)):
+        raise FilePathError(f"Parent directory does not exist for {label}: {norm_abs.parent}")
+    st_anc = os.lstat(anc)
+    if stat.S_ISLNK(st_anc.st_mode):
+        darwin_target = _is_trusted_darwin_root_symlink(anc, st_anc)
+        if darwin_target is not None:
+            anc = darwin_target
+            st_anc = os.stat(anc)
+        elif forbid_symlinks:
+            raise FilePathError(f"Parent directory is a forbidden symlink for {label}: {anc}")
+        else:
+            st_anc = os.stat(anc)
+    if not stat.S_ISDIR(st_anc.st_mode):
+        raise FilePathError(f"Parent path for {label} is not a directory: {anc}")
+    if require_write:
+        if not os.access(anc, os.W_OK | os.X_OK):
+            raise FilePermissionError(f"Parent directory is not writable for {label}: {anc}")
+    else:
+        if not os.access(anc, os.R_OK | os.X_OK):
+            raise FilePermissionError(f"Parent directory is not readable for {label}: {anc}")
+    return norm_abs, anc
+
+
+def assert_within_workspace_root_if_confined(
+    pfh: Any,
+    raw_path: Path,
+    *,
+    ws_root: Optional[Path],
+    enforce_root_read: bool,
+    label: str,
+    op: str,
+    check_sym_fn: Callable[..., Any],
+) -> None:
+    """Confine uncreated paths or --enforce-root-read startup paths strictly within --workspace-root."""
+    if ws_root is None:
+        return
+    if os.path.lexists(str(raw_path)) and not enforce_root_read:
+        return
+    ws_root_res = ws_root.resolve()
+    try:
+        check_sym_fn(raw_path, label=label)
+        if hasattr(pfh, "_assert_not_forbidden_symlink"):
+            pfh._assert_not_forbidden_symlink(raw_path, label, op=op)
+        raw_ws_abs = raw_path if raw_path.is_absolute() else (Path(os.getcwd()) / raw_path)
+        raw_ws_abs.resolve(strict=False).relative_to(ws_root_res)
+    except VppError:
+        raise
+    except Exception as exc:
+        raise VppError(
+            f"{label} path '{raw_path}' escapes --workspace-root '{ws_root_res}': {exc}",
+            exit_code=1,
+        ) from exc
+
+
+def authorize_uncreated_output_path(
+    pfh: Any,
+    raw_path: PathLike,
+    *,
+    label: str = "Output File",
+) -> Path:
+    """
+    Validate and authorize a non-existent explicit output file path via
+    ``pfh.allow_workspace_root(...)`` without creating parent directories.
+    """
+    if raw_path is None or (isinstance(raw_path, str) and not raw_path.strip()):
+        raise FilePathError(f"{label} path must not be empty.")
+
+    unresolved = _to_unresolved_abs(pfh, raw_path)
+
+    if getattr(pfh, "forbid_symlinks_write", True) and hasattr(pfh, "_inspect_raw_symlinks"):
+        pfh._inspect_raw_symlinks(unresolved, label=label, op="write", raise_on_error=True)
+
+    if not hasattr(pfh, "ensure_writable_file"):
+        from vulnparse_pin.storage.db import _check_no_symlinks_or_loops
+
+        try:
+            _check_no_symlinks_or_loops(unresolved, label=label)
+        except ValueError as exc:
+            raise FilePathError(str(exc)) from exc
+        try:
+            st_target = os.lstat(str(unresolved))
+        except FileNotFoundError:
+            st_target = None
+        except OSError as exc:
+            raise FilePathError(f"Could not inspect {label}: {unresolved}") from exc
+        if st_target is not None:
+            if getattr(pfh, "forbid_symlinks_write", True) and stat.S_ISLNK(st_target.st_mode):
+                raise FilePathError(f"Refusing symlink for {label}: {unresolved}")
+            if not stat.S_ISREG(st_target.st_mode):
+                raise FilePathError(f"Refusing non-regular file for {label}: {unresolved}")
+            if os.name == "posix" and getattr(st_target, "st_nlink", 1) > 1:
+                raise FilePathError(
+                    f"Refusing hardlinked file for {label} (st_nlink={st_target.st_nlink}): {unresolved}"
+                )
+
+    _, anc = validate_uncreated_ancestor(
         unresolved,
         label=label,
-        create_parents=True,
-        overwrite=overwrite,
+        require_write=True,
+        forbid_symlinks=getattr(pfh, "forbid_symlinks_write", True),
+        is_dir_target=False,
     )
+
+    if hasattr(pfh, "allow_workspace_root"):
+        pfh.allow_workspace_root(anc)
+
+    return pfh.normalize(unresolved) if hasattr(pfh, "normalize") else unresolved.resolve(strict=False)
+
+
+def authorize_uncreated_overlay_dir(
+    pfh: Any,
+    raw_dir: PathLike,
+    *,
+    label: str = "Overlay Directory",
+) -> Path:
+    """Validate and authorize a non-existent `*.d` overlay directory without creating it on disk."""
+    if raw_dir is None or (isinstance(raw_dir, str) and not raw_dir.strip()):
+        raise FilePathError(f"{label} path must not be empty.")
+
+    unresolved = _to_unresolved_abs(pfh, raw_dir)
+
+    if getattr(pfh, "forbid_symlinks_write", True) and hasattr(pfh, "_inspect_raw_symlinks"):
+        pfh._inspect_raw_symlinks(unresolved, label=label, op="write", raise_on_error=True)
+
+    _, anc = validate_uncreated_ancestor(
+        unresolved,
+        label=label,
+        require_write=True,
+        forbid_symlinks=getattr(pfh, "forbid_symlinks_write", True),
+        is_dir_target=True,
+    )
+
+    if hasattr(pfh, "allow_workspace_root"):
+        pfh.allow_workspace_root(anc)
+
+    return pfh.normalize(unresolved) if hasattr(pfh, "normalize") else unresolved.resolve(strict=False)
 
 
 def authorize_output_dir(pfh: Any, raw_dir: PathLike, *, label: str = "Output Directory") -> Path:
@@ -111,17 +328,16 @@ def authorize_output_dir(pfh: Any, raw_dir: PathLike, *, label: str = "Output Di
         pfh.allow_workspace_root(anc)
 
     if not unresolved.exists():
+        from vulnparse_pin.storage.db import mkdir_parents_pinned
+
         dir_mode = getattr(pfh, "dir_mode", None)
-        if os.name == "posix" and dir_mode is not None:
-            dmode = int(dir_mode)
-            with _UMASK_LOCK:
-                old_umask = os.umask(0o777 & ~dmode)
-                try:
-                    unresolved.mkdir(mode=dmode, parents=True, exist_ok=True)
-                finally:
-                    os.umask(old_umask)
-        else:
-            unresolved.mkdir(parents=True, exist_ok=True)
+        dmode = int(dir_mode) if (os.name == "posix" and dir_mode is not None) else None
+        mkdir_parents_pinned(
+            unresolved,
+            mode=dmode,
+            label=label,
+            error_cls=FilePathError,
+        )
         if hasattr(pfh, "_apply_dir_mode"):
             pfh._apply_dir_mode(unresolved)
 

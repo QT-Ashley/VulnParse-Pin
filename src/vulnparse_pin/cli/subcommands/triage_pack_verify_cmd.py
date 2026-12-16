@@ -35,6 +35,11 @@ from vulnparse_pin.core.assets_context import (
 )
 from vulnparse_pin.core.classes.decision_reasons import DecisionReasonCodes
 from vulnparse_pin.core.classes.execution_manifest import LedgerService
+from vulnparse_pin.core.deferral_tx import (
+    restore_db_run_snapshot,
+    restore_db_run_snapshot_from_path,
+    snapshot_db_run_state,
+)
 from vulnparse_pin.io.pfhandler import FilePathError, FilePermissionError
 from vulnparse_pin.storage.db import VppDatabase, _check_no_symlinks_or_loops
 from vulnparse_pin.storage.repositories import (
@@ -150,174 +155,165 @@ def _record_triage_evidence_to_db(
         return False
 
     status_u = str(status or "").strip().upper()
+    db_snapshot: Any = None
+    mutated_in_db = False
+    rolled_back = False
     try:
         rw_db_path = auth_db_fn(pfh, db_path, read_only=False)
-        with db_cls(rw_db_path, read_only=False) as rw_db:
-            table_exists_fn = _cmd_attr("_table_exists", _table_exists)
-            prev_row: Optional[tuple[tuple[str, ...], tuple[Any, ...]]] = None
-            if table_exists_fn(rw_db.conn, "triage_runs"):
-                cur_prev = rw_db.execute(
-                    "SELECT * FROM triage_runs WHERE run_id = ? AND triage_id = ?",
-                    [run_id, triage_id],
+        try:
+            with db_cls(rw_db_path, read_only=False) as rw_db:
+                db_snapshot = snapshot_db_run_state(
+                    rw_db, run_id, run_columns=(), tables=("triage_runs", "ledger_events")
                 )
-                raw_prev = cur_prev.fetchone()
-                if raw_prev is not None and cur_prev.description:
-                    prev_row = (
-                        tuple(str(d[0]) for d in cur_prev.description),
-                        tuple(raw_prev),
-                    )
-
-            incoming_integrity = (
-                manifest.get("integrity") if isinstance(manifest.get("integrity"), dict) else {}
-            )
-            existing = get_tr_fn(rw_db, triage_id=triage_id, run_id=run_id)
-            if existing is None:
-                if plan is None:
-                    print(
-                        f"[WARN] Triage run '{triage_id}' (run '{run_id}') not found in DuckDB; "
-                        f"skipped {event_type} update.",
-                        file=sys.stderr,
-                    )
-                    return False
-                if status_u == "VERIFIED" and incoming_integrity.get("signature_alg") == "hmac-sha256" and not hmac_verified:
-                    raise VppError(
-                        f"Refusing to record VERIFIED status for HMAC-signed triage run '{triage_id}' "
-                        f"(run '{run_id}') without verifying its HMAC signature.",
-                        exit_code=1,
-                    )
-                from vulnparse_pin.cli.subcommands.triage_cmd import _validate_triage_backfill_targets
-
-                _validate_triage_backfill_targets(
-                    rw_db,
-                    run_id=run_id,
-                    triage_id=triage_id,
-                    plan=plan,
-                    manifest=manifest,
+                incoming_integrity = (
+                    manifest.get("integrity") if isinstance(manifest.get("integrity"), dict) else {}
                 )
-                save_tr_fn(
-                    rw_db,
-                    run_id=run_id,
-                    plan=plan,
-                    bundle_path=bundle_path,
-                    metadata={
-                        "source": "cli_triage_verify_backfill" if status_u == "VERIFIED" else "cli_triage_pack_backfill"
-                    },
-                )
-            else:
-                if status_u == "VERIFIED" and not isinstance(plan, dict):
-                    raise VppError(
-                        f"Refusing to record VERIFIED status for triage run '{triage_id}' "
-                        f"(run '{run_id}'): verified bundle is missing sealed triage_plan.json.",
-                        exit_code=1,
-                    )
-                stored_assets = {str(x).strip() for x in (existing.get("target_asset_ids") or []) if str(x or "").strip()}
-                stored_findings = {str(x).strip() for x in (existing.get("target_finding_ids") or []) if str(x or "").strip()}
-                incoming_scope = manifest.get("scope") if isinstance(manifest.get("scope"), dict) else {}
-                incoming_assets = {str(x).strip() for x in (incoming_scope.get("asset_ids") or []) if str(x or "").strip()}
-                incoming_findings = {str(x).strip() for x in (incoming_scope.get("finding_ids") or []) if str(x or "").strip()}
-                if incoming_assets != stored_assets or incoming_findings != stored_findings:
-                    raise VppError(
-                        f"Refusing to update triage run '{triage_id}' (run '{run_id}'): "
-                        "manifest scope asset_ids/finding_ids do not match stored triage plan scope.",
-                        exit_code=1,
-                    )
-                existing_status = str(existing.get("status") or "").strip().upper()
-                if status_u == "PACKED" and existing_status in ("PACKED", "VERIFIED"):
-                    raise VppError(
-                        f"Refusing to overwrite already-{existing_status} triage run '{triage_id}' "
-                        f"(run '{run_id}'): generate a new triage plan for subsequent collection waves.",
-                        exit_code=1,
-                    )
-                if require_existing_digest_match or status_u == "VERIFIED":
-                    stored_sha = _normalize_digest_hex(existing.get("manifest_sha256"))
-                    incoming_sha = _normalize_digest_hex(incoming_integrity.get("payload_sha256"))
-                    if stored_sha and (not incoming_sha or not hmac.compare_digest(stored_sha, incoming_sha)):
+                existing = get_tr_fn(rw_db, triage_id=triage_id, run_id=run_id)
+                if existing is None:
+                    if plan is None:
+                        print(
+                            f"[WARN] Triage run '{triage_id}' (run '{run_id}') not found in DuckDB; "
+                            f"skipped {event_type} update.",
+                            file=sys.stderr,
+                        )
+                        return False
+                    if status_u == "VERIFIED" and incoming_integrity.get("signature_alg") == "hmac-sha256" and not hmac_verified:
                         raise VppError(
-                            f"Refusing to overwrite already-packed triage run '{triage_id}' "
-                            f"(run '{run_id}'): verified manifest payload_sha256 disagrees with stored manifest_sha256.",
+                            f"Refusing to record VERIFIED status for HMAC-signed triage run '{triage_id}' "
+                            f"(run '{run_id}') without verifying its HMAC signature.",
                             exit_code=1,
                         )
-                    existing_manifest = existing.get("manifest") if isinstance(existing.get("manifest"), dict) else {}
-                    existing_integrity = existing_manifest.get("integrity") if isinstance(existing_manifest.get("integrity"), dict) else {}
-                    if existing_integrity.get("signature_alg") == "hmac-sha256" and incoming_integrity.get("signature_alg") != "hmac-sha256":
+                    from vulnparse_pin.cli.subcommands.triage_cmd import _validate_triage_backfill_targets
+
+                    _validate_triage_backfill_targets(
+                        rw_db,
+                        run_id=run_id,
+                        triage_id=triage_id,
+                        plan=plan,
+                        manifest=manifest,
+                    )
+                else:
+                    if status_u == "VERIFIED" and not isinstance(plan, dict):
                         raise VppError(
-                            f"Refusing to overwrite signed triage run '{triage_id}' (run '{run_id}') with an unsigned manifest.",
+                            f"Refusing to record VERIFIED status for triage run '{triage_id}' "
+                            f"(run '{run_id}'): verified bundle is missing sealed triage_plan.json.",
                             exit_code=1,
                         )
-                    if existing_integrity.get("signature_alg") == "hmac-sha256" or incoming_integrity.get("signature_alg") == "hmac-sha256":
-                        if not hmac_verified:
+                    stored_assets = {str(x).strip() for x in (existing.get("target_asset_ids") or []) if str(x or "").strip()}
+                    stored_findings = {str(x).strip() for x in (existing.get("target_finding_ids") or []) if str(x or "").strip()}
+                    incoming_scope = manifest.get("scope") if isinstance(manifest.get("scope"), dict) else {}
+                    incoming_assets = {str(x).strip() for x in (incoming_scope.get("asset_ids") or []) if str(x or "").strip()}
+                    incoming_findings = {str(x).strip() for x in (incoming_scope.get("finding_ids") or []) if str(x or "").strip()}
+                    if incoming_assets != stored_assets or incoming_findings != stored_findings:
+                        raise VppError(
+                            f"Refusing to update triage run '{triage_id}' (run '{run_id}'): "
+                            "manifest scope asset_ids/finding_ids do not match stored triage plan scope.",
+                            exit_code=1,
+                        )
+                    existing_status = str(existing.get("status") or "").strip().upper()
+                    if status_u == "PACKED" and existing_status in ("PACKED", "VERIFIED"):
+                        raise VppError(
+                            f"Refusing to overwrite already-{existing_status} triage run '{triage_id}' "
+                            f"(run '{run_id}'): generate a new triage plan for subsequent collection waves.",
+                            exit_code=1,
+                        )
+                    if require_existing_digest_match or status_u == "VERIFIED":
+                        stored_sha = _normalize_digest_hex(existing.get("manifest_sha256"))
+                        incoming_sha = _normalize_digest_hex(incoming_integrity.get("payload_sha256"))
+                        if stored_sha and (not incoming_sha or not hmac.compare_digest(stored_sha, incoming_sha)):
                             raise VppError(
-                                f"Refusing to record VERIFIED status for HMAC-signed triage run '{triage_id}' "
-                                f"(run '{run_id}') without verifying its HMAC signature.",
+                                f"Refusing to overwrite already-packed triage run '{triage_id}' "
+                                f"(run '{run_id}'): verified manifest payload_sha256 disagrees with stored manifest_sha256.",
                                 exit_code=1,
                             )
-                        existing_mac = _normalize_digest_hex(existing_integrity.get("hmac_sha256"))
-                        incoming_mac = _normalize_digest_hex(incoming_integrity.get("hmac_sha256"))
-                        if existing_mac and (not incoming_mac or not hmac.compare_digest(existing_mac, incoming_mac)):
+                        existing_manifest = existing.get("manifest") if isinstance(existing.get("manifest"), dict) else {}
+                        existing_integrity = existing_manifest.get("integrity") if isinstance(existing_manifest.get("integrity"), dict) else {}
+                        if existing_integrity.get("signature_alg") == "hmac-sha256" and incoming_integrity.get("signature_alg") != "hmac-sha256":
                             raise VppError(
-                                f"Refusing to overwrite signed triage run '{triage_id}' (run '{run_id}'): HMAC digest mismatch.",
+                                f"Refusing to overwrite signed triage run '{triage_id}' (run '{run_id}') with an unsigned manifest.",
                                 exit_code=1,
                             )
+                        if existing_integrity.get("signature_alg") == "hmac-sha256" or incoming_integrity.get("signature_alg") == "hmac-sha256":
+                            if not hmac_verified:
+                                raise VppError(
+                                    f"Refusing to record VERIFIED status for HMAC-signed triage run '{triage_id}' "
+                                    f"(run '{run_id}') without verifying its HMAC signature.",
+                                    exit_code=1,
+                                )
+                            existing_mac = _normalize_digest_hex(existing_integrity.get("hmac_sha256"))
+                            incoming_mac = _normalize_digest_hex(incoming_integrity.get("hmac_sha256"))
+                            if existing_mac and (not incoming_mac or not hmac.compare_digest(existing_mac, incoming_mac)):
+                                raise VppError(
+                                    f"Refusing to overwrite signed triage run '{triage_id}' (run '{run_id}'): HMAC digest mismatch.",
+                                    exit_code=1,
+                                )
 
-            try:
-                update_tr_fn(
-                    rw_db,
-                    run_id=run_id,
-                    triage_id=triage_id,
-                    manifest=manifest,
-                    status=status,
-                    bundle_path=bundle_path,
-                )
-
-                analysis = manifest.get("analysis") if isinstance(manifest.get("analysis"), dict) else {}
-                integrity = manifest.get("integrity") if isinstance(manifest.get("integrity"), dict) else {}
-                verdict = str(analysis.get("verdict") or "")
-                hits = analysis.get("hits") if isinstance(analysis.get("hits"), list) else []
-
-                ledger = LedgerService()
-                ledger.append_event(
-                    component="CLI",
-                    event_type=event_type,
-                    subject_ref=f"triage:{triage_id}",
-                    reason_code=DecisionReasonCodes.PASS_EXECUTION_COMPLETED,
-                    reason_text=(
-                        f"CLI recorded {event_type} for triage '{triage_id}' (run '{run_id}', "
-                        f"status={status}, verdict={verdict or 'UNKNOWN'}, hits={len(hits)})."
-                    ),
-                    evidence={
-                        "triage_id": triage_id,
-                        "run_id": run_id,
-                        "status": status,
-                        "verdict": verdict,
-                        "ioc_hit_count": len(hits),
-                        "manifest_sha256": integrity.get("payload_sha256"),
-                        "bundle_path": bundle_path,
-                    },
-                )
-                ledger_ctx = SimpleNamespace(services=SimpleNamespace(ledger=ledger))
-                append_ledger_fn(rw_db, run_id, ledger_ctx)
-            except Exception as orig_exc:
                 try:
-                    with rw_db.transaction():
-                        rw_db.execute(
-                            "DELETE FROM triage_runs WHERE run_id = ? AND triage_id = ?",
-                            [run_id, triage_id],
+                    mutated_in_db = True
+                    if existing is None:
+                        save_tr_fn(
+                            rw_db,
+                            run_id=run_id,
+                            plan=plan,
+                            bundle_path=bundle_path,
+                            metadata={
+                                "source": "cli_triage_verify_backfill" if status_u == "VERIFIED" else "cli_triage_pack_backfill"
+                            },
                         )
-                        if prev_row is not None:
-                            p_cols, p_vals = prev_row
-                            if not all(re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", c) for c in p_cols):
-                                raise ValueError("Unsafe column identifier during triage_runs rollback.")
-                            qmarks = ", ".join(["?"] * len(p_cols))
-                            col_list = ", ".join(p_cols)
-                            rw_db.execute(
-                                f"INSERT INTO triage_runs ({col_list}) VALUES ({qmarks})",
-                                list(p_vals),
-                            )
+                    update_tr_fn(
+                        rw_db,
+                        run_id=run_id,
+                        triage_id=triage_id,
+                        manifest=manifest,
+                        status=status,
+                        bundle_path=bundle_path,
+                    )
+
+                    analysis = manifest.get("analysis") if isinstance(manifest.get("analysis"), dict) else {}
+                    integrity = manifest.get("integrity") if isinstance(manifest.get("integrity"), dict) else {}
+                    verdict = str(analysis.get("verdict") or "")
+                    hits = analysis.get("hits") if isinstance(analysis.get("hits"), list) else []
+
+                    ledger = LedgerService()
+                    ledger.append_event(
+                        component="CLI",
+                        event_type=event_type,
+                        subject_ref=f"triage:{triage_id}",
+                        reason_code=DecisionReasonCodes.PASS_EXECUTION_COMPLETED,
+                        reason_text=(
+                            f"CLI recorded {event_type} for triage '{triage_id}' (run '{run_id}', "
+                            f"status={status}, verdict={verdict or 'UNKNOWN'}, hits={len(hits)})."
+                        ),
+                        evidence={
+                            "triage_id": triage_id,
+                            "run_id": run_id,
+                            "status": status,
+                            "verdict": verdict,
+                            "ioc_hit_count": len(hits),
+                            "manifest_sha256": integrity.get("payload_sha256"),
+                            "bundle_path": bundle_path,
+                        },
+                    )
+                    ledger_ctx = SimpleNamespace(services=SimpleNamespace(ledger=ledger))
+                    append_ledger_fn(rw_db, run_id, ledger_ctx)
+                except BaseException as orig_exc:
+                    try:
+                        restore_db_run_snapshot(rw_db, db_snapshot)
+                        rolled_back = True
+                    except Exception as rb_exc:
+                        raise RuntimeError(
+                            f"Triage DB update failed ({orig_exc}) and DuckDB rollback failed: {rb_exc}"
+                        ) from orig_exc
+                    raise
+        except BaseException as close_exc:
+            if mutated_in_db and db_snapshot is not None and not rolled_back:
+                try:
+                    restore_db_run_snapshot_from_path(db_cls, rw_db_path, db_snapshot)
                 except Exception as rb_exc:
                     raise RuntimeError(
-                        f"Triage DB update failed ({orig_exc}) and DuckDB rollback failed: {rb_exc}"
-                    ) from orig_exc
-                raise
+                        f"Triage DB close failed ({close_exc}) and DuckDB rollback failed: {rb_exc}"
+                    ) from close_exc
+            raise
         return True
     except PermissionError:
         print(
@@ -431,61 +427,28 @@ def _emit_decision_fragments_fail_closed(
     write_frag_fn = _cmd_attr("write_decision_fragment", write_decision_fragment)
     upsert_dec_fn = _cmd_attr("upsert_decision", upsert_decision)
 
+    from vulnparse_pin.cli.subcommands.triage_cmd import _prevalidate_emit_decision_target
+
     if not entries:
         raise VppError(
             "Cannot emit decision fragment: triage plan contains no targeted assets/CVEs.",
             exit_code=2,
         )
 
-    raw_target = Path(emit_target).expanduser()
-    check_sym_fn(raw_target, label="Decision Fragment Target")
-
-    protected_paths: List[Any] = [
-        db_arg,
-        runtime.cfg_yaml_path,
-        runtime.cfg_score_path,
-        runtime.cfg_topn_path,
-    ]
-    protected_dirs: List[Any] = [
-        Path.cwd() / "assets.d",
-        runtime.paths.config_dir / "assets.d",
-    ]
-    cand_abs = raw_target.expanduser().resolve(strict=False)
-    for anc in (cand_abs, *cand_abs.parents):
-        if anc.name.lower() == "assets.d":
-            protected_dirs.append(anc)
-            break
-    sib_assets = cand_abs.parent / "assets.d"
-    if sib_assets not in protected_dirs:
-        protected_dirs.append(sib_assets)
-
-    base_dir: Optional[Path] = None
-    pfh_root = getattr(pfh, "root_dir", None)
-    if pfh_root is not None:
-        root_abs = Path(pfh_root).expanduser().resolve(strict=False)
-        if cand_abs.is_relative_to(root_abs):
-            base_dir = root_abs
-
-    is_dir_target = False
-    if os.path.lexists(str(raw_target)):
-        st_t = os.lstat(raw_target)
-        if stat.S_ISDIR(st_t.st_mode):
-            is_dir_target = True
-        elif not stat.S_ISREG(st_t.st_mode):
-            raise VppError(f"--emit-decision-fragment target is not a regular file or directory: {raw_target}", exit_code=1)
-    elif raw_target.name.endswith(".d"):
-        is_dir_target = True
+    raw_target, is_dir_target, protected_paths, protected_dirs, base_dir = (
+        _prevalidate_emit_decision_target(
+            emit_target,
+            runtime=runtime,
+            pfh=pfh,
+            db_arg=db_arg,
+            check_sym_fn=check_sym_fn,
+            assert_frag_fn=assert_frag_fn,
+            authorize_write=False,
+        )
+    )
 
     written_paths: List[Path] = []
     if is_dir_target:
-        assert_frag_fn(
-            raw_target,
-            label="Decision Fragment Directory",
-            protected_paths=protected_paths,
-            protected_dirs=protected_dirs,
-            base_dir=base_dir,
-            allow_dir_target=True,
-        )
         for entry in entries:
             safe_id = validate_frag_fn(entry["id"])
             assert_frag_fn(
@@ -507,14 +470,6 @@ def _emit_decision_fragments_fail_closed(
             )
             written_paths.append(Path(wpath))
     else:
-        assert_frag_fn(
-            raw_target,
-            label="Decision Fragment",
-            protected_paths=protected_paths,
-            protected_dirs=protected_dirs,
-            base_dir=base_dir,
-            allow_dir_target=False,
-        )
         auth_file = auth_out_fn(pfh, raw_target, label="Decision Fragment")
         if len(entries) == 1:
             wpath, _, _ = write_frag_fn(auth_file, entries[0], pfh=pfh, overwrite=True)
@@ -538,6 +493,7 @@ def _run_triage_pack(args: Any, runtime: Any) -> int:
     from vulnparse_pin.cli.subcommands.triage_cmd import (
         _capture_pack_db_snapshot,
         _load_plan_for_pack,
+        _prevalidate_emit_decision_target,
         _rollback_pack_transaction,
         _snapshot_pack_fs_target,
     )
@@ -578,17 +534,62 @@ def _run_triage_pack(args: Any, runtime: Any) -> int:
         default_env_if_unset=True,
     )
 
+    emit_target = getattr(args, "emit_decision_fragment", None)
+    emit_snap: Optional[Dict[str, Any]] = None
+    if emit_target is not None:
+        check_sym_fn = _cmd_attr("_check_no_symlinks_or_loops", _check_no_symlinks_or_loops)
+        assert_frag_fn = _cmd_attr("assert_fragment_target_not_protected", assert_fragment_target_not_protected)
+        raw_emit, emit_is_dir, _, _, _ = _prevalidate_emit_decision_target(
+            emit_target,
+            runtime=runtime,
+            pfh=pfh,
+            db_arg=db_arg,
+            check_sym_fn=check_sym_fn,
+            assert_frag_fn=assert_frag_fn,
+            authorize_write=True,
+        )
+        try:
+            emit_snap = _snapshot_pack_fs_target(
+                raw_emit,
+                is_dir=emit_is_dir,
+                label="Decision Fragment Target",
+                track_lock=True,
+                allow_oversized_identity_only=bool(emit_is_dir),
+            )
+        except (OSError, ValueError, FilePathError, FilePermissionError) as exc:
+            raise VppError(f"Invalid --emit-decision-fragment target: {exc}", exit_code=1) from exc
+
     raw_out_dir = getattr(args, "output_dir", None) or f"vpp_triage_evidence_{_sanitize_path_segment(triage_id)}"
     raw_archive = getattr(args, "archive", None)
     raw_out_path = Path(raw_out_dir).expanduser()
     raw_archive_path = Path(raw_archive).expanduser() if raw_archive is not None else None
-    out_snap = _snapshot_pack_fs_target(raw_out_path, is_dir=True, label="Triage evidence output directory")
-    archive_snap = (
-        _snapshot_pack_fs_target(raw_archive_path, is_dir=False, label="Triage evidence archive")
-        if raw_archive_path is not None
-        else None
-    )
+    out_snap: Optional[Dict[str, Any]] = None
+    archive_snap: Optional[Dict[str, Any]] = None
     try:
+        from vulnparse_pin.core.handoff import assert_dir_write_targets_within_snapshot_cap
+
+        out_snap = _snapshot_pack_fs_target(raw_out_path, is_dir=True, label="Triage evidence output directory")
+        assert_dir_write_targets_within_snapshot_cap(
+            out_snap,
+            (
+                "triage_evidence_manifest.json",
+                "TRIAGE_REPORT.md",
+                "TRIAGE_REPORT.html",
+                "SHA256SUMS",
+                "triage_plan.json",
+            ),
+            label="Triage evidence output directory",
+        )
+        archive_snap = (
+            _snapshot_pack_fs_target(
+                raw_archive_path,
+                is_dir=False,
+                label="Triage evidence archive",
+                allow_oversized_identity_only=False,
+            )
+            if raw_archive_path is not None
+            else None
+        )
         out_dir = auth_dir_fn(pfh, raw_out_path, label="Triage evidence output directory")
         archive_path: Optional[Path] = (
             auth_out_fn(pfh, raw_archive_path, label="Triage evidence archive")
@@ -606,11 +607,13 @@ def _run_triage_pack(args: Any, runtime: Any) -> int:
             collected_before_patch=bool(getattr(args, "collected_before_patch", True)),
             hmac_key=mac_bytes,
         )
-    except Exception as exc:
-        _rollback_pack_transaction(
-            fs_snaps=(archive_snap, out_snap), db_path=None, db_snapshot=None,
-            pfh=pfh, auth_db_fn=auth_db_fn, db_cls=db_cls, orig_exc=exc,
-        )
+    except BaseException as exc:
+        active_snaps = tuple(s for s in (archive_snap, out_snap) if s is not None)
+        if active_snaps:
+            _rollback_pack_transaction(
+                fs_snaps=active_snaps, db_path=None, db_snapshot=None,
+                pfh=pfh, auth_db_fn=auth_db_fn, db_cls=db_cls, orig_exc=exc,
+            )
         if isinstance(exc, VppError):
             raise
         if isinstance(exc, (OSError, ValueError, FilePathError, FilePermissionError)):
@@ -622,7 +625,6 @@ def _run_triage_pack(args: Any, runtime: Any) -> int:
     hits = analysis.get("hits") if isinstance(analysis.get("hits"), list) else []
     integrity = manifest.get("integrity") if isinstance(manifest.get("integrity"), dict) else {}
 
-    emit_target = getattr(args, "emit_decision_fragment", None)
     if emit_target is not None and verdict != VERDICT_CLEAN:
         refusal_exc = VppError(
             f"Refusing --emit-decision-fragment: forensic verdict is '{verdict or 'UNKNOWN'}' "
@@ -639,35 +641,34 @@ def _run_triage_pack(args: Any, runtime: Any) -> int:
     db_path: Optional[Path] = None
     db_snapshot: Any = None
     if db_arg is not None:
+        db_mutated_candidate = False
         try:
             db_path = auth_db_fn(pfh, db_arg, read_only=True)
             db_snapshot = _capture_pack_db_snapshot(db_path, run_id, db_cls=db_cls)
+            db_mutated_candidate = True
             recorded = _record_triage_evidence_to_db(
                 db_path=db_path, run_id=run_id, triage_id=triage_id, plan=plan, manifest=manifest,
                 status="PACKED", event_type="TRIAGE_EVIDENCE_PACKED",
                 bundle_path=str(archive_path or out_dir), pfh=pfh,
             )
             if not recorded:
+                db_mutated_candidate = False
                 raise VppError(
                     f"Failed to record PACKED triage evidence for '{triage_id}' (run '{run_id}') "
                     f"in DuckDB '{db_path}': database is read-only or not writable.",
                     exit_code=1,
                 )
-        except Exception as exc:
+        except BaseException as exc:
             _rollback_pack_transaction(
-                fs_snaps=(archive_snap, out_snap), db_path=None, db_snapshot=None,
+                fs_snaps=(archive_snap, out_snap),
+                db_path=db_path if db_mutated_candidate else None,
+                db_snapshot=db_snapshot if db_mutated_candidate else None,
                 pfh=pfh, auth_db_fn=auth_db_fn, db_cls=db_cls, orig_exc=exc,
             )
             raise
 
     emitted_paths: List[Path] = []
     if emit_target is not None:
-        raw_emit = Path(emit_target).expanduser()
-        emit_is_dir = (
-            (os.path.lexists(str(raw_emit)) and stat.S_ISDIR(os.lstat(raw_emit).st_mode))
-            or (not os.path.lexists(str(raw_emit)) and raw_emit.name.endswith(".d"))
-        )
-        emit_snap = _snapshot_pack_fs_target(raw_emit, is_dir=emit_is_dir, label="Decision Fragment Target")
         try:
             entries = _build_decision_entries_from_clean_bundle(
                 plan=plan, manifest=manifest, bundle_ref=str(archive_path or out_dir),
@@ -679,7 +680,7 @@ def _run_triage_pack(args: Any, runtime: Any) -> int:
             emitted_paths = _emit_decision_fragments_fail_closed(
                 emit_target=emit_target, entries=entries, runtime=runtime, pfh=pfh, db_arg=db_arg,
             )
-        except Exception as exc:
+        except BaseException as exc:
             _rollback_pack_transaction(
                 fs_snaps=(emit_snap, archive_snap, out_snap),
                 db_path=db_path if recorded else None,

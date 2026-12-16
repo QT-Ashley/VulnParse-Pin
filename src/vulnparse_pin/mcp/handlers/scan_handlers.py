@@ -74,6 +74,8 @@ class McpScanHandlersMixin:
         baseline_id = args.get("baseline_run_id")
         if baseline_id is not None:
             baseline_id = str(baseline_id).strip() or None
+        if baseline_id:
+            self._prevalidate_db_run(baseline_id, require_runs=True)
 
         asset_matcher_cls = _tools_attr("AssetContextMatcher", AssetContextMatcher)
         asset_matcher: Optional[AssetContextMatcher] = None
