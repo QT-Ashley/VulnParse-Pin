@@ -3,7 +3,7 @@
   "name": "io.github.QT-Ashley/vulnparse-pin",
   "title": "VulnParse-Pin MCP",
   "description": "Offline multi-scanner vulnerability triage, BOD 26-04 3-day forensics, simulation & patch handoffs.",
-  "version": "2.2.0",
+  "version": "2.2.0-rc1",
   "websiteUrl": "https://vulnparse-pin.com",
   "repository": {
     "url": "https://github.com/QT-Ashley/VulnParse-Pin",
@@ -13,7 +13,7 @@
     {
       "registryType": "pypi",
       "identifier": "vulnparse-pin",
-      "version": "2.2.0",
+      "version": "2.2.0-rc1",
       "runtimeHint": "uvx",
       "transport": {
         "type": "stdio"
@@ -69,7 +69,7 @@
     },
     {
       "registryType": "oci",
-      "identifier": "ghcr.io/qt-ashley/vulnparse-pin:2.2.0",
+      "identifier": "ghcr.io/qt-ashley/vulnparse-pin:2.2.0-rc1",
       "transport": {
         "type": "stdio"
       },

@@ -1,6 +1,6 @@
-# VulnParse-Pin v2.2.0 — Accuracy, Scale & Operational Validation Reports
+# VulnParse-Pin v2.2.0-rc1 — Accuracy, Scale & Operational Validation Reports
 
-Welcome to the **VulnParse-Pin v2.2.0 Public Validation Report Pack**. These reports explain—in plain English and with exact, reproducible numbers—how `vpp` was verified across temporal forecasting, multi-scanner deduplication, per-source parsing and CMDB compilation, full-lifecycle scaling up to `1,000,000` raw findings, and a live 15-service closed-loop patching exercise.
+Welcome to the **VulnParse-Pin v2.2.0-rc1 Public Validation Report Pack**. These reports explain—in plain English and with exact, reproducible numbers—how `vpp` was verified across temporal forecasting, multi-scanner deduplication, per-source parsing and CMDB compilation, full-lifecycle scaling up to `1,000,000` raw findings, and a live 15-service closed-loop patching exercise.
 
 Every figure in this directory is derived directly from committed offline scorecards, real 32 GB hardware measurements, and sanitized RFC 5737 fleet exercises with zero external network calls.
 
@@ -8,7 +8,7 @@ Every figure in this directory is derived directly from committed offline scorec
 
 ## At-a-Glance Verification Scorecard
 
-| Validation Dimension | What It Proves | Key Verified Result (`v2.2.0`) | Detailed Report |
+| Validation Dimension | What It Proves | Key Verified Result (`v2.2.0-rc1`) | Detailed Report |
 | :--- | :--- | :--- | :--- |
 | **Layer 1: Temporal Backtest** | Can `vpp` predict future CISA KEV breakouts without lookahead leakage? | **46.03% fewer alerts** at 80% recall (**39.18%** at 90% recall) vs. `CVSS >= 7.0`; ROC-AUC `1.0`, PR-AUC `1.0`, Brier `0.002663` / `0.002494` | [`accuracy_validation_report.md`](accuracy_validation_report.md) |
 | **Layer 2: 8-Scanner Ground Truth + OCSF/VEX** | Zero silent drops, zero false NAT merges, and strict BOD 26-04 / VEX / handoff enforcement? | **`23/23`** Wave 1 & **`13/13`** Wave 2 extraction, dedup F1 `1.0` (`0.0` false merges), `7/7` SLAs, `VERIFIED_CLOSED`, `3/3` OCSF & `2/2` VEX | [`accuracy_validation_report.md`](accuracy_validation_report.md) |

@@ -1,4 +1,4 @@
-# VulnParse-Pin v2.2.0 — 32 GB Full-Lifecycle Scaling Benchmark Report (Layer 3)
+# VulnParse-Pin v2.2.0-rc1 — 32 GB Full-Lifecycle Scaling Benchmark Report (Layer 3)
 
 > **Plain-English Summary:** Many vulnerability tools publish ingest-only speeds that ignore enrichment, prioritization, database compaction, reporting, and diffing. **Layer 3** tests the **entire end-to-end `vpp` lifecycle**—from Wave 1 multi-scanner ingestion through WAL checkpointing, `RemediationHandoff@1.0` contract creation, read-only paged UI/MCP queries, two-phase Decision Defense Dossier rendering, and Wave 2 closure verification—up to **`1,000,000` raw findings** on a single **32 GB Linux host**.
 
