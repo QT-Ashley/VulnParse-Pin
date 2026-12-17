@@ -3391,6 +3391,15 @@ def test_homebrew_single_hyphen_release_url_parity_and_verify_bottle_dir(tmp_pat
     )
     assert hb.verify_rendered_formula_assets(formula_text=path_ghcr_formula, bottle_dir=good_dir, version=ver) == 1
 
+    # 2g. Pre-release tilde (~) Debian/RPM filenames emitted by nFPM (e.g. 2.2.0~rc1) are accepted,
+    #     while leading-tilde (~...) filenames remain rejected fail-closed.
+    assert bpr.validate_deb_filename("vulnparse-pin_2.2.0~rc1-1_amd64.deb") == "vulnparse-pin_2.2.0~rc1-1_amd64.deb"
+    assert bpr.validate_rpm_filename("vulnparse-pin-2.2.0~rc1-1.x86_64.rpm") == "vulnparse-pin-2.2.0~rc1-1.x86_64.rpm"
+    with pytest.raises(ValueError, match="Invalid .deb filename"):
+        bpr.validate_deb_filename("~vulnparse-pin_2.2.0-1_amd64.deb")
+    with pytest.raises(ValueError, match="Invalid .rpm filename"):
+        bpr.validate_rpm_filename("~vulnparse-pin-2.2.0-1.x86_64.rpm")
+
     # 3. Workflow parity: zero legacy double-hyphen bottle names and --verify-bottle-dir wired across all 3 pipelines
     for rel_wf in (
         ".github/workflows/release.yml",
