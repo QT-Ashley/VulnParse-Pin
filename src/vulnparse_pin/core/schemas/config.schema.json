@@ -511,6 +511,23 @@
               }
             }
           }
+        },
+        "signal_reliability": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "weights": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "number",
+                "minimum": 0.0,
+                "maximum": 2.0
+              }
+            }
+          }
         }
       }
     },

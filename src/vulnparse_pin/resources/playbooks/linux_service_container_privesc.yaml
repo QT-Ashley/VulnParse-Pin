@@ -1,0 +1,277 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2025-2026 Quashawn Ashley
+schema_version: "TriagePlaybook@1.0"
+playbook_id: "linux_service_container_privesc"
+title: "Linux Network Service / Container Runtime Escape & RCE Forensic Triage"
+description: >-
+  CISA BOD 26-04 3-day forensic triage playbook for internet-facing Linux servers,
+  container hosts (runc/containerd/Docker/Kubernetes), SSH/web services, and
+  privilege-escalation or remote code execution vulnerabilities.
+execution_mode: "host_script"
+target_platform: "linux"
+archetype_id: "linux_service_container_privesc"
+
+match_criteria:
+  cves:
+    - "CVE-2024-21626"
+    - "CVE-2024-3094"
+    - "CVE-2021-44228"
+    - "CVE-2024-6387"
+    - "CVE-2023-38408"
+    - "CVE-2024-1086"
+    - "CVE-2022-0847"
+  cwes:
+    - "CWE-22"
+    - "CWE-78"
+    - "CWE-269"
+    - "CWE-502"
+    - "CWE-416"
+  aci_capabilities:
+    - "remote_execution"
+    - "command_execution"
+    - "privilege_escalation"
+    - "deserialization"
+    - "initial_access"
+  vendor_product_tokens:
+    - "runc"
+    - "docker"
+    - "containerd"
+    - "kubernetes"
+    - "openssh"
+    - "sshd"
+    - "nginx"
+    - "apache"
+    - "httpd"
+    - "log4j"
+    - "xz"
+    - "tomcat"
+    - "java"
+  os_tokens:
+    - "linux"
+    - "ubuntu"
+    - "debian"
+    - "rhel"
+    - "centos"
+    - "rocky"
+    - "alma"
+    - "alpine"
+    - "amazon linux"
+  ports:
+    - 22
+    - 80
+    - 443
+    - 2375
+    - 2376
+    - 6443
+    - 8080
+    - 8443
+  mitre_attack_ids:
+    - "T1190"
+    - "T1611"
+    - "T1059.004"
+    - "T1053.003"
+    - "T1098.004"
+    - "T1543.002"
+    - "T1620"
+  mitre_mitigation_ids:
+    - "M1051"
+    - "M1030"
+    - "M1026"
+    - "M1048"
+    - "M1028"
+
+step_1_scoping:
+  sla_hours: 72
+  exposure_verification:
+    - "Identify impacted Linux daemons, container runtimes (runc/containerd), and host-level network listeners."
+    - "Verify whether containers run privileged, mount host filesystems, or share host PID/network namespaces."
+    - "Preserve volatile /proc state prior to restarting daemons or terminating containers."
+  target_services:
+    - "containerd"
+    - "dockerd"
+    - "runc"
+    - "sshd"
+    - "nginx"
+    - "httpd"
+  notes:
+    - "BOD 26-04 Mandate: Collect /proc process lineage (including deleted executables), active sockets, container cgroup/mount metadata, auth/web logs, and cron/systemd/SSH persistence snapshots BEFORE patching or restarting services."
+
+step_2_preserve_and_collect:
+  - artifact_id: "linux_processes"
+    category: "volatile_processes"
+    description: "Read-only /proc process tree including PID, PPID, comm, cmdline, exe link, and deleted-binary flag."
+    collector_kind: "linux_proc_tree"
+    source_spec:
+      paths:
+        - "/proc"
+      output_filename: "linux_processes.json"
+      expected_format: "json"
+    max_bytes: 16777216
+    required: true
+  - artifact_id: "linux_sockets"
+    category: "network_sockets"
+    description: "Read-only snapshot of listening and established TCP/UDP sockets."
+    collector_kind: "linux_sockets"
+    source_spec:
+      paths:
+        - "/proc/net/tcp"
+        - "/proc/net/tcp6"
+      output_filename: "linux_sockets.txt"
+      expected_format: "txt"
+    max_bytes: 8388608
+    required: true
+  - artifact_id: "linux_container_metadata"
+    category: "container_runtime"
+    description: "Read-only cgroup, mountinfo, and container namespace metadata."
+    collector_kind: "linux_container_meta"
+    source_spec:
+      paths:
+        - "/proc/1/cgroup"
+        - "/proc/self/mountinfo"
+      output_filename: "linux_container_metadata.txt"
+      expected_format: "txt"
+    max_bytes: 8388608
+    required: true
+  - artifact_id: "linux_auth_logs"
+    category: "auth_logs"
+    description: "Bounded read-only export of /var/log/auth.log, /var/log/secure, or SSH journal entries."
+    collector_kind: "linux_auth_logs"
+    source_spec:
+      paths:
+        - "/var/log/auth.log"
+        - "/var/log/secure"
+      output_filename: "linux_auth.log"
+      expected_format: "log"
+      lookback_hours: 336
+    max_bytes: 33554432
+    required: true
+  - artifact_id: "linux_web_proxy_logs"
+    category: "web_logs"
+    description: "Bounded read-only export of nginx/apache/httpd access and error logs when present."
+    collector_kind: "linux_web_logs"
+    source_spec:
+      paths:
+        - "/var/log/nginx/access.log"
+        - "/var/log/apache2/access.log"
+        - "/var/log/httpd/access_log"
+      output_filename: "linux_web_proxy.log"
+      expected_format: "log"
+      lookback_hours: 336
+    max_bytes: 33554432
+    required: false
+  - artifact_id: "linux_persistence"
+    category: "persistence"
+    description: "Read-only snapshot of cron, systemd unit files, authorized_keys, and bounded SUID entries."
+    collector_kind: "linux_persistence"
+    source_spec:
+      paths:
+        - "/etc/crontab"
+        - "/etc/cron.d"
+        - "/etc/systemd/system"
+      output_filename: "linux_persistence.txt"
+      expected_format: "txt"
+      max_depth: 3
+    max_bytes: 16777216
+    required: true
+
+step_3_critical_patching_stabilization:
+  pre_patch_gate: "Verify collection_manifest.json is sealed and transferred off-host BEFORE upgrading runc/OpenSSH or terminating pods."
+  patch_guidance:
+    - "Upgrade vulnerable Linux packages, OpenSSH, runc/containerd, or application runtimes to vendor-patched releases."
+    - "Rebuild impacted container images from trusted base layers and re-verify via 'vpp diff' within the 3-day BOD 26-04 SLA."
+  reboot_warning: "Never kill suspicious processes or restart compromised containers before preserving /proc process lineage."
+
+step_4_contain_and_control:
+  network_controls:
+    - "Restrict external ingress to management/SSH/container API ports and drop non-essential outbound egress from service hosts."
+  credential_actions:
+    - "Rotate host SSH keys, Kubernetes service account tokens, and container registry credentials if unauthorized access is suspected."
+  hva_stabilization:
+    - "Enforce non-root container execution, read-only root filesystems, seccomp profiles, and drop CAP_SYS_ADMIN."
+
+step_5_triage_analysis:
+  - rule_id: "lin_service_shell_spawn"
+    title: "Network Service or Container Runtime Spawned Shell or Download Tool"
+    severity: "critical"
+    mitre_attack_id: "T1611"
+    artifact_ids:
+      - "linux_processes"
+    rule_kind: "process_lineage"
+    match:
+      parent_names:
+        - "nginx"
+        - "apache2"
+        - "httpd"
+        - "java"
+        - "runc"
+        - "containerd-shim"
+      child_names:
+        - "sh"
+        - "bash"
+        - "dash"
+        - "curl"
+        - "wget"
+        - "nc"
+        - "ncat"
+        - "socat"
+        - "python"
+        - "python3"
+    rationale: "Container runtimes or network daemons spawning interactive shells or network transfer tools indicates active RCE or container breakout."
+  - rule_id: "lin_deleted_exe_in_memory"
+    title: "Process Executing From Deleted Binary (/proc/*/exe (deleted))"
+    severity: "critical"
+    mitre_attack_id: "T1620"
+    artifact_ids:
+      - "linux_processes"
+    rule_kind: "field_match"
+    match:
+      field: "deleted_exe"
+      equals: true
+    rationale: "Fileless or unlinked binary execution in /proc/*/exe (deleted) is a high-confidence indicator of in-memory implant staging."
+  - rule_id: "lin_container_escape_proc_fd"
+    title: "Container Escape or /proc/self/fd Traversal Artifact"
+    severity: "critical"
+    mitre_attack_id: "T1611"
+    artifact_ids:
+      - "linux_container_metadata"
+      - "linux_processes"
+      - "linux_persistence"
+    rule_kind: "line_regex"
+    match:
+      pattern: "(?:/proc/self/fd/[0-9]{1,3}|nsenter[ \\t]+--target[ \\t]+1|release_agent|/host/etc/shadow)"
+      case_insensitive: true
+    rationale: "Matches CVE-2024-21626 /proc/self/fd container breakout traces, nsenter namespace escapes, and cgroup release_agent abuse."
+  - rule_id: "lin_persistence_reverse_shell_cron"
+    title: "Suspicious Reverse Shell, Pipe-to-Shell, or Unauthorized Root Account Persistence"
+    severity: "high"
+    mitre_attack_id: "T1053.003"
+    artifact_ids:
+      - "linux_persistence"
+      - "linux_auth_logs"
+    rule_kind: "line_regex"
+    match:
+      pattern: "(?:(?:curl|wget)[ \\t]+[^\\r\\n|]{1,120}\\|[ \\t]*(?:sh|bash)|/dev/tcp/[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}/[0-9]{1,5}|useradd[ \\t]+-o[ \\t]+-u[ \\t]+0)"
+      case_insensitive: true
+    rationale: "Detects pipe-to-shell staging, bash /dev/tcp reverse shells, and unauthorized UID-0 backdoor user creation."
+  - rule_id: "lin_web_jndi_or_traversal"
+    title: "JNDI Injection or Path Traversal Exploitation Attempt in Web/Proxy Logs"
+    severity: "high"
+    mitre_attack_id: "T1190"
+    artifact_ids:
+      - "linux_web_proxy_logs"
+    rule_kind: "line_regex"
+    match:
+      pattern: "(?:\\$\\{jndi:(?:ldap|ldaps|rmi|dns)://|\\.\\./\\.\\./etc/passwd)"
+      case_insensitive: true
+    rationale: "Matches Log4Shell JNDI lookup exploitation strings and /etc/passwd traversal attempts in web access logs."
+
+step_6_escalation_decision:
+  escalate_on_severities:
+    - "high"
+    - "critical"
+  cisa_reporting_guidance:
+    - "ESCALATE IMMEDIATELY TO INCIDENT RESPONSE (IR) if verdict is SUSPICIOUS_ESCALATE_IR."
+    - "Cordon and isolate the host or Kubernetes node, preserve volatile state and this sealed bundle, rotate credentials/SSH keys, and file organizational/CISA incident notices."
+  clean_clearance_criteria:
+    - "All required Linux/container artifacts are present, transit hashes matched, and zero high/critical IOCs triggered."
+    - "Proceed with package/runtime upgrades and post-patch 'vpp diff' verification within the 72-hour BOD 26-04 SLA."

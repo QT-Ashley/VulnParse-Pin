@@ -1,0 +1,250 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src 'none'; script-src 'none'; connect-src 'none'; base-uri 'none'; form-action 'none';">
+  <title>VulnParse-Pin BOD 26-04 Forensic Triage Report — {{ manifest.triage_id }}</title>
+  <style>
+    :root {
+      --bg: #f8fafc;
+      --surface: #ffffff;
+      --border: #d8dee8;
+      --text: #111318;
+      --muted: #4b5563;
+      --accent: #b91622;
+      --ok: #047857;
+      --ok-bg: #d1fae5;
+      --danger: #991b1b;
+      --danger-bg: #fee2e2;
+      --warn: #92400e;
+      --warn-bg: #fef3c7;
+      --code-bg: #f1f5f9;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 24px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+      font-size: 14px;
+    }
+    .container { max-width: 1200px; margin: 0 auto; }
+    header {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-top: 4px solid var(--accent);
+      border-radius: 8px;
+      padding: 20px 24px;
+      margin-bottom: 20px;
+    }
+    h1 { margin: 0 0 8px 0; font-size: 24px; }
+    h2 { margin: 24px 0 10px 0; padding-bottom: 6px; border-bottom: 2px solid var(--border); font-size: 18px; }
+    .lead { margin: 0 0 12px 0; color: var(--muted); font-size: 13.5px; }
+    .meta-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+      gap: 8px 16px;
+      font-size: 13px;
+      color: var(--muted);
+    }
+    .banner {
+      padding: 14px 18px;
+      border-radius: 6px;
+      margin-bottom: 16px;
+      border-left: 5px solid;
+    }
+    .banner-danger { background: var(--danger-bg); border-color: var(--danger); color: #7f1d1d; }
+    .banner-warn { background: var(--warn-bg); border-color: var(--warn); color: #78350f; }
+    .banner-ok { background: var(--ok-bg); border-color: var(--ok); color: #065f46; }
+    .banner-notice { background: #eff6ff; border-color: #1d4ed8; color: #1e3a8a; font-size: 13px; }
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      gap: 12px;
+      margin-bottom: 20px;
+    }
+    .kpi-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px 14px;
+    }
+    .kpi-label { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+    .kpi-val { font-size: 22px; font-weight: 700; margin-top: 4px; }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 10px 0 16px 0;
+      font-size: 13px;
+      background: var(--surface);
+    }
+    th, td {
+      border: 1px solid var(--border);
+      padding: 8px 10px;
+      text-align: left;
+      vertical-align: top;
+      word-break: break-word;
+    }
+    th { background: #f1f5f9; font-weight: 600; }
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 12px;
+      background: var(--code-bg);
+      padding: 1px 4px;
+      border-radius: 4px;
+    }
+    .badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+    }
+    .badge-critical { background: var(--danger-bg); color: var(--danger); }
+    .badge-high { background: #ffedd5; color: #9a3412; }
+    .badge-medium { background: var(--warn-bg); color: var(--warn); }
+    .badge-low { background: #e2e8f0; color: #334155; }
+  </style>
+</head>
+<body>
+<div class="container">
+  <header>
+    <h1>VulnParse-Pin CISA BOD 26-04 Forensic Triage Report</h1>
+    <p class="lead">Offline, tamper-evident forensic triage evidence summary and Step 6 escalation record (<code>{{ manifest.schema_version }}</code>).</p>
+    <div class="meta-grid">
+      <div><strong>Triage Plan ID:</strong> <code>{{ manifest.triage_id }}</code></div>
+      <div><strong>Run ID:</strong> <code>{{ manifest.run_id }}</code></div>
+      <div><strong>Profile:</strong> {{ manifest.profile }}</div>
+      <div><strong>VPP Version:</strong> {{ manifest.vpp_version }}</div>
+      <div><strong>Plan Created (UTC):</strong> {{ manifest.created_at_utc }}</div>
+      <div><strong>Packed (UTC):</strong> {{ manifest.packed_at_utc }}</div>
+      <div><strong>Collected Pre-Patch:</strong> {{ 'Yes' if manifest.collection_provenance.collected_before_patch else 'No' }}</div>
+      <div><strong>Hash-Only Mode:</strong> {{ 'Enabled' if manifest.collection_provenance.hash_only_artifacts else 'Disabled' }}</div>
+    </div>
+  </header>
+
+  <div class="banner banner-notice">
+    <strong>SECURITY NOTICE — UNTRUSTED COLLECTED DATA:</strong> All collected log excerpts, process arguments, and scanner fields below have been sanitized (<code>untrusted_scanner_fields_sanitized</code>) and HTML-escaped. Never execute strings copied from this report.
+  </div>
+
+  <div class="banner banner-notice">
+    <strong>ASSISTIVE GUIDE DISCLAIMER — NO GUARANTEE OF NON-COMPROMISE:</strong> This report and its verdict (including <code>CLEAN_NO_IOC_DETECTED</code>) reflect only the configured playbook IOC rules evaluated against the bounded point-in-time artifacts collected. VulnParse-Pin is an assistive triage guide—not a guarantee that an asset is free of compromise or compliant. Always perform independent analyst validation and configure playbooks, asset context, and scoring policies to fit your organization's priorities.
+  </div>
+
+  {% if manifest.analysis.verdict == 'SUSPICIOUS_ESCALATE_IR' %}
+  <div class="banner banner-danger">
+    <strong>OVERALL VERDICT: {{ manifest.analysis.verdict }}</strong> — High/critical compromise indicators or transit integrity tamper anomalies were detected. Isolate affected hosts and escalate immediately to Incident Response (IR).
+  </div>
+  {% elif manifest.analysis.verdict == 'INCONCLUSIVE_MISSING_ARTIFACTS' %}
+  <div class="banner banner-warn">
+    <strong>OVERALL VERDICT: {{ manifest.analysis.verdict }}</strong> — Required Step 2 forensic artifacts were missing or unreadable. Re-collect missing artifacts before declaring affected assets clean.
+  </div>
+  {% else %}
+  <div class="banner banner-ok">
+    <strong>OVERALL VERDICT: {{ manifest.analysis.verdict }}</strong> — All required forensic artifacts were present, transit hashes matched, and zero escalation-grade IOCs were observed.
+  </div>
+  {% endif %}
+
+  <div class="kpi-grid">
+    <div class="kpi-card"><div class="kpi-label">Assets Evaluated</div><div class="kpi-val">{{ manifest.scope.asset_ids | length }}</div></div>
+    <div class="kpi-card"><div class="kpi-label">Findings in Scope</div><div class="kpi-val">{{ manifest.scope.finding_ids | length }}</div></div>
+    <div class="kpi-card"><div class="kpi-label">Rules Evaluated</div><div class="kpi-val">{{ manifest.analysis.rules_evaluated }}</div></div>
+    <div class="kpi-card"><div class="kpi-label">IOC Hits</div><div class="kpi-val">{{ manifest.analysis.hits | length }}</div></div>
+    <div class="kpi-card"><div class="kpi-label">Missing Required</div><div class="kpi-val">{{ manifest.analysis.missing_required_artifacts | length }}</div></div>
+    <div class="kpi-card"><div class="kpi-label">Tamper Anomalies</div><div class="kpi-val">{{ manifest.analysis.tamper_anomalies | length }}</div></div>
+    <div class="kpi-card"><div class="kpi-label">Artifacts Recorded</div><div class="kpi-val">{{ manifest.artifacts | length }}</div></div>
+  </div>
+
+  {% if manifest.analysis.tamper_anomalies %}
+  <h2>Transit Integrity &amp; Tamper Anomalies</h2>
+  <table>
+    <thead>
+      <tr><th>Anomaly Type</th><th>Artifact</th><th>Expected SHA-256</th><th>Actual SHA-256</th><th>Detail</th></tr>
+    </thead>
+    <tbody>
+    {% for anom in manifest.analysis.tamper_anomalies %}
+      <tr>
+        <td><code>{{ anom.anomaly_type or 'tamper' }}</code></td>
+        <td><code>{{ anom.artifact_filename or 'N/A' }}</code></td>
+        <td><code>{{ anom.expected_sha256 or 'N/A' }}</code></td>
+        <td><code>{{ anom.actual_sha256 or 'N/A' }}</code></td>
+        <td>{{ anom.detail or anom }}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+
+  {% if manifest.analysis.missing_required_artifacts %}
+  <h2>Missing Required Artifacts</h2>
+  <table>
+    <thead>
+      <tr><th>Asset ID</th><th>Artifact ID</th><th>Expected Filename</th></tr>
+    </thead>
+    <tbody>
+    {% for miss in manifest.analysis.missing_required_artifacts %}
+      <tr>
+        <td><code>{{ miss.asset_id or 'N/A' }}</code></td>
+        <td><code>{{ miss.artifact_id or miss }}</code></td>
+        <td><code>{{ miss.filename or 'N/A' }}</code></td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+
+  <h2>Detected IOC Matches ({{ manifest.analysis.hits | length }})</h2>
+  {% if manifest.analysis.hits %}
+  <table>
+    <thead>
+      <tr><th>Rule ID</th><th>Severity</th><th>Kind</th><th>Asset</th><th>Artifact</th><th>Line</th><th>MITRE ATT&amp;CK</th><th>Sanitized Excerpt</th></tr>
+    </thead>
+    <tbody>
+    {% for hit in manifest.analysis.hits %}
+      <tr>
+        <td><code>{{ hit.rule_id }}</code></td>
+        <td><span class="badge badge-{{ hit.severity | lower }}">{{ hit.severity }}</span></td>
+        <td><code>{{ hit.rule_kind or 'N/A' }}</code></td>
+        <td><code>{{ hit.asset_id or 'N/A' }}</code></td>
+        <td><code>{{ hit.artifact_id or 'N/A' }}</code></td>
+        <td>{{ hit.line_number if hit.line_number is not none else 'N/A' }}</td>
+        <td>{{ hit.mitre_attack_id or 'N/A' }}</td>
+        <td><code>{{ hit.evidence_excerpt or '' }}</code></td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p><em>No IOC rules matched across collected artifacts.</em></p>
+  {% endif %}
+
+  <h2>Artifact Evidence Inventory ({{ manifest.artifacts | length }})</h2>
+  {% if manifest.artifacts %}
+  <table>
+    <thead>
+      <tr><th>Asset ID</th><th>Artifact ID</th><th>Status</th><th>Required</th><th>Size (Bytes)</th><th>Bundle Path</th><th>SHA-256</th></tr>
+    </thead>
+    <tbody>
+    {% for art in manifest.artifacts %}
+      <tr>
+        <td><code>{{ art.asset_id }}</code></td>
+        <td><code>{{ art.artifact_id }}</code></td>
+        <td><code>{{ art.status }}</code></td>
+        <td>{{ 'Yes' if art.required else 'No' }}</td>
+        <td>{{ art.size_bytes }}</td>
+        <td>{% if art.rel_path %}<code>{{ art.rel_path }}</code>{% else %}<em>Hash-Only / Omitted</em>{% endif %}</td>
+        <td><code>{{ art.sha256 or 'N/A' }}</code></td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p><em>No artifacts recorded in this evidence bundle.</em></p>
+  {% endif %}
+</div>
+</body>
+</html>

@@ -6,17 +6,54 @@ import contextlib
 from typing import TYPE_CHECKING, Dict, Optional, Any, Tuple
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+import errno
 import gzip
 from pathlib import Path
 import json
 import hashlib
 import hmac
 import os
+import secrets
 import stat
 from urllib.parse import urljoin, urlsplit
 
 import requests
 from vulnparse_pin import UA
+from vulnparse_pin.io.pfhandler import _is_trusted_darwin_root_symlink
+
+
+def _check_no_symlinks_or_loops(target: Path, *, label: str) -> None:
+    """Reject symlinks and symlink loops on any segment of `target`."""
+    raw = str(target)
+    if "\x00" in raw:
+        raise ValueError(f"Refusing path containing NUL byte for {label}.")
+    candidate = Path(raw).expanduser()
+    if not candidate.is_absolute():
+        candidate = Path(os.getcwd()) / candidate
+    anchor = Path(candidate.anchor) if candidate.anchor else Path("/")
+    parts = candidate.parts[1:] if candidate.anchor else candidate.parts
+    cur = anchor
+    for part in parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            cur = cur.parent
+            continue
+        cur = cur / part
+        try:
+            st = os.lstat(cur)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise ValueError(f"Refusing symlink loop in {label}: {cur}") from exc
+            raise ValueError(f"Unable to inspect {label} for symlinks: {cur}") from exc
+        if stat.S_ISLNK(st.st_mode):
+            darwin_target = _is_trusted_darwin_root_symlink(cur, st)
+            if darwin_target is not None:
+                cur = darwin_target
+                continue
+            raise ValueError(f"Refusing symlink in {label}: {cur}")
 
 if TYPE_CHECKING:
     from vulnparse_pin.core.classes.dataclass import RunContext
@@ -334,12 +371,14 @@ class FeedCacheManager:
     def load_meta(self, key: str) -> Optional[dict]:
         _, _, meta_path = self.resolve(key)
 
-        if not meta_path.exists():
+        if meta_path is None or not os.path.lexists(str(meta_path)):
             return None
         self._assert_not_world_writable(meta_path, label=f"{key} Meta")
         try:
             with self.pfh.open_for_read(meta_path, mode = "r", label = f"{key} Meta") as r:
                 return json.load(r)
+        except PermissionError:
+            raise
         except Exception as e:
             self.logger.print_warning(
                 f"Meta file for {key} is corrupted; ignoring. "
@@ -497,34 +536,97 @@ class FeedCacheManager:
     def _harden_file_mode(path: Optional[Path]) -> None:
         if path is None or os.name == "nt":
             return
+        raw = str(path)
+        if not os.path.lexists(raw):
+            return
         try:
-            if path.exists():
-                os.chmod(path, 0o600)
+            st = os.lstat(raw)
+        except OSError as exc:
+            raise PermissionError(f"Cache file permission inspection failed: {exc}") from exc
+        if stat.S_ISLNK(st.st_mode):
+            raise PermissionError(f"Refusing to chmod symlink cache file: {path.name}")
+        if not stat.S_ISREG(st.st_mode):
+            raise PermissionError(f"Refusing to chmod non-regular cache file: {path.name}")
+        try:
+            os.chmod(raw, 0o600)
         except OSError:
             pass
 
     @staticmethod
     def _assert_not_world_writable(path: Optional[Path], *, label: str = "Cache file") -> None:
-        if path is None or os.name == "nt" or not path.exists():
+        if path is None:
+            return
+        raw = str(path)
+        if not os.path.lexists(raw):
             return
         try:
-            st = os.stat(path)
+            st = os.lstat(raw)
         except OSError as exc:
             raise PermissionError(f"{label} permission check failed: {exc}") from exc
-        if bool(st.st_mode & stat.S_IWOTH):
-            raise PermissionError(f"{label} is world-writable; refusing to continue: {path.name}")
+        if stat.S_ISLNK(st.st_mode):
+            raise PermissionError(f"Refusing symlink {label}: {path.name}")
+        if not stat.S_ISREG(st.st_mode):
+            raise PermissionError(f"Refusing non-regular {label}: {path.name}")
+        if os.name != "nt":
+            if bool(st.st_mode & stat.S_IWOTH):
+                raise PermissionError(f"{label} is world-writable; refusing to continue: {path.name}")
+            if (st.st_mode & 0o444) == 0:
+                raise PermissionError(f"{label} is not readable: {path.name}")
 
     @staticmethod
     def _quarantine_tampered_paths(*paths: Optional[Path]) -> None:
         ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        suffix = f"{ts}.{os.getpid()}.{secrets.token_hex(6)}"
+        planned: list[Tuple[str, str]] = []
         for path in paths:
             if path is None:
                 continue
+            raw = str(path)
+            if not os.path.lexists(raw):
+                continue
             try:
-                if path.exists():
-                    os.replace(path, Path(f"{path}.tampered.{ts}"))
-            except OSError:
+                _check_no_symlinks_or_loops(path.parent, label=f"{path.name} Parent Directory")
+                _check_no_symlinks_or_loops(path, label=path.name)
+            except ValueError as exc:
+                raise PermissionError(f"Refusing to quarantine symlink cache file {path.name}: {exc}") from exc
+            try:
+                st = os.lstat(raw)
+            except OSError as exc:
+                raise PermissionError(f"Quarantine inspection failed for {path.name}: {exc}") from exc
+            if stat.S_ISLNK(st.st_mode):
+                raise PermissionError(f"Refusing to quarantine symlink cache file: {path.name}")
+            if not stat.S_ISREG(st.st_mode):
+                raise PermissionError(f"Refusing to quarantine non-regular cache file: {path.name}")
+            # Reject pre-planted symlink/non-regular targets at either bare-ts or unique destination
+            base_dst = Path(f"{raw}.tampered.{ts}")
+            dst = Path(f"{raw}.tampered.{suffix}")
+            for cand_dst in (base_dst, dst):
+                cand_raw = str(cand_dst)
+                try:
+                    _check_no_symlinks_or_loops(cand_dst, label=f"{cand_dst.name} Quarantine Destination")
+                except ValueError as exc:
+                    raise PermissionError(
+                        f"Refusing symlink or non-regular quarantine destination {cand_dst.name}: {exc}"
+                    ) from exc
+                if os.path.lexists(cand_raw):
+                    try:
+                        dst_st = os.lstat(cand_raw)
+                    except OSError as exc:
+                        raise PermissionError(
+                            f"Quarantine destination inspection failed for {cand_dst.name}: {exc}"
+                        ) from exc
+                    if stat.S_ISLNK(dst_st.st_mode) or not stat.S_ISREG(dst_st.st_mode):
+                        raise PermissionError(
+                            f"Refusing symlink or non-regular quarantine destination: {cand_dst.name}"
+                        )
+            planned.append((raw, str(dst)))
+        for raw, dst_raw in planned:
+            try:
+                os.replace(raw, dst_raw)
+            except FileNotFoundError:
                 pass
+            except OSError as exc:
+                raise PermissionError(f"Quarantine move failed for {Path(raw).name}: {exc}") from exc
 
     # ----------------- Checksum Logic -----------------
     def compute_checksum(self, key: str) -> str:
@@ -576,7 +678,7 @@ class FeedCacheManager:
     def _verify_feed_integrity(self, key: str, data_path: Path, digest: str, *, allow_regen: bool) -> bool:
         integrity_path = self._feed_integrity_path(data_path)
 
-        if not integrity_path.exists():
+        if not os.path.lexists(str(integrity_path)):
             if allow_regen:
                 self._write_feed_integrity(key, data_path, digest)
             return False
@@ -655,15 +757,16 @@ class FeedCacheManager:
         spec_label = f"NVD Feed ({key})" if key.startswith("nvd.") else self._spec(key).label
         data_path, sha_path, _ = self.resolve(key)
 
-        if not data_path.exists():
+        if not os.path.lexists(str(data_path)):
             raise FileNotFoundError(f"Feed '{key}' not found: {self.pfh.format_for_log(data_path)}")
 
         self._assert_not_world_writable(data_path, label=f"{key} Cache")
-        if sha_path is not None and sha_path.exists():
+        sha_exists = sha_path is not None and os.path.lexists(str(sha_path))
+        if sha_exists:
             self._assert_not_world_writable(sha_path, label=f"{key} SHA256")
 
         # If checksum file exists, validate the checksum
-        if sha_path is not None and sha_path.exists():
+        if sha_exists:
             with self.pfh.open_for_read(sha_path, mode = "r", label = f"{key} SHA256") as r:
                 raw_sha = r.read().strip().split()
             expected = raw_sha[0] if raw_sha else ""
@@ -758,8 +861,10 @@ class FeedCacheManager:
 
         data_path, _, meta_path = self.resolve(key)
 
-        if not data_path.exists() or not meta_path.exists():
+        if not os.path.lexists(str(data_path)) or meta_path is None or not os.path.lexists(str(meta_path)):
             return False
+        self._assert_not_world_writable(data_path, label=f"{key} Cache")
+        self._assert_not_world_writable(meta_path, label=f"{key} Meta")
 
         if not self.is_fresh(key):
             return False
@@ -853,7 +958,7 @@ class FeedCacheManager:
             )
             tmp_path.replace(data_path)
             self._harden_file_mode(data_path)
-        except Exception:
+        except BaseException:
             try:
                 tmp_path.unlink(missing_ok=True)
             except OSError:
@@ -1026,7 +1131,7 @@ class FeedCacheManager:
             )
             tmp_path.replace(data_path)
             self._harden_file_mode(data_path)
-        except Exception:
+        except BaseException:
             try:
                 tmp_path.unlink(missing_ok=True)
             except OSError:
@@ -1127,16 +1232,16 @@ class FeedCacheManager:
         data_path, sha_path, meta_path = self.resolve(key)
 
         if offline:
-            if data_path.exists():
+            if os.path.lexists(str(data_path)):
                 self._verify_cached_nvd_feed(key, data_path, sha_path, meta_path)
                 return self.pfh.ensure_readable_file(data_path, label = f"NVD Feed Cache ({key})")
             raise FileNotFoundError(f"Offline mode: missing cached NVD feed for {key}")
 
         # Soft TTL: if fresh, skip remote meta
-        if not refresh_cache and data_path.exists():
+        if not refresh_cache and os.path.lexists(str(data_path)):
             try:
                 self._assert_not_world_writable(data_path, label=f"NVD Feed Cache ({key})")
-                mtime = datetime.fromtimestamp(data_path.stat().st_mtime, tz=timezone.utc)
+                mtime = datetime.fromtimestamp(os.lstat(str(data_path)).st_mtime, tz=timezone.utc)
                 if datetime.now(timezone.utc) - mtime <= timedelta(hours=max(ttl_hours, 0)):
                     self._verify_cached_nvd_feed(key, data_path, sha_path, meta_path)
                     return self.pfh.ensure_readable_file(data_path, label = f"NVD Feed Cache ({key})")
@@ -1167,7 +1272,7 @@ class FeedCacheManager:
         except RuntimeError:
             raise
         except Exception as e:
-            if data_path.exists():
+            if os.path.lexists(str(data_path)):
                 self._verify_cached_nvd_feed(key, data_path, sha_path, meta_path)
                 self.logger.print_warning(f"Meta fetched failed for {fname}. Using local. Trace={e}", label = "FeedCacheManager-NVD")
                 return self.pfh.ensure_readable_file(data_path, label = f"NVD Feed Cache ({key})")
@@ -1177,9 +1282,16 @@ class FeedCacheManager:
         remote_sha = (remote_meta.get("sha256") or "").strip().lower()
 
         # If local meta exists but remote isn't newer, keep local meta
-        if not refresh_cache and data_path.exists() and meta_path.exists() and remote_last:
+        if (
+            not refresh_cache
+            and os.path.lexists(str(data_path))
+            and meta_path is not None
+            and os.path.lexists(str(meta_path))
+            and remote_last
+        ):
             try:
                 self._assert_not_world_writable(data_path, label=f"NVD Feed Cache ({key})")
+                self._assert_not_world_writable(meta_path, label=f"NVD Feed Meta ({key})")
                 with self.pfh.open_for_read(meta_path, mode = "r", label = "NVD Feed Meta Sidecar") as f:
                     local_meta = json.load(f)
                 local_remote_last = self._iso_to_dt(local_meta.get("remote_lastModifiedDate"))
@@ -1426,7 +1538,7 @@ class FeedCacheManager:
             )
             tmp_path.replace(data_path)
             self._harden_file_mode(data_path)
-        except Exception:
+        except BaseException:
             try:
                 tmp_path.unlink(missing_ok=True)
             except OSError:

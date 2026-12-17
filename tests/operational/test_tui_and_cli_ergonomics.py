@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 from contextlib import ExitStack
 from importlib import resources
@@ -181,6 +182,44 @@ async def test_tui_help_modal_blocks_main_hotkeys_and_closes_cleanly(tmp_path: P
 @pytest.mark.asyncio
 async def test_tui_deferral_modal_keyboard_only_enter_submission(tmp_path: Path) -> None:
     demo_db, decisions_path, export_dir = _seed_demo_workspace(tmp_path)
+    with VppDatabase(demo_db, read_only=False) as db:
+        rows_seed, _ = query_findings_page(db, "demo-current", search="CVE-2021-44228", limit=50)
+        assert rows_seed
+        seed_fids = [str(r["finding_id"]) for r in rows_seed]
+        seed_aids = sorted({str(r["asset_id"]) for r in rows_seed})
+        db.execute(
+            """
+            INSERT OR REPLACE INTO triage_runs (
+                triage_id, run_id, handoff_id, created_at_utc, updated_at_utc,
+                schema_version, status, verdict, selector_json,
+                target_asset_ids_json, target_finding_ids_json, playbook_ids_json,
+                routing_trace_json, plan_sha256, manifest_sha256, plan_json,
+                manifest_json, bundle_path, ioc_hit_count, metadata_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                "trg_v1_0123456789abcdef",
+                "demo-current",
+                None,
+                "2026-06-01T00:00:00Z",
+                "2026-06-01T00:05:00Z",
+                "TriagePlan@1.0",
+                "VERIFIED",
+                "CLEAN_NO_IOC_DETECTED",
+                "{}",
+                json.dumps(seed_aids),
+                json.dumps(seed_fids),
+                json.dumps(["linux_os_baseline"]),
+                "{}",
+                "sha256:" + "0" * 64,
+                "sha256:" + "a" * 64,
+                json.dumps({"triage_id": "trg_v1_0123456789abcdef", "run_id": "demo-current"}),
+                json.dumps({"triage_id": "trg_v1_0123456789abcdef", "run_id": "demo-current"}),
+                None,
+                0,
+                "{}",
+            ],
+        )
     app = VppApp(
         db_path=demo_db,
         run_id="demo-current",

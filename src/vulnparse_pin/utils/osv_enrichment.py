@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import contextlib
 from datetime import datetime, timedelta, timezone
+import errno
 import hashlib
 import hmac
 import json
@@ -23,7 +24,8 @@ import re
 import secrets
 import sqlite3
 import stat
-from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Set, Tuple
+from urllib.parse import quote
 import zipfile
 
 from vulnparse_pin.core.classes.dataclass import RunContext, ScanResult
@@ -32,8 +34,14 @@ from vulnparse_pin.utils.cvss_utils import (
     detect_cvss_exact_version,
     is_valid_cvss_vector,
 )
-from vulnparse_pin.utils.ghsa_enrichment import parse_purl
+from vulnparse_pin.utils.ghsa_enrichment import (
+    _check_sqlite_no_symlinks,
+    _is_ro_mount_error,
+    _normalize_ecosystem,
+    parse_purl,
+)
 from vulnparse_pin.utils.sqlite_hardening import (
+    assert_no_sqlite_journal_sidecars,
     assert_sqlite_regular_non_symlink,
     harden_sqlite_permissions,
     inspect_sqlite_sig_safe,
@@ -81,6 +89,7 @@ class OSVEnrichmentSource:
         self._is_loaded = False
 
         self._sqlite_enabled = False
+        self._sqlite_read_only = False
         self._sqlite_path: Optional[str] = None
         self._sqlite_sig_path: Optional[str] = None
         self._init_sqlite_index()
@@ -185,9 +194,95 @@ class OSVEnrichmentSource:
             "max_rows": max(_as_int(osv_cache.get("sqlite_max_rows"), 500000), 0),
         }
 
+    @contextlib.contextmanager
+    def _open_sqlite_safe(
+        self,
+        *,
+        read_only: bool,
+        secure_create: bool = False,
+    ) -> Iterator[sqlite3.Connection]:
+        """Open OSV SQLite safely using `?mode=ro` + `PRAGMA query_only = ON` for read operations."""
+        if not self._sqlite_path:
+            raise PermissionError("OSV SQLite Index path is not initialized.")
+        _check_sqlite_no_symlinks(self._sqlite_path, label="OSV SQLite Index")
+        assert_sqlite_regular_non_symlink(self._sqlite_path, label="OSV SQLite Index")
+        assert_no_sqlite_journal_sidecars(
+            self._sqlite_path,
+            label="OSV SQLite Index",
+            symlink_checker=_check_sqlite_no_symlinks,
+        )
+        if os.name != "nt" and os.path.lexists(self._sqlite_path):
+            st = os.lstat(self._sqlite_path)
+            if bool(st.st_mode & stat.S_IWOTH):
+                raise PermissionError("OSV SQLite Index is world-writable; refusing to continue.")
+            if (st.st_mode & 0o444) == 0:
+                raise PermissionError(f"OSV SQLite Index is not readable: {self._sqlite_path}")
+
+        if read_only:
+            abs_path = os.path.abspath(self._sqlite_path)
+            if os.name == "nt":
+                ro_uri = f"{Path(abs_path).as_uri()}?mode=ro"
+            else:
+                ro_uri = f"file:{quote(abs_path)}?mode=ro"
+            conn = sqlite3.connect(ro_uri, uri=True)
+            try:
+                conn.execute("PRAGMA query_only = ON")
+                yield conn
+            finally:
+                conn.close()
+            return
+
+        if self._sqlite_read_only:
+            raise PermissionError("OSV SQLite Index is read-only; refusing write connection.")
+        with open_sqlite_connection(self._sqlite_path, secure_create=secure_create) as conn:
+            yield conn
+
+    def _verify_existing_readonly(self, db_path: Path, sig_path: str) -> None:
+        """Verify an existing signed OSV SQLite cache on a read-only mount without writes or chmod."""
+        self._sqlite_read_only = True
+        _check_sqlite_no_symlinks(db_path, label="OSV SQLite Index")
+        _check_sqlite_no_symlinks(sig_path, label="OSV SQLite Signature")
+        assert_sqlite_regular_non_symlink(db_path, label="OSV SQLite Index")
+        assert_sqlite_regular_non_symlink(sig_path, label="OSV SQLite Signature")
+        assert_no_sqlite_journal_sidecars(
+            db_path,
+            label="OSV SQLite Index",
+            symlink_checker=_check_sqlite_no_symlinks,
+        )
+        if os.name != "nt":
+            st_db = os.lstat(str(db_path))
+            if stat.S_ISLNK(st_db.st_mode):
+                raise PermissionError(f"Refusing symlink OSV SQLite Index: {db_path}")
+            if not stat.S_ISREG(st_db.st_mode):
+                raise PermissionError(f"Refusing non-regular OSV SQLite Index: {db_path}")
+            if bool(st_db.st_mode & stat.S_IWOTH):
+                raise PermissionError("OSV SQLite Index is world-writable; refusing to continue.")
+            if (st_db.st_mode & 0o444) == 0:
+                raise PermissionError(f"OSV SQLite Index is not readable: {db_path}")
+        if not self._sqlite_verify_signature():
+            self._sqlite_enabled = False
+            self._sqlite_path = None
+            self._sqlite_sig_path = None
+            raise PermissionError(
+                "OSV SQLite signature verification failed on read-only cache; refusing unverified data."
+            )
+        try:
+            with self._open_sqlite_safe(read_only=True) as conn:
+                row = conn.execute("PRAGMA quick_check").fetchone()
+                if not row or str(row[0]).lower() != "ok":
+                    raise sqlite3.DatabaseError("PRAGMA quick_check failed")
+        except (OSError, sqlite3.DatabaseError) as exc:
+            self._sqlite_enabled = False
+            self._sqlite_path = None
+            self._sqlite_sig_path = None
+            raise PermissionError(f"OSV SQLite integrity check failed on read-only cache: {exc}") from exc
+
     def _sqlite_harden_permissions(self) -> None:
         if not self._sqlite_path:
             return
+        if self._sqlite_read_only:
+            raise PermissionError("OSV SQLite Index is read-only; refusing chmod.")
+        _check_sqlite_no_symlinks(self._sqlite_path, label="OSV SQLite Index")
         harden_sqlite_permissions(
             self.ctx.pfh,
             self._sqlite_path,
@@ -199,6 +294,8 @@ class OSVEnrichmentSource:
     def _sqlite_compute_digest(self) -> Optional[str]:
         if not self._sqlite_path:
             return None
+        _check_sqlite_no_symlinks(self._sqlite_path, label="OSV SQLite Index")
+        assert_sqlite_regular_non_symlink(self._sqlite_path, label="OSV SQLite Index")
         digest = hashlib.sha256()
         with self.ctx.pfh.open_for_read(self._sqlite_path, mode="rb", label="OSV SQLite Index", log=False) as f:
             for chunk in iter(lambda: f.read(1024 * 1024), b""):
@@ -208,6 +305,13 @@ class OSVEnrichmentSource:
     def _sqlite_write_signature(self) -> None:
         if not self._sqlite_enabled or not self._sqlite_path or not self._sqlite_sig_path:
             return
+        if self._sqlite_read_only:
+            raise PermissionError("OSV SQLite Index is read-only; refusing signature write.")
+        assert_no_sqlite_journal_sidecars(
+            self._sqlite_path,
+            label="OSV SQLite Index",
+            symlink_checker=_check_sqlite_no_symlinks,
+        )
         digest = self._sqlite_compute_digest()
         if not digest:
             return
@@ -225,6 +329,7 @@ class OSVEnrichmentSource:
             "updated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
             "schema": 1,
         }
+        _check_sqlite_no_symlinks(self._sqlite_sig_path, label="OSV SQLite Signature")
         assert_sqlite_regular_non_symlink(self._sqlite_sig_path, label="OSV SQLite Signature")
         sig_path = Path(
             self.ctx.pfh.ensure_writable_file(
@@ -234,6 +339,7 @@ class OSVEnrichmentSource:
                 overwrite=True,
             )
         )
+        _check_sqlite_no_symlinks(sig_path, label="OSV SQLite Signature")
         assert_sqlite_regular_non_symlink(sig_path, label="OSV SQLite Signature")
         serialized = json.dumps(payload, indent=2, allow_nan=False)
         if os.name == "posix":
@@ -253,7 +359,7 @@ class OSVEnrichmentSource:
                     f.write(serialized)
                     f.flush()
                 os.replace(str(tmp_path), str(sig_path))
-            except Exception:
+            except BaseException:
                 if fd >= 0:
                     try:
                         os.close(fd)
@@ -276,6 +382,21 @@ class OSVEnrichmentSource:
     def _sqlite_verify_signature(self) -> bool:
         if not self._sqlite_enabled or not self._sqlite_path:
             return False
+        _check_sqlite_no_symlinks(self._sqlite_path, label="OSV SQLite Index")
+        assert_sqlite_regular_non_symlink(self._sqlite_path, label="OSV SQLite Index")
+        assert_no_sqlite_journal_sidecars(
+            self._sqlite_path,
+            label="OSV SQLite Index",
+            symlink_checker=_check_sqlite_no_symlinks,
+        )
+        if os.name != "nt" and os.path.lexists(self._sqlite_path):
+            st_db = os.lstat(self._sqlite_path)
+            if bool(st_db.st_mode & stat.S_IWOTH):
+                raise PermissionError("OSV SQLite Index is world-writable; refusing to continue.")
+            if (st_db.st_mode & 0o444) == 0:
+                raise PermissionError(f"OSV SQLite Index is not readable: {self._sqlite_path}")
+        if self._sqlite_sig_path:
+            _check_sqlite_no_symlinks(self._sqlite_sig_path, label="OSV SQLite Signature")
         if not inspect_sqlite_sig_safe(self._sqlite_sig_path, label="OSV SQLite Signature"):
             return False
         try:
@@ -308,24 +429,47 @@ class OSVEnrichmentSource:
                 return False
             return hmac.compare_digest(expected_sig, current_sig)
         except PermissionError as exc:
-            if "symlink" in str(exc).lower() or "non-regular" in str(exc).lower():
+            msg = str(exc).lower()
+            if any(k in msg for k in ("symlink", "non-regular", "world-writable", "not readable", "sidecar")):
                 raise
             return False
         except (OSError, ValueError, TypeError, json.JSONDecodeError):
             return False
 
     def _sqlite_quarantine_and_reset(self) -> None:
+        if self._sqlite_read_only:
+            raise PermissionError("OSV SQLite Index is read-only; refusing quarantine or reset.")
+        if self._sqlite_path:
+            assert_no_sqlite_journal_sidecars(
+                self._sqlite_path,
+                label="OSV SQLite Index",
+                symlink_checker=_check_sqlite_no_symlinks,
+            )
         ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        try:
-            if self._sqlite_path and os.path.lexists(self._sqlite_path):
-                os.replace(self._sqlite_path, f"{self._sqlite_path}.tampered.{ts}")
-            if self._sqlite_sig_path and os.path.lexists(self._sqlite_sig_path):
-                os.replace(self._sqlite_sig_path, f"{self._sqlite_sig_path}.tampered.{ts}")
-        except OSError:
-            pass
+        suffix = f"{ts}.{os.getpid()}.{secrets.token_hex(6)}"
+        for src_path, lbl in (
+            (self._sqlite_path, "OSV SQLite Index"),
+            (self._sqlite_sig_path, "OSV SQLite Signature"),
+        ):
+            if not src_path or not os.path.lexists(src_path):
+                continue
+            parent_dir = Path(src_path).parent
+            _check_sqlite_no_symlinks(parent_dir, label=f"{lbl} Parent Directory")
+            _check_sqlite_no_symlinks(src_path, label=lbl)
+            assert_sqlite_regular_non_symlink(src_path, label=lbl)
+            dst_path = f"{src_path}.tampered.{suffix}"
+            _check_sqlite_no_symlinks(dst_path, label=f"{lbl} Quarantine Destination")
+            if os.path.lexists(dst_path):
+                assert_sqlite_regular_non_symlink(dst_path, label=f"{lbl} Quarantine Destination")
+            try:
+                os.replace(src_path, dst_path)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                raise PermissionError(f"{lbl} quarantine move failed: {exc}") from exc
         if not self._sqlite_path:
             return
-        with open_sqlite_connection(self._sqlite_path, secure_create=True) as conn:
+        with self._open_sqlite_safe(read_only=False, secure_create=True) as conn:
             with conn:
                 self._ensure_schema(conn)
         self._sqlite_harden_permissions()
@@ -334,11 +478,13 @@ class OSVEnrichmentSource:
     def _sqlite_prune(self) -> None:
         if not self._sqlite_enabled or not self._sqlite_path:
             return
+        if self._sqlite_read_only:
+            raise PermissionError("OSV SQLite Index is read-only; refusing prune.")
         policy = self._sqlite_cache_policy()
         max_age_hours = policy["max_age_hours"]
         max_rows = policy["max_rows"]
         try:
-            with contextlib.closing(sqlite3.connect(self._sqlite_path)) as conn:
+            with self._open_sqlite_safe(read_only=False) as conn:
                 with conn:
                     if max_age_hours > 0:
                         cutoff = (datetime.now(timezone.utc) - timedelta(hours=max_age_hours)).isoformat().replace("+00:00", "Z")
@@ -364,6 +510,8 @@ class OSVEnrichmentSource:
                             f"DELETE FROM {idx_tbl} WHERE NOT EXISTS ("
                             f"SELECT 1 FROM osv_advisories a WHERE a.osv_id = {idx_tbl}.osv_id)"
                         )
+        except PermissionError:
+            raise
         except (OSError, sqlite3.DatabaseError) as exc:
             if getattr(self.ctx, "logger", None) is not None:
                 self.ctx.logger.warning(f"OSV SQLite prune failed: {exc}")
@@ -377,44 +525,97 @@ class OSVEnrichmentSource:
 
             db_path = Path(cache_dir) / "osv_cache.sqlite3"
             sig_path = f"{db_path}.sig.json"
+            _check_sqlite_no_symlinks(db_path, label="OSV SQLite Index")
+            _check_sqlite_no_symlinks(sig_path, label="OSV SQLite Signature")
             assert_sqlite_regular_non_symlink(db_path, label="OSV SQLite Index")
             assert_sqlite_regular_non_symlink(sig_path, label="OSV SQLite Signature")
+            assert_no_sqlite_journal_sidecars(
+                db_path,
+                label="OSV SQLite Index",
+                symlink_checker=_check_sqlite_no_symlinks,
+            )
             db_existed = os.path.lexists(str(db_path))
 
-            if not db_existed:
-                db_path = Path(
-                    self.ctx.pfh.ensure_writable_file(
-                        db_path,
-                        label="OSV SQLite Index",
-                        create_parents=True,
-                        overwrite=False,
-                    )
-                )
-            else:
-                assert_sqlite_regular_non_symlink(db_path, label="OSV SQLite Index")
-                if not os.access(db_path, os.W_OK):
-                    raise PermissionError(f"OSV SQLite index is not writable: {db_path}")
+            if db_existed:
+                if os.name != "nt":
+                    st_db = os.lstat(str(db_path))
+                    if stat.S_ISLNK(st_db.st_mode):
+                        raise PermissionError(f"Refusing symlink OSV SQLite Index: {db_path}")
+                    if not stat.S_ISREG(st_db.st_mode):
+                        raise PermissionError(f"Refusing non-regular OSV SQLite Index: {db_path}")
+                    if bool(st_db.st_mode & stat.S_IWOTH):
+                        raise PermissionError("OSV SQLite Index is world-writable; refusing to continue.")
+                    if (st_db.st_mode & 0o444) == 0:
+                        raise PermissionError(f"OSV SQLite Index is not readable: {db_path}")
+                self.ctx.pfh.ensure_readable_file(db_path, label="OSV SQLite Index")
+                is_ro = (not os.access(db_path, os.W_OK)) or (not os.access(db_path.parent, os.W_OK))
+                if not is_ro and os.name == "posix":
+                    try:
+                        st_dir = os.lstat(str(db_path.parent))
+                        if (st_db.st_mode & 0o222) == 0 or (st_dir.st_mode & 0o222) == 0:
+                            is_ro = True
+                    except OSError:
+                        is_ro = True
+                self._sqlite_enabled = True
+                self._sqlite_path = str(db_path)
+                self._sqlite_sig_path = sig_path
+                self._sqlite_read_only = is_ro
 
+                if is_ro:
+                    self._verify_existing_readonly(db_path, sig_path)
+                    return
+
+                try:
+                    self._sqlite_harden_permissions()
+                    if not self._sqlite_verify_signature():
+                        if getattr(self.ctx, "logger", None) is not None:
+                            self.ctx.logger.warning("OSV SQLite signature failed; quarantining and rebuilding index.")
+                        self._sqlite_quarantine_and_reset()
+                    else:
+                        try:
+                            with self._open_sqlite_safe(read_only=False, secure_create=False) as conn:
+                                with conn:
+                                    self._ensure_schema(conn)
+                                    ic_row = conn.execute("PRAGMA integrity_check").fetchone()
+                                    if not ic_row or str(ic_row[0]).lower() != "ok":
+                                        raise sqlite3.DatabaseError("PRAGMA integrity_check failed")
+                        except sqlite3.DatabaseError as db_exc:
+                            if _is_ro_mount_error(db_exc):
+                                raise
+                            self._sqlite_enabled = False
+                            self._sqlite_path = None
+                            self._sqlite_sig_path = None
+                            raise PermissionError(
+                                f"OSV SQLite integrity check failed despite matching signature: {db_exc}"
+                            ) from db_exc
+                    self._sqlite_harden_permissions()
+                    self._sqlite_prune()
+                    self._sqlite_write_signature()
+                except (PermissionError, OSError, sqlite3.OperationalError) as rw_exc:
+                    if _is_ro_mount_error(rw_exc):
+                        self._verify_existing_readonly(db_path, sig_path)
+                        return
+                    raise
+                return
+
+            db_path = Path(
+                self.ctx.pfh.ensure_writable_file(
+                    db_path,
+                    label="OSV SQLite Index",
+                    create_parents=True,
+                    overwrite=False,
+                )
+            )
+            _check_sqlite_no_symlinks(db_path, label="OSV SQLite Index")
             self._sqlite_enabled = True
+            self._sqlite_read_only = False
             self._sqlite_path = str(db_path)
             self._sqlite_sig_path = sig_path
 
-            if db_existed:
-                self._sqlite_harden_permissions()
-                if not self._sqlite_verify_signature():
-                    if getattr(self.ctx, "logger", None) is not None:
-                        self.ctx.logger.warning("OSV SQLite signature failed; quarantining and rebuilding index.")
-                    self._sqlite_quarantine_and_reset()
-                else:
-                    with open_sqlite_connection(db_path, secure_create=False) as conn:
-                        with conn:
-                            self._ensure_schema(conn)
-                            conn.execute("PRAGMA integrity_check")
-            else:
-                with open_sqlite_connection(db_path, secure_create=True) as conn:
-                    with conn:
-                        self._ensure_schema(conn)
-                        conn.execute("PRAGMA integrity_check")
+            with self._open_sqlite_safe(read_only=False, secure_create=True) as conn:
+                with conn:
+                    self._ensure_schema(conn)
+                    conn.execute("PRAGMA integrity_check")
 
             self._sqlite_harden_permissions()
             self._sqlite_prune()
@@ -423,6 +624,7 @@ class OSVEnrichmentSource:
             raise
         except (OSError, sqlite3.DatabaseError, ValueError, TypeError, AttributeError) as exc:
             self._sqlite_enabled = False
+            self._sqlite_read_only = False
             self._sqlite_path = None
             self._sqlite_sig_path = None
             if getattr(self.ctx, "logger", None) is not None:
@@ -450,9 +652,11 @@ class OSVEnrichmentSource:
         cves: List[str] = []
         ghsas: List[str] = []
         candidates: List[Any] = [osv_id, advisory.get("cve"), advisory.get("cve_id"), advisory.get("ghsa_id")]
-        for list_key in ("aliases", "upstream", "related"):
+        for list_key in ("cves", "aliases", "upstream", "related"):
             vals = advisory.get(list_key)
-            if isinstance(vals, list):
+            if isinstance(vals, str):
+                candidates.append(vals)
+            elif isinstance(vals, (list, tuple, set)):
                 candidates.extend(vals)
 
         for item in candidates:
@@ -471,7 +675,7 @@ class OSVEnrichmentSource:
         out: List[Tuple[str, str]] = []
         pkg_name = advisory.get("package_name")
         if isinstance(pkg_name, str) and pkg_name.strip():
-            eco = str(advisory.get("ecosystem") or "").strip().lower()
+            eco = _normalize_ecosystem(advisory.get("ecosystem"))
             out.append((eco, pkg_name.strip().lower()))
 
         affected = advisory.get("affected")
@@ -482,7 +686,7 @@ class OSVEnrichmentSource:
                 package = item.get("package")
                 if not isinstance(package, dict):
                     continue
-                eco = str(package.get("ecosystem") or "").strip().lower()
+                eco = _normalize_ecosystem(package.get("ecosystem"))
                 name = package.get("name")
                 if isinstance(name, str) and name.strip():
                     out.append((eco, name.strip().lower()))
@@ -708,7 +912,11 @@ class OSVEnrichmentSource:
     # ------------------------------------------------------------------
 
     def _sqlite_upsert_advisories(self, advisories: List[Dict[str, Any]]) -> None:
-        if not self._sqlite_enabled or not self._sqlite_path or not advisories:
+        if not self._sqlite_enabled or not self._sqlite_path:
+            return
+        if self._sqlite_read_only:
+            raise PermissionError("OSV SQLite Index is read-only; refusing write operation.")
+        if not advisories:
             return
         if not self._sqlite_verify_signature():
             self._sqlite_quarantine_and_reset()
@@ -750,7 +958,7 @@ class OSVEnrichmentSource:
                 pkg_rows.append((eco, pkg_name, osv_id, first_cve, score, vec, ver, summary, now_utc))
 
         try:
-            with contextlib.closing(sqlite3.connect(self._sqlite_path)) as conn:
+            with self._open_sqlite_safe(read_only=False) as conn:
                 with conn:
                     if adv_rows:
                         conn.executemany(
@@ -808,6 +1016,8 @@ class OSVEnrichmentSource:
                         )
             self._sqlite_prune()
             self._sqlite_write_signature()
+        except PermissionError:
+            raise
         except (OSError, sqlite3.DatabaseError) as exc:
             if getattr(self.ctx, "logger", None) is not None:
                 self.ctx.logger.warning(f"OSV SQLite upsert failed: {exc}")
@@ -816,25 +1026,34 @@ class OSVEnrichmentSource:
         if not self._sqlite_enabled or not self._sqlite_path:
             return False
         if not self._sqlite_verify_signature():
+            if self._sqlite_read_only:
+                raise PermissionError(
+                    "OSV SQLite signature verification failed on read-only cache; refusing unverified data."
+                )
             self._sqlite_quarantine_and_reset()
             return False
         try:
-            with contextlib.closing(sqlite3.connect(self._sqlite_path)) as conn:
-                with conn:
-                    cnt = conn.execute("SELECT COUNT(*) FROM osv_advisories").fetchone()[0]
+            with self._open_sqlite_safe(read_only=True) as conn:
+                cnt = conn.execute("SELECT COUNT(*) FROM osv_advisories").fetchone()[0]
             return cnt > 0
+        except PermissionError:
+            raise
         except (OSError, sqlite3.DatabaseError):
             return False
 
     def _sqlite_clear(self) -> None:
         if not self._sqlite_enabled or not self._sqlite_path:
             return
+        if self._sqlite_read_only:
+            raise PermissionError("OSV SQLite Index is read-only; refusing clear.")
         try:
-            with contextlib.closing(sqlite3.connect(self._sqlite_path)) as conn:
+            with self._open_sqlite_safe(read_only=False) as conn:
                 with conn:
                     for tbl in ("osv_advisories", "osv_cve_index", "osv_ghsa_index", "osv_package_index", "osv_sources"):
                         conn.execute(f"DELETE FROM {tbl}")
             self._sqlite_write_signature()
+        except PermissionError:
+            raise
         except (OSError, sqlite3.DatabaseError):
             pass
 
@@ -842,28 +1061,37 @@ class OSVEnrichmentSource:
         if not self._sqlite_enabled or not self._sqlite_path:
             return False
         if not self._sqlite_verify_signature():
+            if self._sqlite_read_only:
+                raise PermissionError(
+                    "OSV SQLite signature verification failed on read-only cache; refusing unverified data."
+                )
             self._sqlite_quarantine_and_reset()
             return False
         try:
-            with contextlib.closing(sqlite3.connect(self._sqlite_path)) as conn:
-                with conn:
-                    row = conn.execute("SELECT 1 FROM osv_sources WHERE source_key = ?", (source_key,)).fetchone()
+            with self._open_sqlite_safe(read_only=True) as conn:
+                row = conn.execute("SELECT 1 FROM osv_sources WHERE source_key = ?", (source_key,)).fetchone()
             return row is not None
+        except PermissionError:
+            raise
         except (OSError, sqlite3.DatabaseError):
             return False
 
     def _sqlite_record_source(self, source_key: str) -> None:
         if not self._sqlite_enabled or not self._sqlite_path:
             return
+        if self._sqlite_read_only:
+            raise PermissionError("OSV SQLite Index is read-only; refusing write operation.")
         now_utc = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
         try:
-            with contextlib.closing(sqlite3.connect(self._sqlite_path)) as conn:
+            with self._open_sqlite_safe(read_only=False) as conn:
                 with conn:
                     conn.execute(
                         "INSERT OR REPLACE INTO osv_sources (source_key, updated_at) VALUES (?, ?)",
                         (source_key, now_utc),
                     )
             self._sqlite_write_signature()
+        except PermissionError:
+            raise
         except (OSError, sqlite3.DatabaseError):
             pass
 
@@ -874,10 +1102,15 @@ class OSVEnrichmentSource:
         target_ghsa_ids: Optional[Set[str]] = None,
         target_purls: Optional[Set[str]] = None,
         target_packages: Optional[Set[str]] = None,
+        target_ecosystem_packages: Optional[Set[Tuple[str, str]]] = None,
     ) -> None:
         if not self._sqlite_enabled or not self._sqlite_path:
             return
         if not self._sqlite_verify_signature():
+            if self._sqlite_read_only:
+                raise PermissionError(
+                    "OSV SQLite signature verification failed on read-only cache; refusing unverified data."
+                )
             self._sqlite_quarantine_and_reset()
             return
 
@@ -891,6 +1124,12 @@ class OSVEnrichmentSource:
                 pkg_names.add(name)
                 if eco:
                     eco_pkg_pairs.add((eco, name))
+        for raw_eco, raw_pkg in target_ecosystem_packages or set():
+            eco_n = _normalize_ecosystem(raw_eco)
+            pkg_n = str(raw_pkg or "").strip().lower()
+            if eco_n and pkg_n:
+                pkg_names.add(pkg_n)
+                eco_pkg_pairs.add((eco_n, pkg_n))
 
         try:
             def _hydrate_advisory(
@@ -925,67 +1164,68 @@ class OSVEnrichmentSource:
                 adv["cvss_provenance"] = "OSV"
                 return adv
 
-            with contextlib.closing(sqlite3.connect(self._sqlite_path)) as conn:
-                with conn:
-                    for i in range(0, len(valid_cves), _SQLITE_CHUNK_SIZE):
-                        chunk = valid_cves[i:i + _SQLITE_CHUNK_SIZE]
-                        placeholders = ",".join("?" for _ in chunk)
-                        rows = conn.execute(
-                            f"""
-                            SELECT c.cve_id, a.advisory_json, a.cvss_score, a.cvss_vector, a.cvss_version
-                            FROM osv_cve_index c
-                            JOIN osv_advisories a ON c.osv_id = a.osv_id
-                            WHERE c.cve_id IN ({placeholders})
-                            """,
-                            tuple(chunk),
-                        ).fetchall()
-                        for cve_id, adv_json, db_score, db_vector, db_version in rows:
-                            adv = _hydrate_advisory(adv_json, db_score, db_vector, db_version)
-                            if adv is not None:
-                                self.osv_by_cve.setdefault(cve_id, []).append(adv)
+            with self._open_sqlite_safe(read_only=True) as conn:
+                for i in range(0, len(valid_cves), _SQLITE_CHUNK_SIZE):
+                    chunk = valid_cves[i:i + _SQLITE_CHUNK_SIZE]
+                    placeholders = ",".join("?" for _ in chunk)
+                    rows = conn.execute(
+                        f"""
+                        SELECT c.cve_id, a.advisory_json, a.cvss_score, a.cvss_vector, a.cvss_version
+                        FROM osv_cve_index c
+                        JOIN osv_advisories a ON c.osv_id = a.osv_id
+                        WHERE c.cve_id IN ({placeholders})
+                        """,
+                        tuple(chunk),
+                    ).fetchall()
+                    for cve_id, adv_json, db_score, db_vector, db_version in rows:
+                        adv = _hydrate_advisory(adv_json, db_score, db_vector, db_version)
+                        if adv is not None:
+                            self.osv_by_cve.setdefault(cve_id, []).append(adv)
 
-                    for i in range(0, len(valid_ghsas), _SQLITE_CHUNK_SIZE):
-                        chunk = valid_ghsas[i:i + _SQLITE_CHUNK_SIZE]
-                        placeholders = ",".join("?" for _ in chunk)
-                        rows = conn.execute(
-                            f"""
-                            SELECT g.ghsa_id, a.advisory_json, a.cvss_score, a.cvss_vector, a.cvss_version
-                            FROM osv_ghsa_index g
-                            JOIN osv_advisories a ON g.osv_id = a.osv_id
-                            WHERE g.ghsa_id IN ({placeholders})
-                            """,
-                            tuple(chunk),
-                        ).fetchall()
-                        for ghsa_id, adv_json, db_score, db_vector, db_version in rows:
-                            adv = _hydrate_advisory(adv_json, db_score, db_vector, db_version)
-                            if adv is not None:
-                                self.osv_by_ghsa.setdefault(ghsa_id, []).append(adv)
+                for i in range(0, len(valid_ghsas), _SQLITE_CHUNK_SIZE):
+                    chunk = valid_ghsas[i:i + _SQLITE_CHUNK_SIZE]
+                    placeholders = ",".join("?" for _ in chunk)
+                    rows = conn.execute(
+                        f"""
+                        SELECT g.ghsa_id, a.advisory_json, a.cvss_score, a.cvss_vector, a.cvss_version
+                        FROM osv_ghsa_index g
+                        JOIN osv_advisories a ON g.osv_id = a.osv_id
+                        WHERE g.ghsa_id IN ({placeholders})
+                        """,
+                        tuple(chunk),
+                    ).fetchall()
+                    for ghsa_id, adv_json, db_score, db_vector, db_version in rows:
+                        adv = _hydrate_advisory(adv_json, db_score, db_vector, db_version)
+                        if adv is not None:
+                            self.osv_by_ghsa.setdefault(ghsa_id, []).append(adv)
 
-                    pkg_batch = sorted(pkg_names)
-                    target_pkg_names_lower = {p.strip().lower() for p in (target_packages or set()) if isinstance(p, str) and p.strip()}
-                    for i in range(0, len(pkg_batch), _SQLITE_CHUNK_SIZE):
-                        chunk = pkg_batch[i:i + _SQLITE_CHUNK_SIZE]
-                        placeholders = ",".join("?" for _ in chunk)
-                        rows = conn.execute(
-                            f"""
-                            SELECT p.ecosystem, p.package_name, a.advisory_json, a.cvss_score, a.cvss_vector, a.cvss_version
-                            FROM osv_package_index p
-                            JOIN osv_advisories a ON p.osv_id = a.osv_id
-                            WHERE LOWER(p.package_name) IN ({placeholders})
-                            """,
-                            tuple(chunk),
-                        ).fetchall()
-                        for eco, pkg_name, adv_json, db_score, db_vector, db_version in rows:
-                            eco_norm = str(eco or "").strip().lower()
-                            pkg_norm = str(pkg_name or "").strip().lower()
-                            if eco_pkg_pairs and eco_norm and (eco_norm, pkg_norm) not in eco_pkg_pairs and pkg_norm not in target_pkg_names_lower:
-                                continue
-                            adv = _hydrate_advisory(adv_json, db_score, db_vector, db_version)
-                            if adv is None:
-                                continue
-                            self.osv_by_package.setdefault(pkg_norm, []).append(adv)
-                            if eco_norm:
-                                self.osv_by_ecosystem_package.setdefault((eco_norm, pkg_norm), []).append(adv)
+                pkg_batch = sorted(pkg_names)
+                target_pkg_names_lower = {p.strip().lower() for p in (target_packages or set()) if isinstance(p, str) and p.strip()}
+                for i in range(0, len(pkg_batch), _SQLITE_CHUNK_SIZE):
+                    chunk = pkg_batch[i:i + _SQLITE_CHUNK_SIZE]
+                    placeholders = ",".join("?" for _ in chunk)
+                    rows = conn.execute(
+                        f"""
+                        SELECT p.ecosystem, p.package_name, a.advisory_json, a.cvss_score, a.cvss_vector, a.cvss_version
+                        FROM osv_package_index p
+                        JOIN osv_advisories a ON p.osv_id = a.osv_id
+                        WHERE LOWER(p.package_name) IN ({placeholders})
+                        """,
+                        tuple(chunk),
+                    ).fetchall()
+                    for eco, pkg_name, adv_json, db_score, db_vector, db_version in rows:
+                        eco_norm = _normalize_ecosystem(eco)
+                        pkg_norm = str(pkg_name or "").strip().lower()
+                        if eco_pkg_pairs and (eco_norm, pkg_norm) not in eco_pkg_pairs and pkg_norm not in target_pkg_names_lower:
+                            continue
+                        adv = _hydrate_advisory(adv_json, db_score, db_vector, db_version)
+                        if adv is None:
+                            continue
+                        self.osv_by_package.setdefault(pkg_norm, []).append(adv)
+                        if eco_norm:
+                            self.osv_by_ecosystem_package.setdefault((eco_norm, pkg_norm), []).append(adv)
+        except PermissionError:
+            raise
         except (OSError, sqlite3.DatabaseError) as exc:
             if getattr(self.ctx, "logger", None) is not None:
                 self.ctx.logger.warning(f"OSV SQLite hydrate failed: {exc}")
@@ -1043,17 +1283,18 @@ class OSVEnrichmentSource:
                         batch.clear()
             for jp in sorted(source_dir.rglob("*.json")):
                 try:
-                    for adv in self._iter_json_advisories(jp):
-                        self._index_advisory(adv)
-                        batch.append(adv)
-                        loaded_count += 1
-                        if len(batch) >= 2000:
-                            self._sqlite_upsert_advisories(batch)
-                            batch.clear()
+                    file_advisories = list(self._iter_json_advisories(jp))
                 except OSVSecurityError:
                     raise
                 except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
                     continue
+                for adv in file_advisories:
+                    self._index_advisory(adv)
+                    batch.append(adv)
+                    loaded_count += 1
+                    if len(batch) >= 2000:
+                        self._sqlite_upsert_advisories(batch)
+                        batch.clear()
             if batch:
                 self._sqlite_upsert_advisories(batch)
 
@@ -1156,12 +1397,16 @@ class OSVEnrichmentSource:
         eco, pkg_name = parse_purl(purl)
         if not pkg_name:
             return []
-        if eco and (eco, pkg_name) in self.osv_by_ecosystem_package:
-            return list(self.osv_by_ecosystem_package[(eco, pkg_name)])
-        if self._sqlite_enabled:
-            self._sqlite_hydrate_targets(target_purls={purl})
-            if eco and (eco, pkg_name) in self.osv_by_ecosystem_package:
+        if eco:
+            if (eco, pkg_name) in self.osv_by_ecosystem_package:
                 return list(self.osv_by_ecosystem_package[(eco, pkg_name)])
+            if self._sqlite_enabled:
+                self._sqlite_hydrate_targets(target_purls={purl})
+                if (eco, pkg_name) in self.osv_by_ecosystem_package:
+                    return list(self.osv_by_ecosystem_package[(eco, pkg_name)])
+            return []
+        if pkg_name not in self.osv_by_package and self._sqlite_enabled:
+            self._sqlite_hydrate_targets(target_packages={pkg_name})
         return list(self.osv_by_package.get(pkg_name, []))
 
     def lookup_by_package(
@@ -1176,12 +1421,11 @@ class OSVEnrichmentSource:
         pkg_norm = str(package_name or "").strip().lower()
         if not pkg_norm:
             return []
-        eco_norm = str(ecosystem or "").strip().lower()
+        eco_norm = _normalize_ecosystem(ecosystem)
         if eco_norm:
             if (eco_norm, pkg_norm) not in self.osv_by_ecosystem_package and self._sqlite_enabled:
-                self._sqlite_hydrate_targets(target_packages={pkg_norm})
-            if (eco_norm, pkg_norm) in self.osv_by_ecosystem_package:
-                return list(self.osv_by_ecosystem_package[(eco_norm, pkg_norm)])
+                self._sqlite_hydrate_targets(target_ecosystem_packages={(eco_norm, pkg_norm)})
+            return list(self.osv_by_ecosystem_package.get((eco_norm, pkg_norm), []))
         if pkg_norm not in self.osv_by_package and self._sqlite_enabled:
             self._sqlite_hydrate_targets(target_packages={pkg_norm})
         return list(self.osv_by_package.get(pkg_norm, []))
@@ -1196,6 +1440,12 @@ class OSVEnrichmentSource:
     ) -> Optional[Dict[str, Any]]:
         if not self._is_loaded and not self._sqlite_has_rows():
             return None
+
+        finding_cves: Set[str] = {
+            c.strip().upper()
+            for c in (getattr(finding, "cves", None) or [])
+            if isinstance(c, str) and self._is_valid_cve_id(c)
+        }
 
         advisories: List[Dict[str, Any]] = []
         match_type: Optional[str] = None
@@ -1218,13 +1468,24 @@ class OSVEnrichmentSource:
 
         if not advisories and by_package:
             purl = getattr(finding, "package_purl", None)
+            purl_eco: Optional[str] = None
             if isinstance(purl, str) and purl.strip():
+                purl_eco, _ = parse_purl(purl)
                 hits = self.lookup_by_purl(purl)
+                if finding_cves:
+                    hits = [
+                        adv
+                        for adv in hits
+                        if bool(set(self._extract_identifiers(adv)[1]) & finding_cves)
+                    ]
                 if hits:
                     advisories.extend(hits)
                     match_type = "purl"
 
-            if not advisories:
+            if not advisories and not purl_eco:
+                explicit_eco = _normalize_ecosystem(
+                    getattr(finding, "ecosystem", None) or getattr(finding, "package_ecosystem", None)
+                )
                 fields = [
                     getattr(finding, "title", "") or "",
                     getattr(finding, "description", "") or "",
@@ -1233,7 +1494,17 @@ class OSVEnrichmentSource:
                 ]
                 tokens = {t.lower() for t in _PKG_TOKEN_RE.findall("\n".join(str(x) for x in fields if x))}
                 for tok in sorted(tokens):
-                    hits = self.lookup_by_package(package_name=tok)
+                    hits = (
+                        self.lookup_by_package(ecosystem=explicit_eco, package_name=tok)
+                        if explicit_eco
+                        else self.lookup_by_package(package_name=tok)
+                    )
+                    if finding_cves:
+                        hits = [
+                            adv
+                            for adv in hits
+                            if bool(set(self._extract_identifiers(adv)[1]) & finding_cves)
+                        ]
                     if hits:
                         advisories.extend(hits)
                         match_type = "package"

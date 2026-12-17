@@ -10,11 +10,11 @@
 - **RunManifest Digest:** {{ (run.manifest_digest or 'Pending post-export RunManifest seal (see runmanifest.json)') | md_escape }}
 
 {% if invalidated_findings %}
-> **ALERT — STALE-ASSUMPTION / INVALIDATED DEFERRALS DETECTED ({{ invalidated_findings | length }}):** Previously deferred or risk-accepted findings have violated their assumption predicates (e.g., added to CISA KEV, EPSS exceeded, exposure flipped, or expired) and are re-elevated for immediate action.
+> **ALERT — STALE-ASSUMPTION / INVALIDATED DEFERRALS DETECTED ({{ truncation.total_invalidated if (not single_finding_mode and truncation and (truncation.total_invalidated | default(0, true)) > (invalidated_findings | length)) else (invalidated_findings | length) }}):** Previously deferred or risk-accepted findings have violated their assumption predicates (e.g., added to CISA KEV, EPSS exceeded, exposure flipped, or expired) and are re-elevated for immediate action.
 
 {% endif %}
 {% if shadow_assets %}
-> **SHADOW ASSET WARNING ({{ shadow_assets | length }} unmatched asset(s)):** Findings were observed on assets not covered by `assets.yaml`. Review the Shadow / Unmatched Asset Disclosure section below.
+> **SHADOW ASSET WARNING ({{ truncation.total_shadow_assets if (not single_finding_mode and truncation and (truncation.total_shadow_assets | default(0, true)) > (shadow_assets | length)) else (shadow_assets | length) }} unmatched asset(s)):** Findings were observed on assets not covered by `assets.yaml`. Review the Shadow / Unmatched Asset Disclosure section below.
 
 {% endif %}
 ## Executive Posture Snapshot
@@ -23,14 +23,14 @@
 |--------|-------|
 | Total Findings (Run) | {{ summary.total_findings | default(0) }} |
 | Track A (`cve_threat`) / Track B (`exposure_weakness`) | {{ summary.cve_findings | default(0) }} / {{ summary.exposure_findings | default(0) }} |
-| Prioritized Findings (Shown) | {{ prioritized_findings | length }} |
-| Validly Deferred / Accepted / Mitigated | {{ deferred_findings | length }} |
-| Invalidated Deferrals / Acceptances | {{ invalidated_findings | length }} |
+| Prioritized Findings{% if not single_finding_mode and truncation and (truncation.total_prioritized | default(0, true)) > (prioritized_findings | length) %} (Shown){% endif %} | {{ prioritized_findings | length }}{% if not single_finding_mode and truncation and (truncation.total_prioritized | default(0, true)) > (prioritized_findings | length) %} of {{ truncation.total_prioritized }} total{% endif %} |
+| Validly Deferred / Accepted / Mitigated{% if not single_finding_mode and truncation and (truncation.total_deferred | default(0, true)) > (deferred_findings | length) %} (Shown){% endif %} | {{ deferred_findings | length }}{% if not single_finding_mode and truncation and (truncation.total_deferred | default(0, true)) > (deferred_findings | length) %} of {{ truncation.total_deferred }} total{% endif %} |
+| Invalidated Deferrals / Acceptances{% if not single_finding_mode and truncation and (truncation.total_invalidated | default(0, true)) > (invalidated_findings | length) %} (Shown){% endif %} | {{ invalidated_findings | length }}{% if not single_finding_mode and truncation and (truncation.total_invalidated | default(0, true)) > (invalidated_findings | length) %} of {{ truncation.total_invalidated }} total{% endif %} |
 | CISA KEV Findings (Run) | {{ summary.kev_findings | default(0) }} |
 {% if summary.pre_kev_findings | default(0) > 0 %}
 | Pre-KEV Early Warning Findings (Run) | {{ summary.pre_kev_findings }} |
 {% endif %}
-| Unmatched Shadow Assets | {{ shadow_assets | length }} |
+| Unmatched Shadow Assets{% if not single_finding_mode and truncation and (truncation.total_shadow_assets | default(0, true)) > (shadow_assets | length) %} (Shown){% endif %} | {{ shadow_assets | length }}{% if not single_finding_mode and truncation and (truncation.total_shadow_assets | default(0, true)) > (shadow_assets | length) %} of {{ truncation.total_shadow_assets }} total{% endif %} |
 
 > **How to Read Key Fields:**
 > - **Priority / SLA & SSVC:** `Act` (`P1` / urgent 3-day or 14-day remediation), `Attend` (`P2` / scheduled 14-day or 60-day window), and `Track*` or `Track` (`P3`–`P4` / routine upgrade cycle).
@@ -104,7 +104,7 @@ This section documents findings explicitly deferred/risk-accepted under `decisio
 ### Invalidated Deferrals & Stale-Assumption Alerts
 
 {% if invalidated_findings %}
-> **ACTION REQUIRED:** The following {{ invalidated_findings | length }} finding(s) have invalidated deferral or risk-acceptance records. Previous assumptions no longer hold against live threat intelligence or asset exposure.
+> **ACTION REQUIRED:** The following {{ invalidated_findings | length }}{% if not single_finding_mode and truncation and (truncation.total_invalidated | default(0, true)) > (invalidated_findings | length) %} of {{ truncation.total_invalidated }} total{% endif %} finding(s) have invalidated deferral or risk-acceptance records. Previous assumptions no longer hold against live threat intelligence or asset exposure.
 
 | Finding ID | Asset | CVE | Decision ID | Status | Violated Predicates | Owner | Expires | Alert Details |
 |------------|-------|-----|-------------|--------|---------------------|-------|---------|---------------|
@@ -150,6 +150,26 @@ No non-prioritized findings in this scope.
 - **PCI DSS v4.0.1 (Requirements 6.3.1 & 11.3.1):** Risk-based prioritization combines authoritative CVSS provenance (`NVD > CNA > GHSA > OSV > Scanner-Supplied`), CISA KEV active exploitation status, FIRST EPSS v5 exploit prediction probabilities/percentiles, and asset exposure context. Documented deferrals carry explicit owners, compensating/environmental assumptions, and expiration dates, with automated stale-assumption re-evaluation on every scan.
 - **CISA BOD 26-04 / SSVC:** Remediation SLAs (`3-day + Forensic Triage`, `14-day`, `60-day`, `Fix on Upgrade`) follow Stakeholder-Specific Vulnerability Categorization (SSVC) decision trees over public exposure, exploitation maturity, automatability, and technical impact rather than raw scanner severity labels alone.
 
+{% if forensic_triage and (forensic_triage.three_day_total | default(0) > 0 or forensic_triage.runs) %}
+---
+
+## BOD 26-04 3-Day Forensic Triage Readiness & Evidence Ledger
+
+- **3-Day Tier Findings in Scope:** {{ forensic_triage.three_day_total | default(0) }}
+- **Covered by Triage Plan / Run:** {{ forensic_triage.covered_3day_findings | default(0) }}
+- **Verified Clean (`CLEAN_NO_IOC_DETECTED`):** {{ forensic_triage.verified_clean_3day_findings | default(0) }}
+
+{% if forensic_triage.runs %}
+| Triage ID | Playbooks | Status | Verdict | Targets / Findings | IOC Hits | Sealed Manifest SHA-256 | Updated (UTC) |
+|-----------|-----------|--------|---------|--------------------|----------|-------------------------|---------------|
+{% for tr in forensic_triage.runs %}
+| `{{ tr.triage_id | inline_code_escape }}` | {{ (tr.playbooks | join(', ') or 'N/A') | md_escape }} | {{ tr.status | md_escape }} | {{ (tr.verdict or 'PENDING') | md_escape }} | {{ tr.target_asset_count }} / {{ tr.target_finding_count }} | {{ tr.ioc_hit_count }} | {% if tr.manifest_sha256 %}`{{ tr.manifest_sha256 | inline_code_escape }}`{% else %}Pending pack{% endif %} | {{ (tr.updated_at_utc or 'N/A') | md_escape }} |
+{% endfor %}
+{% else %}
+No forensic triage plans or sealed evidence bundles have been recorded for this run yet. Run `vpp triage plan --db <workspace.vpp.db>` to generate offline collection scripts.
+{% endif %}
+
+{% endif %}
 {% if remediation_actions %}
 ---
 

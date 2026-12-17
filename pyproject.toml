@@ -70,6 +70,7 @@ vulnparse_pin = [
     "resources/*.yaml",
     "resources/*.json",
     "resources/*.xml",
+    "resources/playbooks/*.yaml",
     "resources/models/*.json",
     "resources/models/corpus/*.json",
     "resources/models/corpus/*.jsonl",

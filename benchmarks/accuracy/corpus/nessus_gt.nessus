@@ -1,0 +1,78 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<!-- Copyright 2025-2026 Quashawn Ashley -->
+<NessusClientData_v2>
+  <Policy>
+    <policyName>Accuracy Benchmark Multi-Scanner Wave 1</policyName>
+  </Policy>
+  <Report name="Accuracy Ground Truth Wave 1">
+    <ReportHost name="203.0.113.20">
+      <HostProperties>
+        <tag name="host-ip">203.0.113.20</tag>
+        <tag name="host-fqdn">edge-gw.bench.test</tag>
+        <tag name="operating-system">Linux Kernel 6.6</tag>
+        <tag name="Credentialed_checks">yes</tag>
+      </HostProperties>
+      <ReportItem port="8443" svc_name="https-alt" protocol="tcp" severity="4" pluginID="156001" pluginName="Apache Log4j2 Remote Code Execution (Log4Shell)" pluginFamily="Web Servers">
+        <description>Apache Log4j2 JNDI lookup feature allows unauthenticated remote code execution via crafted HTTP headers.</description>
+        <solution>Upgrade Apache Log4j2 to 2.17.1 or later.</solution>
+        <plugin_output>Detected log4j-core-2.14.1.jar loaded by edge-gw service on port 8443.</plugin_output>
+        <cve>CVE-2021-44228</cve>
+        <cwe>CWE-917</cwe>
+        <cvss3_base_score>10.0</cvss3_base_score>
+        <cvss3_vector>CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:H</cvss3_vector>
+      </ReportItem>
+      <ReportItem port="22" svc_name="ssh" protocol="tcp" severity="4" pluginID="910102" pluginName="XZ Utils Malicious Code Backdoor (CVE-2024-3094)" pluginFamily="General">
+        <description>Vulnerable xz / liblzma package detected on edge-gw host.</description>
+        <solution>Rebuild base image with clean xz package and rotate SSH keys.</solution>
+        <plugin_output>Installed liblzma version 5.6.0 matched vulnerable range.</plugin_output>
+        <cve>CVE-2024-3094</cve>
+        <cwe>CWE-506</cwe>
+        <cvss3_base_score>10.0</cvss3_base_score>
+        <cvss3_vector>CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:H</cvss3_vector>
+      </ReportItem>
+    </ReportHost>
+    <ReportHost name="10.40.1.10">
+      <HostProperties>
+        <tag name="host-ip">10.40.1.10</tag>
+        <tag name="host-fqdn">app-01.internal.bench.test</tag>
+        <tag name="operating-system">Ubuntu 22.04 LTS</tag>
+        <tag name="Credentialed_checks">yes</tag>
+      </HostProperties>
+      <ReportItem port="8080" svc_name="http-alt" protocol="tcp" severity="4" pluginID="910201" pluginName="curl SOCKS5 Heap Buffer Overflow (CVE-2023-38545)" pluginFamily="Ubuntu Local Security Checks">
+        <description>curl libcurl SOCKS5 hostname heap-based buffer overflow. Outbound SOCKS5 proxy disabled on internal batch worker.</description>
+        <solution>Upgrade curl to patched release during scheduled maintenance window.</solution>
+        <plugin_output>Installed package libcurl4 8.2.1; outbound SOCKS5 disabled.</plugin_output>
+        <cve>CVE-2023-38545</cve>
+        <cwe>CWE-122</cwe>
+        <cvss3_base_score>9.8</cvss3_base_score>
+        <cvss3_vector>CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H</cvss3_vector>
+      </ReportItem>
+    </ReportHost>
+    <ReportHost name="10.40.1.20">
+      <HostProperties>
+        <tag name="host-ip">10.40.1.20</tag>
+        <tag name="host-fqdn">db-01.internal.bench.test</tag>
+        <tag name="operating-system">Debian 12</tag>
+        <tag name="Credentialed_checks">yes</tag>
+      </HostProperties>
+      <ReportItem port="5432" svc_name="postgresql" protocol="tcp" severity="4" pluginID="910301" pluginName="Database Wire Protocol Resource Exhaustion DoS (CVE-2024-90001)" pluginFamily="Databases">
+        <description>Malformed startup packet causes excessive memory allocation in database wire parser.</description>
+        <solution>Upgrade database server to patched minor release.</solution>
+        <plugin_output>PostgreSQL 15.4 wire parser matched vulnerable build; scanner over-scored CVSS 9.8 vs NVD 7.5.</plugin_output>
+        <cve>CVE-2024-90001</cve>
+        <cwe>CWE-400</cwe>
+        <cvss3_base_score>9.8</cvss3_base_score>
+        <cvss3_vector>CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H</cvss3_vector>
+      </ReportItem>
+      <ReportItem port="443" svc_name="https" protocol="tcp" severity="2" pluginID="910302" pluginName="RCE Advisory Check (Not Vulnerable) - Backported Fix Applied" pluginFamily="Debian Local Security Checks">
+        <description>Target service is patched with backported fix applied and not vulnerable to remote code execution; not exploitable and no known exploit available.</description>
+        <solution>No urgent remediation required; backported vendor patch confirmed active.</solution>
+        <plugin_output>Verified vendor backport package revision; target is patched and unaffected.</plugin_output>
+        <cve>CVE-2024-90004</cve>
+        <cvss3_base_score>5.3</cvss3_base_score>
+        <cvss3_vector>CVSS:3.1/AV:N/AC:H/PR:L/UI:N/S:U/C:H/I:N/A:N</cvss3_vector>
+      </ReportItem>
+    </ReportHost>
+  </Report>
+</NessusClientData_v2>

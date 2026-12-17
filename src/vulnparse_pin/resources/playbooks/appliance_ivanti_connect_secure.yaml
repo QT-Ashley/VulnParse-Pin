@@ -1,0 +1,170 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2025-2026 Quashawn Ashley
+schema_version: "TriagePlaybook@1.0"
+playbook_id: "appliance_ivanti_connect_secure"
+title: "Ivanti Connect Secure / Policy Secure Edge Appliance Forensic Triage"
+description: >-
+  CISA BOD 26-04 3-day vendor-guided DFIR forensic triage playbook for internet-facing
+  Ivanti Connect Secure (ICS), Policy Secure (IPS), and Pulse Secure VPN appliances.
+execution_mode: "appliance_manual"
+target_platform: "ivanti"
+archetype_id: "edge_appliance_ivanti"
+
+match_criteria:
+  cves:
+    - "CVE-2023-46805"
+    - "CVE-2024-21887"
+    - "CVE-2024-21893"
+    - "CVE-2025-0282"
+    - "CVE-2025-22457"
+  cwes:
+    - "CWE-287"
+    - "CWE-77"
+    - "CWE-78"
+    - "CWE-121"
+    - "CWE-918"
+  aci_capabilities:
+    - "remote_execution"
+    - "command_execution"
+    - "auth_bypass"
+    - "ssrf"
+    - "initial_access"
+  vendor_product_tokens:
+    - "ivanti"
+    - "connect secure"
+    - "policy secure"
+    - "pulse secure"
+    - "pulsesecure"
+    - "dana-na"
+  os_tokens:
+    - "ivanti"
+    - "pulse"
+  ports:
+    - 443
+    - 8443
+  mitre_attack_ids:
+    - "T1190"
+    - "T1133"
+    - "T1505.003"
+    - "T1554"
+    - "T1078"
+  mitre_mitigation_ids:
+    - "M1051"
+    - "M1030"
+    - "M1026"
+    - "M1047"
+    - "M1045"
+
+step_1_scoping:
+  sla_hours: 72
+  exposure_verification:
+    - "Run the vendor External Integrity Checker Tool (ICT) rather than relying solely on the internal ICT."
+    - "Review external SIEM / reverse-proxy logs for authentication bypass traversal paths and web-shell drops."
+    - "Preserve External ICT snapshots, web access logs, and admin event exports prior to patching or factory reset."
+  target_services:
+    - "dana-na"
+    - "dana-ws"
+    - "dsserver"
+  notes:
+    - "BOD 26-04 Mandate: Capture the External ICT snapshot, unauthenticated API/web access logs, and administrative audit exports BEFORE applying patches or performing a factory reset."
+
+step_2_preserve_and_collect:
+  - artifact_id: "ivanti_ict_snapshot"
+    category: "vendor_export"
+    description: "Vendor External Integrity Checker Tool (ICT) verification summary and file-mismatch report."
+    collector_kind: "appliance_manual_export"
+    source_spec:
+      output_filename: "ivanti_ict_snapshot.txt"
+      expected_format: "txt"
+      commands_guide:
+        - "Run the latest Ivanti External Integrity Checker Tool (ICT) against the appliance."
+        - "Download the generated ICT output report and save the text/summary report as 'ivanti_ict_snapshot.txt'."
+    max_bytes: 33554432
+    required: true
+  - artifact_id: "ivanti_web_access_log"
+    category: "vendor_export"
+    description: "Exported unauthenticated web/API access logs (or upstream reverse-proxy/WAF logs)."
+    collector_kind: "appliance_manual_export"
+    source_spec:
+      output_filename: "ivanti_web_access.log"
+      expected_format: "log"
+      commands_guide:
+        - "Export User Access / Web Access logs (System -> Log/Monitoring -> User Access -> Save) and upstream reverse-proxy logs into 'ivanti_web_access.log'."
+        - "Ensure logs cover at least 14 days prior to advisory publication."
+    max_bytes: 67108864
+    required: true
+  - artifact_id: "ivanti_admin_events"
+    category: "vendor_export"
+    description: "Exported Ivanti Admin Access and System Events audit log."
+    collector_kind: "appliance_manual_export"
+    source_spec:
+      output_filename: "ivanti_admin_events.log"
+      expected_format: "log"
+      commands_guide:
+        - "Export Admin Access and System Event logs (System -> Log/Monitoring -> Admin Access / Events -> Save) as 'ivanti_admin_events.log'."
+        - "Inspect for unexpected XML mitigation imports, log clears, or rogue admin sessions."
+    max_bytes: 33554432
+    required: true
+
+step_3_critical_patching_stabilization:
+  pre_patch_gate: "Capture External ICT snapshot and external SIEM/access logs BEFORE factory reset or firmware upgrade."
+  patch_guidance:
+    - "Perform a clean factory reset and upgrade to patched Ivanti firmware per CISA Supplemental Direction guidance."
+    - "Re-run External ICT after rebuild to confirm a verified clean baseline."
+  reboot_warning: "Compromised Ivanti appliances may tamper with internal ICT or local logs; always cross-check external SIEM logs before resetting."
+
+step_4_contain_and_control:
+  network_controls:
+    - "Place Ivanti appliances in a restricted DMZ with strict egress filtering blocking unauthorized outbound callbacks."
+    - "Separate administrative interfaces onto an internal out-of-band management network with MFA."
+  credential_actions:
+    - "Revoke and reissue appliance TLS certificates, SAML signing keys, API tokens, and connected AD/LDAP/RADIUS bind credentials."
+  hva_stabilization:
+    - "Monitor Active Directory domain controllers for credential abuse originating from VPN appliance IP addresses."
+
+step_5_triage_analysis:
+  - rule_id: "ivanti_ict_integrity_mismatch"
+    title: "Ivanti External ICT Reported File Integrity Mismatch or Unexpected File"
+    severity: "critical"
+    mitre_attack_id: "T1554"
+    artifact_ids:
+      - "ivanti_ict_snapshot"
+    rule_kind: "line_regex"
+    match:
+      pattern: "(?:ICT_STATUS=MISMATCH|FILE_INTEGRITY_MISMATCH|UNEXPECTED_FILE:|modified:[ \\t]+/home/webserver/htdocs/[^ \\t\\r\\n]{1,96}\\.(?:cgi|pm|pl)|compcheckresult\\.cgi)"
+      case_insensitive: true
+    rationale: "External ICT integrity mismatches or modified Perl/CGI handlers indicate appliance compromise or backdoor installation."
+  - rule_id: "ivanti_auth_bypass_traversal"
+    title: "Ivanti Authentication Bypass / Command Injection URI Traversal (CVE-2023-46805 / CVE-2024-21887)"
+    severity: "critical"
+    mitre_attack_id: "T1190"
+    artifact_ids:
+      - "ivanti_web_access_log"
+    rule_kind: "line_regex"
+    match:
+      pattern: "(?:/api/v1/totp/user-backup-code/\\.\\./\\.\\./|/api/v1/cav/client/status/\\.\\./\\.\\./|/api/v1/license/keys-status/[^ \\t\\r\\n]{0,40};|/dana-ws/saml20\\.ws)"
+      case_insensitive: true
+    rationale: "Matches active CVE-2023-46805 authentication bypass traversal paths and CVE-2024-21887 command injection URIs."
+  - rule_id: "ivanti_perl_cgi_persistence"
+    title: "Unexpected Perl/CGI Persistence or Audit Log Clearing in Admin Events"
+    severity: "high"
+    mitre_attack_id: "T1505.003"
+    artifact_ids:
+      - "ivanti_admin_events"
+      - "ivanti_ict_snapshot"
+    rule_kind: "line_regex"
+    match:
+      pattern: "(?:LOG_CLEARED_BY_UNAUTH|persisted_cgi_hook|/home/perl/[^ \\t\\r\\n]{1,64}\\.pm[ \\t]+modified|SPAWN_SHELL_DETECTED)"
+      case_insensitive: true
+    rationale: "Flags unexpected Perl module modification or unauthorized admin audit log clearing."
+
+step_6_escalation_decision:
+  escalate_on_severities:
+    - "high"
+    - "critical"
+  cisa_reporting_guidance:
+    - "ESCALATE IMMEDIATELY TO INCIDENT RESPONSE (IR) AND CISA/IVANTI SUPPORT if verdict is SUSPICIOUS_ESCALATE_IR."
+    - "Disconnect the appliance immediately, assume stored AD/LDAP/API credentials are compromised, preserve this sealed bundle, and rebuild via clean factory reset."
+  clean_clearance_criteria:
+    - "External ICT snapshot reports clean file integrity and all three required export files contain zero IOC hits."
+    - "Complete firmware upgrade and credential review within the 72-hour BOD 26-04 SLA."

@@ -1,15 +1,17 @@
 # Output Interpretation
 
-This guide explains how to generate, read, and interpret all VulnParse-Pin **v2.1.0** (`Apache-2.0`) output artifacts across the 13-subcommand CLI (`scan`, `demo`, `diff`, `ui`, `gui`, `export`, `verify`, `defer`, `intel`, `ml`, `mcp`, `assets`, `simulate`).
+This guide explains how to generate, read, and interpret all VulnParse-Pin **v2.2.0** (`Apache-2.0`) output artifacts across the 14-subcommand CLI (`scan`, `demo`, `diff`, `ui`, `gui`, `export`, `verify`, `defer`, `intel`, `ml`, `mcp`, `simulate`, `assets`, `triage`).
 
-## v2.1.0 Output Artifact Types
+## v2.2.0 Output Artifact Types
 
 | Artifact | CLI Flag / Command | Purpose |
 | --- | --- | --- |
-| **DuckDB Workspace** | `vpp scan --db workspace.vpp.db ...` *(default `.vpp.db`)* | Persistent 14-table columnar workspace (`runs`, `assets`, `asset_aliases`, `findings`, `finding_evidence`, `finding_cves`, `enrichment_snapshots`, `aci_signals`, `scores`, `triage_decisions`, `diff_events`, `ledger_events`, `remediation_actions`, `remediation_action_findings`) |
-| **Decision Defense Dossier** | `--output-dossier PATH`, `--output-html PATH`, or `vpp export --format dossier-md\|dossier-html` | Audit-ready HTML & Markdown explanation of why findings were prioritized, deferred, invalidated, or deprioritized |
+| **DuckDB Workspace** | `vpp scan --db workspace.vpp.db ...` *(default `.vpp.db`)* | Persistent 17-table columnar workspace (`runs`, `assets`, `asset_aliases`, `findings`, `finding_evidence`, `finding_cves`, `enrichment_snapshots`, `aci_signals`, `scores`, `triage_decisions`, `diff_events`, `ledger_events`, `remediation_actions`, `remediation_action_findings`, `remediation_handoffs`, `vex_statements`, `triage_runs`) |
+| **Decision Defense Dossier** | `--output-dossier PATH`, `--output-html PATH`, or `vpp export --format dossier-md\|dossier-html` | Audit-ready HTML & Markdown explanation of why findings were prioritized, suppressed via VEX (`vex_not_affected`), overridden (`VEX_CONFLICT_OVERRIDE`), deferred, invalidated, or deprioritized |
 | **Executive Client Roadmap** | `--output-md PATH` or `vpp export --format roadmap-md\|roadmap-html` | Leadership & engineering roadmap grouped by SLA bucket, asset owner, quick wins, and shadow assets |
 | **Remediation Plan (`Remediation@1.0`)** | `vpp export --format remediation-json\|remediation-md` | Ranked minimum-patch-set actions (`remediation.v1` JSON or Markdown) grouping findings into `upgrade_package`, `rebuild_image`, `remediate_service`, and `fix_code_location` |
+| **Remediation Handoff & Agent-PR Bundle** | `vpp export --format handoff-json\|agent-pr-bundle` | Cryptographically sealed `RemediationHandoff@1.0` contract (`handoff.json`) and PR bundle (`handoff.json`, `PR_BRIEF.md`, `CHECKLIST.md`, `SHA256SUMS`), verifiable on re-scan via `vpp diff --verify-handoff` |
+| **BOD 26-04 Forensic Triage Kit & Evidence Bundle** | `vpp triage plan\|pack\|verify` | Pre-patch `TriagePlan@1.0` collection kit (`triage_plan.json`, `PLAYBOOK.md`, `SHA256SUMS`, `.ps1`/`.sh` collectors, `guides/`) and sealed `TriageEvidenceManifest@1.0` bundle (`CLEAN_NO_IOC_DETECTED` / `SUSPICIOUS_ESCALATE_IR` / `INCONCLUSIVE_MISSING_ARTIFACTS`) |
 | **Counterfactual Simulation & Simulator HTML** | `vpp simulate --output-md\|--output-json\|--output-html` or `vpp export --format simulator-html` | What-if risk reduction memos (QBR/outbrief Markdown, JSON, or zero-CDN offline `vpp.simulator.v1` interactive HTML) |
 | **Asset Inventory Audit** | `vpp assets audit --output-md PATH` / `--json` | Coverage %, `shadow_assets`, `unknown_exposure_assets`, and `stale_rules` report |
 | **PR Diff Comment** | `vpp diff --output-pr-comment PATH` *(or `--output-md PATH`)* | Concise CI pull-request delta summary, Pre-KEV signal check, and stale-assumption alert |
@@ -51,17 +53,18 @@ vpp export --db workspace.vpp.db --format dossier-md --finding-id fid_v2_... --o
 
 ### Structure and Interpretation
 
-1. **Executive Posture Snapshot:** Total findings split by Track A (`cve_threat`) vs Track B (`exposure_weakness`), prioritized count, validly deferred/accepted/mitigated count, invalidated deferrals, CISA KEV count, and unmatched shadow assets.
+1. **Executive Posture Snapshot:** Total findings split by Track A (`cve_threat`) vs Track B (`exposure_weakness`), prioritized count, validly deferred/accepted/mitigated and `vex_not_affected` counts, `VEX_CONFLICT_OVERRIDE` count, invalidated deferrals, CISA KEV count, and unmatched shadow assets.
 2. **Why Prioritized:** Lists active prioritized findings (`P1`, `P1B`, `P2`) and any **invalidated deferrals**, showing:
    - Triage tier, SLA (`3-day + Forensic Triage`, `14-day`, `60-day`, `Fix on Upgrade`), SSVC action (`Act`, `Attend`, `Track*`, `Track`), and `ssvc_path`
    - Track, operational score (`0–10`), raw score (`0–16`), risk band, `detection_mode`, `signal_reliability`, and `(SAST P1-Cap Guardrail Applied)` when triggered
    - Effective CVSS score, version (`2.0`/`3.0`/`3.1`/`4.0`), and provenance (`NVD > CNA > GHSA > OSV > Scanner-Supplied > Missing`)
-   - EPSS v5 (`probability / percentile`), CISA KEV metadata (`date_added`, `due_date`, `ransomware`), `verified_exploit`, and `heuristic_exploit_mention`
+   - EPSS v5 (`probability / percentile`), CISA KEV metadata (`date_added`, `due_date`, `ransomware`), VulnCheck KEV++ / ENISA EUVD overlay flags, `verified_exploit`, and `heuristic_exploit_mention`
    - `ACI@2.0` capabilities, chains, confidence, and uplift
    - `score_breakdown` and cross-scanner `finding_evidence` provenance (`source_count`, `is_deduplicated`)
-3. **Why Deprioritized / Deferred:**
-   - **Invalidated Deferrals & Stale-Assumption Alerts:** Findings whose `decisions.yaml` predicates failed (`expired`, `kev_flipped`, `epss_exceeded`, `epss_percentile_exceeded`, `exposure_flipped`, `cvss_exceeded`).
-   - **Validly Deferred / Risk-Accepted / Mitigated Findings:** Documented governance suppressions with owner, expiration, and rationale.
+3. **Why Deprioritized / Deferred / VEX Suppressed:**
+   - **Invalidated Deferrals & Stale-Assumption Alerts:** Findings whose `decisions.yaml` / `decisions.d/` predicates failed (`expired`, `kev_flipped`, `epss_exceeded`, `epss_percentile_exceeded`, `exposure_flipped`, `cvss_exceeded`, or BOD 26-04 3-day forensic waiver checks `forensic_triage_missing`, `forensic_triage_unregistered`, `forensic_triage_not_clean`, `forensic_triage_digest_mismatch`, `forensic_triage_scope_mismatch`).
+   - **VEX Conflict Overrides (`VEX_CONFLICT_OVERRIDE`):** Vendor `not_affected` claims overridden fail-closed because CISA KEV, `BOD 26-04` P1, `active_dast`, or `exploit_evidence` contradicted the suppression claim (findings remain active).
+   - **Validly Deferred / Risk-Accepted / Mitigated & `vex_not_affected` Findings:** Documented governance suppressions with owner, expiration, and rationale—or verified OpenVEX/CycloneDX `not_affected` statements (`justification` + `impact_statement`).
    - **Threat-Evidence & Exposure Deprioritized Findings:** Explains why findings—including `CVSS >= 7.0` or High/Critical scanner severity—were placed in non-urgent tiers (`deprioritization_reasons`).
      - **Active `default`-profile `P3` deprioritization:** Under `--profile default`, active `P3` (`60-day`, `Track*`) and `P4` (`Fix on Upgrade`, `Track`) findings are excluded from the prioritized table (`is_prioritized = False`) and appear in this deprioritized section with their exact rationale (e.g., low EPSS, not in CISA KEV, internal/non-exposed asset, or static SAST reliability weighting). Under `--profile bod-26-04`, `P2` (`60-day`, `Attend`) is prioritized while `P3`/`P4` (`Fix on Upgrade`, `Track`) are deprioritized.
 4. **Auditor-Defense Compliance Framing:** Maps prioritization and deferral auditability to **PCI DSS v4.0.1 (Requirements 6.3.1 & 11.3.1)** and **CISA BOD 26-04 / SSVC**.
@@ -136,18 +139,19 @@ vpp assets audit --db workspace.vpp.db --assets assets.yaml --output-md out/asse
 
 ---
 
-## PR Diff Comment (`diff_pr_comment.md`)
+## PR Diff Comment & Closed-Loop Handoff Verification (`vpp diff`)
 
-Compare two runs in `.vpp.db` (or two scan files on the fly) and render a concise CI pull-request Markdown comment:
+Compare two runs in `.vpp.db` (or two scan files on the fly), verify sealed `RemediationHandoff@1.0` contracts, and render a concise CI pull-request Markdown comment:
 
 ```bash
 vpp diff --db workspace.vpp.db run_base run_head \
+  --verify-handoff hof_v1_... \
   --fail-on stale-assumption \
   --output-pr-comment out/diff_pr_comment.md \
   --output-json out/diff_report.json
 ```
 
-Surfaces delta counts (`newly_introduced_high_risk`, `threat_intel_escalated`, `verified_remediated` split into `patched` vs `asset_missing`, `invalidated_assumptions`, `shadow_assets_new`/`resolved`) and returns exit code `2` when `--fail-on` triggers.
+Surfaces delta counts (`newly_introduced_high_risk`, `threat_intel_escalated`, `verified_remediated` split into `patched` vs `asset_missing`, `invalidated_assumptions`, `shadow_assets_new`/`resolved`), verifies handoff contracts into one of five deterministic statuses (`VERIFIED_CLOSED`, `PARTIALLY_CLOSED`, `UNRESOLVED`, `UNVERIFIED_ASSET_MISSING`, `REGRESSED_OR_NEW_EXPOSURE`), checks BOD 26-04 3-day forensic triage readiness (`triage_runs`), and returns exit code `2` when `--fail-on` (`p1|p2|kev|pre-kev|stale-assumption|handoff-unverified|triage-unverified`) triggers.
 
 ---
 
@@ -158,9 +162,9 @@ DuckDB JSON exports (`schema_version: "2.0.0"`) stream asset-by-asset and findin
 Under the default `namespace` overlay mode:
 
 - **Finding base fields:** `finding_id`, `asset_id`, `scoring_track` (`cve_threat` | `exposure_weakness`), `primary_cve`, `cves`, `cwes`, `ghsa_ids`, `detection_mode`, `signal_reliability`, `ingestion_confidence`, `fidelity_tier`, `source_format`, `is_deduplicated`, `source_count`, `evidence`.
-- **`enrichment`:** Effective `cvss_score`, `cvss_vector`, `cvss_version`, `cvss_provenance` (`NVD > CNA > GHSA > OSV > Scanner-Supplied > Missing`), `epss_score`, `epss_percentile`, `epss_model_version`, `epss_date`, `in_kev` (union across primary and secondary CVEs), `kev_date_added`, `kev_due_date`, `kev_ransomware`, `verified_exploit`, `heuristic_exploit_mention`, `exploit_refs`, `sources`.
-- **`derived["Scoring@3.0"]`:** `raw_risk_score`, `operational_score`, `risk_band`, and `score_trace` (per-component `breakdown`, `aci_capabilities`, `aci_chains`, secondary-KEV metadata, and `score_trace["ml_aci"]` containing `ml_mode`, `enabled`, `model_id`, `ml_confidence`, `ml_capabilities`, `ml_attributions`, `applied_uplift`, `max_aci_uplift`, `negated_guarded`, and optional `model_sha256`; when `ml.mode: active` applies uplift, `breakdown["ml_aci_uplift"]` records the exact delta).
-- **`derived["Triage@2.0"]`:** `profile`, `priority_tier`, `oal_compat`, `ssvc_action`, `sla_bucket`, `sla_days`, `decision_status`, `decision_id`, `assumed_state`, `rationale_summary`.
+- **`enrichment`:** Effective `cvss_score`, `cvss_vector`, `cvss_version`, `cvss_provenance` (`NVD > CNA > GHSA > OSV > Scanner-Supplied > Missing`), `epss_score`, `epss_percentile`, `epss_model_version`, `epss_date`, `in_kev` (union across primary and secondary CVEs), `kev_date_added`, `kev_due_date`, `kev_ransomware`, `in_vulncheck_kev`, `vulncheck_ransomware`, `euvd_id`, `euvd_exploited`, `euvd_score`, `verified_exploit`, `heuristic_exploit_mention`, `exploit_refs`, `sources`.
+- **`derived["Scoring@3.0"]`:** `raw_risk_score`, `operational_score`, `risk_band`, and `score_trace` (per-component `breakdown`, `aci_capabilities`, `aci_chains`, secondary-KEV metadata, `extended_intel_bonus` / `extended_intel_reasons`, and `score_trace["ml_aci"]` containing `ml_mode`, `enabled`, `model_id`, `ml_confidence`, `ml_capabilities`, `ml_attributions`, `applied_uplift`, `max_aci_uplift`, `negated_guarded`, and optional `model_sha256`; when `ml.mode: active` applies uplift, `breakdown["ml_aci_uplift"]` records the exact delta).
+- **`derived["Triage@2.0"]`:** `profile`, `priority_tier`, `oal_compat`, `ssvc_action`, `sla_bucket`, `sla_days`, `decision_status` (`active`, `deferred_*`, `accepted_*`, `mitigated`, `vex_not_affected`), `decision_id`, `assumed_state`, `rationale_summary`, plus VEX fields (`vex_status`, `vex_statement_id`, `vex_rationale`).
 - **`derived["ACI@2.0"]`:** `capabilities`, `chains`, `matched_tokens`, `confidence`, `uplift_score`.
 - **Pre-KEV & EPSS Velocity Fields (in `enrichment_snapshots`, `vpp_explain_finding`, `vpp gui`, and `vpp ui`):** `epss_delta_7d`, `epss_delta_30d`, `epss_slope`, `pre_kev_score`, `pre_kev_flag` (boolean breakout indicator), and `pre_kev_reasons` (`pre_kev_reasons_json` in DuckDB).
 
@@ -214,7 +218,7 @@ When configured in `config.yaml` (`webhook.enabled: true`) or overridden via `--
 
 ## Interactive Workbenches (`vpp gui` & `vpp ui`)
 
-For browser-based exploration with zero optional dependencies (core install), launch the 7-tab local workbench (`Overview`, `What-If Simulator`, `Findings & Trace`, `Assets & Shadow IT`, `Deferrals & Waivers`, `Diff & Drift`, `Exports & Proof`):
+For browser-based exploration with zero optional dependencies (core install), launch the 8-tab local workbench (`Overview`, `What-If Simulator`, `Findings & Trace`, `Assets & Shadow IT`, `Deferrals & Waivers`, `Diff & Drift`, `Exports & Proof`, `Forensic Triage`):
 
 ```bash
 vpp gui --db workspace.vpp.db --assets assets.yaml --decisions decisions.yaml

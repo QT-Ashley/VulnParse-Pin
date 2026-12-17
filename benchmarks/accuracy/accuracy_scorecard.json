@@ -1,0 +1,1224 @@
+{
+  "extensions": {
+    "ocsf": {
+      "extension": "ocsf",
+      "failures": [],
+      "fixtures_checked": 3,
+      "passed": true,
+      "status": "passed"
+    },
+    "vex": {
+      "extension": "vex",
+      "failures": [],
+      "fixtures_checked": 2,
+      "passed": true,
+      "status": "passed"
+    }
+  },
+  "gate_thresholds": {
+    "max_false_merge_rate": 0.0,
+    "min_bod_26_04_sla_accuracy": 1.0,
+    "min_closed_loop_handoff_accuracy": 1.0,
+    "min_cvss_provenance_accuracy": 1.0,
+    "min_dedup_f1": 0.95,
+    "min_deferral_invalidation_accuracy": 1.0,
+    "min_extraction_completeness": 1.0,
+    "min_negation_sast_guardrail_accuracy": 1.0
+  },
+  "ground_truth_manifest_sha256": "3baa55671b89dd9ec6c8b175ad68bf29439865d04201f757a3abb5564c2c73e6",
+  "layer1_temporal_backtest": {
+    "baselines": {
+      "baseline_cvss_7": {
+        "confusion_matrix": {
+          "alert_count": 365,
+          "alert_rate": 0.683521,
+          "f1": 0.687398,
+          "fn": 36,
+          "fp": 155,
+          "precision": 0.575342,
+          "recall": 0.853659,
+          "threshold": 7.0,
+          "tn": 133,
+          "tp": 210
+        },
+        "pr_auc": 0.666463,
+        "ranking_at_k": {
+          "k_10": {
+            "hits": 10,
+            "k_effective": 10,
+            "k_requested": 10,
+            "lift_at_k": 2.170732,
+            "precision_at_k": 1.0,
+            "recall_at_k": 0.04065
+          },
+          "k_100": {
+            "hits": 68,
+            "k_effective": 100,
+            "k_requested": 100,
+            "lift_at_k": 1.476098,
+            "precision_at_k": 0.68,
+            "recall_at_k": 0.276423
+          },
+          "k_25": {
+            "hits": 18,
+            "k_effective": 25,
+            "k_requested": 25,
+            "lift_at_k": 1.562927,
+            "precision_at_k": 0.72,
+            "recall_at_k": 0.073171
+          },
+          "k_50": {
+            "hits": 36,
+            "k_effective": 50,
+            "k_requested": 50,
+            "lift_at_k": 1.562927,
+            "precision_at_k": 0.72,
+            "recall_at_k": 0.146341
+          }
+        },
+        "roc_auc": 0.698404,
+        "sample_count": 534
+      },
+      "baseline_cvss_9": {
+        "confusion_matrix": {
+          "alert_count": 106,
+          "alert_rate": 0.198502,
+          "f1": 0.414773,
+          "fn": 173,
+          "fp": 33,
+          "precision": 0.688679,
+          "recall": 0.296748,
+          "threshold": 9.0,
+          "tn": 255,
+          "tp": 73
+        },
+        "pr_auc": 0.666463,
+        "ranking_at_k": {
+          "k_10": {
+            "hits": 10,
+            "k_effective": 10,
+            "k_requested": 10,
+            "lift_at_k": 2.170732,
+            "precision_at_k": 1.0,
+            "recall_at_k": 0.04065
+          },
+          "k_100": {
+            "hits": 68,
+            "k_effective": 100,
+            "k_requested": 100,
+            "lift_at_k": 1.476098,
+            "precision_at_k": 0.68,
+            "recall_at_k": 0.276423
+          },
+          "k_25": {
+            "hits": 18,
+            "k_effective": 25,
+            "k_requested": 25,
+            "lift_at_k": 1.562927,
+            "precision_at_k": 0.72,
+            "recall_at_k": 0.073171
+          },
+          "k_50": {
+            "hits": 36,
+            "k_effective": 50,
+            "k_requested": 50,
+            "lift_at_k": 1.562927,
+            "precision_at_k": 0.72,
+            "recall_at_k": 0.146341
+          }
+        },
+        "roc_auc": 0.698404,
+        "sample_count": 534
+      },
+      "baseline_epss_10": {
+        "confusion_matrix": {
+          "alert_count": 246,
+          "alert_rate": 0.460674,
+          "f1": 1.0,
+          "fn": 0,
+          "fp": 0,
+          "precision": 1.0,
+          "recall": 1.0,
+          "threshold": 0.1,
+          "tn": 288,
+          "tp": 246
+        },
+        "pr_auc": 1.0,
+        "ranking_at_k": {
+          "k_10": {
+            "hits": 10,
+            "k_effective": 10,
+            "k_requested": 10,
+            "lift_at_k": 2.170732,
+            "precision_at_k": 1.0,
+            "recall_at_k": 0.04065
+          },
+          "k_100": {
+            "hits": 100,
+            "k_effective": 100,
+            "k_requested": 100,
+            "lift_at_k": 2.170732,
+            "precision_at_k": 1.0,
+            "recall_at_k": 0.406504
+          },
+          "k_25": {
+            "hits": 25,
+            "k_effective": 25,
+            "k_requested": 25,
+            "lift_at_k": 2.170732,
+            "precision_at_k": 1.0,
+            "recall_at_k": 0.101626
+          },
+          "k_50": {
+            "hits": 50,
+            "k_effective": 50,
+            "k_requested": 50,
+            "lift_at_k": 2.170732,
+            "precision_at_k": 1.0,
+            "recall_at_k": 0.203252
+          }
+        },
+        "roc_auc": 1.0,
+        "sample_count": 534
+      },
+      "baseline_epss_50": {
+        "confusion_matrix": {
+          "alert_count": 98,
+          "alert_rate": 0.183521,
+          "f1": 0.569767,
+          "fn": 148,
+          "fp": 0,
+          "precision": 1.0,
+          "recall": 0.398374,
+          "threshold": 0.5,
+          "tn": 288,
+          "tp": 98
+        },
+        "pr_auc": 1.0,
+        "ranking_at_k": {
+          "k_10": {
+            "hits": 10,
+            "k_effective": 10,
+            "k_requested": 10,
+            "lift_at_k": 2.170732,
+            "precision_at_k": 1.0,
+            "recall_at_k": 0.04065
+          },
+          "k_100": {
+            "hits": 100,
+            "k_effective": 100,
+            "k_requested": 100,
+            "lift_at_k": 2.170732,
+            "precision_at_k": 1.0,
+            "recall_at_k": 0.406504
+          },
+          "k_25": {
+            "hits": 25,
+            "k_effective": 25,
+            "k_requested": 25,
+            "lift_at_k": 2.170732,
+            "precision_at_k": 1.0,
+            "recall_at_k": 0.101626
+          },
+          "k_50": {
+            "hits": 50,
+            "k_effective": 50,
+            "k_requested": 50,
+            "lift_at_k": 2.170732,
+            "precision_at_k": 1.0,
+            "recall_at_k": 0.203252
+          }
+        },
+        "roc_auc": 1.0,
+        "sample_count": 534
+      }
+    },
+    "corpus_manifest_sha256": "3032bc00be8619c7ea42e96e82c81250c364d34fdaf4cf34139153e37ee1366b",
+    "error_analysis": {
+      "decision_threshold": 0.5,
+      "false_negatives_count": 0,
+      "false_positives_count": 0,
+      "hardest_negatives": [
+        {
+          "cve_id": "CVE-2026-40417",
+          "cvss_score": 8.44,
+          "epss_delta_7d": 0.001672,
+          "epss_score": 0.004112,
+          "label": false,
+          "reason": "Negative CVE scored 0.0582 due to elevated CVSS (8.4), mild positive 7d EPSS drift (+0.0017).",
+          "verified_exploit": false,
+          "vpp_composite_score": 0.05819,
+          "vpp_pre_kev_score": 0.052648
+        },
+        {
+          "cve_id": "CVE-2026-40197",
+          "cvss_score": 9.14,
+          "epss_delta_7d": 0.000802,
+          "epss_score": 0.003097,
+          "label": false,
+          "reason": "Negative CVE scored 0.0577 due to elevated CVSS (9.1), mild positive 7d EPSS drift (+0.0008).",
+          "verified_exploit": false,
+          "vpp_composite_score": 0.05771,
+          "vpp_pre_kev_score": 0.049949
+        },
+        {
+          "cve_id": "CVE-2026-40357",
+          "cvss_score": 8.91,
+          "epss_delta_7d": 0.001503,
+          "epss_score": 0.003866,
+          "label": false,
+          "reason": "Negative CVE scored 0.0575 due to elevated CVSS (8.9), mild positive 7d EPSS drift (+0.0015).",
+          "verified_exploit": false,
+          "vpp_composite_score": 0.05751,
+          "vpp_pre_kev_score": 0.059224
+        },
+        {
+          "cve_id": "CVE-2026-40247",
+          "cvss_score": 9.68,
+          "epss_delta_7d": 0.000423,
+          "epss_score": 0.011116,
+          "label": false,
+          "reason": "Negative CVE scored 0.0574 due to elevated CVSS (9.7), mild positive 7d EPSS drift (+0.0004).",
+          "verified_exploit": false,
+          "vpp_composite_score": 0.057379,
+          "vpp_pre_kev_score": 0.056677
+        },
+        {
+          "cve_id": "CVE-2026-40162",
+          "cvss_score": 8.96,
+          "epss_delta_7d": 0.000625,
+          "epss_score": 0.002985,
+          "label": false,
+          "reason": "Negative CVE scored 0.0565 due to elevated CVSS (9.0), mild positive 7d EPSS drift (+0.0006).",
+          "verified_exploit": false,
+          "vpp_composite_score": 0.056499,
+          "vpp_pre_kev_score": 0.047377
+        }
+      ],
+      "hardest_positives": [
+        {
+          "cve_id": "CVE-2026-10590",
+          "cvss_score": 7.6,
+          "epss_delta_7d": 0.218999,
+          "epss_score": 0.334713,
+          "label": true,
+          "reason": "Positive breakout CVE scored 0.6925 due to moderate EPSS (0.3347), no verified public exploit yet, moderate CVSS (7.6).",
+          "verified_exploit": false,
+          "vpp_composite_score": 0.692492,
+          "vpp_pre_kev_score": 0.784884
+        },
+        {
+          "cve_id": "CVE-2026-10325",
+          "cvss_score": 8.27,
+          "epss_delta_7d": 0.202195,
+          "epss_score": 0.386711,
+          "label": true,
+          "reason": "Positive breakout CVE scored 0.7187 due to moderate EPSS (0.3867), no verified public exploit yet.",
+          "verified_exploit": false,
+          "vpp_composite_score": 0.718713,
+          "vpp_pre_kev_score": 0.793232
+        },
+        {
+          "cve_id": "CVE-2026-10355",
+          "cvss_score": 9.43,
+          "epss_delta_7d": 0.257773,
+          "epss_score": 0.421245,
+          "label": true,
+          "reason": "Positive breakout CVE scored 0.7378 due to no verified public exploit yet.",
+          "verified_exploit": false,
+          "vpp_composite_score": 0.737761,
+          "vpp_pre_kev_score": 0.796454
+        },
+        {
+          "cve_id": "CVE-2026-20576",
+          "cvss_score": 0.0,
+          "epss_delta_7d": 0.16618,
+          "epss_score": 0.322247,
+          "label": true,
+          "reason": "Positive breakout CVE scored 0.8294 due to moderate EPSS (0.3222), slower 7d velocity (+0.1662).",
+          "verified_exploit": true,
+          "vpp_composite_score": 0.829402,
+          "vpp_pre_kev_score": 0.845763
+        },
+        {
+          "cve_id": "CVE-2026-20356",
+          "cvss_score": 0.0,
+          "epss_delta_7d": 0.169416,
+          "epss_score": 0.330193,
+          "label": true,
+          "reason": "Positive breakout CVE scored 0.8350 due to moderate EPSS (0.3302), slower 7d velocity (+0.1694).",
+          "verified_exploit": true,
+          "vpp_composite_score": 0.835012,
+          "vpp_pre_kev_score": 0.863407
+        }
+      ],
+      "top_false_negatives": [],
+      "top_false_positives": []
+    },
+    "gates": {
+      "failures": [],
+      "passed": true
+    },
+    "layer": "layer1_temporal_backtest",
+    "models": {
+      "vpp_composite": {
+        "alert_volume_details": {
+          "recall_80": {
+            "cvss_ge_7_achieved_recall": 0.853659,
+            "cvss_ge_7_alerts": 365,
+            "cvss_rank_alerts_needed": 317,
+            "recall_target": 0.8,
+            "reduction_vs_cvss_ge_7_pct": 46.03,
+            "reduction_vs_cvss_rank_pct": 37.85,
+            "vpp_alerts_needed": 197
+          },
+          "recall_90": {
+            "cvss_ge_7_achieved_recall": 0.853659,
+            "cvss_ge_7_alerts": 365,
+            "cvss_rank_alerts_needed": 510,
+            "recall_target": 0.9,
+            "reduction_vs_cvss_ge_7_pct": 39.18,
+            "reduction_vs_cvss_rank_pct": 56.47,
+            "vpp_alerts_needed": 222
+          }
+        },
+        "alert_volume_reduction_at_recall_80_pct": 46.03,
+        "alert_volume_reduction_at_recall_90_pct": 39.18,
+        "brier_score": 0.002663,
+        "confusion_matrix": {
+          "alert_count": 246,
+          "alert_rate": 0.460674,
+          "f1": 1.0,
+          "fn": 0,
+          "fp": 0,
+          "precision": 1.0,
+          "recall": 1.0,
+          "threshold": 0.5,
+          "tn": 288,
+          "tp": 246
+        },
+        "degenerate_eval": false,
+        "ece_10bin": 0.037274,
+        "negative_count": 288,
+        "positive_count": 246,
+        "pr_auc": 1.0,
+        "ranking_at_k": {
+          "k_10": {
+            "hits": 10,
+            "k_effective": 10,
+            "k_requested": 10,
+            "lift_at_k": 2.170732,
+            "precision_at_k": 1.0,
+            "recall_at_k": 0.04065
+          },
+          "k_100": {
+            "hits": 100,
+            "k_effective": 100,
+            "k_requested": 100,
+            "lift_at_k": 2.170732,
+            "precision_at_k": 1.0,
+            "recall_at_k": 0.406504
+          },
+          "k_25": {
+            "hits": 25,
+            "k_effective": 25,
+            "k_requested": 25,
+            "lift_at_k": 2.170732,
+            "precision_at_k": 1.0,
+            "recall_at_k": 0.101626
+          },
+          "k_50": {
+            "hits": 50,
+            "k_effective": 50,
+            "k_requested": 50,
+            "lift_at_k": 2.170732,
+            "precision_at_k": 1.0,
+            "recall_at_k": 0.203252
+          }
+        },
+        "reliability_10bin": [
+          {
+            "bin_idx": 0,
+            "count": 288,
+            "empirical_rate": 0.0,
+            "lower": 0.0,
+            "mean_pred": 0.026558,
+            "upper": 0.1
+          },
+          {
+            "bin_idx": 1,
+            "count": 0,
+            "empirical_rate": 0.0,
+            "lower": 0.1,
+            "mean_pred": 0.0,
+            "upper": 0.2
+          },
+          {
+            "bin_idx": 2,
+            "count": 0,
+            "empirical_rate": 0.0,
+            "lower": 0.2,
+            "mean_pred": 0.0,
+            "upper": 0.3
+          },
+          {
+            "bin_idx": 3,
+            "count": 0,
+            "empirical_rate": 0.0,
+            "lower": 0.3,
+            "mean_pred": 0.0,
+            "upper": 0.4
+          },
+          {
+            "bin_idx": 4,
+            "count": 0,
+            "empirical_rate": 0.0,
+            "lower": 0.4,
+            "mean_pred": 0.0,
+            "upper": 0.5
+          },
+          {
+            "bin_idx": 5,
+            "count": 0,
+            "empirical_rate": 0.0,
+            "lower": 0.5,
+            "mean_pred": 0.0,
+            "upper": 0.6
+          },
+          {
+            "bin_idx": 6,
+            "count": 1,
+            "empirical_rate": 1.0,
+            "lower": 0.6,
+            "mean_pred": 0.692492,
+            "upper": 0.7
+          },
+          {
+            "bin_idx": 7,
+            "count": 2,
+            "empirical_rate": 1.0,
+            "lower": 0.7,
+            "mean_pred": 0.728237,
+            "upper": 0.8
+          },
+          {
+            "bin_idx": 8,
+            "count": 28,
+            "empirical_rate": 1.0,
+            "lower": 0.8,
+            "mean_pred": 0.868955,
+            "upper": 0.9
+          },
+          {
+            "bin_idx": 9,
+            "count": 215,
+            "empirical_rate": 1.0,
+            "lower": 0.9,
+            "mean_pred": 0.96402,
+            "upper": 1.0
+          }
+        ],
+        "roc_auc": 1.0,
+        "sample_count": 534
+      },
+      "vpp_pre_kev": {
+        "alert_volume_details": {
+          "recall_80": {
+            "cvss_ge_7_achieved_recall": 0.853659,
+            "cvss_ge_7_alerts": 365,
+            "cvss_rank_alerts_needed": 317,
+            "recall_target": 0.8,
+            "reduction_vs_cvss_ge_7_pct": 46.03,
+            "reduction_vs_cvss_rank_pct": 37.85,
+            "vpp_alerts_needed": 197
+          },
+          "recall_90": {
+            "cvss_ge_7_achieved_recall": 0.853659,
+            "cvss_ge_7_alerts": 365,
+            "cvss_rank_alerts_needed": 510,
+            "recall_target": 0.9,
+            "reduction_vs_cvss_ge_7_pct": 39.18,
+            "reduction_vs_cvss_rank_pct": 56.47,
+            "vpp_alerts_needed": 222
+          }
+        },
+        "alert_volume_reduction_at_recall_80_pct": 46.03,
+        "alert_volume_reduction_at_recall_90_pct": 39.18,
+        "brier_score": 0.002494,
+        "confusion_matrix": {
+          "alert_count": 246,
+          "alert_rate": 0.460674,
+          "f1": 1.0,
+          "fn": 0,
+          "fp": 0,
+          "precision": 1.0,
+          "recall": 1.0,
+          "threshold": 0.5,
+          "tn": 288,
+          "tp": 246
+        },
+        "degenerate_eval": false,
+        "ece_10bin": 0.040083,
+        "negative_count": 288,
+        "positive_count": 246,
+        "pr_auc": 1.0,
+        "ranking_at_k": {
+          "k_10": {
+            "hits": 10,
+            "k_effective": 10,
+            "k_requested": 10,
+            "lift_at_k": 2.170732,
+            "precision_at_k": 1.0,
+            "recall_at_k": 0.04065
+          },
+          "k_100": {
+            "hits": 100,
+            "k_effective": 100,
+            "k_requested": 100,
+            "lift_at_k": 2.170732,
+            "precision_at_k": 1.0,
+            "recall_at_k": 0.406504
+          },
+          "k_25": {
+            "hits": 25,
+            "k_effective": 25,
+            "k_requested": 25,
+            "lift_at_k": 2.170732,
+            "precision_at_k": 1.0,
+            "recall_at_k": 0.101626
+          },
+          "k_50": {
+            "hits": 50,
+            "k_effective": 50,
+            "k_requested": 50,
+            "lift_at_k": 2.170732,
+            "precision_at_k": 1.0,
+            "recall_at_k": 0.203252
+          }
+        },
+        "reliability_10bin": [
+          {
+            "bin_idx": 0,
+            "count": 288,
+            "empirical_rate": 0.0,
+            "lower": 0.0,
+            "mean_pred": 0.030305,
+            "upper": 0.1
+          },
+          {
+            "bin_idx": 1,
+            "count": 0,
+            "empirical_rate": 0.0,
+            "lower": 0.1,
+            "mean_pred": 0.0,
+            "upper": 0.2
+          },
+          {
+            "bin_idx": 2,
+            "count": 0,
+            "empirical_rate": 0.0,
+            "lower": 0.2,
+            "mean_pred": 0.0,
+            "upper": 0.3
+          },
+          {
+            "bin_idx": 3,
+            "count": 0,
+            "empirical_rate": 0.0,
+            "lower": 0.3,
+            "mean_pred": 0.0,
+            "upper": 0.4
+          },
+          {
+            "bin_idx": 4,
+            "count": 0,
+            "empirical_rate": 0.0,
+            "lower": 0.4,
+            "mean_pred": 0.0,
+            "upper": 0.5
+          },
+          {
+            "bin_idx": 5,
+            "count": 0,
+            "empirical_rate": 0.0,
+            "lower": 0.5,
+            "mean_pred": 0.0,
+            "upper": 0.6
+          },
+          {
+            "bin_idx": 6,
+            "count": 0,
+            "empirical_rate": 0.0,
+            "lower": 0.6,
+            "mean_pred": 0.0,
+            "upper": 0.7
+          },
+          {
+            "bin_idx": 7,
+            "count": 3,
+            "empirical_rate": 1.0,
+            "lower": 0.7,
+            "mean_pred": 0.791523,
+            "upper": 0.8
+          },
+          {
+            "bin_idx": 8,
+            "count": 21,
+            "empirical_rate": 1.0,
+            "lower": 0.8,
+            "mean_pred": 0.880542,
+            "upper": 0.9
+          },
+          {
+            "bin_idx": 9,
+            "count": 222,
+            "empirical_rate": 1.0,
+            "lower": 0.9,
+            "mean_pred": 0.957016,
+            "upper": 1.0
+          }
+        ],
+        "roc_auc": 1.0,
+        "sample_count": 534
+      }
+    },
+    "schema_version": 1,
+    "temporal_split": {
+      "cutoff_year": 2025,
+      "cve_overlap_count": 0,
+      "eval_negative_count": 288,
+      "eval_positive_count": 246,
+      "eval_records": 534,
+      "eval_unique_cves": 534,
+      "eval_year_max": 2026,
+      "eval_year_min": 2025,
+      "in_kev_excluded_from_features": true,
+      "strict_chronological_order": true,
+      "train_negative_count": 148,
+      "train_positive_count": 44,
+      "train_records": 192,
+      "train_unique_cves": 192,
+      "train_year_max": 2024,
+      "train_year_min": 2020
+    },
+    "trained_models": {
+      "aci_temporal_enabled": true,
+      "composite_platt_params": {
+        "a": 1.853041,
+        "b": 0.106435
+      },
+      "pre_kev_model_id": "pre_kev_temporal_lt_2025",
+      "pre_kev_model_sha256": "ea872687a5509b39eb1d7d37a7b1888798735b6999db787b6cfb53a38ed138b6"
+    },
+    "training_backend": "pure_python"
+  },
+  "layer2_multi_scanner_corpus": {
+    "bod_26_04_slas": {
+      "accuracy": 1.0,
+      "cases": [
+        {
+          "actual_priority_tier": "P1",
+          "actual_sla_bucket": "3-day + Forensic Triage",
+          "actual_sla_days": 3,
+          "asset_rule_id": "edge-gw",
+          "expected_priority_tier": "P1",
+          "expected_sla_bucket": "3-day + Forensic Triage",
+          "expected_sla_days": 3,
+          "passed": true,
+          "primary_cve": "CVE-2021-44228"
+        },
+        {
+          "actual_priority_tier": "P1",
+          "actual_sla_bucket": "3-day + Forensic Triage",
+          "actual_sla_days": 3,
+          "asset_rule_id": "edge-gw",
+          "expected_priority_tier": "P1",
+          "expected_sla_bucket": "3-day + Forensic Triage",
+          "expected_sla_days": 3,
+          "passed": true,
+          "primary_cve": "CVE-2024-3094"
+        },
+        {
+          "actual_priority_tier": "P1",
+          "actual_sla_bucket": "14-day",
+          "actual_sla_days": 14,
+          "asset_rule_id": "internal-app",
+          "expected_priority_tier": "P1",
+          "expected_sla_bucket": "14-day",
+          "expected_sla_days": 14,
+          "passed": true,
+          "primary_cve": "CVE-2024-21762"
+        },
+        {
+          "actual_priority_tier": "P2",
+          "actual_sla_bucket": "60-day",
+          "actual_sla_days": 60,
+          "asset_rule_id": "edge-gw",
+          "expected_priority_tier": "P2",
+          "expected_sla_bucket": "60-day",
+          "expected_sla_days": 60,
+          "passed": true,
+          "primary_cve": "CVE-2023-26136"
+        },
+        {
+          "actual_priority_tier": "P2",
+          "actual_sla_bucket": "60-day",
+          "actual_sla_days": 60,
+          "asset_rule_id": "internal-db",
+          "expected_priority_tier": "P2",
+          "expected_sla_bucket": "60-day",
+          "expected_sla_days": 60,
+          "passed": true,
+          "primary_cve": "CVE-2024-90001"
+        },
+        {
+          "actual_priority_tier": "P2",
+          "actual_sla_bucket": "60-day",
+          "actual_sla_days": 60,
+          "asset_rule_id": "internal-app",
+          "expected_priority_tier": "P2",
+          "expected_sla_bucket": "60-day",
+          "expected_sla_days": 60,
+          "passed": true,
+          "primary_cve": "CVE-2024-90002"
+        },
+        {
+          "actual_priority_tier": "P2",
+          "actual_sla_bucket": "60-day",
+          "actual_sla_days": 60,
+          "asset_rule_id": "internal-db",
+          "expected_priority_tier": "P2",
+          "expected_sla_bucket": "60-day",
+          "expected_sla_days": 60,
+          "passed": true,
+          "primary_cve": "CVE-2024-90003"
+        }
+      ],
+      "passed_cases": 7,
+      "total_cases": 7
+    },
+    "closed_loop_handoff": {
+      "accuracy": 1.0,
+      "actual_closed_cves": [
+        "CVE-2021-44228",
+        "CVE-2023-26136",
+        "CVE-2024-21762",
+        "CVE-2024-3094"
+      ],
+      "actual_status": "VERIFIED_CLOSED",
+      "closed_findings_count": 5,
+      "expected_closed_cves": [
+        "CVE-2021-44228",
+        "CVE-2023-26136",
+        "CVE-2024-21762",
+        "CVE-2024-3094"
+      ],
+      "expected_findings_count": 5,
+      "expected_status": "VERIFIED_CLOSED",
+      "goal": "clear-kev",
+      "handoff_id": "hof_v1_f957eb0e6b3e62ec",
+      "integrity_verified": true,
+      "new_p1_or_kev_count": 0,
+      "passed": true,
+      "remaining_findings_count": 0
+    },
+    "cvss_provenance": {
+      "accuracy": 1.0,
+      "cases": [
+        {
+          "actual_cvss": 7.5,
+          "actual_provenance": "NVD",
+          "asset_rule_id": "internal-db",
+          "expected_cvss": 7.5,
+          "expected_provenance": "NVD",
+          "passed": true,
+          "primary_cve": "CVE-2024-90001"
+        },
+        {
+          "actual_cvss": 8.1,
+          "actual_provenance": "CNA",
+          "asset_rule_id": "internal-app",
+          "expected_cvss": 8.1,
+          "expected_provenance": "CNA",
+          "passed": true,
+          "primary_cve": "CVE-2024-90002"
+        },
+        {
+          "actual_cvss": 7.5,
+          "actual_provenance": "GHSA",
+          "asset_rule_id": "edge-gw",
+          "expected_cvss": 7.5,
+          "expected_provenance": "GHSA",
+          "passed": true,
+          "primary_cve": "CVE-2023-26136"
+        },
+        {
+          "actual_cvss": 7.8,
+          "actual_provenance": "OSV",
+          "asset_rule_id": "internal-db",
+          "expected_cvss": 7.8,
+          "expected_provenance": "OSV",
+          "passed": true,
+          "primary_cve": "CVE-2024-90003"
+        },
+        {
+          "actual_cvss": 5.3,
+          "actual_provenance": "Scanner-Supplied",
+          "asset_rule_id": "internal-db",
+          "expected_cvss": 5.3,
+          "expected_provenance": "Scanner-Supplied",
+          "passed": true,
+          "primary_cve": "CVE-2024-90004"
+        }
+      ],
+      "passed_cases": 5,
+      "total_cases": 5
+    },
+    "deduplication": {
+      "actual_unique_findings": 16,
+      "expected_unique_findings": 16,
+      "f1": 1.0,
+      "false_merge_rate": 0.0,
+      "fn_pairs": 0,
+      "fp_pairs": 0,
+      "negative_non_merge_traps": [
+        {
+          "actual_distinct_assets": 2,
+          "actual_distinct_findings": 2,
+          "actual_hostnames": [
+            "tenant-a.nat.bench.test",
+            "tenant-b.nat.bench.test"
+          ],
+          "expected_distinct_findings": 2,
+          "id": "trap_nat_shared_ip_distinct_fqdn",
+          "kind": "same_cve_distinct_shadow_hosts",
+          "passed": true
+        },
+        {
+          "actual_distinct_findings": 3,
+          "expected_distinct_findings": 3,
+          "id": "trap_same_host_port_distinct_cves",
+          "kind": "same_asset_distinct_cves",
+          "passed": true
+        },
+        {
+          "actual_distinct_findings": 2,
+          "expected_distinct_findings": 2,
+          "id": "trap_same_host_distinct_track_b",
+          "kind": "same_asset_distinct_exposures",
+          "passed": true
+        }
+      ],
+      "positive_merge_groups": [
+        {
+          "actual_formats": [
+            "nessus-xml",
+            "nmap-xml",
+            "nuclei-jsonl",
+            "openvas-xml",
+            "qualys-xml",
+            "sarif-2.1.0"
+          ],
+          "actual_source_count": 6,
+          "expected_formats": [
+            "nessus-xml",
+            "nmap-xml",
+            "nuclei-jsonl",
+            "openvas-xml",
+            "qualys-xml",
+            "sarif-2.1.0"
+          ],
+          "expected_source_count": 6,
+          "id": "merge_edge_gw_log4shell_multi_nic",
+          "matched_finding_count": 1,
+          "passed": true
+        },
+        {
+          "actual_formats": [
+            "openvas-xml",
+            "qualys-xml"
+          ],
+          "actual_source_count": 2,
+          "expected_formats": [
+            "openvas-xml",
+            "qualys-xml"
+          ],
+          "expected_source_count": 2,
+          "id": "merge_internal_app_vpn_kev",
+          "matched_finding_count": 1,
+          "passed": true
+        },
+        {
+          "actual_formats": [
+            "nessus-xml",
+            "qualys-csv"
+          ],
+          "actual_source_count": 2,
+          "expected_formats": [
+            "nessus-xml",
+            "qualys-csv"
+          ],
+          "expected_source_count": 2,
+          "id": "merge_internal_db_wire_dos",
+          "matched_finding_count": 1,
+          "passed": true
+        }
+      ],
+      "precision": 1.0,
+      "recall": 1.0,
+      "tn_pairs": 5,
+      "tp_pairs": 17,
+      "unique_count_exact": true
+    },
+    "deferrals": {
+      "accuracy": 1.0,
+      "cases": [
+        {
+          "actual_decision_status": "deferred_valid",
+          "decision_id": "dec-internal-curl-valid",
+          "expected_decision_status": "deferred_valid",
+          "passed": true,
+          "primary_cve": "CVE-2023-38545"
+        },
+        {
+          "actual_decision_status": "deferred_invalidated",
+          "decision_id": "dec-edge-xz-stale",
+          "expected_decision_status": "deferred_invalidated",
+          "passed": true,
+          "primary_cve": "CVE-2024-3094"
+        }
+      ],
+      "passed_cases": 2,
+      "total_cases": 2
+    },
+    "executed": true,
+    "extraction": {
+      "wave1_actual_raw_findings": 23,
+      "wave1_completeness": 1.0,
+      "wave1_expected_raw_findings": 23,
+      "wave1_per_format": [
+        {
+          "actual_raw_findings": 5,
+          "completeness": 1.0,
+          "detected_format": "nessus-xml",
+          "exact_count_match": true,
+          "expected_format": "nessus-xml",
+          "expected_raw_findings": 5,
+          "file": "nessus_gt.nessus",
+          "format_matched": true
+        },
+        {
+          "actual_raw_findings": 3,
+          "completeness": 1.0,
+          "detected_format": "openvas-xml",
+          "exact_count_match": true,
+          "expected_format": "openvas-xml",
+          "expected_raw_findings": 3,
+          "file": "openvas_gt.xml",
+          "format_matched": true
+        },
+        {
+          "actual_raw_findings": 3,
+          "completeness": 1.0,
+          "detected_format": "qualys-xml",
+          "exact_count_match": true,
+          "expected_format": "qualys-xml",
+          "expected_raw_findings": 3,
+          "file": "qualys_gt.xml",
+          "format_matched": true
+        },
+        {
+          "actual_raw_findings": 2,
+          "completeness": 1.0,
+          "detected_format": "nmap-xml",
+          "exact_count_match": true,
+          "expected_format": "nmap-xml",
+          "expected_raw_findings": 2,
+          "file": "nmap_gt.xml",
+          "format_matched": true
+        },
+        {
+          "actual_raw_findings": 3,
+          "completeness": 1.0,
+          "detected_format": "sarif-2.1.0",
+          "exact_count_match": true,
+          "expected_format": "sarif-2.1.0",
+          "expected_raw_findings": 3,
+          "file": "sarif_gt.sarif",
+          "format_matched": true
+        },
+        {
+          "actual_raw_findings": 3,
+          "completeness": 1.0,
+          "detected_format": "nuclei-jsonl",
+          "exact_count_match": true,
+          "expected_format": "nuclei-jsonl",
+          "expected_raw_findings": 3,
+          "file": "nuclei_gt.jsonl",
+          "format_matched": true
+        },
+        {
+          "actual_raw_findings": 2,
+          "completeness": 1.0,
+          "detected_format": "nessus-csv",
+          "exact_count_match": true,
+          "expected_format": "nessus-csv",
+          "expected_raw_findings": 2,
+          "file": "nessus_gt.csv",
+          "format_matched": true
+        },
+        {
+          "actual_raw_findings": 2,
+          "completeness": 1.0,
+          "detected_format": "qualys-csv",
+          "exact_count_match": true,
+          "expected_format": "qualys-csv",
+          "expected_raw_findings": 2,
+          "file": "qualys_gt.csv",
+          "format_matched": true
+        }
+      ],
+      "wave1_silent_drops": 0,
+      "wave2_actual_raw_findings": 13,
+      "wave2_completeness": 1.0,
+      "wave2_expected_raw_findings": 13,
+      "wave2_per_format": [
+        {
+          "actual_raw_findings": 3,
+          "completeness": 1.0,
+          "detected_format": "nessus-xml",
+          "exact_count_match": true,
+          "expected_format": "nessus-xml",
+          "expected_raw_findings": 3,
+          "file": "wave2_patched/nessus_gt.nessus",
+          "format_matched": true
+        },
+        {
+          "actual_raw_findings": 1,
+          "completeness": 1.0,
+          "detected_format": "openvas-xml",
+          "exact_count_match": true,
+          "expected_format": "openvas-xml",
+          "expected_raw_findings": 1,
+          "file": "wave2_patched/openvas_gt.xml",
+          "format_matched": true
+        },
+        {
+          "actual_raw_findings": 1,
+          "completeness": 1.0,
+          "detected_format": "qualys-xml",
+          "exact_count_match": true,
+          "expected_format": "qualys-xml",
+          "expected_raw_findings": 1,
+          "file": "wave2_patched/qualys_gt.xml",
+          "format_matched": true
+        },
+        {
+          "actual_raw_findings": 2,
+          "completeness": 1.0,
+          "detected_format": "nmap-xml",
+          "exact_count_match": true,
+          "expected_format": "nmap-xml",
+          "expected_raw_findings": 2,
+          "file": "wave2_patched/nmap_gt.xml",
+          "format_matched": true
+        },
+        {
+          "actual_raw_findings": 1,
+          "completeness": 1.0,
+          "detected_format": "sarif-2.1.0",
+          "exact_count_match": true,
+          "expected_format": "sarif-2.1.0",
+          "expected_raw_findings": 1,
+          "file": "wave2_patched/sarif_gt.sarif",
+          "format_matched": true
+        },
+        {
+          "actual_raw_findings": 1,
+          "completeness": 1.0,
+          "detected_format": "nuclei-jsonl",
+          "exact_count_match": true,
+          "expected_format": "nuclei-jsonl",
+          "expected_raw_findings": 1,
+          "file": "wave2_patched/nuclei_gt.jsonl",
+          "format_matched": true
+        },
+        {
+          "actual_raw_findings": 2,
+          "completeness": 1.0,
+          "detected_format": "nessus-csv",
+          "exact_count_match": true,
+          "expected_format": "nessus-csv",
+          "expected_raw_findings": 2,
+          "file": "wave2_patched/nessus_gt.csv",
+          "format_matched": true
+        },
+        {
+          "actual_raw_findings": 2,
+          "completeness": 1.0,
+          "detected_format": "qualys-csv",
+          "exact_count_match": true,
+          "expected_format": "qualys-csv",
+          "expected_raw_findings": 2,
+          "file": "wave2_patched/qualys_gt.csv",
+          "format_matched": true
+        }
+      ],
+      "wave2_silent_drops": 0
+    },
+    "gates": {
+      "failures": [],
+      "passed": true
+    },
+    "ml_mode": "active",
+    "negation_and_sast_guardrails": {
+      "accuracy": 1.0,
+      "negated_advisory": {
+        "applied_uplift": 0.0,
+        "heuristic_exploit": false,
+        "negated_false_positive_prob": 0.9924,
+        "negated_guarded": true,
+        "passed": true,
+        "primary_cve": "CVE-2024-90004",
+        "priority_tier": "P2"
+      },
+      "passed_checks": 2,
+      "static_sast_p1_cap": {
+        "detection_mode": "static_sast",
+        "finding_id": "fid_v2_358fbe2206005bc6d0e4",
+        "passed": true,
+        "priority_tier": "P2",
+        "rationale_summary": "exposed=True|exp=none|auto=True|impact=total; BOD-26-04: SAST P1-cap guardrail applied -> capped at P2 (60-day)",
+        "sast_p1_cap_triggered": true,
+        "signal_reliability": 0.55,
+        "sla_bucket": "60-day"
+      },
+      "total_checks": 2
+    },
+    "profile": "bod-26-04",
+    "status": "executed",
+    "summary_metrics": {
+      "bod_26_04_sla_accuracy": 1.0,
+      "closed_loop_handoff_accuracy": 1.0,
+      "cvss_provenance_accuracy": 1.0,
+      "dedup_f1": 1.0,
+      "dedup_precision": 1.0,
+      "dedup_recall": 1.0,
+      "deferral_invalidation_accuracy": 1.0,
+      "extraction_completeness": 1.0,
+      "false_merge_rate": 0.0,
+      "formats_covered": 8,
+      "negation_sast_guardrail_accuracy": 1.0,
+      "wave2_extraction_completeness": 1.0
+    }
+  },
+  "overall_gates": {
+    "extensions_passed": true,
+    "failures": [],
+    "layer1_passed": true,
+    "layer2_passed": true,
+    "passed": true
+  },
+  "schema_version": 1,
+  "suite": "vpp_accuracy_benchmark_v22"
+}

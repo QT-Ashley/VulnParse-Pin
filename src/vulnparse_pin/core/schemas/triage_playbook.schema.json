@@ -1,0 +1,579 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://vulnparse-pin.local/schemas/triage_playbook.schema.json",
+  "title": "VulnParse-Pin Forensic Triage Playbook Contract (TriagePlaybook@1.0)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "playbook_id",
+    "title",
+    "description",
+    "execution_mode",
+    "target_platform",
+    "archetype_id",
+    "match_criteria",
+    "step_1_scoping",
+    "step_2_preserve_and_collect",
+    "step_3_critical_patching_stabilization",
+    "step_4_contain_and_control",
+    "step_5_triage_analysis",
+    "step_6_escalation_decision"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "TriagePlaybook@1.0"
+    },
+    "playbook_id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{2,63}$"
+    },
+    "title": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "pattern": "\\S"
+    },
+    "description": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 2048,
+      "pattern": "\\S"
+    },
+    "execution_mode": {
+      "type": "string",
+      "enum": ["host_script", "appliance_manual"]
+    },
+    "target_platform": {
+      "type": "string",
+      "enum": ["windows", "linux", "fortios", "panos", "ivanti"]
+    },
+    "archetype_id": {
+      "type": "string",
+      "enum": [
+        "windows_iis_web_rce",
+        "linux_service_container_privesc",
+        "edge_appliance_fortios",
+        "edge_appliance_panos",
+        "edge_appliance_ivanti",
+        "windows_os_baseline",
+        "linux_os_baseline"
+      ]
+    },
+    "match_criteria": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "cves": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^CVE-\\d{4}-\\d{4,}$"
+          }
+        },
+        "cwes": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^CWE-\\d+$"
+          }
+        },
+        "aci_capabilities": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          }
+        },
+        "vendor_product_tokens": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        },
+        "os_tokens": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        },
+        "ports": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 65535
+          }
+        },
+        "mitre_attack_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^T\\d{4}(?:\\.\\d{3})?$"
+          }
+        },
+        "mitre_mitigation_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^M\\d{4}$"
+          }
+        }
+      }
+    },
+    "step_1_scoping": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "sla_hours",
+        "exposure_verification",
+        "target_services",
+        "notes"
+      ],
+      "properties": {
+        "sla_hours": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 8760
+        },
+        "exposure_verification": {
+          "$ref": "#/$defs/TextOrTextList"
+        },
+        "target_services": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        },
+        "notes": {
+          "oneOf": [
+            {
+              "type": "string",
+              "maxLength": 2048
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 512
+              }
+            }
+          ]
+        }
+      }
+    },
+    "step_2_preserve_and_collect": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/CollectorSpec"
+      }
+    },
+    "step_3_critical_patching_stabilization": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "pre_patch_gate",
+        "patch_guidance",
+        "reboot_warning"
+      ],
+      "properties": {
+        "pre_patch_gate": {
+          "oneOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024
+            },
+            {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 512
+              }
+            }
+          ]
+        },
+        "patch_guidance": {
+          "$ref": "#/$defs/TextOrTextList"
+        },
+        "reboot_warning": {
+          "$ref": "#/$defs/TextOrTextList"
+        }
+      }
+    },
+    "step_4_contain_and_control": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "network_controls",
+        "credential_actions",
+        "hva_stabilization"
+      ],
+      "properties": {
+        "network_controls": {
+          "$ref": "#/$defs/TextOrTextList"
+        },
+        "credential_actions": {
+          "$ref": "#/$defs/TextOrTextList"
+        },
+        "hva_stabilization": {
+          "$ref": "#/$defs/TextOrTextList"
+        }
+      }
+    },
+    "step_5_triage_analysis": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/IocRule"
+      }
+    },
+    "step_6_escalation_decision": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "escalate_on_severities",
+        "cisa_reporting_guidance",
+        "clean_clearance_criteria"
+      ],
+      "properties": {
+        "escalate_on_severities": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "enum": ["low", "medium", "high", "critical"]
+          }
+        },
+        "cisa_reporting_guidance": {
+          "$ref": "#/$defs/TextOrTextList"
+        },
+        "clean_clearance_criteria": {
+          "$ref": "#/$defs/TextOrTextList"
+        }
+      }
+    }
+  },
+  "$defs": {
+    "TextOrTextList": {
+      "oneOf": [
+        {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048,
+          "pattern": "\\S"
+        },
+        {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512,
+            "pattern": "\\S"
+          }
+        }
+      ]
+    },
+    "CollectorSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "artifact_id",
+        "category",
+        "description",
+        "collector_kind",
+        "source_spec",
+        "max_bytes",
+        "required"
+      ],
+      "properties": {
+        "artifact_id": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_.-]{1,63}$"
+        },
+        "category": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "pattern": "\\S"
+        },
+        "collector_kind": {
+          "type": "string",
+          "enum": [
+            "win_process_tree",
+            "win_netstat",
+            "win_iis_logs",
+            "win_webroot_hashes",
+            "win_event_logs",
+            "win_persistence",
+            "linux_proc_tree",
+            "linux_sockets",
+            "linux_container_meta",
+            "linux_auth_logs",
+            "linux_web_logs",
+            "linux_persistence",
+            "appliance_manual_export"
+          ]
+        },
+        "source_spec": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "paths": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 512,
+                "pattern": "^[^\\x00-\\x1f\\x7f`;|&<>]+$",
+                "not": {
+                  "pattern": "\\$\\("
+                }
+              }
+            },
+            "event_ids": {
+              "type": "array",
+              "items": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 65535
+              }
+            },
+            "channels": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128,
+                "pattern": "^[A-Za-z0-9_./ -]+$"
+              }
+            },
+            "extensions": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^\\.?[A-Za-z0-9]{1,16}$"
+              }
+            },
+            "commands_guide": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 512,
+                "pattern": "^[^\\x00-\\x1f\\x7f]+$"
+              }
+            },
+            "output_filename": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+            },
+            "lookback_hours": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 2160
+            },
+            "max_depth": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 16
+            },
+            "include_sha256": {
+              "type": "boolean"
+            },
+            "expected_format": {
+              "type": "string",
+              "enum": ["json", "jsonl", "csv", "txt", "log", "evtx_json", "xml", "conf"]
+            }
+          }
+        },
+        "max_bytes": {
+          "type": "integer",
+          "minimum": 1024,
+          "maximum": 104857600
+        },
+        "required": {
+          "type": "boolean"
+        }
+      },
+      "if": {
+        "properties": {
+          "collector_kind": {
+            "not": {
+              "const": "appliance_manual_export"
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "source_spec": {
+            "not": {
+              "required": ["commands_guide"]
+            }
+          }
+        }
+      }
+    },
+    "IocRule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "rule_id",
+        "title",
+        "severity",
+        "mitre_attack_id",
+        "artifact_ids",
+        "rule_kind",
+        "match",
+        "rationale"
+      ],
+      "properties": {
+        "rule_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{2,63}$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "pattern": "\\S"
+        },
+        "severity": {
+          "type": "string",
+          "enum": ["low", "medium", "high", "critical"]
+        },
+        "mitre_attack_id": {
+          "type": ["string", "null"],
+          "pattern": "^T\\d{4}(?:\\.\\d{3})?$"
+        },
+        "artifact_ids": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_.-]{1,63}$"
+          }
+        },
+        "rule_kind": {
+          "type": "string",
+          "enum": ["field_match", "line_regex", "file_hash", "process_lineage"]
+        },
+        "match": {
+          "type": "object",
+          "additionalProperties": false,
+          "minProperties": 1,
+          "properties": {
+            "pattern": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            },
+            "patterns": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 512
+              }
+            },
+            "field": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "equals": {
+              "type": ["string", "integer", "number", "boolean"]
+            },
+            "contains": {
+              "oneOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 512
+                },
+                {
+                  "type": "array",
+                  "minItems": 1,
+                  "items": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 512
+                  }
+                }
+              ]
+            },
+            "in_set": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": ["string", "integer", "number", "boolean"]
+              }
+            },
+            "hashes": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "string",
+                "pattern": "^[0-9a-fA-F]{64}$"
+              }
+            },
+            "parent_names": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              }
+            },
+            "child_names": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              }
+            },
+            "case_insensitive": {
+              "type": "boolean"
+            },
+            "negate": {
+              "type": "boolean"
+            }
+          }
+        },
+        "rationale": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024,
+          "pattern": "\\S"
+        }
+      }
+    }
+  }
+}

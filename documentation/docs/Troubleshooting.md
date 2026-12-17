@@ -1,6 +1,6 @@
 # Troubleshooting
 
-This guide helps diagnose and resolve common runtime, permission, cache, CLI, HTTP workbench, and TUI issues in VulnParse-Pin **v2.1.2**.
+This guide helps diagnose and resolve common runtime, permission, cache, CLI, GitOps overlay, VEX, HTTP workbench, MCP, and TUI issues in VulnParse-Pin **v2.2.0**.
 
 ## Fast Triage Flow
 
@@ -11,7 +11,7 @@ This guide helps diagnose and resolve common runtime, permission, cache, CLI, HT
 
 ---
 
-## v2.1.2 Common Issues & Fixes
+## v2.2.0 Common Issues & Fixes
 
 ### 1. DuckDB `.vpp.db` Symlink or Permission (`0o600` / `0o700`) Errors
 
@@ -32,7 +32,7 @@ This guide helps diagnose and resolve common runtime, permission, cache, CLI, HT
 - `PermissionError` or path policy errors when running write-capable commands such as `vpp scan`, `vpp demo`, `vpp defer`, `vpp intel sync`, or `vpp ml calibrate`/`train` in containers (`--read-only` rootfs), restricted CI runners, or systemd services where `$HOME` / `~/.local/share` is non-writable.
 
 **Behavior & Fixes:**
-- **Read-only subcommands automatically fall back:** `vpp export`, `vpp diff`, `vpp simulate`, `vpp verify`, `vpp assets audit`, `vpp intel status`, and `vpp ml status` automatically fall back to packaged default configs and stderr logging when `$HOME` or `XDG_DATA_HOME` is read-only (while still failing closed if any existing config file is a symlink or contains corrupt YAML/JSON).
+- **Read-only subcommands automatically fall back:** `vpp ui`, `vpp export`, `vpp diff`, `vpp simulate`, `vpp verify`, `vpp assets audit`, `vpp intel status`, and `vpp ml status` automatically fall back to packaged default configs and stderr logging when `$HOME` or `XDG_DATA_HOME` is read-only (while still failing closed if any existing config file is a symlink or contains corrupt YAML/JSON). `vpp ui` also starts cleanly against read-only `--db` and `--decisions` targets while blocking interactive `f` deferral writes on read-only workspaces.
 - **Write-capable commands (`scan`, `demo`, `defer`, `intel sync`, `ml calibrate`/`train`):** Pass `--portable` (`-P`) or set `VULNPARSE_PIN_PORTABLE=1` inside a writable working directory so VulnParse-Pin writes configs, caches, and logs under `./data`.
 - Alternatively, mount a writable volume and set `HOME=/work` or `XDG_DATA_HOME=/work/xdg`.
 - Note: `vpp verify <runmanifest.json>` is **strictly read-only by default** and does not write to `$HOME` or `XDG_DATA_HOME` unless you explicitly pass a custom `--log-file`.
@@ -40,7 +40,7 @@ This guide helps diagnose and resolve common runtime, permission, cache, CLI, HT
 ### 3. `vpp intel status` HMAC, World-Writable, or Checksum Diagnostics
 
 **Symptoms:**
-- `vpp intel status` reports `integrity=world-writable`, `integrity=tampered`, `integrity=no-signature`, `integrity=missing-checksum`, or `integrity=symlink`.
+- `vpp intel status` reports `integrity=world-writable`, `integrity=tampered`, `integrity=no-signature`, `integrity=missing-checksum`, `integrity=symlink`, `integrity=unreadable`, `integrity=non-regular`, or `integrity=unexpected-sidecar`.
 
 **Diagnosis:**
 
@@ -52,10 +52,16 @@ vpp intel status --json
 | Reported `health` | Meaning & Fix |
 | --- | --- |
 | `world-writable` | Cache file or `.sig.json` has group/other-writable (`o+w`) permissions. Fix permissions (`chmod 600 <file>`) or delete and re-sync (`vpp intel sync --refresh`). |
+| `unreadable` | Cache file or `.sig.json` has `0o000` (no read bits, enforced even under UID 0). Fix permissions (`chmod 600 <file>`) or delete and re-sync (`vpp intel sync --refresh`). |
+| `non-regular` | Cache path, sidecar, or `.sig.json` is a FIFO/socket/directory rather than a regular file. Remove the non-regular target and re-sync (`vpp intel sync --refresh`). |
+| `unexpected-sidecar` | An unverified SQLite `-wal`, `-shm`, or `-journal` sidecar exists at rest (including orphan sidecars without a `.sqlite3` file). Remove the unexpected sidecar files and re-sync (`vpp intel sync --refresh`). |
 | `tampered` | File digest mismatch, or `VP_SQLITE_HMAC_KEY` / `VP_FEED_CACHE_HMAC_KEY` is set/unset differently from when the cache was created. Export the matching key or re-sync with `vpp intel sync --refresh`. |
 | `no-signature` / `missing-checksum` | Sidecar `.sig.json` or `.sha256` is missing. Re-sync (`vpp intel sync --refresh`) or pass `--allow-regen` if local sidecar regeneration is acceptable. |
 | `symlink` | Cache file or sidecar is a symlink. Replace with a real file via `vpp intel sync --refresh`. |
-| `corrupt` | SQLite index table could not be queried. Remove the corrupt `.sqlite3` file and re-run `vpp intel sync --refresh`. |
+| `corrupt` | SQLite index table failed `PRAGMA quick_check` or could not be queried. Remove the corrupt `.sqlite3` file and re-run `vpp intel sync --refresh`. |
+
+> [!NOTE]
+> Security hard-fail states (`symlink`, `non-regular`, `world-writable`, `unreadable`, and `unexpected-sidecar`) always fail closed even when `--refresh`, `--refresh-cache`, or `--allow-regen` is passed—clean up or fix the file state before re-syncing.
 
 ### 4. Large Scan Rejected (`> 500 MiB` / `--allow-large`)
 
@@ -93,8 +99,8 @@ vpp intel status --json
 - `vpp diff` prints the delta summary and exits with code `2`.
 - `vpp assets audit` prints coverage and shadow/stale-rule counts and exits with code `2`.
 
-**Cause:**
-- Exit code `2` from `vpp diff --fail-on <p1|p2|kev|pre-kev|stale-assumption>` or `vpp assets audit --fail-on <shadow|stale-rules|any>` is an intentional **policy/drift gate trigger** (for example, a deferred CVE entered CISA KEV, crossed EPSS thresholds, triggered a Pre-KEV breakout alert, or an unmatched shadow asset / stale `assets.yaml` rule appeared), whereas exit code `1` indicates a runtime, missing-DB, or invalid-run error.
+- **Cause:**
+  - Exit code `2` from `vpp diff --fail-on <p1|p2|kev|pre-kev|stale-assumption|handoff-unverified|triage-unverified>` or `vpp assets audit --fail-on <shadow|stale-rules|any>` is an intentional **policy/drift gate trigger** (for example, a deferred CVE entered CISA KEV, crossed EPSS thresholds, triggered a Pre-KEV breakout alert, a remediation handoff failed closed-loop verification, a BOD 26-04 3-day finding lacks verified `CLEAN_NO_IOC_DETECTED` forensic triage, or an unmatched shadow asset / stale `assets.yaml` rule appeared), whereas exit code `1` indicates a runtime, missing-DB, or invalid-run error.
 
 **Fix:**
 - Inspect `--output-pr-comment` / `--output-json` (for `vpp diff`) or `--output-md` / `--json` (for `vpp assets audit`) to review invalidated deferrals, Pre-KEV breakouts, or unmatched shadow assets.
@@ -166,20 +172,23 @@ vpp intel status --json
 - **Nmap port-only XML vs. `--nmap`:** Passing `nmap.xml` positionally (`vpp scan nmap.xml`) emits `Informational` open-port findings; pass `--nmap nmap.xml` alongside primary Nessus/Qualys/Trivy/Nuclei scans to enrich exposure and open-port tiebreaking.
 - **Signed webhook fails closed:** Setting `--webhook-endpoint` (or `webhook.enabled: true`) without `VP_WEBHOOK_HMAC_KEY` exported fails closed rather than sending unsigned payloads. Export `VP_WEBHOOK_HMAC_KEY` before running `vpp scan`.
 
-### 12. `vpp gui` and `vpp mcp` HTTP `401` / `403` / `415` / `501` Errors
+### 12. `vpp gui` and `vpp mcp` HTTP `401` / `403` / `409` / `415` / `501` & `--allowed-host` / `--mcp-scopes` Errors
 
 **Symptoms:**
-- HTTP client or browser requests to `vpp gui` or `vpp mcp --transport streamable-http` fail with `401`, `403`, `415`, or `501`, or startup refuses a non-loopback `--host`.
+- HTTP client or browser requests to `vpp gui` or `vpp mcp --transport streamable-http` fail with `401`, `403`, `409`, `415`, or `501`, startup refuses a non-loopback or wildcard `--host`, or an MCP tool call is denied by `--mcp-scopes`.
 
 **Causes & Fixes:**
-- **Startup refuses non-loopback `--host`:** Binding outside loopback (`127.0.0.1`, `::1`, `localhost`) requires `--auth-token-env <ENV_VAR>` pointing to an environment variable at least `16` characters long.
+- **Startup refuses non-loopback or wildcard `--host`:** Binding outside loopback (`127.0.0.1`, `::1`, `localhost`) requires `--auth-token-env <ENV_VAR>` pointing to an environment variable at least `16` characters long. Binding to an unspecified wildcard address (`0.0.0.0` or `::`) additionally fails closed unless you pass at least one `--allowed-host <HOST>` entry authorizing the expected hostname(s) or IP(s).
 - **`401 Unauthorized`:** Missing or incorrect `Authorization: Bearer <token>` header when `--auth-token-env` is active.
 - **`403 Forbidden`:**
-  - `Host` header does not match the bound host/port (DNS-rebinding protection).
-  - `Origin` header is present and does not match the bound origin/port (CSWSH protection).
-  - Missing or mismatched `X-VPP-CSRF` header on `POST /api/rpc` in `vpp gui`.
-  - Write-gated operation (`gui_propose_deferral` or `gui_promote_shadow_asset`) invoked without `--allow-write` on `vpp gui`.
-- **`415 Unsupported Media Type`:** `POST /api/rpc` (`vpp gui`) or `POST /mcp` (`vpp mcp`) received a `Content-Type` other than `application/json`.
+  - `Host` header does not match the bound host/port or `--allowed-host` allowlist (DNS-rebinding protection).
+  - `Origin` or `Referer` header does not match the bound origin/port or `--allowed-host` allowlist (or `Origin` is missing on mutating `/api/handoff/create` or `/api/assets/promote` browser requests).
+  - `Sec-Fetch-Site` header is `cross-site` (or is not `same-origin` / `none` on mutating requests).
+  - Missing or mismatched `X-VPP-CSRF` header on mutating `vpp gui` `POST` endpoints.
+  - Write-gated operation (`gui_propose_deferral`, `gui_promote_shadow_asset`, or `gui_create_handoff`) invoked without `--allow-write` on `vpp gui`.
+- **`409 Conflict` (Optimistic Concurrency Control):** Another user, tab, or CI run modified `assets.yaml`/`assets.d/` or `decisions.yaml`/`decisions.d/` after you loaded it, so your `If-Match` header or `expected_*_sha256` digest no longer matches the file(s) on disk. Inspect the `ETag` / `current_sha256` field returned in the `409` response, reload the latest state in the GUI (or re-read the file SHA-256 before passing `vpp defer --expected-sha256`), and retry cleanly.
+- **`--mcp-scopes` denied errors:** Passing `--mcp-scopes` restricts which MCP tools are exposed (`read,export,handoff,defer,scan,triage`). Any write scope (`export`, `handoff`, `defer`, `scan`, `triage`) fails closed at startup if `--allow-write` is omitted, and invoking a tool outside the active scope set (for example calling `vpp_create_handoff` or `vpp_create_triage_plan` when only `--mcp-scopes read,defer` is active) returns tool-disabled (`-32601`). Add the required scope alongside `--allow-write` only when needed.
+- **`415 Unsupported Media Type`:** `POST /api/rpc`, `/api/handoff/create`, `/api/assets/promote` (`vpp gui`), or `POST /mcp` (`vpp mcp`) received a `Content-Type` other than `application/json`.
 - **`501 Not Implemented`:** Request included `Transfer-Encoding` (chunked/encoded request bodies are intentionally rejected; send a fixed `Content-Length` instead).
 
 ### 13. `vpp assets` Errors (`64 MiB` Cap, `--column-map`, Positional Args)
@@ -195,21 +204,50 @@ vpp intel status --json
 - **`--target-risk-pct requires --goal risk-pct`:** `--target-risk-pct` is only valid when paired with `--goal risk-pct` (and must be in `(0.0, 100.0]`; omitting it with `--goal risk-pct` defaults to `80.0%`).
 - **`--top must be between 1 and 500`:** Pass a positive integer `1..500` to `--top`. (If no selector flags are passed at all, `vpp simulate` defaults to `--top 3` at runtime.)
 
+### 15. GitOps `assets.d/` & `decisions.d/` Duplicate ID or Size-Cap Conflicts
+
+**Symptoms:**
+- `Conflicting decision id '...' between decisions fragments` or `Conflicting duplicate decision id '...' found in multiple fragments`
+- `Conflicting asset rule id '...' between assets fragments` or `Conflicting defaults key '...' between assets fragments`
+- `... exceeds 33554432 byte limit` (`32 MiB`) or `... directory exceeds 67108864 byte aggregate limit` (`64 MiB`)
+
+**Cause & Fixes:**
+- Overlay directories reject conflicting duplicate `id` entries, conflicting `defaults` keys across fragments, symlinks/subdirectories, and oversized fragments (`> 32 MiB` per file or `> 64 MiB` total directory) fail-closed instead of guessing a winner.
+- Keep each `id` unique across all `.yaml`/`.yml` files in `assets.d/` or `decisions.d/` (and define shared `defaults` in a single fragment), or remove the duplicate fragment file before re-running.
+
+### 16. VEX `not_affected` Statement Did Not Suppress a Finding (`VEX_CONFLICT_OVERRIDE`)
+
+**Symptoms:**
+- A finding remains active (`P1` / `P1B` / `P2`) even though `--vex` included a `not_affected` statement, and reports or `ledger_events` show `VEX_CONFLICT_OVERRIDE` or `advisory_incomplete`.
+
+**Cause & Fixes:**
+- **Statutory & exploit conflict (`VEX_CONFLICT_OVERRIDE`):** By design, a vendor `not_affected` claim never suppresses a CVE that is active in CISA KEV, triggers `BOD 26-04` statutory `P1` conditions, or has corroborating `active_dast` / verified exploit evidence. The claim is preserved in the audit trail while keeping the finding active for remediation.
+- **Incomplete `not_affected` statement (`advisory_incomplete`):** OpenVEX and CycloneDX `not_affected` statements must include both a valid `justification` and an `impact_statement` to suppress non-conflicting findings; otherwise they are recorded as non-suppressing advisories.
+
+### 17. BOD 26-04 3-Day Waiver Invalidated (`forensic_triage_*`) or `--collection-workspace` / `--require-hmac` Errors
+
+**Symptoms & Fixes:**
+- **`forensic_triage_missing` / `forensic_triage_unregistered` / `forensic_triage_not_clean` / `forensic_triage_digest_mismatch` / `forensic_triage_scope_mismatch`:** Under `--profile bod-26-04`, `3-day + Forensic Triage` waivers require `forensic_evidence` backed by a verified `CLEAN_NO_IOC_DETECTED` record in DuckDB `triage_runs` for the current `run_id`. Run `vpp triage plan --db .vpp.db`, collect artifacts pre-patch, run `vpp triage pack --db .vpp.db` (and `vpp triage verify --db .vpp.db`), and attach the verified bundle via `vpp defer --triage-manifest <path> --asset-id <asset_id>` or `vpp triage pack --emit-decision-fragment decisions.d/`.
+- **`--collection-workspace` / `-WorkspaceDir` / `--workspace-dir` rejected:** Collector workspaces must be absolute, non-symlink/non-reparse paths outside OS system directories (`/`, `/bin`, `/etc`, `/usr`, `\windows`, `\system32`, etc.) with sufficient disk headroom (`--min-free-mb`, default `512`).
+- **`--require-hmac` verification failure:** Ensure `VP_TRIAGE_HMAC_KEY` (or the variable named by `--triage-hmac-env`) is exported during both `vpp triage pack` and `vpp triage verify` / `vpp verify` / `vpp defer`.
+
 ---
 
 ## General Input & Performance Checks
 
 ### Input Not Detected or Unsupported
 
-1. Confirm the file is a supported format (`nessus-xml`, `openvas-xml`, `qualys-xml`, `nmap-xml`, `sarif-2.1.0`, `nuclei-jsonl`, `nessus-csv`, `qualys-csv`).
-2. Check for truncated XML/SARIF exports or unexpected root tags.
-3. Use `--show-ingestion-summary` and `--log-level INFO` to inspect parser selection and ingestion confidence. See [Detection and Parsing](Detection%20and%20Parsing.md).
+1. Confirm the file is a supported format (`nessus-xml`, `openvas-xml`, `qualys-xml`, `nmap-xml`, `sarif-2.1.0`, `ocsf`, `nuclei-jsonl`, `nessus-csv`, `qualys-csv`).
+2. For OCSF `.gz` inputs, ensure the compressed payload is valid JSON/JSONL (`class_uid` `2002` or `2003`) and does not exceed the `512 MiB` default decompression cap (`50 GiB` with `--allow-large`) or `100x` compression ratio guard.
+3. Check for truncated XML/SARIF/OCSF exports or unexpected root tags.
+4. Use `--show-ingestion-summary` and `--log-level INFO` to inspect parser selection and ingestion confidence. See [Detection and Parsing](Detection%20and%20Parsing.md).
 
-### Slow Processing on Large Workloads
+### Slow Processing or Memory Pressure on Large Workloads
 
 1. Pass `--log-level WARNING` or `ERROR` to avoid excessive log I/O on 100k+ findings.
-2. Keep local intel caches warm via `vpp intel sync` before running `--offline` scans.
-3. Validate host memory and throughput expectations against `benchmarks/bench_scale.py` and [Benchmarks](Benchmarks.md).
+2. Tune DuckDB memory and concurrency explicitly with `VPP_DUCKDB_MEMORY_LIMIT` (for example `4GiB` or `512MB`) and `VPP_DUCKDB_THREADS` (for example `4`, valid range `1..256`) when running in constrained containers or high-core hosts.
+3. Keep local intel caches warm via `vpp intel sync` before running `--offline` scans.
+4. Validate host memory and throughput expectations against `benchmarks/bench_scale.py` and [Benchmarks](Benchmarks.md).
 
 ## Useful Diagnostic Commands
 
@@ -236,6 +274,8 @@ Include:
 - [Usage](Usage.md)
 - [Installation](Installation.md)
 - [Workflow Examples](Workflow%20Examples.md)
+- [Remediation Handoff and GitOps Workflows](Remediation%20Handoff%20and%20GitOps%20Workflows.md)
+- [Accuracy and Validation Benchmarks](Accuracy%20and%20Validation%20Benchmarks.md)
 - [Deployment Options](Deployment%20Options.md)
 - [RunManifest Overview](RunManifest.md)
 - [Upgrade and Migration](Upgrade%20and%20Migration.md)

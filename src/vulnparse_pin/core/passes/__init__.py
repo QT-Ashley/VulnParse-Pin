@@ -35,6 +35,7 @@ def run_v2_duckdb_pipeline(
     profile: Optional[str] = None,
     nmap_path: Optional[str] = None,
     decisions_registry: Optional["DecisionsRegistry"] = None,
+    vex_registry: Optional[Any] = None,
     now_utc: Optional[Any] = None,
     scan: Optional[ScanResult] = None,
     ml_mode: Optional[str] = None,
@@ -54,17 +55,32 @@ def run_v2_duckdb_pipeline(
         else:
             from vulnparse_pin.ml import resolve_ml_policy
             eff_ml_pol = resolve_ml_policy(cfg_bundle, ctx=ctx, cli_mode=norm_mode)
+
+    services = getattr(ctx, "services", None)
+    eff_vex = (
+        vex_registry
+        if vex_registry is not None
+        else (getattr(ctx, "vex_registry", None) or getattr(services, "vex_registry", None))
+    )
+    db = getattr(ctx, "db", None) or getattr(services, "db", None)
+    run_id = getattr(ctx, "run_id", None) or getattr(services, "run_id", None)
+    if eff_vex is not None and db is not None and run_id is not None and not bool(getattr(db, "read_only", False)):
+        from vulnparse_pin.core.passes.Triage.triage_pass import _persist_vex_registry_to_db
+
+        _persist_vex_registry_to_db(db, str(run_id), eff_vex)
+
     passes: List[Pass] = []
     if nmap_path:
         passes.append(NmapAdapterPass(nmap_source=Path(nmap_path)))
     passes.extend(
         [
             ACIV2Pass(cfg_bundle.topn_config, ml_policy=eff_ml_pol),
-            ScoringV3Pass(cfg_bundle.scoring_policy, ml_policy=eff_ml_pol),
+            ScoringV3Pass(cfg_bundle.scoring_policy, ml_policy=eff_ml_pol, profile=profile),
             TriageDecisionPass(
                 cfg_bundle.triage_policy,
                 profile=profile,
                 decisions_registry=decisions_registry,
+                vex_registry=eff_vex,
                 now_utc=now_utc,
             ),
             RemediationPass(),

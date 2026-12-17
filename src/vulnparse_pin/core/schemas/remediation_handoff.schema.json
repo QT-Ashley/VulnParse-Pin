@@ -1,0 +1,364 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://vulnparse-pin.local/schemas/remediation_handoff.schema.json",
+  "title": "VulnParse-Pin Remediation Handoff Contract (RemediationHandoff@1.0)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "handoff_id",
+    "created_at_utc",
+    "vpp_version",
+    "run_id",
+    "manifest_digest",
+    "profile",
+    "content_trust",
+    "sanitization_audit",
+    "selector",
+    "actions",
+    "projected_impact",
+    "verification_contract",
+    "integrity"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "RemediationHandoff@1.0"
+    },
+    "handoff_id": {
+      "type": "string",
+      "pattern": "^hof_v1_[0-9a-f]{16}$"
+    },
+    "created_at_utc": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?Z$"
+    },
+    "vpp_version": {
+      "type": "string",
+      "minLength": 1
+    },
+    "run_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "manifest_digest": {
+      "type": ["string", "null"]
+    },
+    "profile": {
+      "type": "string",
+      "minLength": 1
+    },
+    "content_trust": {
+      "const": "untrusted_scanner_fields_sanitized"
+    },
+    "sanitization_audit": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "stripped_ansi_sequences": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "stripped_bidi_or_format_chars": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "stripped_control_chars": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "escaped_fences": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "truncated_fields": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "flagged_injection_markers": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "selector": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "mode",
+        "action_ids",
+        "goal",
+        "top_n",
+        "target_risk_pct"
+      ],
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": ["action_ids", "goal", "top_n"]
+        },
+        "action_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "goal": {
+          "type": ["string", "null"],
+          "enum": ["clear-kev", "clear-p1", "clear-3day", "clear-pre-kev", "risk-pct", null]
+        },
+        "top_n": {
+          "type": ["integer", "null"],
+          "minimum": 1
+        },
+        "target_risk_pct": {
+          "type": ["number", "null"],
+          "exclusiveMinimum": 0,
+          "maximum": 100
+        }
+      }
+    },
+    "actions": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/HandoffAction"
+      }
+    },
+    "projected_impact": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "actions_selected",
+        "findings_closed",
+        "assets_touched",
+        "kev_cleared",
+        "p1_cleared",
+        "pre_kev_cleared",
+        "risk_reduced",
+        "total_active_risk",
+        "risk_reduction_pct"
+      ],
+      "properties": {
+        "actions_selected": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "findings_closed": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "assets_touched": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "kev_cleared": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "p1_cleared": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "pre_kev_cleared": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "risk_reduced": {
+          "type": "number",
+          "minimum": 0
+        },
+        "total_active_risk": {
+          "type": "number",
+          "minimum": 0
+        },
+        "risk_reduction_pct": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100
+        }
+      }
+    },
+    "verification_contract": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "expected_closed_finding_ids",
+        "touched_asset_ids",
+        "expected_risk_reduced",
+        "disallow_new_p1_or_kev_on_touched_assets"
+      ],
+      "properties": {
+        "expected_closed_finding_ids": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "touched_asset_ids": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "expected_risk_reduced": {
+          "type": "number",
+          "minimum": 0
+        },
+        "disallow_new_p1_or_kev_on_touched_assets": {
+          "type": "boolean",
+          "const": true
+        }
+      }
+    },
+    "integrity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "canonical_alg",
+        "payload_sha256"
+      ],
+      "dependentRequired": {
+        "signature_alg": ["hmac_sha256"],
+        "hmac_sha256": ["signature_alg"]
+      },
+      "properties": {
+        "canonical_alg": {
+          "const": "sha256"
+        },
+        "payload_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "signature_alg": {
+          "const": "hmac-sha256"
+        },
+        "hmac_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    }
+  },
+  "$defs": {
+    "HandoffAction": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "action_id",
+        "rank",
+        "action_type",
+        "target_key",
+        "title",
+        "summary",
+        "finding_ids",
+        "asset_ids",
+        "cves",
+        "package_purls",
+        "file_locations",
+        "service_ports",
+        "sla_bucket",
+        "kev_count",
+        "p1_count",
+        "p2_count",
+        "pre_kev_count",
+        "operational_risk_reduced"
+      ],
+      "properties": {
+        "action_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "rank": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "action_type": {
+          "type": "string",
+          "minLength": 1
+        },
+        "target_key": {
+          "type": "string",
+          "minLength": 1
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1
+        },
+        "summary": {
+          "type": "string"
+        },
+        "finding_ids": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "asset_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "cves": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "package_purls": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "file_locations": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "service_ports": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "sla_bucket": {
+          "type": ["string", "null"]
+        },
+        "kev_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "p1_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "p2_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "pre_kev_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "operational_risk_reduced": {
+          "type": "number",
+          "minimum": 0
+        }
+      }
+    }
+  }
+}

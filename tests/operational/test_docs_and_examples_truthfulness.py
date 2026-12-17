@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import re
 import shlex
@@ -57,16 +58,30 @@ def _collect_mkdocs_nav_paths(node: object) -> List[str]:
     return paths
 
 
-def _parser_flag_catalog() -> Dict[str, Set[str]]:
+def _parser_flag_catalog() -> Tuple[Dict[str, Set[str]], Dict[str, Dict[str, Set[str]]]]:
     _, subparsers_map = build_parser()
     catalog: Dict[str, Set[str]] = {}
+    nested_catalog: Dict[str, Dict[str, Set[str]]] = {}
     for subcommand, subparser in subparsers_map.items():
         opts: Set[str] = set()
+        nested_map: Dict[str, Set[str]] = {}
         for action in subparser._actions:
             for opt in action.option_strings:
                 opts.add(opt)
+            if isinstance(action, argparse._SubParsersAction) and isinstance(action.choices, dict):
+                for nested_name, nested_parser in action.choices.items():
+                    n_opts: Set[str] = set(opts)
+                    for n_action in nested_parser._actions:
+                        for n_opt in n_action.option_strings:
+                            n_opts.add(n_opt)
+                    nested_map[str(nested_name)] = n_opts
         catalog[subcommand] = opts
-    return catalog
+        if nested_map:
+            # Ensure top-level flags added after add_subparsers are merged into nested entries too.
+            nested_catalog[subcommand] = {
+                n_name: (n_opts | opts) for n_name, n_opts in nested_map.items()
+            }
+    return catalog, nested_catalog
 
 
 def _strip_code_from_markdown(text: str) -> str:
@@ -227,7 +242,7 @@ def test_zero_broken_relative_markdown_links() -> None:
 
 def test_cli_truthfulness_against_build_parser() -> None:
     """All fenced vpp <subcommand> commands and --long-flags in docs/README/examples exist in build_parser()."""
-    flag_catalog = _parser_flag_catalog()
+    flag_catalog, nested_catalog = _parser_flag_catalog()
     unknown_items: List[Tuple[str, str, str]] = []
 
     md_targets = [README_PATH] + sorted(DOCS_ROOT.rglob("*.md"))
@@ -250,7 +265,28 @@ def test_cli_truthfulness_against_build_parser() -> None:
                 continue
 
             valid_flags = flag_catalog[subcommand]
-            for token in rest_tokens:
+            check_tokens = rest_tokens
+            if subcommand in nested_catalog:
+                nested_map = nested_catalog[subcommand]
+                first_non_flag_idx = next(
+                    (idx for idx, tok in enumerate(rest_tokens) if not tok.startswith("-")),
+                    None,
+                )
+                if first_non_flag_idx is not None:
+                    nested_cmd = rest_tokens[first_non_flag_idx]
+                    if nested_cmd not in nested_map:
+                        unknown_items.append(
+                            (
+                                source_rel,
+                                f"unknown nested subcommand '{subcommand} {nested_cmd}'",
+                                " ".join(rest_tokens),
+                            )
+                        )
+                        continue
+                    valid_flags = nested_map[nested_cmd]
+                    check_tokens = rest_tokens[:first_non_flag_idx] + rest_tokens[first_non_flag_idx + 1 :]
+
+            for token in check_tokens:
                 if not token.startswith("--") or token == "--":
                     continue
                 flag_name = token.split("=", 1)[0]

@@ -5,15 +5,137 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import inspect
+import io
 import json
 from pathlib import Path
 from typing import Any, Callable, Optional, Sequence, Tuple, Type
+import zlib
 
 if False:  # TYPE_CHECKING
     from vulnparse_pin.core.classes.dataclass import RunContext
 
 
 _SNIFF_READ_BYTES = 65_536
+_GZIP_MAGIC = b"\x1f\x8b"
+
+
+def _decompress_gzip_head_bounded(raw_head: bytes, limit: int = _SNIFF_READ_BYTES) -> Optional[bytes]:
+    """Bounded gzip head decompressor (<= limit bytes) safe against decompression bombs."""
+    if not raw_head or not raw_head.startswith(_GZIP_MAGIC) or limit < 1:
+        return None
+    out = bytearray()
+    pending = raw_head
+    members = 0
+    try:
+        while pending and len(out) < limit and members < 16:
+            if not pending.startswith(_GZIP_MAGIC):
+                break
+            dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
+            chunk = dec.decompress(pending, limit - len(out))
+            if chunk:
+                out.extend(chunk)
+            while dec.unconsumed_tail and len(out) < limit:
+                more = dec.decompress(dec.unconsumed_tail, limit - len(out))
+                if not more:
+                    break
+                out.extend(more)
+            if len(out) < limit and not dec.eof:
+                tail = dec.flush(limit - len(out))
+                if tail:
+                    out.extend(tail)
+            members += 1
+            if dec.eof and dec.unused_data:
+                pending = dec.unused_data
+            else:
+                break
+    except zlib.error:
+        return None
+    return bytes(out[:limit])
+
+
+def _trim_incomplete_utf8_tail(data: bytes) -> bytes:
+    if not data:
+        return data
+    n = len(data)
+    i = n - 1
+    while i >= max(0, n - 4) and (data[i] & 0xC0) == 0x80:
+        i -= 1
+    if i >= max(0, n - 4) and data[i] >= 0xC0:
+        b = data[i]
+        expected_len = (
+            2 if (b & 0xE0) == 0xC0 else 3 if (b & 0xF0) == 0xE0 else 4 if (b & 0xF8) == 0xF0 else 1
+        )
+        if n - i < expected_len:
+            return data[:i]
+    return data
+
+
+def _head_has_verified_sarif_structure(head: bytes) -> bool:
+    """
+    Verify top-level SARIF structure within bounded head bytes without relying on raw substring hits.
+
+    Returns True only when a top-level `$schema` matches SARIF or a top-level `runs` array is paired
+    with SARIF `"version": "2.1.0"` or a `runs[i].tool.driver` object.
+    """
+    if b'"$schema"' not in head and b'"runs"' not in head:
+        return False
+
+    try:
+        parsed = json.loads(head.decode("utf-8"))
+    except Exception:
+        parsed = None
+    else:
+        if not isinstance(parsed, dict):
+            return False
+        schema_val = parsed.get("$schema")
+        if isinstance(schema_val, str) and "sarif" in schema_val.lower():
+            return True
+        runs_val = parsed.get("runs")
+        if isinstance(runs_val, list):
+            ver_val = parsed.get("version")
+            if isinstance(ver_val, str) and ver_val.strip() == "2.1.0":
+                return True
+            for run_item in runs_val:
+                if (
+                    isinstance(run_item, dict)
+                    and isinstance(run_item.get("tool"), dict)
+                    and isinstance(run_item["tool"].get("driver"), dict)
+                ):
+                    return True
+        return False
+
+    # Truncated head (>64 KiB JSON document): stream-parse structurally with ijson when available
+    try:
+        import ijson
+        from ijson.common import IncompleteJSONError
+    except ImportError:
+        return False
+
+    clean = _trim_incomplete_utf8_tail(head)
+    saw_sarif_schema = False
+    saw_version_210 = False
+    saw_runs = False
+    saw_driver = False
+    try:
+        for prefix, event, value in ijson.parse(io.BytesIO(clean)):
+            if prefix == "$schema" and event == "string" and "sarif" in str(value).lower():
+                saw_sarif_schema = True
+                break
+            if prefix == "version" and event == "string" and str(value).strip() == "2.1.0":
+                saw_version_210 = True
+            elif prefix == "runs" and event == "start_array":
+                saw_runs = True
+            elif prefix == "runs.item.tool.driver" and event == "start_map":
+                saw_driver = True
+            if saw_runs and (saw_version_210 or saw_driver):
+                break
+    except IncompleteJSONError as exc:
+        if "premature eof" not in str(exc).lower():
+            return False
+    except Exception:
+        return False
+
+    return bool(saw_sarif_schema or (saw_runs and (saw_version_210 or saw_driver)))
 
 
 @dataclass(frozen=True)
@@ -135,6 +257,16 @@ class SchemaDetector:
         if not raw_head:
             return "unknown"
 
+        # Handle gzip-compressed inputs safely by decompressing at most _SNIFF_READ_BYTES
+        if raw_head.startswith(_GZIP_MAGIC):
+            decompressed = _decompress_gzip_head_bounded(raw_head, limit=_SNIFF_READ_BYTES)
+            if not decompressed:
+                return "unknown"
+            gz_head = decompressed[3:].lstrip() if decompressed.startswith(b"\xef\xbb\xbf") else decompressed.lstrip()
+            if gz_head.startswith((b"{", b"[")):
+                return "gz"
+            return "unknown"
+
         # Handle UTF-32 BOM before UTF-16 BOM (UTF-32LE starts with \xff\xfe\x00\x00)
         if raw_head.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
             try:
@@ -196,14 +328,9 @@ class SchemaDetector:
                     except Exception:
                         pass
 
-            lowered = head.lower()
             if suffix == ".sarif":
                 return "sarif"
-            if b'"runs"' in head and (
-                b'"2.1.0"' in head
-                or b"sarif" in lowered
-                or (b'"tool"' in head and b'"driver"' in head)
-            ):
+            if _head_has_verified_sarif_structure(head):
                 return "sarif"
             return "json"
 

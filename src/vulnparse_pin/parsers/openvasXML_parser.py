@@ -43,6 +43,12 @@ _normalize_cvss_vector = normalize_cvss_vector
 _is_ip = is_ip_address
 
 
+def _local_name(tag: str) -> str:
+    if not tag:
+        return ""
+    return str(tag).split("}")[-1].strip()
+
+
 class OpenVASXMLParser(BaseParser):
     NAME = "openvas-xml"
 
@@ -149,30 +155,38 @@ class OpenVASXMLParser(BaseParser):
         dropped = 0
         scan_date: Optional[str] = None
         scan_name: Optional[str] = None
+        root_seen = False
         inside_result = False
 
         try:
             with self._open_read(path, self.ctx, mode="rb", label="OpenVAS XML") as fh:
                 for event, elem in safe_iterparse(fh, events=("start", "end")):
                     tag = elem.tag if isinstance(elem.tag, str) else ""
+                    local_tag = _local_name(tag)
 
                     if event == "start":
-                        if tag == "report":
+                        if not root_seen:
+                            root_seen = True
+                            if local_tag not in _GVM_ROOT_TAGS:
+                                raise ValueError(
+                                    f"OpenVAS XML missing expected root tag. got={local_tag or tag}"
+                                )
+                        if local_tag == "report":
                             rid = elem.get("id")
                             if rid and (scan_name is None or scan_name == "SENTINEL:Not_Found"):
                                 scan_name = rid
-                        elif tag == "result":
+                        elif local_tag == "result":
                             inside_result = True
                         continue
 
                     # event == "end"
-                    if tag == "creation_time" and not inside_result and not scan_date:
+                    if local_tag == "creation_time" and not inside_result and not scan_date:
                         ct = (elem.text or "").strip()
                         if ct:
                             scan_date = ct
-                    elif tag in {"ports", "tls_certificates", "host"} and not inside_result:
+                    elif local_tag in {"ports", "tls_certificates", "host"} and not inside_result:
                         prune_element(elem)
-                    elif tag == "result":
+                    elif local_tag == "result":
                         inside_result = False
                         rec = self._extract_result_record(elem)
                         prune_element(elem)
@@ -185,6 +199,9 @@ class OpenVASXMLParser(BaseParser):
                             batch = []
         except (OSError, etree.XMLSyntaxError) as exc:
             raise ValueError(f"Failed to parse XML: {exc}") from exc
+
+        if not root_seen:
+            raise ValueError("Failed to parse XML: empty document.")
 
         if dropped:
             self.ctx.logger.debug("Dropped '%s' malformed OpenVAS result(s) with no host.", dropped)

@@ -97,7 +97,7 @@ class ConfigSource:
             with fh:
                 fh.write(default_bytes)
                 fh.flush()
-        except Exception:
+        except BaseException:
             if fd_owned:
                 try:
                     os.close(fd)

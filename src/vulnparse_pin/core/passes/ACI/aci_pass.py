@@ -1230,9 +1230,23 @@ class AttackCapabilityInferencePass(Pass):
                 existing_meta["aci_model_id"] = aci_ml_model.artifact.model_id
                 existing_meta["aci_model_sha256"] = aci_ml_model.artifact.sha256
                 existing_meta["aci_model_path"] = str(aci_ml_model.artifact.path)
+                existing_meta["aci_model_provider"] = aci_ml_model.artifact.provider
+                existing_meta["aci_model_onnx_sha256"] = aci_ml_model.artifact.onnx_sha256
+                ml_models_meta = existing_meta.get("ml_models")
+                if not isinstance(ml_models_meta, dict):
+                    ml_models_meta = {}
+                aci_model_entry: Dict[str, Any] = {
+                    "model_id": aci_ml_model.artifact.model_id,
+                    "sha256": aci_ml_model.artifact.sha256,
+                    "path": str(aci_ml_model.artifact.path),
+                    "provider": aci_ml_model.artifact.provider,
+                    "onnx_sha256": aci_ml_model.artifact.onnx_sha256,
+                }
+                ml_models_meta["aci"] = aci_model_entry
+                existing_meta["ml_models"] = ml_models_meta
                 conn.execute(
                     "UPDATE runs SET intel_metadata_json = ? WHERE run_id = ?",
-                    [json.dumps(existing_meta), run_id],
+                    [json.dumps(existing_meta, allow_nan=False), run_id],
                 )
             except Exception:
                 pass

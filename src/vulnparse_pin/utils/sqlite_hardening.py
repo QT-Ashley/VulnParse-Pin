@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 import sqlite3
 import stat
-from typing import Any, Iterator, Optional, Union
+from typing import Any, Iterator, Optional, Tuple, Union
 
 from vulnparse_pin.io.pfhandler import _UMASK_LOCK
 
@@ -39,6 +39,9 @@ def open_sqlite_connection(
         conn.close()
 
 
+SQLITE_JOURNAL_SIDECAR_SUFFIXES: Tuple[str, ...] = ("-wal", "-shm", "-journal")
+
+
 def assert_sqlite_regular_non_symlink(path: Union[str, Path], *, label: str) -> None:
     """Reject symlinked or non-regular SQLite index or signature files even before chmod/open."""
     raw = str(path)
@@ -52,6 +55,31 @@ def assert_sqlite_regular_non_symlink(path: Union[str, Path], *, label: str) -> 
         raise PermissionError(f"Refusing symlink {label}: {raw}")
     if not stat.S_ISREG(st.st_mode):
         raise PermissionError(f"Refusing non-regular {label}: {raw}")
+
+
+def assert_no_sqlite_journal_sidecars(
+    db_path: Union[str, Path],
+    *,
+    label: str,
+    symlink_checker: Any = None,
+) -> None:
+    """
+    Fail closed with PermissionError if any SQLite `-wal`, `-shm`, or `-journal`
+    sidecar exists at rest (rejecting symlinks, non-regular files, and crafted
+    rollback/WAL sidecars that sit outside `.sig.json` coverage).
+    """
+    base = str(db_path)
+    for suffix in SQLITE_JOURNAL_SIDECAR_SUFFIXES:
+        sidecar = f"{base}{suffix}"
+        if not os.path.lexists(sidecar):
+            continue
+        sidecar_label = f"{label} journal sidecar ({suffix})"
+        if callable(symlink_checker):
+            symlink_checker(sidecar, label=sidecar_label)
+        assert_sqlite_regular_non_symlink(sidecar, label=sidecar_label)
+        raise PermissionError(
+            f"Refusing unexpected {label} sidecar at rest ({suffix}): {sidecar}"
+        )
 
 
 def harden_sqlite_permissions(
@@ -106,18 +134,22 @@ def harden_sqlite_permissions(
 def inspect_sqlite_sig_safe(sig_path: Optional[str], *, label: str) -> bool:
     """
     Inspect signature file via `os.lstat` before opening. Raises `PermissionError` on
-    symlink or non-regular signature files; returns False if missing or world-writable.
+    symlink, non-regular, world-writable (`S_IWOTH`), or unreadable (`0o000`) signature
+    files; returns False strictly when missing.
     """
     if not sig_path or not os.path.lexists(sig_path):
         return False
     try:
         st = os.lstat(sig_path)
-    except OSError:
-        return False
+    except OSError as exc:
+        raise PermissionError(f"{label} permission check failed: {exc}") from exc
     if stat.S_ISLNK(st.st_mode):
         raise PermissionError(f"Refusing symlink {label}: {sig_path}")
     if not stat.S_ISREG(st.st_mode):
         raise PermissionError(f"Refusing non-regular {label}: {sig_path}")
-    if os.name != "nt" and bool(st.st_mode & stat.S_IWOTH):
-        return False
+    if os.name != "nt":
+        if bool(st.st_mode & stat.S_IWOTH):
+            raise PermissionError(f"{label} is world-writable; refusing to continue: {sig_path}")
+        if (st.st_mode & 0o444) == 0:
+            raise PermissionError(f"{label} is not readable: {sig_path}")
     return True

@@ -1,6 +1,6 @@
 # Configs
 
-This page is the technical reference for VulnParse-Pin v2.1.2 configuration files, workspace context YAML (`assets.yaml` and `decisions.yaml`), environment variables, and CLI policy overrides.
+This page is the technical reference for VulnParse-Pin v2.2.0 configuration files, workspace context YAML (`assets.yaml`/`assets.d/` and `decisions.yaml`/`decisions.d/`), environment variables, and CLI policy overrides.
 
 ## Configuration Surfaces
 
@@ -10,9 +10,9 @@ VulnParse-Pin separates **engine policy** (user/system defaults) from **engageme
    - `config.yaml` (`version: v2`) — runtime profile, `signal_reliability`, `triage`, `feed_cache`, `enrichment`, `nmap_ctx`, `summary`, `webhook`, `ml`
    - `scoring.json` (`version: v2`) — EPSS v5 breakpoints, Track A/B evidence points, risk bands, multi-CVE decay
    - `tn_triage.json` (`meta.version: "1"`) — `topn` decay/limits, `inference` predicates, and `aci` token rules
-2. **Workspace context configs** (supplied via `--assets` and `--decisions`):
-   - `assets.yaml` (`src/vulnparse_pin/core/schemas/assets.schema.json`) — inventory matching rules (`aliases`, `cidrs`, `hostnames`, `uris`, `images`, `repos`), `criticality`, `internet_facing`, `owner`, `env`, `tags`, and optional inline `decisions`
-   - `decisions.yaml` (`src/vulnparse_pin/core/schemas/decisions.schema.json`) — audit-defensible `deferred`, `accepted`, and `mitigated` entries with expiration and assumption predicates (`vpp defer`)
+2. **Workspace context configs** (supplied via `--assets` and `--decisions` as single YAML files or GitOps overlay directories):
+   - `assets.yaml` or `assets.d/` (`src/vulnparse_pin/core/schemas/assets.schema.json`) — inventory matching rules (`aliases`, `cidrs`, `hostnames`, `uris`, `images`, `repos`), `criticality`, `internet_facing`, `owner`, `env`, `tags`, and optional inline `decisions`
+   - `decisions.yaml` or `decisions.d/` (`src/vulnparse_pin/core/schemas/decisions.schema.json`) — audit-defensible `deferred`, `accepted`, and `mitigated` entries with expiration and assumption predicates (`vpp defer`)
 3. **Runtime controls:** CLI flags (`src/vulnparse_pin/cli/args.py`) and integrity/token environment variables.
 
 > [!NOTE]
@@ -31,9 +31,9 @@ Path layout is resolved by `AppPaths.resolve()` (`src/vulnparse_pin/core/apppath
 
 - `version`: `"v2"` (or legacy `"v1"` auto-projected)
 - `profile`: `"default"` or `"bod-26-04"`
-- `signal_reliability`:
+- `signal_reliability` (4-layer precedence from highest to lowest: `config.yaml` root `signal_reliability` > `config.yaml` `enrichment.signal_reliability` > `scoring.json` `signal_reliability` > built-in defaults):
   - `enabled`: `true`
-  - `weights`: `active_dast: 1.0`, `credentialed_host: 1.0`, `sca_container: 0.90`, `uncredentialed_banner: 0.85`, `static_sast: 0.55`, `network_probe: 0.80`
+  - `weights`: `active_dast: 1.0`, `credentialed_host: 1.0`, `sca_container: 0.90`, `uncredentialed_banner: 0.85`, `cloud_cspm: 0.85`, `static_sast: 0.55`, `network_probe: 0.80` (each weight validated in `[0.0, 2.0]`)
 - `triage`:
   - `default_profile`: `"default"` (or `"bod_26_04"`)
   - `static_sast_p1_cap`: `true` (prevents uncorroborated SAST findings from triggering `P1`)
@@ -51,6 +51,7 @@ Path layout is resolved by `AppPaths.resolve()` (`src/vulnparse_pin/core/apppath
 - `ghsa_token_env`: `"VP_GHSA_TK"` (falls back to `GITHUB_TOKEN`; validated env name and GitHub token prefix)
 - `ghsa_cache`: `sqlite_max_age_hours: 336`, `sqlite_max_rows: 500000`
 - `osv_source`: `null` (overridden by `--osv <PATH>`)
+- `signal_reliability`: optional `{enabled, weights}` fallback block accepted by `config.schema.json` (overridden by root `signal_reliability` in `config.yaml`, and taking precedence over `scoring.json` `signal_reliability`)
 - `confidence`:
   - `model_version`: `"v2"`
   - `max_score`: `100`, `base_scanner`: `35`
@@ -92,28 +93,38 @@ Maps to `ScoringPolicyV2` (`src/vulnparse_pin/core/config_projector.py`):
 
 Controls `TopN@2.0` / `TopNPass` (`decay` starting at `1.0`, non-increasing in `[0, 1]`), exposure inference `rules[].when` predicates validated against `allow_predicates`, and `aci` token/uplift settings (`token_mode`, `disabled_core_tokens`, `min_confidence`, `max_uplift`, `asset_uplift_weight`).
 
-## `assets.yaml` Reference (`assets.schema.json`)
+## `assets.yaml` & `assets.d/` Reference (`assets.schema.json`)
 
-Passed via `vpp scan --assets <PATH>`, `vpp diff --assets <PATH>`, `vpp assets audit --assets <PATH>`, `vpp gui --assets <PATH>`, or `vpp mcp --assets <PATH>` (and generated or maintained with `vpp assets compile|audit|bootstrap`):
+Passed via `vpp scan --assets <PATH>`, `vpp diff --assets <PATH>`, `vpp export --assets <PATH>`, `vpp ui --assets <PATH>`, `vpp assets audit --assets <PATH>`, `vpp gui --assets <PATH>`, or `vpp mcp --assets <PATH>` (and generated or maintained with `vpp assets compile|audit|bootstrap`). `<PATH>` can be either a single `assets.yaml` file or an `assets.d/` overlay directory:
 
 - `version`: `"v1"` | `"v2"`
 - `defaults`: fallback `criticality` (`critical|high|medium|low|null`), `internet_facing` (`boolean|null`), `owner`, `env`, `tags`
 - `rules[]`: ordered pattern entries (`id` required; optional `asset_id`, `aliases[]`, `cidrs[]`, `hostnames[]`, `uris[]`, `images[]`, `repos[]`, `internet_facing` (`boolean|null`), `criticality` (`critical|high|medium|low|null`), `owner`, `env`, `tags`) matched via 5-tier precedence (`alias` -> `exact` -> longest-prefix `cidr` -> `glob` -> `unmatched_shadow`)
-- `decisions[]`: optional inline decision entries evaluated alongside `decisions.yaml`
+- `decisions[]`: optional inline decision entries evaluated alongside `decisions.yaml` / `decisions.d/`
+
+### GitOps Overlay Directory Rules (`assets.d/` & `decisions.d/`)
+
+When `--assets` or `--decisions` points to a directory (`assets.d/` or `decisions.d/`), `discover_yaml_overlay_files()` and the overlay loaders enforce strict deterministic and fail-closed rules:
+
+- **Lexicographic discovery:** Only immediate `.yaml` / `.yml` regular files in the directory are loaded, sorted deterministically in lexicographic filename order. Hidden dotfiles (such as `.vpp.lock`, `.gitkeep`, `.DS_Store`) are skipped, and non-YAML regular files are ignored.
+- **Unconditional symlink & non-regular rejection:** Symlinks, symlink loops, subdirectories, FIFOs, sockets, and devices with `.yaml`/`.yml` names are rejected fail-closed—even if `--allow-symlinks-read` is passed.
+- **Duplicate & conflict rejection (fail-closed):** Duplicate `rules[].id`, duplicate inline `decisions[].id`, duplicate `decisions[].id`, or conflicting `defaults` keys across fragments raise an explicit conflict error instead of silently overriding.
+- **Size caps:** Each fragment file is capped at **`32 MiB`** (`33,554,432` bytes), and each overlay directory is capped at **`64 MiB`** aggregate (`67,108,864` bytes).
 
 ### Automated `assets.yaml` Compilation & Merge (`vpp assets`)
 
-`vpp assets compile` translates offline CMDB/cloud/Nmap exports (`netbox-json`, `netbox-csv`, `aws-ec2`, `gcp-compute`, `azure-vm`, `csv`, `nmap-xml`) into schema-valid `v2` `assets.yaml` documents (enforcing a `64 MiB` input cap and rejecting symlinks):
+`vpp assets compile` translates offline CMDB, cloud, or Nmap exports (`netbox-json`, `netbox-csv`, `aws-ec2`, `gcp-compute`, `azure-vm`, `servicenow-json`, `qualys-asset-xml`, `qualys-asset-json`, `crowdstrike-hosts-json`, `csv`, `nmap-xml`) into schema-valid `v2` `assets.yaml` documents (enforcing a `64 MiB` input cap and rejecting symlinks):
 
+- **`scripts/pull_cmdb_snapshot.py`:** Standalone stdlib-only HTTPS fetcher to pull offline snapshots from ServiceNow (`servicenow`), Qualys CSAM (`qualys`), or CrowdStrike Falcon (`crowdstrike`) using environment credentials (`SERVICENOW_TOKEN` or `SERVICENOW_USER`/`SERVICENOW_PASSWORD`, `QUALYS_USERNAME`/`QUALYS_PASSWORD`, `CROWDSTRIKE_CLIENT_ID`/`CROWDSTRIKE_CLIENT_SECRET`), DNS-pinned IP SSRF protection, zero redirects, `128 MiB` cap, and `0o600` atomic writes before running `vpp assets compile`.
 - `--default-private-exposure true|false`: optional fallback for private-only cloud/CMDB assets when exposure is not explicitly tagged (default `None` leaves `internet_facing: null` so unknown posture stays visible in `vpp assets audit`).
 - `--column-map FIELD=HEADER`: repeatable CSV header override (for example `--column-map owner=TeamOwner`).
 - `--include-inactive`: include stopped, offline, or decommissioned records during `compile`.
 - `--merge <PATH>`: idempotently merge `compile` or `bootstrap` rules into an existing `assets.yaml`, preserving `defaults`, inline `decisions`, hand-authored rules, and manually pinned `criticality`/`internet_facing`/`owner` fields unless `--overwrite-pinned` is passed.
-- `vpp gui --assets <PATH>` (with `--allow-write`) can also promote unmatched shadow assets directly into `assets.yaml`, recording a hash-chained `GUI_ASSET_RULE_PROMOTED` ledger event.
+- `vpp gui --assets <PATH>` (with `--allow-write`) can also promote unmatched shadow assets directly into `assets.yaml` or `assets.d/`, recording a hash-chained `GUI_ASSET_RULE_PROMOTED` ledger event (or preview read-only via `Export GitOps assets.d/ YAML`).
 
-## `decisions.yaml` Reference (`decisions.schema.json`)
+## `decisions.yaml` & `decisions.d/` Reference (`decisions.schema.json`)
 
-Passed via `vpp scan --decisions <PATH>`, `vpp diff --decisions <PATH>`, `vpp ui --decisions <PATH>`, `vpp gui --decisions <PATH>`, or `vpp mcp --decisions <PATH>`, or updated via `vpp defer` (`--run-id` targets a specific run when refreshing `--db`, defaulting to the latest run):
+Passed via `vpp scan --decisions <PATH>`, `vpp diff --decisions <PATH>`, `vpp export --decisions <PATH>`, `vpp ui --decisions <PATH>`, `vpp gui --decisions <PATH>`, or `vpp mcp --decisions <PATH>`, or updated via `vpp defer` (`--run-id` targets a specific run when refreshing `--db`, defaulting to the latest run; `--output-fragment` / `--fragment-dir` emits standalone fragments for PR review without mutating `--decisions` or `.vpp.db`):
 
 - `version`: `"v1"` | `"v2"`
 - `decisions[]`: entries with `id`, `cve_or_rule_id`, `status` (`deferred|accepted|mitigated`), `rationale`, optional `asset_id` / `asset_pattern` (glob), `owner`, `created_at`, `expires_at`, and `assumptions`:
@@ -128,10 +139,14 @@ Passed via `vpp scan --decisions <PATH>`, `vpp diff --decisions <PATH>`, `vpp ui
 | Variable | Purpose |
 | --- | --- |
 | `VP_FEED_CACHE_HMAC_KEY` | HMAC-SHA256 key for `FeedCacheManager` `.integrity.json` sidecars |
-| `VP_SQLITE_HMAC_KEY` | HMAC-SHA256 key for all 5 SQLite `.sig.json` caches (`nvd`, `epss`, `kev`, `ghsa`, `osv`) |
+| `VP_SQLITE_HMAC_KEY` | HMAC-SHA256 key for all 6 SQLite `.sig.json` caches (`nvd`, `epss`, `kev`, `ghsa`, `osv`, `vulncheck_euvd`) |
 | `VP_GHSA_TK` / `GITHUB_TOKEN` | GitHub PAT for online GHSA advisory prefetch |
 | `VP_WEBHOOK_HMAC_KEY` | Default HMAC-SHA256 signing key for webhook deliveries (`signing_key_env`) |
+| `VP_HANDOFF_HMAC_KEY` | Default HMAC-SHA256 signing/verification key for `RemediationHandoff@1.0` payloads (`--handoff-hmac-env`) |
+| `VULNCHECK_API_TOKEN` | Default API token for online VulnCheck KEV++ sync (`--vulncheck-token-env`) |
 | `VP_MODEL_HMAC_KEY` | Optional HMAC-SHA256 signing/verification key for ML model `.sig.json` manifests |
+| `VPP_DUCKDB_MEMORY_LIMIT` | Optional DuckDB memory limit applied on `.vpp.db` connections (e.g. `512MB`, `4GiB`, `12GB`) |
+| `VPP_DUCKDB_THREADS` | Optional DuckDB worker thread limit (`1..256`) applied on `.vpp.db` connections |
 | `VULNPARSE_PIN_PORTABLE` | Truthy (`1`/`true`/`yes`/`on`) enables `--portable` `./data/` layout |
 
 ## Related deep dives

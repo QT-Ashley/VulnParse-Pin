@@ -1,6 +1,6 @@
 # Input Scan Schemas & Supported Formats
 
-This guide explains what scanner files **VulnParse-Pin (`vpp`) v2.1.2** accepts, which export format works best for each tool, which XML tags and CSV columns `vpp` recognizes, and how to spot missing data or unsupported exports early.
+This guide explains what scanner and VEX files **VulnParse-Pin (`vpp`) v2.2.0** accepts, which export format works best for each tool, which XML tags, OCSF fields, and CSV columns `vpp` recognizes, and how to spot missing data or unsupported exports early.
 
 > [!NOTE]
 > Looking for `vpp`'s **output** formats (`.vpp.db` tables, normalized JSON, `assets.yaml`, or `decisions.yaml`)? See [ScanResult, DuckDB, and Context Schemas](ScanResult_Schema.md). For streaming parser internals and how `SchemaDetector` scores candidates, see [Detection and Parsing](Detection%20and%20Parsing.md).
@@ -11,9 +11,9 @@ This guide explains what scanner files **VulnParse-Pin (`vpp`) v2.1.2** accepts,
 
 When you run `vpp scan <files...>`, VulnParse-Pin checks file extensions, validates structure, sniffs up to the first **64 KiB** once, and selects the highest-confidence matching parser automatically.
 
-- **Allowed scan extensions:** `.nessus`, `.xml`, `.csv`, `.sarif`, `.json`, `.jsonl`, `.ndjson`
-- **File size limits:** **500 MiB** by default; up to **50 GiB** when you pass `--allow-large` (`-al`)
-- **Multiple files in one run:** You can mix formats in a single command (for example, `vpp scan nessus.nessus trivy.sarif nuclei.jsonl --nmap nmap.xml`).
+- **Allowed scan extensions:** `.nessus`, `.xml`, `.csv`, `.sarif`, `.json`, `.jsonl`, `.ndjson`, `.gz` (`.json.gz`, `.jsonl.gz`, `.ndjson.gz`)
+- **File size limits:** **500 MiB** by default; up to **50 GiB** when you pass `--allow-large` (`-al`) (also governs OCSF gzip decompression cap: **512 MiB** default, **50 GiB** with `--allow-large`, `100.0x` max compression ratio after `1 MiB` warmup)
+- **Multiple files in one run:** You can mix formats in a single command (for example, `vpp scan nessus.nessus trivy.sarif ocsf_findings.jsonl.gz nuclei.jsonl --nmap nmap.xml --vex product.openvex.json`).
 
 | Parser (`source_format`) | Accepted Extensions | Stability | Default `detection_mode` (`signal_reliability`) | Recommended Export per Tool |
 | --- | --- | --- | --- | --- |
@@ -22,6 +22,7 @@ When you run `vpp scan <files...>`, VulnParse-Pin checks file extensions, valida
 | `qualys-xml` | `.xml` | Stable | `credentialed_host` (`1.00`) when auth tag is truthy; else `uncredentialed_banner` (`0.85`) | **Best for Qualys VMDR** (Scan, Asset Data, or Detection API XML) |
 | `nmap-xml` | `.xml` | Stable | `network_probe` (`0.80`) | **Best via `--nmap nmap.xml`** as exposure context (`vpp scan nmap.xml` emits port/NSE findings) |
 | `sarif-2.1.0` | `.sarif`, `.json` | Stable | `sca_container` (`0.90`) for container/SCA tools; `static_sast` (`0.55`, P1-capped) for SAST tools | **Best for Trivy, Grype, Semgrep, OpenGrep, CodeQL, Snyk, Syft, Clair, Anchore, Dockle** |
+| `ocsf` | `.json`, `.jsonl`, `.ndjson`, `.json.gz`, `.jsonl.gz`, `.ndjson.gz`, `.gz` | Stable | `cloud_cspm` (`0.85`); `sca_container` (`0.90`) for class `2002` container package findings | **Best for OCSF Class `2002` (Vulnerability) & Class `2003` (Compliance) cloud/CSPM exports** |
 | `nuclei-jsonl` | `.jsonl`, `.ndjson`, `.json` | Stable | `active_dast` (`1.00`) | **Best for Nuclei** (`nuclei -jsonl` / `-je`) |
 | `nessus-csv` | `.csv` | Stable | `credentialed_host` (`1.00`) on rows marked credentialed; else `uncredentialed_banner` (`0.85`) | Fallback when `.nessus` XML is unavailable |
 | `qualys-csv` | `.csv` | Stable | `credentialed_host` (`1.00`) on rows marked authenticated; else `uncredentialed_banner` (`0.85`) | Fallback when Qualys XML is unavailable |
@@ -183,7 +184,7 @@ Both `nessus-csv` and `qualys-csv` follow these shared rules:
 | --- | --- | --- |
 | **QID** | `QID`, `Vuln ID`, `Vulnerability ID`, `ID` | Required for Qualys auto-detection |
 | **Title** *(required)* | `Title`, `Name`, `Vulnerability`, `Vulnerability Title` | Required in header and on every row |
-| **Severity** *(required unless CVSS present)* | `Severity`, `Risk`, `Threat` | Maps Qualys `5`→Critical, `4`→High, `3`→Medium, `2`→Low, `1`→Informational |
+| **Severity** *(required unless CVSS present)* | `Severity`, `Risk`, `Threat` | Maps Qualys `5`→Critical, `4`→High, `3`→Medium, `2`→Low, `1`/`0`→Informational |
 | **CVSS v4.0 Score** | `CVSS4 Base`, `CVSS v4.0 Base`, `cvss4_base`, `CVSS v4 Base` | Highest score priority |
 | **CVSS v3.1 Score** | `CVSS3.1 Base`, `CVSS31 Base`, `CVSS 3.1 Base`, `CVSS v3.1 Base`, `cvss3_1_base`, `CVSS3.1`, `CVSS31` | Second score priority |
 | **CVSS v3.0 Score** | `CVSS3.0 Base`, `CVSS3 Base`, `CVSS v3.0 Base`, `cvss3_base`, `CVSS3` | Third score priority |
@@ -206,12 +207,18 @@ Both `nessus-csv` and `qualys-csv` follow these shared rules:
 
 ---
 
-### Asset Inventory Spreadsheets (`vpp assets compile`, Not `vpp scan`)
+### Asset Inventory & CMDB Exports (`vpp assets compile`, Not `vpp scan`)
 
-CMDB or asset inventory CSVs are **not** vulnerability scans and should not be passed to `vpp scan`. Instead, compile them into `assets.yaml` with `vpp assets compile` (supports UTF-8 files up to **64 MiB**, plus `netbox-json`, `aws-ec2`, `gcp-compute`, `azure-vm`, and `nmap-xml`):
+CMDB or asset inventory exports are **not** vulnerability scans and should not be passed to `vpp scan`. Instead, compile them into `assets.yaml` with `vpp assets compile` (supports UTF-8 files up to **64 MiB** across `netbox-json`, `netbox-csv`, `aws-ec2`, `gcp-compute`, `azure-vm`, `servicenow-json`, `qualys-asset-xml`, `qualys-asset-json`, `crowdstrike-hosts-json`, generic `csv`, and `nmap-xml`; see also `scripts/pull_cmdb_snapshot.py` for standalone offline snapshot collection):
 
 ```bash
 vpp assets compile cmdb_export.csv --source auto --merge assets.yaml --output assets.yaml
+
+# Enterprise CMDB & EDR adapters
+vpp assets compile servicenow_cmdb.json --source servicenow-json --merge assets.yaml -o assets.yaml
+vpp assets compile qualys_hosts.xml --source qualys-asset-xml --merge assets.yaml -o assets.yaml
+vpp assets compile qualys_assets.json --source qualys-asset-json --merge assets.yaml -o assets.yaml
+vpp assets compile crowdstrike_hosts.json --source crowdstrike-hosts-json --merge assets.yaml -o assets.yaml
 
 # Remap custom spreadsheet headers on the fly
 vpp assets compile servers.csv --source csv --column-map owner=AppTeam --column-map ip=PrimaryIP -o assets.yaml
@@ -241,7 +248,18 @@ In `netbox-csv`, additional columns `device_role`/`role`, `site`, `tenant` (also
 
 ---
 
-## SARIF 2.1.0 & Nuclei JSONL Summary
+## SARIF 2.1.0, OCSF & Nuclei JSONL Summary
+
+### `ocsf` (Open Cybersecurity Schema Framework `2002` & `2003`)
+
+Accepts OCSF Vulnerability Finding (`class_uid: 2002`) and Compliance Finding (`class_uid: 2003`) events as single JSON objects, JSON arrays, envelope objects (`findings`, `events`, `records`, `Findings`), JSONL/NDJSON, or gzipped streams (`.json.gz`, `.jsonl.gz`, `.ndjson.gz`, `.gz`).
+
+- **Safety & streaming limits:** Bounded 64 KiB gzip schema sniffing (`decompress_gzip_head_bounded`), `512 MiB` default decompressed cap (**50 GiB** with `--allow-large`), `100.0x` max compression ratio after `1 MiB` warmup, strict UTF-8 / no-`NaN`/`Infinity`, and `512`-level JSON nesting cap.
+- **Event filtering:** Unsupported `class_uid` values are skipped cleanly with a warning and an `INGESTION_UNSUPPORTED_OCSF_CLASS_SKIPPED` ledger event.
+- **Track & mode mapping:**
+  - `class_uid: 2002` maps to `cve_threat` when CVEs are extracted (or `exposure_weakness` otherwise), using `sca_container` (`0.90`) for container package findings and `cloud_cspm` (`0.85`) otherwise.
+  - `class_uid: 2003` maps strictly to Track B (`exposure_weakness`) with `cloud_cspm` (`0.85`).
+- **Cloud correlation:** Extracts AWS ARNs, GCP resource paths/URLs, and Azure ARM Resource IDs from `resources[]` alongside `hostname`, `ip`, `image`, `package_purl`, CVEs/CWEs/GHSAs, and CVSS (`v4.0 > v3.1 > v3.0 > v2.0`), with anti-false-merge guards separating host instances from PaaS/IAM/storage objects.
 
 ### `sarif-2.1.0` (SCA, Container & SAST Tools)
 
@@ -306,12 +324,13 @@ Every dropped row or gate failure is recorded in the hash-chained decision ledge
 | `INGESTION_MALFORMED_ROWS_SKIPPED` | CSV rows had more columns than the header, or Nuclei JSONL contained unparseable JSON lines |
 | `INGESTION_STRICT_REJECTED` | `--strict-ingestion` or `--no-allow-degraded-input` rejected degraded findings |
 | `INGESTION_CONFIDENCE_THRESHOLD_FAILED` | One or more findings scored below `--min-ingestion-confidence` |
+| `INGESTION_UNSUPPORTED_OCSF_CLASS_SKIPPED` | OCSF stream contained events outside supported `class_uid` `2002` and `2003` |
 
 ---
 
 ### Unsupported Exports & Known Ingestion Gaps
 
-| Format or Export Variant | Current Status in `v2.1.2` | Practical Workaround |
+| Format or Export Variant | Current Status in `v2.2.0` | Practical Workaround |
 | --- | --- | --- |
 | **Custom / arbitrary vulnerability CSVs** (without Nessus or Qualys headers) | Rejected by `SchemaDetector` (or drops rows) | Export native XML/SARIF from the scanner, or rename headers to match the `nessus-csv` or `qualys-csv` tables above. Use `vpp assets compile` for asset spreadsheets. |
 | **Qualys WAS (Web Application Scanning) XML** | Unsupported (`qualys-xml` expects VMDR roots: `<SCAN>`, `<SCAN_REPORT>`, `<ASSET_DATA_REPORT>`, `<HOST_LIST_VM_DETECTION_OUTPUT>`) | Use Qualys VMDR XML/CSV for host scans; pair with Nuclei JSONL or a SARIF 2.1.0 DAST export for web findings. |
@@ -323,7 +342,7 @@ Every dropped row or gate failure is recorded in the hash-chained decision ledge
 | **Raw CycloneDX / SPDX SBOMs** (inventory-only JSON/XML without vulnerability SARIF) | Not a vulnerability scan input for `vpp scan` | Scan the SBOM into SARIF first (`trivy sbom sbom.cdx.json --format sarif -o sbom.sarif` or `grype sbom:sbom.cdx.json -o sarif > sbom.sarif`), then pass `sbom.sarif` to `vpp scan`. |
 | **Nessus v1 XML (`<NessusClientData>`)** | Unsupported (`nessus-xml` requires `<NessusClientData_v2>`) | Re-export in Nessus XML v2 (`.nessus`). |
 | **Nessus JSON (`nessus-json`) & OpenVAS JSON (`openvas-json`)** | Experimental, deprecated, and disabled | Export `.nessus` XML / CSV for Nessus or GVM XML for OpenVAS. |
-| **VEX documents (OpenVEX / CycloneDX VEX)** | Planned for **`v2.2`** (not in `v2.1.2`) | Track `not_affected` / `mitigated` posture with verifiable assumptions in `decisions.yaml` via `vpp defer`. |
+| **VEX documents (OpenVEX v0.2.0 / CycloneDX 1.5/1.6)** | **Supported in `v2.2.0`** via `vpp scan --vex <file>` (repeatable) | Pass offline OpenVEX or CycloneDX VEX JSON files with `--vex`; `not_affected` suppressions require a valid justification and impact statement and fail closed (`VEX_CONFLICT_OVERRIDE`) on active CISA KEV / `BOD 26-04` P1 / `active_dast` evidence. |
 
 ## Related Docs
 

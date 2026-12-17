@@ -157,12 +157,28 @@ No owner-assigned remediation batches found.
 | Invalidated Assumptions | {{ diff.summary.invalidated_assumptions | default(0) }} |
 | Shadow Assets New / Resolved | {{ diff.summary.shadow_assets_new | default(0) }} / {{ diff.summary.shadow_assets_resolved | default(0) }} |
 
+{% if diff.handoff_verifications %}
+### Closed-Loop Handoff Verification
+
+Post-patch verification of remediation handoff contracts against the target scan, confirming cryptographic integrity, expected finding closures, and absence of new P1 or CISA KEV exposures on touched assets.
+
+| Handoff ID | Status | Integrity | Findings Closed | Remaining | New P1/KEV Regressions | Risk Reduced (Obs / Proj) | Summary |
+|------------|--------|-----------|-----------------|-----------|------------------------|---------------------------|---------|
+{% for hv in diff.handoff_verifications %}
+| `{{ (hv.handoff_id or 'unknown') | inline_code_escape | replace('|', '\\|') }}` | **{{ (hv.status or 'UNKNOWN') | md_escape }}** | {{ 'Verified' if hv.integrity_verified else 'Unverified' }} | {{ (hv.closed_finding_ids | default([])) | length }} / {{ hv.expected_findings_count | default(((hv.closed_finding_ids | default([])) | length) + ((hv.remaining_finding_ids | default([])) | length)) }} | {{ (hv.remaining_finding_ids | default([])) | length }} | {{ (hv.new_p1_or_kev_finding_ids | default([])) | length }} | {{ hv.observed_risk_reduced | fmt_score }} / {{ hv.projected_risk_reduced | fmt_score }} | {{ (hv.summary or '') | md_escape }} |
+{% endfor %}
+
+{% endif %}
 {% endif %}
 ---
 
 ## Shadow / Unmatched Asset Disclosure
 
 {% if shadow_assets %}
+{% if shadow_assets_truncated %}
+> Showing top {{ shadow_assets | length }} of {{ total_shadow_assets }} unmatched shadow assets.
+
+{% endif %}
 | Asset ID | Hostname / IP / Target | Exposed | Findings | KEVs | Max Op Score |
 |----------|------------------------|---------|----------|------|--------------|
 {% for a in shadow_assets %}

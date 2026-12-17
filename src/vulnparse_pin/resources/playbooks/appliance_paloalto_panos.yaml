@@ -1,0 +1,173 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2025-2026 Quashawn Ashley
+schema_version: "TriagePlaybook@1.0"
+playbook_id: "appliance_paloalto_panos"
+title: "Palo Alto Networks PAN-OS / GlobalProtect Edge Appliance Forensic Triage"
+description: >-
+  CISA BOD 26-04 3-day vendor-guided DFIR forensic triage playbook for internet-facing
+  Palo Alto Networks PAN-OS GlobalProtect gateways and management web interfaces.
+execution_mode: "appliance_manual"
+target_platform: "panos"
+archetype_id: "edge_appliance_panos"
+
+match_criteria:
+  cves:
+    - "CVE-2024-3400"
+    - "CVE-2024-0012"
+    - "CVE-2024-9474"
+    - "CVE-2025-0108"
+  cwes:
+    - "CWE-77"
+    - "CWE-78"
+    - "CWE-287"
+    - "CWE-288"
+  aci_capabilities:
+    - "remote_execution"
+    - "command_execution"
+    - "auth_bypass"
+    - "privilege_escalation"
+  vendor_product_tokens:
+    - "pan-os"
+    - "panos"
+    - "palo alto"
+    - "paloalto"
+    - "globalprotect"
+    - "panorama"
+  os_tokens:
+    - "pan-os"
+    - "panos"
+  ports:
+    - 443
+    - 4443
+    - 3978
+  mitre_attack_ids:
+    - "T1190"
+    - "T1059.004"
+    - "T1505.003"
+    - "T1053.003"
+    - "T1078"
+  mitre_mitigation_ids:
+    - "M1051"
+    - "M1030"
+    - "M1026"
+    - "M1047"
+
+step_1_scoping:
+  sla_hours: 72
+  exposure_verification:
+    - "Confirm PAN-OS version, Threat Prevention signature coverage, and whether GlobalProtect + Device Telemetry are enabled."
+    - "Verify whether the PAN-OS management web interface is reachable from untrusted networks."
+    - "Generate a vendor Tech Support File (TSF) and extract mp-log exports prior to applying hotfixes."
+  target_services:
+    - "globalprotect"
+    - "appweb"
+    - "authd"
+    - "gpsvc"
+  notes:
+    - "BOD 26-04 Mandate: Generate a vendor Tech Support File (TSF) and export gpsvc.log, authd.log, and system/threat logs BEFORE rebooting or installing PAN-OS hotfixes."
+
+step_2_preserve_and_collect:
+  - artifact_id: "panos_gpsvc_log"
+    category: "vendor_export"
+    description: "Extracted mp-log gpsvc.log from PAN-OS Tech Support File or Panorama/syslog export."
+    collector_kind: "appliance_manual_export"
+    source_spec:
+      output_filename: "panos_gpsvc.log"
+      expected_format: "log"
+      commands_guide:
+        - "Generate a Tech Support File via GUI (Device -> Support -> Generate Tech Support File) or CLI ('request tech-support dump')."
+        - "Extract 'var/log/pan/gpsvc.log' from the TSF archive and place it as 'panos_gpsvc.log'."
+    max_bytes: 33554432
+    required: true
+  - artifact_id: "panos_authd_log"
+    category: "vendor_export"
+    description: "Extracted mp-log authd.log / nginx management access audit log."
+    collector_kind: "appliance_manual_export"
+    source_spec:
+      output_filename: "panos_authd.log"
+      expected_format: "log"
+      commands_guide:
+        - "Extract 'var/log/pan/authd.log' (and management web server logs if applicable) into 'panos_authd.log'."
+        - "Check for unexpected unauthenticated management requests or rogue admin sessions."
+    max_bytes: 33554432
+    required: true
+  - artifact_id: "panos_system_threat_log"
+    category: "vendor_export"
+    description: "Exported PAN-OS System, Configuration, and Threat syslog/CSV records."
+    collector_kind: "appliance_manual_export"
+    source_spec:
+      output_filename: "panos_system_threat.log"
+      expected_format: "log"
+      commands_guide:
+        - "Export System, Config, and Threat logs from Monitor -> Logs (or external SIEM) as 'panos_system_threat.log'."
+        - "Include configuration changes, device telemetry errors, and outbound connection alerts."
+    max_bytes: 67108864
+    required: true
+
+step_3_critical_patching_stabilization:
+  pre_patch_gate: "Preserve the Tech Support File (TSF) and mp-log exports off-box BEFORE rebooting or installing PAN-OS hotfixes."
+  patch_guidance:
+    - "Install the fixed PAN-OS release addressing CVE-2024-3400 / CVE-2024-0012 / CVE-2024-9474 and update Threat Prevention content."
+    - "Validate post-patch version via 'vpp diff' within the 3-day BOD 26-04 SLA."
+  reboot_warning: "Engage Palo Alto Networks Unit 42 / TAC for deep TSF forensic inspection before factory reset if IOCs match."
+
+step_4_contain_and_control:
+  network_controls:
+    - "Remove public internet exposure from PAN-OS management interfaces and restrict access strictly to internal jump hosts via permitted-IP lists."
+    - "Apply vendor Threat Prevention vulnerability protection signatures to GlobalProtect gateways."
+  credential_actions:
+    - "Rotate firewall local admin credentials, Panorama keys, and exported private certificates if compromise indicators appear."
+  hva_stabilization:
+    - "Forward immutable system, config, and auth logs to external SIEM with alerting on unexpected superuser creation."
+
+step_5_triage_analysis:
+  - rule_id: "panos_telemetry_cmd_injection"
+    title: "PAN-OS GlobalProtect / Telemetry Command Injection Indicator (CVE-2024-3400)"
+    severity: "critical"
+    mitre_attack_id: "T1190"
+    artifact_ids:
+      - "panos_gpsvc_log"
+      - "panos_system_threat_log"
+    rule_kind: "line_regex"
+    match:
+      pattern: "(?:/opt/panlogs/tmp/device_telemetry/|SESSID=[^ \\t\\r\\n]{0,64}\\.\\./|device_telemetry/hour/[^ \\t\\r\\n]{0,64}\\$\\{IFS\\}|upstyle\\.py)"
+      case_insensitive: true
+    rationale: "Matches SESSID path traversal into device telemetry and Upstyle backdoor / IFS shell command injection."
+  - rule_id: "panos_unauth_mgmt_webshell"
+    title: "PAN-OS Management Auth Bypass or Unexpected Web Shell Path (CVE-2024-0012 / CVE-2024-9474)"
+    severity: "critical"
+    mitre_attack_id: "T1505.003"
+    artifact_ids:
+      - "panos_authd_log"
+      - "panos_system_threat_log"
+    rule_kind: "line_regex"
+    match:
+      pattern: "(?:X-PAN-AUTHCHECK:[ \\t]*off|createRemoteAppwebSession\\.php|/var/appweb/htdocs/unauth/[^ \\t\\r\\n]{1,64}\\.php)"
+      case_insensitive: true
+    rationale: "Matches X-PAN-AUTHCHECK bypass headers, unauthorized PHP session creation, and webroot PHP drops."
+  - rule_id: "panos_unauthorized_admin_event"
+    title: "Unauthorized PAN-OS Superuser Creation or Config Tamper Event"
+    severity: "high"
+    mitre_attack_id: "T1078"
+    artifact_ids:
+      - "panos_system_threat_log"
+      - "panos_authd_log"
+    rule_kind: "field_match"
+    match:
+      field: "event_type"
+      in_set:
+        - "unauth_superuser_add"
+        - "cron_tamper_detected"
+      case_insensitive: true
+    rationale: "Flags PAN-OS audit entries showing unauthorized local superuser creation or cron tamper detection."
+
+step_6_escalation_decision:
+  escalate_on_severities:
+    - "high"
+    - "critical"
+  cisa_reporting_guidance:
+    - "ESCALATE IMMEDIATELY TO INCIDENT RESPONSE (IR) AND PALO ALTO NETWORKS TAC if verdict is SUSPICIOUS_ESCALATE_IR."
+    - "Submit the Tech Support File for rootkit inspection, isolate the appliance, rotate all keys/credentials, and rebuild via clean factory reset."
+  clean_clearance_criteria:
+    - "All three required PAN-OS export artifacts (panos_gpsvc.log, panos_authd.log, panos_system_threat.log) are present and clean of IOC matches."
+    - "Complete PAN-OS patching and management-plane isolation within the 72-hour BOD 26-04 SLA."

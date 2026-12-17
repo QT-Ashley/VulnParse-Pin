@@ -43,6 +43,7 @@ from vulnparse_pin.cli.commands import (
     run_ml_command,
     run_scan_command,
     run_simulate_command,
+    run_triage_command,
     run_ui_command,
     run_verify_command,
 )
@@ -354,6 +355,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "mcp": run_mcp_command,
         "assets": run_assets_command,
         "simulate": run_simulate_command,
+        "triage": run_triage_command,
     }
 
     handler = dispatch.get(getattr(args, "command", ""))

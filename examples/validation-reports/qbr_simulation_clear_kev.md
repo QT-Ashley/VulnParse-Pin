@@ -23,7 +23,7 @@
 ### VulnParse-Pin Counterfactual Remediation Simulation Memo
 
 - **Run ID:** lab-wave-2
-- **Generated At (UTC):** 2026-12-08T06:02:45.992222Z
+- **Generated At (UTC):** 2026-12-10T10:50:27.562315Z
 - **Actions Simulated:** 2
 - **Optimization Goal:** clear-kev — **Met** (2 action(s))
 
@@ -85,7 +85,7 @@
 ### VulnParse-Pin Counterfactual Remediation Simulation Memo
 
 - **Run ID:** lab-wave-2
-- **Generated At (UTC):** 2026-12-08T06:02:46.129840Z
+- **Generated At (UTC):** 2026-12-10T10:50:27.702479Z
 - **Actions Simulated:** 3
 
 #### Executive Delta

@@ -1,6 +1,6 @@
 # VulnParse-Pin (`vpp`) Operator Tutorial
 
-> **Audience & Scope:** An end-to-end engineering walkthrough of **VulnParse-Pin `v2.1.0` (`Apache-2.0`)**—from the 60-second offline demo to multi-scanner canonicalization, 5-tier `assets.yaml` matching & `vpp assets` automation, dual-track `Scoring@3.0` + `BOD 26-04` SSVC triage, `Remediation@1.0` counterfactual simulation (`vpp simulate`), browser (`vpp gui`) and terminal (`vpp ui`) investigation, assumption-bound `decisions.yaml` drift gates (`vpp diff --re-enrich`), Decision Defense Dossiers, read-only `vpp verify`, and air-gapped / `--read-only` container operations.
+> **Audience & Scope:** An end-to-end engineering walkthrough of **VulnParse-Pin `v2.2.0` (`Apache-2.0`)**—from the 60-second offline demo to multi-scanner & OCSF cloud canonicalization, 5-tier `assets.yaml`/`assets.d/` matching & `vpp assets` CMDB automation, VEX (`--vex`) + VulnCheck KEV++/ENISA EUVD enrichment, dual-track `Scoring@3.0` + `BOD 26-04` SSVC triage, `Remediation@1.0` simulation & `RemediationHandoff@1.0` closed-loop verification, browser (`vpp gui`) and terminal (`vpp ui`) investigation, GitOps `decisions.d/` drift gates (`vpp diff --re-enrich --verify-handoff`), Decision Defense Dossiers, read-only `vpp verify`, and air-gapped / `--read-only` container operations.
 >
 > Looking for a 60-second quickstart checklist first? Start with [Getting Started In 5 Minutes](Getting%20Started%20In%205%20Minutes.md), then come back here for the deeper mental model and hands-on labs.
 
@@ -17,14 +17,14 @@ Traditional vulnerability pipelines stop at **finding enumeration**: *"Scanner A
 
 ```mermaid
 flowchart LR
-    Inputs["Multi-Scanner Inputs\nNessus XML/CSV · Qualys XML/CSV\nOpenVAS · SARIF · Nuclei · --nmap"] --> Norm["Streaming Normalizer\nXXE-hardened lxml · C JSONDecoder"]
-    Ctx["Context & Waivers\nassets.yaml (vpp assets)\ndecisions.yaml (assumptions)"] --> DB[("DuckDB .vpp.db\n14 columnar tables\naid_v2_ / fid_v2_")]
-    Intel["Signed Threat Intel\nNVD > CNA > GHSA > OSV\nKEV · EPSS v5 + Velocity · Pre-KEV"] --> DB
+    Inputs["Multi-Scanner & Cloud Inputs\nNessus XML/CSV · Qualys XML/CSV\nOpenVAS · SARIF · OCSF · Nuclei · --nmap"] --> Norm["Streaming Normalizer\nXXE-hardened lxml · C JSONDecoder\nBounded .gz"]
+    Ctx["Context, VEX & GitOps Overlays\nassets.yaml / assets.d/ (vpp assets)\ndecisions.yaml / decisions.d/ · --vex"] --> DB[("DuckDB .vpp.db\n17 columnar tables\naid_v2_ / fid_v2_")]
+    Intel["Signed Threat Intel\nNVD > CNA > GHSA > OSV\nKEV · VulnCheck/EUVD · EPSS v5 · Pre-KEV"] --> DB
     Norm --> DB
     DB --> Passes["Deterministic Pass DAG\nNmapAdapter@1.0 -> ACI@2.0 / ML ACI@3.0\nScoring@3.0 -> Triage@2.0\nRemediation@1.0 -> TopN@2.0"]
-    Passes --> UI["Browser GUI & TUI\nvpp gui / vpp ui / vpp mcp"]
-    Passes --> Sim["Counterfactual Sim\nvpp simulate\nsimulator-html"]
-    Passes --> Diff["Drift & Gate Engine\nvpp diff --re-enrich\n--fail-on stale-assumption | pre-kev"]
+    Passes --> UI["Browser GUI & TUI\nvpp gui / vpp ui\nvpp mcp (--mcp-scopes)"]
+    Passes --> Sim["Counterfactual Sim & Handoffs\nvpp simulate · simulator-html\nhandoff-json / agent-pr-bundle"]
+    Passes --> Diff["Drift & Verification Engine\nvpp diff --re-enrich --verify-handoff\n--fail-on stale-assumption | handoff-unverified"]
     Passes --> Out["Decision Defense Dossiers\nExecutive Roadmaps · CSV/JSON\nHMAC Webhooks · RunManifest"]
     Out --> Verify["Read-Only Audit Gate\nvpp verify runmanifest.json"]
 ```
@@ -42,7 +42,7 @@ mkdir -p /tmp/vpp-tour && cd /tmp/vpp-tour
 # (including remediation_simulator.html), and opens the Textual TUI against .vpp-demo.db:
 vpp demo
 
-# Or launch the built-in 7-tab browser GUI (works on core install; read-only on 127.0.0.1:8787):
+# Or launch the built-in 8-tab browser GUI (works on core install; read-only on 127.0.0.1:8787):
 vpp demo --gui
 ```
 
@@ -74,6 +74,7 @@ vpp demo --no-ui --profile bod-26-04 --output-dir ./vpp_demo_output --db ./.vpp-
 | Qualys VMDR CSV | `qualys-csv` | Scans up to `25` rows past metadata preambles, prefers `CVSS3.1`/`CVSS3` over v2, handles plural `Results` |
 | OpenVAS / Greenbone XML | `openvas-xml` | Streaming NVT/CVSS/CVE/CWE extraction + strict DTD/XXE rejection |
 | SARIF `2.1.0` (Trivy, Grype, Semgrep, CodeQL) | `sarif-2.1.0` | Chunked C `JSONDecoder.raw_decode` streaming, SAST vs. SCA detection mode inference, PURL extraction |
+| OCSF (`class_uid` `2002` & `2003`) | `ocsf` | Streaming `.json`/`.jsonl`/`.gz` cloud & container findings with bounded gzip decompression (`100x` ratio cap), `cloud_cspm` (`0.85`) reliability, and cloud resource ID correlation |
 | Nuclei JSONL | `nuclei-jsonl` | Line-streaming (up to `8 MiB`/line) capturing endpoints, tags, CVE/CWE, matched URLs |
 | Nmap XML (`--nmap` vs positional) | `nmap-xml` | Open-port attack surface context via `--nmap` (`NmapAdapter@1.0`) |
 
@@ -103,9 +104,9 @@ vpp scan scans/nessus.nessus scans/trivy.sarif scans/nuclei.jsonl \
   --output-runmanifest out/runmanifest.json
 ```
 
-### Automating `assets.yaml` Upkeep (`vpp assets`)
+### Automating `assets.yaml` Upkeep & GitOps Overlays (`vpp assets` & `assets.d/`)
 
-Instead of maintaining `assets.yaml` entirely by hand, `vpp assets` compiles offline CMDB/cloud/Nmap exports (`aws-ec2`, `gcp-compute`, `azure-vm`, `netbox-json`, `netbox-csv`, `csv`, `nmap-xml`), audits coverage drift against `.vpp.db`, and bootstraps reviewable stubs for unmatched shadow assets:
+Instead of maintaining a single monolithic `assets.yaml` entirely by hand, you can point `--assets` at a directory of fragments (`assets.d/`) and use `vpp assets` to compile offline CMDB/cloud/Nmap exports (`aws-ec2`, `gcp-compute`, `azure-vm`, `servicenow-json`, `qualys-asset-xml`, `qualys-asset-json`, `crowdstrike-hosts-json`, `netbox-json`, `netbox-csv`, `csv`, `nmap-xml`), audit coverage drift against `.vpp.db`, and bootstrap reviewable stubs for unmatched shadow assets (pulling ServiceNow/Qualys/CrowdStrike snapshots via `scripts/pull_cmdb_snapshot.py` when needed):
 
 ```bash
 # 1. Compile offline cloud/CMDB/Nmap exports into schema-valid rules (merging safely without clobbering pinned owner/criticality/exposure)
@@ -132,8 +133,9 @@ VulnParse-Pin avoids conflating CVEs with non-CVE exposures and prevents unverif
 - **Signal Reliability Weighting & SAST Guardrail:**
   - `credentialed_host` / `active_dast`: `1.00`
   - `sca_container`: `0.90`
-  - `uncredentialed_banner`: `0.85`
+  - `uncredentialed_banner` / `cloud_cspm`: `0.85`
   - `static_sast`: `0.55` **+ `static_sast_p1_cap`** (prevents noisy unverified SAST alerts from jumping into `P1` without corroborating context).
+- **VEX & Extended Threat-Intel Overlays (`--vex`, `--vulncheck-kev`, `--euvd`):** Ingest OpenVEX v0.2.0 or CycloneDX 1.5/1.6 VEX documents (`--vex`) alongside VulnCheck KEV++ and ENISA EUVD overlays while preserving CISA KEV, `BOD 26-04` statutory `P1`, and active exploit evidence (`VEX_CONFLICT_OVERRIDE` blocks improper suppression).
 - **CISA BOD 26-04 SSVC Triage (`--profile bod-26-04`):** Projects Exploitation (`active`, `poc`, `none`), Exposure, Automatable, Technical Impact, and Signal Reliability into SSVC actions (`Act`, `Attend`, `Track*`, `Track`) and remediation SLAs: `3-day + Forensic Triage`, `14-day`, `60-day`, or `Fix on Upgrade`.
 
 Every score carries an auditable JSON `score_trace` broken down component-by-component inside `vpp gui`, `vpp ui`, `dossier.html`, and JSON outputs.
@@ -144,14 +146,15 @@ Every score carries an auditable JSON `score_trace` broken down component-by-com
 
 ### Built-In Browser Workbench (`vpp gui` — Zero Optional Extras)
 
-Included in the core install (no `[ui]` or `[mcp]` extra needed), `vpp gui` launches a hardened stdlib HTTP server (`127.0.0.1:8787`, read-only by default) serving the unified 7-tab zero-CDN HTML/JS workbench (`Overview`, `What-If Simulator`, `Findings & Trace`, `Assets & Shadow IT`, `Deferrals & Waivers`, `Diff & Drift`, `Exports & Proof`):
+Included in the core install (no `[ui]` or `[mcp]` extra needed), `vpp gui` launches a hardened stdlib HTTP server (`127.0.0.1:8787`, read-only by default, with `--allowed-host`, `Sec-Fetch-Site`, `Origin`, `Referer`, `X-VPP-CSRF`, and `ETag`/`If-Match` `409 Conflict` guards) serving the unified 8-tab zero-CDN HTML/JS workbench (`Overview`, `What-If Simulator`, `Findings & Trace`, `Assets & Shadow IT`, `Deferrals & Waivers`, `Diff & Drift`, `Exports & Proof`, `Forensic Triage`), including the **Handoff Builder**, **Shadow-IT Quick-Tag**, **Copy GitOps Fragment YAML**, and **Forensic Triage** (live Copy CLI bar, read-only plan preview, Markdown/script inspector, and `--allow-write` plan/pack/verify):
 
 ```bash
 # Read-only exploration of .vpp-demo.db
 vpp gui --db .vpp-demo.db
 
-# Enable write-gated deferral recording (GUI_DEFERRAL_RECORDED) and Shadow-IT promotion (GUI_ASSET_RULE_PROMOTED)
-vpp gui --db .vpp.db --assets assets.yaml --decisions decisions.yaml --allow-write
+# Enable write-gated deferral recording (GUI_DEFERRAL_RECORDED), Shadow-IT promotion (GUI_ASSET_RULE_PROMOTED),
+# and signed handoff creation (REMEDIATION_HANDOFF_CREATED) across GitOps overlay directories
+vpp gui --db .vpp.db --assets assets.d/ --decisions decisions.d/ --allow-write
 ```
 
 ### Interactive Terminal TUI (`vpp ui` — Requires `[ui]`)
@@ -237,9 +240,10 @@ If `CVE-2024-3094` enters CISA KEV or crosses `epss > 0.02` in your refreshed ca
      vpp export --db .vpp.db --format remediation-md --output out/remediation_plan.md
      vpp export --db .vpp.db --format simulator-html --output out/remediation_simulator.html
      ```
-2. **Counterfactual What-If Simulation (`vpp simulate`):** Model the exact risk reduction of patching specific `Remediation@1.0` actions or meeting a target goal (`clear-kev`, `clear-p1`, `clear-3day`, `clear-pre-kev`, `risk-pct`) without mutating `.vpp.db`:
+2. **Counterfactual What-If Simulation & Closed-Loop Handoffs (`vpp simulate` & `vpp export`):** Model the exact risk reduction of patching specific `Remediation@1.0` actions or meeting a target goal (`clear-kev`, `clear-p1`, `clear-3day`, `clear-pre-kev`, `risk-pct`) without mutating `.vpp.db`, then export a sealed `RemediationHandoff@1.0` Agent-PR bundle (`VP_HANDOFF_HMAC_KEY`) and verify closure on re-scan (`vpp diff --verify-handoff ... --fail-on handoff-unverified`):
    ```bash
    vpp simulate --db .vpp.db --goal clear-kev --output-md out/qbr_sim.md --output-html out/remediation_simulator.html
+   vpp export --db .vpp.db --format agent-pr-bundle --goal clear-kev --output out/handoff_bundle
    ```
 3. **CSV Formula-Injection Defense:** `vpp export --format csv` automatically neutralizes `=`, `+`, `-`, `@`, `\t`, and `\r` formula cells unless both `--no-csv-sanitize` and `--confirm-unsafe-csv` are explicitly passed (`exit 2` otherwise).
 4. **Zero-Write Cryptographic Verification (`vpp verify`):**
@@ -258,14 +262,16 @@ If `CVE-2024-3094` enters CISA KEV or crosses `epss > 0.02` in your refreshed ca
   ```bash
   docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges:true \
     --tmpfs /tmp:rw,noexec,nosuid -v "$PWD:/work" -v "vpp-cache:/cache" \
-    ghcr.io/qt-ashley/vulnparse-pin:2.1.0 demo --no-ui --output-dir /work/vpp_demo_output
+    ghcr.io/qt-ashley/vulnparse-pin:2.2.0 demo --no-ui --output-dir /work/vpp_demo_output
   ```
-  See [Deployment Options](Deployment%20Options.md) for `vpp gui` deployment, Docker Compose stacks, Kubernetes `CronJob` drift gates, and hardened `systemd` units.
+  See [Deployment Options](Deployment%20Options.md) for `vpp gui` deployment, `VPP_DUCKDB_MEMORY_LIMIT` / `VPP_DUCKDB_THREADS` resource tuning, Docker Compose stacks, Kubernetes `CronJob` drift gates, and hardened `systemd` units.
 
 ---
 
 ## Where to Go Next
 
+- [Remediation Handoff and GitOps Workflows](Remediation%20Handoff%20and%20GitOps%20Workflows.md) — Closed-loop handoffs, `decisions.d/`/`assets.d/` overlays, OCC, and scoped MCP agents
+- [Accuracy and Validation Benchmarks](Accuracy%20and%20Validation%20Benchmarks.md) — Layer 1 temporal backtests and Layer 2 multi-scanner/OCSF/VEX accuracy gates
 - [Usage](Usage.md) — Complete subcommand, flag, and exit code reference
 - [Workflow Examples](Workflow%20Examples.md) — Copy-pasteable MSSP, CI/CD, and air-gapped playbooks
 - [Output Interpretation](Output%20Interpretation.md) — Reading Decision Defense Dossiers, Executive Roadmaps, and `RunManifest` chains

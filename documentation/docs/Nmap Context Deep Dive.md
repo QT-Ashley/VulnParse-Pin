@@ -8,14 +8,14 @@ VulnParse-Pin accepts Nmap XML scan output (`--nmap` / `--nmap-ctx` / `-nmap`) a
 
 Downstream effects:
 
-1. **DuckDB asset & shadow-IP enrichment (`v2.1.0`):** `NmapAdapterPass` reconciles Nmap hosts into `.vpp.db` `assets`, merges confirmed `open_ports_json` and `os` hints, infers `internet_facing` for unmatched hosts (`unmatched_shadow`) when `internet_facing IS NULL` from public/test-net IPs or exposed public service ports, and propagates ports/OS/exposure across co-located multi-scanner shadow-IP assets via `ip_to_shadow_aids`.
-2. **Legacy `ScanResult` TopN tiebreak & scoring bonus (`Scoring@2.0` / `TopN@1.0` only):** `port_tiebreak_enabled` (default `true`) and `scoring_port_bonus` (default `0.0`, range `0.0–5.0`) apply only to the legacy in-memory `ScoringPass` (`Scoring@2.0`) and `TopNPass` (`TopN@1.0`) passes; the `v2.1.0` DuckDB passes `Scoring@3.0` (`ScoringV3Pass`) and `TopN@2.0` (`TopNV2Pass`) do not apply `nmap_port_bonus` or `port_tiebreak_enabled`, consuming reconciled `assets.internet_facing` instead.
+1. **DuckDB asset & shadow-IP enrichment (`v2.2.0`):** `NmapAdapterPass` reconciles Nmap hosts into `.vpp.db` `assets`, merges confirmed `open_ports_json` and `os` hints, infers `internet_facing` for unmatched hosts (`unmatched_shadow`) when `internet_facing IS NULL` from public/test-net IPs or exposed public service ports, and propagates ports/OS/exposure across co-located multi-scanner shadow-IP assets via `ip_to_shadow_aids`.
+2. **Legacy `ScanResult` TopN tiebreak & scoring bonus (`Scoring@2.0` / `TopN@1.0` only):** `port_tiebreak_enabled` (default `true`) and `scoring_port_bonus` (default `0.0`, range `0.0–5.0`) apply only to the legacy in-memory `ScoringPass` (`Scoring@2.0`) and `TopNPass` (`TopN@1.0`) passes; the `v2.2.0` DuckDB passes `Scoring@3.0` (`ScoringV3Pass`) and `TopN@2.0` (`TopNV2Pass`) do not apply `nmap_port_bonus` or `port_tiebreak_enabled`, consuming reconciled `assets.internet_facing` instead.
 
 ---
 
 ## How it works
 
-### Pass lifecycle in v2.1.0
+### Pass lifecycle in v2.2.0
 
 In `run_v2_duckdb_pipeline()`, `NmapAdapterPass` runs first:
 
@@ -42,7 +42,7 @@ When a DuckDB workspace (`db` + `run_id`) is active, `_reconcile_duckdb_hosts()`
 
 ### Downstream consumption
 
-- **`v2.1.0` DuckDB pipeline (`Scoring@3.0`, `Triage@2.0`, `Remediation@1.0`, `TopN@2.0`):** Consumes the reconciled `assets.internet_facing` and `assets.open_ports_json` columns persisted by `NmapAdapterPass` (and surfaced in UI/exports); `ScoringV3Pass` (`Scoring@3.0`) and `TopNV2Pass` (`TopN@2.0`) do **not** read `asset_open_ports` for `nmap_port_bonus` or `port_tiebreak_enabled`.
+- **`v2.2.0` DuckDB pipeline (`Scoring@3.0`, `Triage@2.0`, `Remediation@1.0`, `TopN@2.0`):** Consumes the reconciled `assets.internet_facing` and `assets.open_ports_json` columns persisted by `NmapAdapterPass` (and surfaced in UI/exports); `ScoringV3Pass` (`Scoring@3.0`) and `TopNV2Pass` (`TopN@2.0`) do **not** read `asset_open_ports` for `nmap_port_bonus` or `port_tiebreak_enabled`.
 - **Legacy in-memory `ScanResult` passes (`Scoring@2.0` / `TopN@1.0` only):** `ScoringPass` checks whether a finding's `affected_port` appears in `asset_open_ports[asset_id]` to attach `"nmap_open_port": True` and apply `nmap_port_bonus` if `> 0.0`, while `TopNPass` consumes `asset_open_ports` when `port_tiebreak_enabled: true`.
 
 ---

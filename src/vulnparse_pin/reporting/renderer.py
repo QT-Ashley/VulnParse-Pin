@@ -5,12 +5,15 @@ from __future__ import annotations
 
 from dataclasses import asdict, is_dataclass
 from datetime import datetime, timezone
+import html as _html_lib
 import json
 import math
 import os
 from pathlib import Path
 import re
+import stat
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
+import unicodedata
 
 import duckdb
 from jinja2 import (
@@ -37,6 +40,8 @@ from vulnparse_pin.storage.repositories import (
     get_remediation_for_finding,
     get_run_summary_counts,
     get_shadow_assets,
+    list_triage_runs,
+    list_vex_statements,
     query_remediation_actions,
 )
 from vulnparse_pin.utils.cvss_utils import resolve_effective_cvss_fields
@@ -44,7 +49,9 @@ from vulnparse_pin.utils.cvss_utils import resolve_effective_cvss_fields
 
 _SAFE_STEM_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _INVALIDATED_STATUSES = frozenset({"deferred_invalidated", "accepted_invalidated", "mitigated_invalidated"})
-_VALID_SUPPRESSED_STATUSES = frozenset({"deferred_valid", "accepted_valid", "mitigated", "deferred", "accepted"})
+_VALID_SUPPRESSED_STATUSES = frozenset(
+    {"deferred_valid", "accepted_valid", "mitigated", "deferred", "accepted", "vex_not_affected"}
+)
 _KNOWN_TIERS = frozenset(
     {
         "P1",
@@ -95,7 +102,12 @@ _ACTIVE_PRIORITIZED_SQL = """
 
 _DEFAULT_DOSSIER_PRIORITIZED_LIMIT = 500
 _DEFAULT_DOSSIER_DEPRIORITIZED_LIMIT = 200
+_DEFAULT_DOSSIER_SHADOW_ASSETS_LIMIT = 500
 _DEFAULT_ROADMAP_BUCKET_FINDINGS_LIMIT = 15
+_DEFAULT_SIMULATOR_MAX_FINDINGS = 50_000
+_DEFAULT_SIMULATOR_MAX_DEFERRED = 10_000
+_DEFAULT_SIMULATOR_MAX_ASSETS = 10_000
+_SIMULATOR_TIER_RANK = {"P1": 1, "P2": 2, "P3": 3, "P4": 4}
 
 
 def _get_conn(db: Any) -> duckdb.DuckDBPyConnection:
@@ -111,11 +123,27 @@ def _utc_now_z() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
+def _reject_non_finite_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant not permitted: {token!r}")
+
+
+def _sanitize_finite_json(value: Any) -> Any:
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {k: _sanitize_finite_json(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_sanitize_finite_json(v) for v in value]
+    if isinstance(value, tuple):
+        return [_sanitize_finite_json(v) for v in value]
+    return value
+
+
 def _json_loads_safe(raw: Optional[str], default: Any) -> Any:
     if not raw:
         return default
     try:
-        loaded = json.loads(raw)
+        loaded = json.loads(raw, parse_constant=_reject_non_finite_json_constant)
         return loaded if loaded is not None else default
     except Exception:
         return default
@@ -126,7 +154,7 @@ def _safe_float(val: Any) -> Optional[float]:
         return None
     try:
         f = float(val)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if not math.isfinite(f):
         return None
@@ -134,11 +162,13 @@ def _safe_float(val: Any) -> Optional[float]:
 
 
 def _safe_int(val: Any) -> Optional[int]:
-    if val is None or val == "":
+    if val is None or isinstance(val, bool) or val == "":
+        return None
+    if isinstance(val, float) and not math.isfinite(val):
         return None
     try:
         return int(val)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
@@ -180,7 +210,7 @@ _CTRL_ALL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
 
 def _strip_ansi_and_control(value: Any, *, preserve_newlines: bool = False) -> str:
-    """Strip ANSI/OSC terminal escape sequences and control characters from text."""
+    """Strip ANSI/OSC terminal escape sequences, Unicode Cf/BiDi format controls, and control characters."""
     if value is None:
         return ""
     s = str(value)
@@ -188,7 +218,7 @@ def _strip_ansi_and_control(value: Any, *, preserve_newlines: bool = False) -> s
     if preserve_newlines:
         s = s.replace("\r\n", "\n").replace("\r", "\n").replace("\u2028", "\n").replace("\u2029", "\n")
         s = _CTRL_NON_NEWLINE_RE.sub("", s)
-        return s
+        return "".join(ch for ch in s if unicodedata.category(ch) != "Cf")
     s = (
         s.replace("\r\n", " ")
         .replace("\n", " ")
@@ -200,7 +230,8 @@ def _strip_ansi_and_control(value: Any, *, preserve_newlines: bool = False) -> s
         .replace("\u2028", " ")
         .replace("\u2029", " ")
     )
-    return _CTRL_ALL_RE.sub("", s)
+    s = _CTRL_ALL_RE.sub("", s)
+    return "".join(ch for ch in s if unicodedata.category(ch) != "Cf")
 
 
 def _jinja_finalize(value: Any) -> Any:
@@ -270,7 +301,14 @@ def _fmt_ratio_pct(value: Any) -> str:
 
 def _json_pretty(value: Any) -> str:
     try:
-        return json.dumps(value, indent=2, sort_keys=True, ensure_ascii=True, default=str)
+        return json.dumps(
+            _sanitize_finite_json(value),
+            indent=2,
+            sort_keys=True,
+            ensure_ascii=True,
+            allow_nan=False,
+            default=str,
+        )
     except Exception:
         return str(value)
 
@@ -417,12 +455,17 @@ def _coerce_diff_report(diff_report: Any) -> Optional[Dict[str, Any]]:
     escalated = _norm_list(raw.get("threat_intel_escalated"))
     remediated = _norm_list(raw.get("verified_remediated"))
     invalidated = _norm_list(raw.get("invalidated_assumptions"))
+    handoff_verifications = _norm_list(raw.get("handoff_verifications"))
 
     shadow_delta = {
         "newly_observed": _norm_list(shadow_raw.get("newly_observed")),
         "resolved": _norm_list(shadow_raw.get("resolved")),
         "became_shadow": _norm_list(shadow_raw.get("became_shadow")),
     }
+
+    hv_total = len(handoff_verifications)
+    hv_closed = sum(1 for x in handoff_verifications if x.get("status") == "VERIFIED_CLOSED")
+    hv_unverified = hv_total - hv_closed
 
     if not summary_raw:
         summary_raw = {
@@ -440,7 +483,14 @@ def _coerce_diff_report(diff_report: Any) -> Optional[Dict[str, Any]]:
             "invalidated_assumptions": len(invalidated),
             "shadow_assets_new": len(shadow_delta["newly_observed"]) + len(shadow_delta["became_shadow"]),
             "shadow_assets_resolved": len(shadow_delta["resolved"]),
+            "handoffs_verified": hv_total,
+            "handoffs_closed": hv_closed,
+            "handoffs_unverified": hv_unverified,
         }
+    else:
+        summary_raw.setdefault("handoffs_verified", hv_total)
+        summary_raw.setdefault("handoffs_closed", hv_closed)
+        summary_raw.setdefault("handoffs_unverified", hv_unverified)
 
     return {
         "diff_id": raw.get("diff_id") or "diff_v2",
@@ -455,17 +505,21 @@ def _coerce_diff_report(diff_report: Any) -> Optional[Dict[str, Any]]:
         "threat_intel_escalated": escalated,
         "verified_remediated": remediated,
         "invalidated_assumptions": invalidated,
+        "handoff_verifications": handoff_verifications,
         "shadow_assets_delta": shadow_delta,
     }
 
 
 def _load_run_context(conn: duckdb.DuckDBPyConnection, run_id: str) -> Dict[str, Any]:
     rid = str(run_id)
+    run_cols = _table_columns(conn, "runs")
+    vex_sha_expr = "vex_sha256" if "vex_sha256" in run_cols else "NULL AS vex_sha256"
     cur = conn.execute(
-        """
+        f"""
         SELECT
             run_id, created_at_utc, vpp_version, profile,
             config_sha256, assets_sha256, decisions_sha256,
+            {vex_sha_expr},
             intel_metadata_json, manifest_digest, input_files_json,
             baseline_run_id
         FROM runs
@@ -487,6 +541,7 @@ def _load_run_context(conn: duckdb.DuckDBPyConnection, run_id: str) -> Dict[str,
             "config_sha256": None,
             "assets_sha256": None,
             "decisions_sha256": None,
+            "vex_sha256": None,
             "intel_metadata": {},
             "manifest_digest": None,
             "input_files": [],
@@ -527,9 +582,27 @@ _EFFECTIVE_PRIMARY_CVE_SQL = (
     "COALESCE(UPPER(NULLIF(json_extract_string(s.score_trace_json, '$.primary_cve'), '')), UPPER(f.primary_cve))"
 )
 
+_FAST_EFFECTIVE_PRIMARY_CVE_SQL = (
+    "CASE "
+    "WHEN s.score_trace_json IS NULL OR NOT CONTAINS(s.score_trace_json, 'primary_cve') THEN UPPER(f.primary_cve) "
+    "WHEN f.primary_cve IS NOT NULL AND ("
+    "CONTAINS(s.score_trace_json, '\"primary_cve\":\"' || f.primary_cve || '\"') "
+    "OR CONTAINS(s.score_trace_json, '\"primary_cve\": \"' || f.primary_cve || '\"')"
+    ") THEN UPPER(f.primary_cve) "
+    "WHEN CONTAINS(s.score_trace_json, '\"primary_cve\":null') "
+    "OR CONTAINS(s.score_trace_json, '\"primary_cve\": null') THEN UPPER(f.primary_cve) "
+    "ELSE COALESCE(UPPER(NULLIF(json_extract_string(s.score_trace_json, '$.primary_cve'), '')), UPPER(f.primary_cve)) "
+    "END"
+)
+
 _ENRICHMENT_JOIN_SQL = f"""
     LEFT JOIN enrichment_snapshots e
         ON e.run_id = f.run_id AND UPPER(e.cve_id) = {_EFFECTIVE_PRIMARY_CVE_SQL}
+"""
+
+_FAST_ENRICHMENT_JOIN_SQL = f"""
+    LEFT JOIN enrichment_snapshots e
+        ON e.run_id = f.run_id AND UPPER(e.cve_id) = {_FAST_EFFECTIVE_PRIMARY_CVE_SQL}
 """
 
 _FINDING_CVE_AGG_JOIN_SQL = """
@@ -563,6 +636,7 @@ _FINDING_CVE_AGG_JOIN_SQL = """
         FROM finding_cves fc
         LEFT JOIN enrichment_snapshots ec
             ON ec.run_id = fc.run_id AND UPPER(ec.cve_id) = UPPER(fc.cve_id)
+        WHERE fc.run_id = ?
         GROUP BY fc.run_id, fc.finding_id
     ) fc_agg
         ON fc_agg.run_id = f.run_id AND fc_agg.finding_id = f.finding_id
@@ -644,13 +718,48 @@ _FINDING_JOIN_SELECT = f"""
 """
 
 
-def _build_finding_cve_agg_join_sql(has_pre_kev: bool) -> str:
+def _build_finding_cve_agg_join_sql(
+    has_pre_kev: bool,
+    *,
+    has_vc_kev: bool = False,
+    has_vc_ransom: bool = False,
+    has_euvd_id: bool = False,
+    has_euvd_exploited: bool = False,
+    has_euvd_score: bool = False,
+    where_clause: str = "",
+) -> str:
     pre_kev_agg = (
         "BOOL_OR(COALESCE(ec.pre_kev_flag, FALSE)) AS any_pre_kev,\n"
         "            MAX(ec.pre_kev_score) AS fc_pre_kev_score,"
         if has_pre_kev
         else "FALSE AS any_pre_kev,\n            NULL AS fc_pre_kev_score,"
     )
+    ext_vc_kev_agg = (
+        "BOOL_OR(COALESCE(ec.in_vulncheck_kev, FALSE)) AS any_in_vulncheck_kev,"
+        if has_vc_kev
+        else "FALSE AS any_in_vulncheck_kev,"
+    )
+    ext_vc_ransom_agg = (
+        "BOOL_OR(COALESCE(ec.vulncheck_ransomware, FALSE)) AS any_vulncheck_ransomware,"
+        if has_vc_ransom
+        else "FALSE AS any_vulncheck_ransomware,"
+    )
+    ext_euvd_id_agg = (
+        "ARG_MIN(NULLIF(CAST(ec.euvd_id AS VARCHAR), ''), CASE WHEN NULLIF(CAST(ec.euvd_id AS VARCHAR), '') IS NOT NULL THEN UPPER(ec.cve_id) END) AS fc_euvd_id,"
+        if has_euvd_id
+        else "NULL AS fc_euvd_id,"
+    )
+    ext_euvd_exp_agg = (
+        "BOOL_OR(COALESCE(ec.euvd_exploited, FALSE)) AS any_euvd_exploited,"
+        if has_euvd_exploited
+        else "FALSE AS any_euvd_exploited,"
+    )
+    ext_euvd_score_agg = (
+        "MAX(ec.euvd_score) AS fc_euvd_score,"
+        if has_euvd_score
+        else "NULL AS fc_euvd_score,"
+    )
+    where_sql = f"\n        WHERE {where_clause}" if where_clause else ""
     return f"""
     LEFT JOIN (
         SELECT
@@ -659,6 +768,11 @@ def _build_finding_cve_agg_join_sql(has_pre_kev: bool) -> str:
             BOOL_OR(COALESCE(ec.in_kev, FALSE)) AS any_in_kev,
             BOOL_OR(COALESCE(ec.verified_exploit, FALSE)) AS any_verified_exploit,
             {pre_kev_agg}
+            {ext_vc_kev_agg}
+            {ext_vc_ransom_agg}
+            {ext_euvd_id_agg}
+            {ext_euvd_exp_agg}
+            {ext_euvd_score_agg}
             ARG_MIN(
                 NULLIF(CAST(ec.kev_date_added AS VARCHAR), ''),
                 CASE
@@ -682,19 +796,32 @@ def _build_finding_cve_agg_join_sql(has_pre_kev: bool) -> str:
             ) AS fc_kev_ransomware
         FROM finding_cves fc
         LEFT JOIN enrichment_snapshots ec
-            ON ec.run_id = fc.run_id AND UPPER(ec.cve_id) = UPPER(fc.cve_id)
+            ON ec.run_id = fc.run_id AND UPPER(ec.cve_id) = UPPER(fc.cve_id){where_sql}
         GROUP BY fc.run_id, fc.finding_id
     ) fc_agg
         ON fc_agg.run_id = f.run_id AND fc_agg.finding_id = f.finding_id
 """
 
 
-def _build_finding_join_select(conn: duckdb.DuckDBPyConnection) -> str:
-    """Build finding join SELECT safely introspecting v2.1 columns for v2.0.x RO compatibility."""
+def _build_finding_join_select(
+    conn: duckdb.DuckDBPyConnection,
+    *,
+    fc_where_clause: str = "",
+) -> str:
+    """Build finding join SELECT safely introspecting v2.1/v2.2 columns for pre-v2.2 RO compatibility."""
     snap_cols = _table_columns(conn, "enrichment_snapshots")
     aci_cols = _table_columns(conn, "aci_signals")
+    td_cols = _table_columns(conn, "triage_decisions")
     has_pre_kev = "pre_kev_flag" in snap_cols
     has_ml_aci = "ml_attributions_json" in aci_cols
+    has_vc_kev = "in_vulncheck_kev" in snap_cols
+    has_vc_ransom = "vulncheck_ransomware" in snap_cols
+    has_euvd_id = "euvd_id" in snap_cols
+    has_euvd_exploited = "euvd_exploited" in snap_cols
+    has_euvd_score = "euvd_score" in snap_cols
+    has_vex_status = "vex_status" in td_cols
+    has_vex_stmt_id = "vex_statement_id" in td_cols
+    has_vex_rationale = "vex_rationale" in td_cols
 
     pre_kev_sql = (
         "e.epss_delta_7d, e.epss_delta_30d, e.epss_slope, "
@@ -704,12 +831,46 @@ def _build_finding_join_select(conn: duckdb.DuckDBPyConnection) -> str:
         if has_pre_kev
         else "NULL AS epss_delta_7d, NULL AS epss_delta_30d, NULL AS epss_slope, NULL AS pre_kev_score, FALSE AS pre_kev_flag, '[]' AS pre_kev_reasons_json,"
     )
+    ext_intel_sql = ", ".join(
+        [
+            "(COALESCE(e.in_vulncheck_kev, FALSE) OR COALESCE(fc_agg.any_in_vulncheck_kev, FALSE)) AS in_vulncheck_kev"
+            if has_vc_kev
+            else "FALSE AS in_vulncheck_kev",
+            "(COALESCE(e.vulncheck_ransomware, FALSE) OR COALESCE(fc_agg.any_vulncheck_ransomware, FALSE)) AS vulncheck_ransomware"
+            if has_vc_ransom
+            else "FALSE AS vulncheck_ransomware",
+            "COALESCE(NULLIF(CAST(e.euvd_id AS VARCHAR), ''), fc_agg.fc_euvd_id) AS euvd_id"
+            if has_euvd_id
+            else "NULL AS euvd_id",
+            "(COALESCE(e.euvd_exploited, FALSE) OR COALESCE(fc_agg.any_euvd_exploited, FALSE)) AS euvd_exploited"
+            if has_euvd_exploited
+            else "FALSE AS euvd_exploited",
+            "COALESCE(e.euvd_score, fc_agg.fc_euvd_score) AS euvd_score"
+            if has_euvd_score
+            else "NULL AS euvd_score",
+        ]
+    )
+    vex_td_sql = ", ".join(
+        [
+            "td.vex_status" if has_vex_status else "NULL AS vex_status",
+            "td.vex_statement_id" if has_vex_stmt_id else "NULL AS vex_statement_id",
+            "td.vex_rationale" if has_vex_rationale else "NULL AS vex_rationale",
+        ]
+    )
     ml_aci_sql = (
         ", aci.ml_capabilities_json, aci.ml_attributions_json, aci.ml_confidence, aci.ml_model_id"
         if has_ml_aci
         else ", '{}' AS ml_capabilities_json, '[]' AS ml_attributions_json, NULL AS ml_confidence, NULL AS ml_model_id"
     )
-    fc_join_sql = _build_finding_cve_agg_join_sql(has_pre_kev)
+    fc_join_sql = _build_finding_cve_agg_join_sql(
+        has_pre_kev,
+        has_vc_kev=has_vc_kev,
+        has_vc_ransom=has_vc_ransom,
+        has_euvd_id=has_euvd_id,
+        has_euvd_exploited=has_euvd_exploited,
+        has_euvd_score=has_euvd_score,
+        where_clause=fc_where_clause,
+    )
     return f"""
     SELECT
         f.run_id, f.finding_id, f.asset_id, f.scoring_track,
@@ -726,6 +887,7 @@ def _build_finding_join_select(conn: duckdb.DuckDBPyConnection) -> str:
         e.cvss_score, e.cvss_vector, e.cvss_version, e.cvss_provenance,
         e.epss_score, e.epss_percentile, e.epss_model_version, e.epss_date,
         {pre_kev_sql}
+        {ext_intel_sql},
         {_EFFECTIVE_IN_KEV_SQL} AS in_kev,
         {_EFFECTIVE_KEV_DATE_ADDED_SQL} AS kev_date_added,
         {_EFFECTIVE_KEV_DUE_DATE_SQL} AS kev_due_date,
@@ -737,6 +899,7 @@ def _build_finding_join_select(conn: duckdb.DuckDBPyConnection) -> str:
         td.profile AS triage_profile, td.priority_tier, td.oal_compat, td.ssvc_action,
         td.sla_bucket, td.sla_days, td.decision_status, td.decision_id,
         td.assumed_state_json, td.rationale_summary,
+        {vex_td_sql},
         aci.capabilities_json, aci.chains_json, aci.matched_tokens_json,
         aci.confidence AS aci_confidence, aci.uplift_score AS aci_uplift_score
         {ml_aci_sql}
@@ -914,6 +1077,15 @@ def _enrich_finding_row(raw_row: Dict[str, Any], run_intel_meta: Dict[str, Any])
     item["heuristic_exploit_mention"] = bool(
         item.get("heuristic_exploit_mention") or score_trace.get("heuristic_exploit_mention") or item.get("exploit_evidence")
     )
+    item["in_vulncheck_kev"] = bool(item.get("in_vulncheck_kev") or score_trace.get("in_vulncheck_kev"))
+    item["vulncheck_ransomware"] = bool(item.get("vulncheck_ransomware") or score_trace.get("vulncheck_ransomware"))
+    raw_euvd_id = item.get("euvd_id") or score_trace.get("euvd_id")
+    item["euvd_id"] = str(raw_euvd_id).strip() if raw_euvd_id and str(raw_euvd_id).strip() else None
+    item["euvd_exploited"] = bool(item.get("euvd_exploited") or score_trace.get("euvd_exploited"))
+    eff_euvd_score = _safe_float(item.get("euvd_score"))
+    if eff_euvd_score is None:
+        eff_euvd_score = _safe_float(score_trace.get("euvd_score"))
+    item["euvd_score"] = eff_euvd_score
     item["internet_facing"] = bool(item.get("internet_facing"))
     item["signal_reliability"] = _safe_float(item.get("signal_reliability"))
     if item["signal_reliability"] is None:
@@ -929,6 +1101,18 @@ def _enrich_finding_row(raw_row: Dict[str, Any], run_intel_meta: Dict[str, Any])
     item["decision_status"] = dec_status
     item["is_invalidated"] = dec_status in _INVALIDATED_STATUSES
     item["is_validly_suppressed"] = dec_status in _VALID_SUPPRESSED_STATUSES
+    vex_detail = assumed_state.get("vex") if isinstance(assumed_state.get("vex"), dict) else {}
+    raw_vex_status = item.get("vex_status") or vex_detail.get("effective_status") or vex_detail.get("status")
+    item["vex_status"] = str(raw_vex_status).strip().lower() if raw_vex_status and str(raw_vex_status).strip() else None
+    raw_vex_sid = item.get("vex_statement_id") or vex_detail.get("statement_id")
+    item["vex_statement_id"] = str(raw_vex_sid).strip() if raw_vex_sid and str(raw_vex_sid).strip() else None
+    raw_vex_rat = item.get("vex_rationale") or vex_detail.get("rationale")
+    item["vex_rationale"] = str(raw_vex_rat).strip() if raw_vex_rat and str(raw_vex_rat).strip() else None
+    item["vex_detail"] = vex_detail
+    item["is_vex_not_affected"] = dec_status == "vex_not_affected"
+    item["is_vex_conflict_override"] = (
+        item["vex_status"] == "conflict_override" or bool(vex_detail.get("conflict_override"))
+    )
     item["violated_predicates"] = list(assumed_state.get("violated_predicates") or [])
     item["decision_reasons"] = list(assumed_state.get("reasons") or [])
     item["decision_owner"] = assumed_state.get("owner") or item.get("owner")
@@ -970,10 +1154,18 @@ def _enrich_finding_row(raw_row: Dict[str, Any], run_intel_meta: Dict[str, Any])
 
     dep_reasons: List[str] = []
     if item["is_validly_suppressed"]:
-        dec_id = item.get("decision_id") or "policy"
-        dep_reasons.append(f"Explicitly {dec_status} under decision {dec_id}")
-        if item.get("rationale_summary"):
-            dep_reasons.append(str(item["rationale_summary"]))
+        if dec_status == "vex_not_affected":
+            stmt_ref = item.get("vex_statement_id") or "VEX statement"
+            dep_reasons.append(f"VEX not_affected ({stmt_ref})")
+            if item.get("vex_rationale"):
+                dep_reasons.append(str(item["vex_rationale"]))
+            elif item.get("rationale_summary"):
+                dep_reasons.append(str(item["rationale_summary"]))
+        else:
+            dec_id = item.get("decision_id") or "policy"
+            dep_reasons.append(f"Explicitly {dec_status} under decision {dec_id}")
+            if item.get("rationale_summary"):
+                dep_reasons.append(str(item["rationale_summary"]))
     elif not item["is_prioritized"]:
         if eff_epss is not None and eff_epss < 0.04:
             dep_reasons.append(f"Low exploit probability (EPSS {item['epss_display']})")
@@ -1086,29 +1278,142 @@ def _attach_evidence_and_cves(
                 target["finding_cves"].append(cve)
 
 
+def _validate_positive_limit(value: int, *, label: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{label} must be a positive integer, got {value!r}.")
+    return value
+
+
+def _hydrate_findings_by_ids(
+    conn: duckdb.DuckDBPyConnection,
+    run_id: str,
+    finding_ids: Sequence[str],
+    run_intel_meta: Dict[str, Any],
+) -> Dict[str, Dict[str, Any]]:
+    """Hydrate full enriched finding records strictly for a bounded set of finding IDs."""
+    rid = str(run_id)
+    unique_ids = list(dict.fromkeys(str(fid) for fid in finding_ids if fid))
+    if not unique_ids:
+        return {}
+    hydrated: Dict[str, Dict[str, Any]] = {}
+    chunk_size = 500
+    for idx in range(0, len(unique_ids), chunk_size):
+        chunk = unique_ids[idx : idx + chunk_size]
+        placeholders = ", ".join("?" for _ in chunk)
+        join_select = _build_finding_join_select(
+            conn,
+            fc_where_clause=f"fc.run_id = ? AND fc.finding_id IN ({placeholders})",
+        )
+        cur = conn.execute(
+            f"{join_select} WHERE f.run_id = ? AND f.finding_id IN ({placeholders})",
+            [rid, *chunk, rid, *chunk],
+        )
+        cols = [d[0] for d in cur.description]
+        for raw in cur.fetchall():
+            rec = _enrich_finding_row(dict(zip(cols, raw)), run_intel_meta)
+            hydrated[str(rec["finding_id"])] = rec
+    return hydrated
+
+
+def _fetch_dossier_section_totals(
+    conn: duckdb.DuckDBPyConnection,
+    run_id: str,
+) -> Dict[str, int]:
+    """Compute exact SQL aggregate section counts without loading raw rows into Python."""
+    row = conn.execute(
+        f"""
+        SELECT
+            COUNT(*) AS total_findings,
+            SUM(
+                CASE
+                    WHEN LOWER(COALESCE(td.decision_status, 'active')) IN (
+                        'deferred_invalidated', 'accepted_invalidated', 'mitigated_invalidated'
+                    ) THEN 1 ELSE 0
+                END
+            ) AS total_invalidated,
+            SUM(
+                CASE
+                    WHEN LOWER(COALESCE(td.decision_status, 'active')) IN (
+                        'deferred_valid', 'accepted_valid', 'mitigated', 'deferred', 'accepted', 'vex_not_affected'
+                    ) THEN 1 ELSE 0
+                END
+            ) AS total_deferred,
+            SUM(
+                CASE
+                    WHEN (
+                        LOWER(COALESCE(td.decision_status, 'active')) IN (
+                            'deferred_invalidated', 'accepted_invalidated', 'mitigated_invalidated'
+                        )
+                        OR (
+                            LOWER(COALESCE(td.decision_status, 'active')) NOT IN (
+                                'deferred_valid', 'accepted_valid', 'mitigated', 'deferred', 'accepted', 'vex_not_affected'
+                            )
+                            AND (
+                                {_ACTIVE_PRIORITIZED_SQL}
+                            )
+                        )
+                    ) THEN 1 ELSE 0
+                END
+            ) AS total_prioritized,
+            SUM(
+                CASE
+                    WHEN (
+                        LOWER(COALESCE(td.decision_status, 'active')) NOT IN (
+                            'deferred_invalidated', 'accepted_invalidated', 'mitigated_invalidated',
+                            'deferred_valid', 'accepted_valid', 'mitigated', 'deferred', 'accepted', 'vex_not_affected'
+                        )
+                        AND NOT (
+                            {_ACTIVE_PRIORITIZED_SQL}
+                        )
+                    ) THEN 1 ELSE 0
+                END
+            ) AS total_deprioritized
+        FROM findings f
+        LEFT JOIN scores s
+            ON s.run_id = f.run_id AND s.finding_id = f.finding_id
+        LEFT JOIN triage_decisions td
+            ON td.run_id = f.run_id AND td.finding_id = f.finding_id
+        WHERE f.run_id = ?
+        """,
+        [str(run_id)],
+    ).fetchone()
+    if row is None:
+        return {
+            "total_findings": 0,
+            "total_invalidated": 0,
+            "total_deferred": 0,
+            "total_prioritized": 0,
+            "total_deprioritized": 0,
+        }
+    return {
+        "total_findings": int(row[0] or 0),
+        "total_invalidated": int(row[1] or 0),
+        "total_deferred": int(row[2] or 0),
+        "total_prioritized": int(row[3] or 0),
+        "total_deprioritized": int(row[4] or 0),
+    }
+
+
 def _fetch_dossier_findings(
     conn: duckdb.DuckDBPyConnection,
     run_id: str,
     run_intel_meta: Dict[str, Any],
     *,
     finding_id: Optional[str] = None,
+    max_prioritized: int = _DEFAULT_DOSSIER_PRIORITIZED_LIMIT,
+    max_deprioritized: int = _DEFAULT_DOSSIER_DEPRIORITIZED_LIMIT,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
     """
     Fetch prioritized, invalidated, validly deferred/accepted, and deprioritized
-    findings for the Decision Defense Dossier.
+    findings for the Decision Defense Dossier using two-phase bounded ID selection
+    so 250k-1M finding runs never materialize unbounded rows into Python memory.
     """
     rid = str(run_id)
-    join_select = _build_finding_join_select(conn)
     if finding_id is not None:
-        cur = conn.execute(
-            f"{join_select} WHERE f.run_id = ? AND f.finding_id = ?",
-            [rid, str(finding_id)],
-        )
-        cols = [d[0] for d in cur.description]
-        rows = cur.fetchall()
-        if not rows:
+        hydrated_one = _hydrate_findings_by_ids(conn, rid, [str(finding_id)], run_intel_meta)
+        if str(finding_id) not in hydrated_one:
             raise ValueError(f"Finding '{finding_id}' not found in run '{rid}'.")
-        enriched = [_enrich_finding_row(dict(zip(cols, r)), run_intel_meta) for r in rows]
+        enriched = [hydrated_one[str(finding_id)]]
         _attach_evidence_and_cves(conn, rid, enriched)
         _attach_remediation_actions(conn, rid, enriched)
         prioritized = [f for f in enriched if f["is_prioritized"]]
@@ -1117,14 +1422,24 @@ def _fetch_dossier_findings(
         deprioritized = [f for f in enriched if not f["is_prioritized"] and not f["is_validly_suppressed"]]
         return enriched, prioritized, invalidated, deferred, deprioritized
 
-    # Full run mode: bounded SQL queries to remain fast even on 500k+ DBs
-    prio_sql = f"""
-        {join_select}
+    prio_limit = _validate_positive_limit(max_prioritized, label="max_prioritized")
+    dep_limit = _validate_positive_limit(max_deprioritized, label="max_deprioritized")
+
+    # Phase 1: Lightweight bounded ID selection without wide column joins or 1M-row GROUP BYs
+    prio_id_rows = conn.execute(
+        f"""
+        SELECT f.finding_id
+        FROM findings f
+        LEFT JOIN scores s
+            ON s.run_id = f.run_id AND s.finding_id = f.finding_id
+        {_FAST_ENRICHMENT_JOIN_SQL}
+        LEFT JOIN triage_decisions td
+            ON td.run_id = f.run_id AND td.finding_id = f.finding_id
         WHERE f.run_id = ?
           AND (
             LOWER(COALESCE(td.decision_status, 'active')) IN ('deferred_invalidated', 'accepted_invalidated', 'mitigated_invalidated')
             OR (
-                LOWER(COALESCE(td.decision_status, 'active')) NOT IN ('deferred_valid', 'accepted_valid', 'mitigated', 'deferred', 'accepted')
+                LOWER(COALESCE(td.decision_status, 'active')) NOT IN ('deferred_valid', 'accepted_valid', 'mitigated', 'deferred', 'accepted', 'vex_not_affected')
                 AND (
                     {_ACTIVE_PRIORITIZED_SQL}
                 )
@@ -1142,34 +1457,67 @@ def _fetch_dossier_findings(
             e.epss_score DESC NULLS LAST,
             f.finding_id ASC
         LIMIT ?
-    """
-    prio_cur = conn.execute(prio_sql, [rid, _DEFAULT_DOSSIER_PRIORITIZED_LIMIT])
-    prio_cols = [d[0] for d in prio_cur.description]
-    prio_rows = [_enrich_finding_row(dict(zip(prio_cols, r)), run_intel_meta) for r in prio_cur.fetchall()]
+        """,
+        [rid, prio_limit],
+    ).fetchall()
+    prio_id_list = [str(r[0]) for r in prio_id_rows if r and r[0]]
 
-    supp_sql = f"""
-        {join_select}
+    inv_id_rows = conn.execute(
+        """
+        SELECT f.finding_id
+        FROM findings f
+        LEFT JOIN scores s
+            ON s.run_id = f.run_id AND s.finding_id = f.finding_id
+        LEFT JOIN triage_decisions td
+            ON td.run_id = f.run_id AND td.finding_id = f.finding_id
         WHERE f.run_id = ?
           AND LOWER(COALESCE(td.decision_status, 'active')) IN (
-            'deferred_invalidated', 'accepted_invalidated', 'mitigated_invalidated',
-            'deferred_valid', 'accepted_valid', 'mitigated', 'deferred', 'accepted'
+            'deferred_invalidated', 'accepted_invalidated', 'mitigated_invalidated'
           )
         ORDER BY
-            CASE WHEN LOWER(COALESCE(td.decision_status, 'active')) IN ('deferred_invalidated', 'accepted_invalidated', 'mitigated_invalidated') THEN 0 ELSE 1 END ASC,
             s.operational_score DESC NULLS LAST,
             f.finding_id ASC
         LIMIT ?
-    """
-    supp_cur = conn.execute(supp_sql, [rid, _DEFAULT_DOSSIER_DEPRIORITIZED_LIMIT])
-    supp_cols = [d[0] for d in supp_cur.description]
-    supp_rows = [_enrich_finding_row(dict(zip(supp_cols, r)), run_intel_meta) for r in supp_cur.fetchall()]
+        """,
+        [rid, dep_limit],
+    ).fetchall()
+    inv_id_list = [str(r[0]) for r in inv_id_rows if r and r[0]]
 
-    dep_sql = f"""
-        {join_select}
+    def_id_rows = conn.execute(
+        """
+        SELECT f.finding_id
+        FROM findings f
+        LEFT JOIN scores s
+            ON s.run_id = f.run_id AND s.finding_id = f.finding_id
+        LEFT JOIN triage_decisions td
+            ON td.run_id = f.run_id AND td.finding_id = f.finding_id
+        WHERE f.run_id = ?
+          AND LOWER(COALESCE(td.decision_status, 'active')) IN (
+            'deferred_valid', 'accepted_valid', 'mitigated', 'deferred', 'accepted', 'vex_not_affected'
+          )
+        ORDER BY
+            s.operational_score DESC NULLS LAST,
+            f.finding_id ASC
+        LIMIT ?
+        """,
+        [rid, dep_limit],
+    ).fetchall()
+    def_id_list = [str(r[0]) for r in def_id_rows if r and r[0]]
+    supp_id_list = [*inv_id_list, *def_id_list]
+
+    dep_id_rows = conn.execute(
+        f"""
+        SELECT f.finding_id
+        FROM findings f
+        LEFT JOIN scores s
+            ON s.run_id = f.run_id AND s.finding_id = f.finding_id
+        {_FAST_ENRICHMENT_JOIN_SQL}
+        LEFT JOIN triage_decisions td
+            ON td.run_id = f.run_id AND td.finding_id = f.finding_id
         WHERE f.run_id = ?
           AND LOWER(COALESCE(td.decision_status, 'active')) NOT IN (
             'deferred_invalidated', 'accepted_invalidated', 'mitigated_invalidated',
-            'deferred_valid', 'accepted_valid', 'mitigated', 'deferred', 'accepted'
+            'deferred_valid', 'accepted_valid', 'mitigated', 'deferred', 'accepted', 'vex_not_affected'
           )
           AND NOT (
             {_ACTIVE_PRIORITIZED_SQL}
@@ -1183,16 +1531,23 @@ def _fetch_dossier_findings(
             s.operational_score DESC NULLS LAST,
             f.finding_id ASC
         LIMIT ?
-    """
-    dep_cur = conn.execute(dep_sql, [rid, _DEFAULT_DOSSIER_DEPRIORITIZED_LIMIT])
-    dep_cols = [d[0] for d in dep_cur.description]
-    dep_rows = [_enrich_finding_row(dict(zip(dep_cols, r)), run_intel_meta) for r in dep_cur.fetchall()]
+        """,
+        [rid, dep_limit],
+    ).fetchall()
+    dep_id_list = [str(r[0]) for r in dep_id_rows if r and r[0]]
 
-    # Deduplicate by finding_id across slices when attaching evidence
-    all_by_id: Dict[str, Dict[str, Any]] = {}
-    for row in [*prio_rows, *supp_rows, *dep_rows]:
-        all_by_id.setdefault(row["finding_id"], row)
-    unique_rows = list(all_by_id.values())
+    # Phase 2: Hydrate ONLY the bounded selected finding IDs
+    hydrated_by_id = _hydrate_findings_by_ids(
+        conn,
+        rid,
+        [*prio_id_list, *supp_id_list, *dep_id_list],
+        run_intel_meta,
+    )
+    prio_rows = [hydrated_by_id[fid] for fid in prio_id_list if fid in hydrated_by_id]
+    supp_rows = [hydrated_by_id[fid] for fid in supp_id_list if fid in hydrated_by_id]
+    dep_rows = [hydrated_by_id[fid] for fid in dep_id_list if fid in hydrated_by_id]
+
+    unique_rows = list(hydrated_by_id.values())
     _attach_evidence_and_cves(conn, rid, unique_rows)
     _attach_remediation_actions(conn, rid, unique_rows)
 
@@ -1218,21 +1573,38 @@ def _fetch_pre_kev_findings(
     snap_cols = _table_columns(conn, "enrichment_snapshots")
     if "pre_kev_flag" not in snap_cols:
         return []
-    join_select = _build_finding_join_select(conn)
-    cur = conn.execute(
+    rid = str(run_id)
+    id_rows = conn.execute(
         f"""
-        {join_select}
+        WITH fc_pk AS (
+            SELECT
+                fc.finding_id,
+                MAX(ec.pre_kev_score) AS fc_pre_kev_score
+            FROM finding_cves fc
+            JOIN enrichment_snapshots ec
+                ON ec.run_id = fc.run_id AND UPPER(ec.cve_id) = UPPER(fc.cve_id)
+            WHERE fc.run_id = ? AND COALESCE(ec.pre_kev_flag, FALSE)
+            GROUP BY fc.finding_id
+        )
+        SELECT f.finding_id
+        FROM findings f
+        LEFT JOIN scores s
+            ON s.run_id = f.run_id AND s.finding_id = f.finding_id
+        {_FAST_ENRICHMENT_JOIN_SQL}
+        LEFT JOIN fc_pk
+            ON fc_pk.finding_id = f.finding_id
         WHERE f.run_id = ?
-          AND (COALESCE(e.pre_kev_flag, FALSE) OR COALESCE(fc_agg.any_pre_kev, FALSE))
-        ORDER BY COALESCE(e.pre_kev_score, fc_agg.fc_pre_kev_score) DESC NULLS LAST,
+          AND (COALESCE(e.pre_kev_flag, FALSE) OR fc_pk.finding_id IS NOT NULL)
+        ORDER BY COALESCE(e.pre_kev_score, fc_pk.fc_pre_kev_score) DESC NULLS LAST,
                  s.operational_score DESC NULLS LAST,
                  f.finding_id ASC
         LIMIT ?
         """,
-        [str(run_id), max(1, int(limit))],
-    )
-    cols = [d[0] for d in cur.description]
-    return [_enrich_finding_row(dict(zip(cols, r)), run_intel_meta) for r in cur.fetchall()]
+        [rid, rid, max(1, int(limit))],
+    ).fetchall()
+    fids = [str(r[0]) for r in id_rows if r and r[0]]
+    hydrated = _hydrate_findings_by_ids(conn, rid, fids, run_intel_meta)
+    return [hydrated[fid] for fid in fids if fid in hydrated]
 
 
 def _fetch_ml_attributed_findings(
@@ -1245,23 +1617,275 @@ def _fetch_ml_attributed_findings(
     aci_cols = _table_columns(conn, "aci_signals")
     if "ml_attributions_json" not in aci_cols:
         return []
-    join_select = _build_finding_join_select(conn)
-    cur = conn.execute(
-        f"""
-        {join_select}
+    rid = str(run_id)
+    id_rows = conn.execute(
+        """
+        SELECT f.finding_id
+        FROM findings f
+        LEFT JOIN scores s
+            ON s.run_id = f.run_id AND s.finding_id = f.finding_id
+        JOIN aci_signals aci
+            ON aci.run_id = f.run_id AND aci.finding_id = f.finding_id
         WHERE f.run_id = ?
           AND (
             aci.ml_confidence IS NOT NULL
             OR (aci.ml_attributions_json IS NOT NULL AND TRIM(aci.ml_attributions_json) NOT IN ('', '[]'))
-            OR (aci.ml_capabilities_json IS NOT NULL AND TRIM(aci.ml_capabilities_json) NOT IN ('', '{{}}'))
+            OR (aci.ml_capabilities_json IS NOT NULL AND TRIM(aci.ml_capabilities_json) NOT IN ('', '{}'))
           )
         ORDER BY aci.ml_confidence DESC NULLS LAST, s.operational_score DESC NULLS LAST, f.finding_id ASC
         LIMIT ?
         """,
-        [str(run_id), max(1, int(limit))],
+        [rid, max(1, int(limit))],
+    ).fetchall()
+    fids = [str(r[0]) for r in id_rows if r and r[0]]
+    hydrated = _hydrate_findings_by_ids(conn, rid, fids, run_intel_meta)
+    return [hydrated[fid] for fid in fids if fid in hydrated]
+
+
+def _fetch_vex_evaluated_findings(
+    conn: duckdb.DuckDBPyConnection,
+    run_id: str,
+    run_intel_meta: Dict[str, Any],
+    *,
+    finding_id: Optional[str] = None,
+    limit: int = 200,
+) -> List[Dict[str, Any]]:
+    """Fetch bounded findings carrying VEX suppression or conflict-override evaluations (RO-safe on pre-v2.2 DBs)."""
+    if not _table_exists(conn, "triage_decisions"):
+        return []
+    td_cols = _table_columns(conn, "triage_decisions")
+    has_vex_status = "vex_status" in td_cols
+    rid = str(run_id)
+    if finding_id is not None:
+        hydrated_one = _hydrate_findings_by_ids(conn, rid, [str(finding_id)], run_intel_meta)
+        rec = hydrated_one.get(str(finding_id))
+        if rec is None:
+            return []
+        if rec.get("vex_status") or rec.get("is_vex_not_affected") or rec.get("is_vex_conflict_override"):
+            return [rec]
+        return []
+
+    where_expr = (
+        "(LOWER(COALESCE(td.decision_status, 'active')) = 'vex_not_affected' "
+        "OR (td.vex_status IS NOT NULL AND TRIM(CAST(td.vex_status AS VARCHAR)) != ''))"
+        if has_vex_status
+        else "LOWER(COALESCE(td.decision_status, 'active')) = 'vex_not_affected'"
     )
-    cols = [d[0] for d in cur.description]
-    return [_enrich_finding_row(dict(zip(cols, r)), run_intel_meta) for r in cur.fetchall()]
+    order_override = (
+        "CASE WHEN LOWER(COALESCE(td.vex_status, '')) = 'conflict_override' THEN 0 ELSE 1 END ASC,"
+        if has_vex_status
+        else ""
+    )
+    id_rows = conn.execute(
+        f"""
+        SELECT f.finding_id
+        FROM findings f
+        LEFT JOIN scores s
+            ON s.run_id = f.run_id AND s.finding_id = f.finding_id
+        JOIN triage_decisions td
+            ON td.run_id = f.run_id AND td.finding_id = f.finding_id
+        WHERE f.run_id = ? AND {where_expr}
+        ORDER BY
+            {order_override}
+            s.operational_score DESC NULLS LAST,
+            f.finding_id ASC
+        LIMIT ?
+        """,
+        [rid, max(1, int(limit))],
+    ).fetchall()
+    fids = [str(r[0]) for r in id_rows if r and r[0]]
+    hydrated = _hydrate_findings_by_ids(conn, rid, fids, run_intel_meta)
+    return [hydrated[fid] for fid in fids if fid in hydrated]
+
+
+def _fetch_extended_intel_findings(
+    conn: duckdb.DuckDBPyConnection,
+    run_id: str,
+    run_intel_meta: Dict[str, Any],
+    *,
+    finding_id: Optional[str] = None,
+    limit: int = 200,
+) -> List[Dict[str, Any]]:
+    """Fetch bounded findings carrying VulnCheck KEV++ or ENISA EUVD exploited indicators (RO-safe on pre-v2.2 DBs)."""
+    snap_cols = _table_columns(conn, "enrichment_snapshots")
+    has_vc_kev = "in_vulncheck_kev" in snap_cols
+    has_euvd_exp = "euvd_exploited" in snap_cols
+    if not has_vc_kev and not has_euvd_exp:
+        return []
+    rid = str(run_id)
+    if finding_id is not None:
+        hydrated_one = _hydrate_findings_by_ids(conn, rid, [str(finding_id)], run_intel_meta)
+        rec = hydrated_one.get(str(finding_id))
+        if rec is None:
+            return []
+        if rec.get("in_vulncheck_kev") or rec.get("euvd_exploited"):
+            return [rec]
+        return []
+
+    e_conds: List[str] = []
+    ec_conds: List[str] = []
+    if has_vc_kev:
+        e_conds.append("COALESCE(e.in_vulncheck_kev, FALSE)")
+        ec_conds.append("COALESCE(ec.in_vulncheck_kev, FALSE)")
+    if has_euvd_exp:
+        e_conds.append("COALESCE(e.euvd_exploited, FALSE)")
+        ec_conds.append("COALESCE(ec.euvd_exploited, FALSE)")
+    e_pred = " OR ".join(e_conds)
+    ec_pred = " OR ".join(ec_conds)
+
+    id_rows = conn.execute(
+        f"""
+        WITH fc_ext AS (
+            SELECT DISTINCT fc.finding_id
+            FROM finding_cves fc
+            JOIN enrichment_snapshots ec
+                ON ec.run_id = fc.run_id AND UPPER(ec.cve_id) = UPPER(fc.cve_id)
+            WHERE fc.run_id = ? AND ({ec_pred})
+        )
+        SELECT f.finding_id
+        FROM findings f
+        LEFT JOIN scores s
+            ON s.run_id = f.run_id AND s.finding_id = f.finding_id
+        {_FAST_ENRICHMENT_JOIN_SQL}
+        LEFT JOIN fc_ext
+            ON fc_ext.finding_id = f.finding_id
+        WHERE f.run_id = ?
+          AND (({e_pred}) OR fc_ext.finding_id IS NOT NULL)
+        ORDER BY s.operational_score DESC NULLS LAST, f.finding_id ASC
+        LIMIT ?
+        """,
+        [rid, rid, max(1, int(limit))],
+    ).fetchall()
+    fids = [str(r[0]) for r in id_rows if r and r[0]]
+    hydrated = _hydrate_findings_by_ids(conn, rid, fids, run_intel_meta)
+    return [hydrated[fid] for fid in fids if fid in hydrated]
+
+
+def _fetch_triage_runs_summary(
+    conn: Any,
+    run_id: str,
+    *,
+    finding_id: Optional[str] = None,
+    limit: int = 50,
+) -> Dict[str, Any]:
+    """Fetch bounded BOD 26-04 3-day forensic triage readiness and evidence ledger summary."""
+    rid = str(run_id)
+    three_day_total = 0
+    if _table_exists(conn, "triage_decisions"):
+        if finding_id is not None:
+            row = conn.execute(
+                """
+                SELECT COUNT(*)
+                FROM triage_decisions
+                WHERE run_id = ? AND finding_id = ?
+                  AND LOWER(TRIM(COALESCE(sla_bucket, ''))) LIKE '3-day%'
+                """,
+                [rid, str(finding_id)],
+            ).fetchone()
+        else:
+            row = conn.execute(
+                """
+                SELECT COUNT(*)
+                FROM triage_decisions
+                WHERE run_id = ?
+                  AND LOWER(TRIM(COALESCE(sla_bucket, ''))) LIKE '3-day%'
+                """,
+                [rid],
+            ).fetchone()
+        three_day_total = int((row[0] if row else 0) or 0)
+
+    if not _table_exists(conn, "triage_runs"):
+        return {
+            "three_day_total": three_day_total,
+            "covered_3day_findings": 0,
+            "verified_clean_3day_findings": 0,
+            "run_count": 0,
+            "runs": [],
+        }
+
+    raw_runs = list_triage_runs(conn, run_id=rid, limit=max(1, min(int(limit), 200)))
+    if finding_id is not None:
+        fid_str = str(finding_id)
+        raw_runs = [
+            tr
+            for tr in raw_runs
+            if fid_str in {str(x) for x in (tr.get("target_finding_ids") or [])}
+        ]
+
+    all_triage_fids: List[str] = []
+    clean_triage_fids: List[str] = []
+    seen_all: set[str] = set()
+    seen_clean: set[str] = set()
+    formatted_runs: List[Dict[str, Any]] = []
+
+    for tr in raw_runs:
+        fids = [str(f).strip() for f in (tr.get("target_finding_ids") or []) if str(f or "").strip()]
+        aids = [str(a).strip() for a in (tr.get("target_asset_ids") or []) if str(a or "").strip()]
+        playbooks = [str(p).strip() for p in (tr.get("playbook_ids") or []) if str(p or "").strip()]
+        verdict = str(tr.get("verdict") or "").strip() or None
+        for fid in fids:
+            if fid not in seen_all:
+                seen_all.add(fid)
+                all_triage_fids.append(fid)
+            if verdict == "CLEAN_NO_IOC_DETECTED" and fid not in seen_clean:
+                seen_clean.add(fid)
+                clean_triage_fids.append(fid)
+        formatted_runs.append(
+            {
+                "triage_id": str(tr.get("triage_id") or ""),
+                "status": str(tr.get("status") or "PLANNED"),
+                "verdict": verdict,
+                "playbooks": playbooks,
+                "target_asset_count": len(aids),
+                "target_finding_count": len(fids),
+                "ioc_hit_count": int(tr.get("ioc_hit_count") or 0),
+                "manifest_sha256": str(tr.get("manifest_sha256") or "") or None,
+                "plan_sha256": str(tr.get("plan_sha256") or "") or None,
+                "updated_at_utc": str(tr.get("updated_at_utc") or tr.get("created_at_utc") or ""),
+            }
+        )
+
+    def _count_matching_3day(cand_fids: Sequence[str]) -> int:
+        if not cand_fids or not _table_exists(conn, "triage_decisions"):
+            return 0
+        matched = 0
+        for off in range(0, len(cand_fids), 500):
+            chunk = list(cand_fids[off : off + 500])
+            placeholders = ", ".join("?" for _ in chunk)
+            if finding_id is not None:
+                c_row = conn.execute(
+                    f"""
+                    SELECT COUNT(DISTINCT finding_id)
+                    FROM triage_decisions
+                    WHERE run_id = ? AND finding_id = ?
+                      AND LOWER(TRIM(COALESCE(sla_bucket, ''))) LIKE '3-day%'
+                      AND finding_id IN ({placeholders})
+                    """,
+                    [rid, str(finding_id), *chunk],
+                ).fetchone()
+            else:
+                c_row = conn.execute(
+                    f"""
+                    SELECT COUNT(DISTINCT finding_id)
+                    FROM triage_decisions
+                    WHERE run_id = ?
+                      AND LOWER(TRIM(COALESCE(sla_bucket, ''))) LIKE '3-day%'
+                      AND finding_id IN ({placeholders})
+                    """,
+                    [rid, *chunk],
+                ).fetchone()
+            matched += int((c_row[0] if c_row else 0) or 0)
+        return matched
+
+    covered_3day_findings = _count_matching_3day(all_triage_fids)
+    verified_clean_3day_findings = _count_matching_3day(clean_triage_fids)
+    return {
+        "three_day_total": three_day_total,
+        "covered_3day_findings": covered_3day_findings,
+        "verified_clean_3day_findings": verified_clean_3day_findings,
+        "run_count": len(formatted_runs),
+        "runs": formatted_runs,
+    }
 
 
 def _build_dossier_context(
@@ -1270,18 +1894,25 @@ def _build_dossier_context(
     *,
     finding_id: Optional[str] = None,
     diff_report: Optional[Any] = None,
+    max_prioritized: int = _DEFAULT_DOSSIER_PRIORITIZED_LIMIT,
+    max_deprioritized: int = _DEFAULT_DOSSIER_DEPRIORITIZED_LIMIT,
 ) -> Dict[str, Any]:
     conn = _get_conn(db)
     rid = str(run_id)
     run_ctx = _load_run_context(conn, rid)
     summary = get_run_summary_counts(conn, rid)
     shadow_assets = get_shadow_assets(conn, rid)
+    total_shadow_assets = int(summary.get("shadow_assets") or len(shadow_assets))
+    if finding_id is None and len(shadow_assets) > _DEFAULT_DOSSIER_SHADOW_ASSETS_LIMIT:
+        shadow_assets = shadow_assets[:_DEFAULT_DOSSIER_SHADOW_ASSETS_LIMIT]
 
     all_findings, prioritized, invalidated, deferred, deprioritized = _fetch_dossier_findings(
         conn,
         rid,
         run_ctx["intel_metadata"],
         finding_id=finding_id,
+        max_prioritized=max_prioritized,
+        max_deprioritized=max_deprioritized,
     )
     high_cvss_deprioritized = [
         f
@@ -1293,9 +1924,17 @@ def _build_dossier_context(
     if finding_id is not None:
         remediation_actions = get_remediation_for_finding(conn, rid, str(finding_id))
         pre_kev_findings = [f for f in all_findings if f.get("pre_kev_flag")]
+        section_totals = {
+            "total_findings": len(all_findings),
+            "total_prioritized": len(prioritized),
+            "total_invalidated": len(invalidated),
+            "total_deferred": len(deferred),
+            "total_deprioritized": len(deprioritized),
+        }
     else:
         remediation_actions = query_remediation_actions(conn, rid, limit=25)
         pre_kev_findings = _fetch_pre_kev_findings(conn, rid, run_ctx["intel_metadata"], limit=50)
+        section_totals = _fetch_dossier_section_totals(conn, rid)
 
     ml_attributed_findings = [
         f
@@ -1304,6 +1943,94 @@ def _build_dossier_context(
     ]
     if finding_id is None and not ml_attributed_findings:
         ml_attributed_findings = _fetch_ml_attributed_findings(conn, rid, run_ctx["intel_metadata"], limit=50)
+
+    vex_statements = list_vex_statements(conn, rid)
+    vex_evaluated_findings = _fetch_vex_evaluated_findings(
+        conn, rid, run_ctx["intel_metadata"], finding_id=finding_id, limit=200
+    )
+    vex_override_findings = [f for f in vex_evaluated_findings if f.get("is_vex_conflict_override")]
+    vex_suppressed_findings = [f for f in vex_evaluated_findings if f.get("is_vex_not_affected")]
+    if finding_id is not None:
+        vex_not_affected_cnt = len(vex_suppressed_findings)
+        vex_override_cnt = len(vex_override_findings)
+        stmt_ids_for_finding = {
+            str(f.get("vex_statement_id"))
+            for f in vex_evaluated_findings
+            if f.get("vex_statement_id")
+        }
+        scoped_vex_statements = (
+            [s for s in vex_statements if str(s.get("statement_id") or "") in stmt_ids_for_finding]
+            if stmt_ids_for_finding
+            else []
+        )
+        vex_stmt_cnt = len(scoped_vex_statements)
+    else:
+        scoped_vex_statements = vex_statements
+        vex_stmt_cnt = int(summary.get("vex_statement_count") or len(vex_statements))
+        vex_not_affected_cnt = int(summary.get("vex_not_affected_findings") or len(vex_suppressed_findings))
+        vex_override_cnt = int(summary.get("vex_conflict_override_findings") or len(vex_override_findings))
+
+    vex_governance = {
+        "vex_sha256": run_ctx.get("vex_sha256"),
+        "statement_count": vex_stmt_cnt,
+        "not_affected_count": vex_not_affected_cnt,
+        "conflict_override_count": vex_override_cnt,
+        "statements": scoped_vex_statements,
+        "override_findings": vex_override_findings,
+        "suppressed_findings": vex_suppressed_findings,
+        "evaluated_findings": vex_evaluated_findings,
+    }
+
+    ext_intel_findings = _fetch_extended_intel_findings(
+        conn, rid, run_ctx["intel_metadata"], finding_id=finding_id, limit=200
+    )
+    if finding_id is not None:
+        vc_kev_cnt = sum(1 for f in ext_intel_findings if f.get("in_vulncheck_kev"))
+        euvd_exp_cnt = sum(1 for f in ext_intel_findings if f.get("euvd_exploited"))
+    else:
+        vc_kev_cnt = max(
+            int(summary.get("vulncheck_kev_findings") or 0),
+            sum(1 for f in ext_intel_findings if f.get("in_vulncheck_kev")),
+        )
+        euvd_exp_cnt = max(
+            int(summary.get("euvd_exploited_findings") or 0),
+            sum(1 for f in ext_intel_findings if f.get("euvd_exploited")),
+        )
+    extended_intel = {
+        "vulncheck_kev_count": vc_kev_cnt,
+        "euvd_exploited_count": euvd_exp_cnt,
+        "findings": ext_intel_findings,
+    }
+
+    forensic_triage = _fetch_triage_runs_summary(
+        conn, rid, finding_id=finding_id, limit=50
+    )
+
+    shown_findings = len(all_findings)
+    total_findings = int(summary.get("total_findings") or section_totals["total_findings"])
+    is_truncated = finding_id is None and (
+        total_findings > shown_findings
+        or section_totals["total_prioritized"] > len(prioritized)
+        or section_totals["total_invalidated"] > len(invalidated)
+        or section_totals["total_deferred"] > len(deferred)
+        or section_totals["total_deprioritized"] > len(deprioritized)
+        or total_shadow_assets > len(shadow_assets)
+    )
+    truncation = {
+        "is_truncated": is_truncated,
+        "shown_findings": shown_findings,
+        "total_findings": total_findings,
+        "shown_prioritized": len(prioritized),
+        "total_prioritized": section_totals["total_prioritized"],
+        "shown_deferred": len(deferred),
+        "total_deferred": section_totals["total_deferred"],
+        "shown_invalidated": len(invalidated),
+        "total_invalidated": section_totals["total_invalidated"],
+        "shown_deprioritized": len(deprioritized),
+        "total_deprioritized": section_totals["total_deprioritized"],
+        "shown_shadow_assets": len(shadow_assets),
+        "total_shadow_assets": total_shadow_assets,
+    }
 
     return {
         "generated_at_utc": _utc_now_z(),
@@ -1321,6 +2048,10 @@ def _build_dossier_context(
         "remediation_actions": remediation_actions,
         "pre_kev_findings": pre_kev_findings,
         "ml_attributed_findings": ml_attributed_findings,
+        "vex_governance": vex_governance,
+        "extended_intel": extended_intel,
+        "forensic_triage": forensic_triage,
+        "truncation": truncation,
         "diff": _coerce_diff_report(diff_report),
     }
 
@@ -1336,6 +2067,10 @@ def _build_roadmap_context(
     run_ctx = _load_run_context(conn, rid)
     summary = get_run_summary_counts(conn, rid)
     shadow_assets = get_shadow_assets(conn, rid)
+    total_shadow_assets = int(summary.get("shadow_assets") or len(shadow_assets))
+    if len(shadow_assets) > _DEFAULT_DOSSIER_SHADOW_ASSETS_LIMIT:
+        shadow_assets = shadow_assets[:_DEFAULT_DOSSIER_SHADOW_ASSETS_LIMIT]
+    shadow_assets_truncated = total_shadow_assets > len(shadow_assets)
 
     agg_row = conn.execute(
         f"""
@@ -1349,10 +2084,12 @@ def _build_roadmap_context(
         {_FINDING_CVE_AGG_JOIN_SQL}
         WHERE f.run_id = ?
         """,
-        [rid],
+        [rid, rid],
     ).fetchone()
-    avg_op_score = round(float(agg_row[0]), 2) if agg_row and agg_row[0] is not None else 0.0
-    max_op_score = round(float(agg_row[1]), 2) if agg_row and agg_row[1] is not None else 0.0
+    avg_op_raw = _safe_float(agg_row[0]) if agg_row else None
+    max_op_raw = _safe_float(agg_row[1]) if agg_row else None
+    avg_op_score = round(avg_op_raw, 2) if avg_op_raw is not None else 0.0
+    max_op_score = round(max_op_raw, 2) if max_op_raw is not None else 0.0
     verified_exploit_findings = int(agg_row[2] or 0) if agg_row else 0
 
     by_status = summary.get("by_decision_status", {})
@@ -1381,11 +2118,49 @@ def _build_roadmap_context(
         {_ENRICHMENT_JOIN_SQL}
         {_FINDING_CVE_AGG_JOIN_SQL}
         WHERE f.run_id = ?
-          AND LOWER(COALESCE(td.decision_status, 'active')) NOT IN ('deferred_valid', 'accepted_valid', 'mitigated', 'deferred', 'accepted')
+          AND LOWER(COALESCE(td.decision_status, 'active')) NOT IN ('deferred_valid', 'accepted_valid', 'mitigated', 'deferred', 'accepted', 'vex_not_affected')
         GROUP BY 1, 2
         """,
-        [rid],
+        [rid, rid],
     ).fetchall()
+
+    top_by_sla: Dict[Tuple[Any, Any], List[Dict[str, Any]]] = {}
+    if sla_rows:
+        sla_top_cur = conn.execute(
+            f"""
+            SELECT
+                _bucket_key, _ssvc_key,
+                finding_id, title, primary_cve, asset_id,
+                asset_display, owner, operational_score, priority_tier, decision_status, in_kev
+            FROM (
+                SELECT
+                    COALESCE(td.sla_bucket, td.priority_tier, 'Unclassified') AS _bucket_key,
+                    COALESCE(td.ssvc_action, 'Review') AS _ssvc_key,
+                    f.finding_id, f.title, {_EFFECTIVE_PRIMARY_CVE_SQL} AS primary_cve, f.asset_id,
+                    COALESCE(a.hostname, a.ip_address, a.target_uri, a.image_or_repo, a.asset_id) AS asset_display,
+                    a.owner, s.operational_score, td.priority_tier, td.decision_status,
+                    {_EFFECTIVE_IN_KEV_SQL} AS in_kev,
+                    ROW_NUMBER() OVER (
+                        PARTITION BY COALESCE(td.sla_bucket, td.priority_tier, 'Unclassified'), COALESCE(td.ssvc_action, 'Review')
+                        ORDER BY s.operational_score DESC NULLS LAST, e.epss_score DESC NULLS LAST, f.finding_id ASC
+                    ) AS _rn
+                FROM findings f
+                LEFT JOIN triage_decisions td ON td.run_id = f.run_id AND td.finding_id = f.finding_id
+                LEFT JOIN scores s ON s.run_id = f.run_id AND s.finding_id = f.finding_id
+                LEFT JOIN assets a ON a.run_id = f.run_id AND a.asset_id = f.asset_id
+                {_ENRICHMENT_JOIN_SQL}
+                {_FINDING_CVE_AGG_JOIN_SQL}
+                WHERE f.run_id = ?
+                  AND LOWER(COALESCE(td.decision_status, 'active')) NOT IN ('deferred_valid', 'accepted_valid', 'mitigated', 'deferred', 'accepted', 'vex_not_affected')
+            ) ranked
+            WHERE _rn <= ?
+            ORDER BY _bucket_key ASC, _ssvc_key ASC, _rn ASC
+            """,
+            [rid, rid, _DEFAULT_ROADMAP_BUCKET_FINDINGS_LIMIT],
+        )
+        t_cols = [d[0] for d in sla_top_cur.description][2:]
+        for row in sla_top_cur.fetchall():
+            top_by_sla.setdefault((row[0], row[1]), []).append(dict(zip(t_cols, row[2:])))
 
     bucket_order = {
         "3-day + forensic triage": 1,
@@ -1396,30 +2171,6 @@ def _build_roadmap_context(
     }
     sla_roadmap: List[Dict[str, Any]] = []
     for bucket, ssvc_action, sla_days, f_cnt, a_cnt, kev_cnt, m_score in sla_rows:
-        top_cur = conn.execute(
-            f"""
-            SELECT
-                f.finding_id, f.title, {_EFFECTIVE_PRIMARY_CVE_SQL} AS primary_cve, f.asset_id,
-                COALESCE(a.hostname, a.ip_address, a.target_uri, a.image_or_repo, a.asset_id) AS asset_display,
-                a.owner, s.operational_score, td.priority_tier, td.decision_status,
-                {_EFFECTIVE_IN_KEV_SQL} AS in_kev
-            FROM findings f
-            LEFT JOIN triage_decisions td ON td.run_id = f.run_id AND td.finding_id = f.finding_id
-            LEFT JOIN scores s ON s.run_id = f.run_id AND s.finding_id = f.finding_id
-            LEFT JOIN assets a ON a.run_id = f.run_id AND a.asset_id = f.asset_id
-            {_ENRICHMENT_JOIN_SQL}
-            {_FINDING_CVE_AGG_JOIN_SQL}
-            WHERE f.run_id = ?
-              AND COALESCE(td.sla_bucket, td.priority_tier, 'Unclassified') = ?
-              AND COALESCE(td.ssvc_action, 'Review') = ?
-              AND LOWER(COALESCE(td.decision_status, 'active')) NOT IN ('deferred_valid', 'accepted_valid', 'mitigated', 'deferred', 'accepted')
-            ORDER BY s.operational_score DESC NULLS LAST, e.epss_score DESC NULLS LAST, f.finding_id ASC
-            LIMIT ?
-            """,
-            [rid, bucket, ssvc_action, _DEFAULT_ROADMAP_BUCKET_FINDINGS_LIMIT],
-        )
-        t_cols = [d[0] for d in top_cur.description]
-        top_items = [dict(zip(t_cols, r)) for r in top_cur.fetchall()]
         sla_roadmap.append(
             {
                 "sla_bucket": bucket,
@@ -1429,7 +2180,7 @@ def _build_roadmap_context(
                 "asset_count": int(a_cnt or 0),
                 "kev_count": int(kev_cnt or 0),
                 "max_operational_score": round(_safe_float(m_score) or 0.0, 2),
-                "top_findings": top_items,
+                "top_findings": top_by_sla.get((bucket, ssvc_action), []),
             }
         )
     sla_roadmap.sort(
@@ -1459,47 +2210,65 @@ def _build_roadmap_context(
         {_ENRICHMENT_JOIN_SQL}
         {_FINDING_CVE_AGG_JOIN_SQL}
         WHERE f.run_id = ?
-          AND LOWER(COALESCE(td.decision_status, 'active')) NOT IN ('deferred_valid', 'accepted_valid', 'mitigated', 'deferred', 'accepted')
+          AND LOWER(COALESCE(td.decision_status, 'active')) NOT IN ('deferred_valid', 'accepted_valid', 'mitigated', 'deferred', 'accepted', 'vex_not_affected')
         GROUP BY 1
         ORDER BY p1_count DESC, kev_count DESC, max_score DESC NULLS LAST, owner_name ASC
         LIMIT 50
         """,
-        [rid],
+        [rid, rid],
     ).fetchall()
+
+    top_by_owner: Dict[str, List[Dict[str, Any]]] = {}
+    if owner_rows:
+        owner_names = [str(r[0]) for r in owner_rows]
+        owner_placeholders = ", ".join("?" for _ in owner_names)
+        owner_top_cur = conn.execute(
+            f"""
+            SELECT
+                _owner_key,
+                finding_id, title, primary_cve, solution,
+                asset_display, priority_tier, sla_bucket, operational_score, in_kev
+            FROM (
+                SELECT
+                    COALESCE(NULLIF(TRIM(a.owner), ''), 'Unassigned / Shadow Assets') AS _owner_key,
+                    f.finding_id, f.title, {_EFFECTIVE_PRIMARY_CVE_SQL} AS primary_cve, f.solution,
+                    COALESCE(a.hostname, a.ip_address, a.target_uri, a.image_or_repo, a.asset_id) AS asset_display,
+                    td.priority_tier, td.sla_bucket, s.operational_score,
+                    {_EFFECTIVE_IN_KEV_SQL} AS in_kev,
+                    ROW_NUMBER() OVER (
+                        PARTITION BY COALESCE(NULLIF(TRIM(a.owner), ''), 'Unassigned / Shadow Assets')
+                        ORDER BY
+                            CASE UPPER(COALESCE(td.priority_tier, 'P4'))
+                                WHEN 'P1' THEN 1
+                                WHEN 'P1B' THEN 2
+                                WHEN 'P2' THEN 3
+                                WHEN 'P3' THEN 4
+                                ELSE 5
+                            END ASC,
+                            s.operational_score DESC NULLS LAST,
+                            f.finding_id ASC
+                    ) AS _rn
+                FROM findings f
+                LEFT JOIN assets a ON a.run_id = f.run_id AND a.asset_id = f.asset_id
+                LEFT JOIN triage_decisions td ON td.run_id = f.run_id AND td.finding_id = f.finding_id
+                LEFT JOIN scores s ON s.run_id = f.run_id AND s.finding_id = f.finding_id
+                {_ENRICHMENT_JOIN_SQL}
+                {_FINDING_CVE_AGG_JOIN_SQL}
+                WHERE f.run_id = ?
+                  AND COALESCE(NULLIF(TRIM(a.owner), ''), 'Unassigned / Shadow Assets') IN ({owner_placeholders})
+                  AND LOWER(COALESCE(td.decision_status, 'active')) NOT IN ('deferred_valid', 'accepted_valid', 'mitigated', 'deferred', 'accepted', 'vex_not_affected')
+            ) ranked
+            WHERE _rn <= 10
+            ORDER BY _owner_key ASC, _rn ASC
+            """,
+            [rid, rid, *owner_names],
+        )
+        o_cols = [d[0] for d in owner_top_cur.description][1:]
+        for row in owner_top_cur.fetchall():
+            top_by_owner.setdefault(str(row[0]), []).append(dict(zip(o_cols, row[1:])))
 
     owner_batches: List[Dict[str, Any]] = []
     for owner_name, f_cnt, a_cnt, p1_cnt, p2_cnt, kev_cnt, inv_cnt, m_score in owner_rows:
-        top_owner_cur = conn.execute(
-            f"""
-            SELECT
-                f.finding_id, f.title, {_EFFECTIVE_PRIMARY_CVE_SQL} AS primary_cve, f.solution,
-                COALESCE(a.hostname, a.ip_address, a.target_uri, a.image_or_repo, a.asset_id) AS asset_display,
-                td.priority_tier, td.sla_bucket, s.operational_score,
-                {_EFFECTIVE_IN_KEV_SQL} AS in_kev
-            FROM findings f
-            LEFT JOIN assets a ON a.run_id = f.run_id AND a.asset_id = f.asset_id
-            LEFT JOIN triage_decisions td ON td.run_id = f.run_id AND td.finding_id = f.finding_id
-            LEFT JOIN scores s ON s.run_id = f.run_id AND s.finding_id = f.finding_id
-            {_ENRICHMENT_JOIN_SQL}
-            {_FINDING_CVE_AGG_JOIN_SQL}
-            WHERE f.run_id = ?
-              AND COALESCE(NULLIF(TRIM(a.owner), ''), 'Unassigned / Shadow Assets') = ?
-              AND LOWER(COALESCE(td.decision_status, 'active')) NOT IN ('deferred_valid', 'accepted_valid', 'mitigated', 'deferred', 'accepted')
-            ORDER BY
-                CASE UPPER(COALESCE(td.priority_tier, 'P4'))
-                    WHEN 'P1' THEN 1
-                    WHEN 'P1B' THEN 2
-                    WHEN 'P2' THEN 3
-                    WHEN 'P3' THEN 4
-                    ELSE 5
-                END ASC,
-                s.operational_score DESC NULLS LAST,
-                f.finding_id ASC
-            LIMIT 10
-            """,
-            [rid, owner_name],
-        )
-        o_cols = [d[0] for d in top_owner_cur.description]
         owner_batches.append(
             {
                 "owner": owner_name,
@@ -1510,7 +2279,7 @@ def _build_roadmap_context(
                 "kev_count": int(kev_cnt or 0),
                 "invalidated_count": int(inv_cnt or 0),
                 "max_operational_score": round(_safe_float(m_score) or 0.0, 2),
-                "top_findings": [dict(zip(o_cols, r)) for r in top_owner_cur.fetchall()],
+                "top_findings": top_by_owner.get(str(owner_name), []),
             }
         )
 
@@ -1525,20 +2294,45 @@ def _build_roadmap_context(
             COUNT(DISTINCT f.asset_id) AS asset_count,
             MAX(s.operational_score) AS max_operational_score,
             MAX(CASE WHEN {_EFFECTIVE_IN_KEV_SQL} THEN 1 ELSE 0 END) AS in_kev_int,
-            MIN(td.priority_tier) AS priority_tier,
-            MIN(td.sla_bucket) AS sla_bucket
+            ARG_MIN(
+                NULLIF(TRIM(td.priority_tier), ''),
+                CASE UPPER(TRIM(COALESCE(td.priority_tier, '')))
+                    WHEN 'P1' THEN '01'
+                    WHEN 'P1B' THEN '02'
+                    WHEN 'P2' THEN '03'
+                    WHEN 'P3' THEN '04'
+                    WHEN 'P4' THEN '05'
+                    WHEN '' THEN '99'
+                    ELSE '50'
+                END || ':' || UPPER(TRIM(COALESCE(td.priority_tier, '')))
+            ) AS priority_tier,
+            ARG_MIN(
+                NULLIF(TRIM(td.sla_bucket), ''),
+                CASE
+                    WHEN LOWER(TRIM(COALESCE(td.sla_bucket, ''))) = '3-day + forensic triage' THEN '01'
+                    WHEN LOWER(TRIM(COALESCE(td.sla_bucket, ''))) LIKE '3-day%' THEN '02'
+                    WHEN LOWER(TRIM(COALESCE(td.sla_bucket, ''))) = '14-day' THEN '03'
+                    WHEN LOWER(TRIM(COALESCE(td.sla_bucket, ''))) LIKE '14-day%' THEN '04'
+                    WHEN LOWER(TRIM(COALESCE(td.sla_bucket, ''))) = '60-day' THEN '05'
+                    WHEN LOWER(TRIM(COALESCE(td.sla_bucket, ''))) LIKE '60-day%' THEN '06'
+                    WHEN LOWER(TRIM(COALESCE(td.sla_bucket, ''))) = 'fix on upgrade' THEN '07'
+                    WHEN LOWER(TRIM(COALESCE(td.sla_bucket, ''))) LIKE 'fix on upgrade%' THEN '08'
+                    WHEN TRIM(COALESCE(td.sla_bucket, '')) = '' THEN '99'
+                    ELSE '50'
+                END || ':' || LOWER(TRIM(COALESCE(td.sla_bucket, '')))
+            ) AS sla_bucket
         FROM findings f
         LEFT JOIN triage_decisions td ON td.run_id = f.run_id AND td.finding_id = f.finding_id
         LEFT JOIN scores s ON s.run_id = f.run_id AND s.finding_id = f.finding_id
         {_ENRICHMENT_JOIN_SQL}
         {_FINDING_CVE_AGG_JOIN_SQL}
         WHERE f.run_id = ?
-          AND LOWER(COALESCE(td.decision_status, 'active')) NOT IN ('deferred_valid', 'accepted_valid', 'mitigated', 'deferred', 'accepted')
+          AND LOWER(COALESCE(td.decision_status, 'active')) NOT IN ('deferred_valid', 'accepted_valid', 'mitigated', 'deferred', 'accepted', 'vex_not_affected')
         GROUP BY 1
         ORDER BY in_kev_int DESC, asset_count DESC, max_operational_score DESC NULLS LAST, fix_key ASC
         LIMIT 10
         """,
-        [rid],
+        [rid, rid],
     )
     qw_cols = [d[0] for d in qw_cur.description]
     quick_wins: List[Dict[str, Any]] = []
@@ -1549,7 +2343,7 @@ def _build_roadmap_context(
         quick_wins.append(item)
 
     # Invalidated findings list
-    join_select = _build_finding_join_select(conn)
+    join_select = _build_finding_join_select(conn, fc_where_clause="fc.run_id = ?")
     inv_cur = conn.execute(
         f"""
         {join_select}
@@ -1558,7 +2352,7 @@ def _build_roadmap_context(
         ORDER BY s.operational_score DESC NULLS LAST, f.finding_id ASC
         LIMIT 50
         """,
-        [rid],
+        [rid, rid],
     )
     inv_cols = [d[0] for d in inv_cur.description]
     invalidated_findings = [_enrich_finding_row(dict(zip(inv_cols, r)), run_ctx["intel_metadata"]) for r in inv_cur.fetchall()]
@@ -1570,7 +2364,7 @@ def _build_roadmap_context(
     kpis = {
         "total_assets": summary.get("total_assets", 0),
         "matched_assets": summary.get("matched_assets", 0),
-        "shadow_assets": summary.get("shadow_assets", 0),
+        "shadow_assets": total_shadow_assets,
         "total_findings": summary.get("total_findings", 0),
         "cve_findings": summary.get("cve_findings", 0),
         "exposure_findings": summary.get("exposure_findings", 0),
@@ -1602,9 +2396,786 @@ def _build_roadmap_context(
         "pre_kev_findings": pre_kev_findings,
         "ml_attributed_findings": ml_attributed_findings,
         "shadow_assets": shadow_assets,
+        "total_shadow_assets": total_shadow_assets,
+        "shadow_assets_truncated": shadow_assets_truncated,
         "invalidated_findings": invalidated_findings,
         "diff": _coerce_diff_report(diff_report),
     }
+
+
+def _html_escape_clean(value: Any) -> str:
+    return _html_lib.escape(_strip_ansi_and_control(value, preserve_newlines=False), quote=True)
+
+
+def _render_handoff_verification_markdown(
+    handoff_verifications: Sequence[Dict[str, Any]],
+    *,
+    heading_level: int = 2,
+) -> str:
+    prefix = "#" * max(1, min(6, int(heading_level)))
+    lines: List[str] = [
+        f"{prefix} Closed-Loop Handoff Verification",
+        "",
+        "Post-patch verification of remediation handoff contracts against the target scan, "
+        "confirming cryptographic integrity, expected finding closures, and absence of new "
+        "P1 or CISA KEV exposures on touched assets.",
+        "",
+        "| Handoff ID | Status | Integrity | Findings Closed | Remaining | New P1/KEV Regressions | Risk Reduced (Obs / Proj) | Summary |",
+        "|------------|--------|-----------|-----------------|-----------|------------------------|---------------------------|---------|",
+    ]
+    for item in handoff_verifications:
+        hid_code = _inline_code_escape(item.get("handoff_id") or "unknown").replace("|", "\\|")
+        status = md_escape(item.get("status") or "UNKNOWN")
+        integrity = "Verified" if item.get("integrity_verified") else "Unverified"
+        closed_ids = item.get("closed_finding_ids") or []
+        rem_ids = item.get("remaining_finding_ids") or []
+        reg_ids = item.get("new_p1_or_kev_finding_ids") or []
+        expected_cnt = _safe_int(item.get("expected_findings_count"))
+        if expected_cnt is None:
+            expected_cnt = len(closed_ids) + len(rem_ids)
+        obs_risk = _fmt_score(item.get("observed_risk_reduced"))
+        proj_risk = _fmt_score(item.get("projected_risk_reduced"))
+        summary = md_escape(item.get("summary") or "")
+        lines.append(
+            f"| `{hid_code}` "
+            f"| **{status}** "
+            f"| {integrity} "
+            f"| {len(closed_ids)} / {expected_cnt} "
+            f"| {len(rem_ids)} "
+            f"| {len(reg_ids)} "
+            f"| {obs_risk} / {proj_risk} "
+            f"| {summary} |"
+        )
+    return "\n".join(lines)
+
+
+def _render_handoff_verification_html(
+    handoff_verifications: Sequence[Dict[str, Any]],
+) -> str:
+    rows_html: List[str] = []
+    for item in handoff_verifications:
+        raw_status = str(item.get("status") or "UNKNOWN")
+        if raw_status == "VERIFIED_CLOSED":
+            badge_cls = "badge badge-ok"
+        elif raw_status == "PARTIALLY_CLOSED":
+            badge_cls = "badge badge-p2"
+        else:
+            badge_cls = "badge badge-p1"
+        closed_ids = item.get("closed_finding_ids") or []
+        rem_ids = item.get("remaining_finding_ids") or []
+        reg_ids = item.get("new_p1_or_kev_finding_ids") or []
+        expected_cnt = _safe_int(item.get("expected_findings_count"))
+        if expected_cnt is None:
+            expected_cnt = len(closed_ids) + len(rem_ids)
+        integrity_label = "Verified" if item.get("integrity_verified") else "Unverified"
+        obs_risk = _html_escape_clean(_fmt_score(item.get("observed_risk_reduced")))
+        proj_risk = _html_escape_clean(_fmt_score(item.get("projected_risk_reduced")))
+        rows_html.append(
+            "          <tr>\n"
+            f"            <td><code>{_html_escape_clean(item.get('handoff_id') or 'unknown')}</code></td>\n"
+            f"            <td><span class=\"{badge_cls}\">{_html_escape_clean(raw_status)}</span></td>\n"
+            f"            <td>{_html_escape_clean(integrity_label)}</td>\n"
+            f"            <td>{len(closed_ids)} / {expected_cnt}</td>\n"
+            f"            <td>{len(rem_ids)}</td>\n"
+            f"            <td>{len(reg_ids)}</td>\n"
+            f"            <td>{obs_risk} / {proj_risk}</td>\n"
+            f"            <td>{_html_escape_clean(item.get('summary') or '')}</td>\n"
+            "          </tr>"
+        )
+    table_body = "\n".join(rows_html)
+    return (
+        "    <section>\n"
+        "      <h2>Closed-Loop Handoff Verification</h2>\n"
+        "      <p class=\"section-lead\">Post-patch verification of remediation handoff contracts against the target scan, confirming cryptographic integrity, expected finding closures, and absence of new P1 or CISA KEV exposures on touched assets.</p>\n"
+        "      <table>\n"
+        "        <thead>\n"
+        "          <tr>\n"
+        "            <th>Handoff ID</th>\n"
+        "            <th>Status</th>\n"
+        "            <th>Integrity</th>\n"
+        "            <th>Findings Closed</th>\n"
+        "            <th>Remaining</th>\n"
+        "            <th>New P1/KEV Regressions</th>\n"
+        "            <th>Risk Reduced (Obs / Proj)</th>\n"
+        "            <th>Summary</th>\n"
+        "          </tr>\n"
+        "        </thead>\n"
+        "        <tbody>\n"
+        f"{table_body}\n"
+        "        </tbody>\n"
+        "      </table>\n"
+        "    </section>\n"
+    )
+
+
+def _inject_handoff_markdown_dossier(rendered: str, diff_ctx: Optional[Dict[str, Any]]) -> str:
+    verifications = (diff_ctx or {}).get("handoff_verifications") if isinstance(diff_ctx, dict) else None
+    if not verifications:
+        return rendered
+    section = _render_handoff_verification_markdown(verifications, heading_level=2)
+    marker = "\n---\n\n## Linked RunManifest & Feed Provenance Footer"
+    if marker in rendered:
+        return rendered.replace(marker, f"\n---\n\n{section}\n{marker}", 1)
+    return rendered.rstrip() + f"\n\n---\n\n{section}\n"
+
+
+def _inject_handoff_html_dossier(rendered: str, diff_ctx: Optional[Dict[str, Any]]) -> str:
+    verifications = (diff_ctx or {}).get("handoff_verifications") if isinstance(diff_ctx, dict) else None
+    if not verifications:
+        return rendered
+    section = _render_handoff_verification_html(verifications)
+    for marker in ("    <footer>", "<footer>", "</body>"):
+        if marker in rendered:
+            return rendered.replace(marker, f"{section}\n{marker}", 1)
+    return rendered + "\n" + section
+
+
+def _append_handoff_markdown_pr(rendered: str, diff_ctx: Optional[Dict[str, Any]]) -> str:
+    verifications = (diff_ctx or {}).get("handoff_verifications") if isinstance(diff_ctx, dict) else None
+    if not verifications:
+        return rendered
+    section = _render_handoff_verification_markdown(verifications, heading_level=3)
+    return rendered.rstrip() + "\n\n" + section + "\n"
+
+
+def _format_dossier_truncation_text(truncation: Dict[str, Any]) -> str:
+    shown = int(truncation.get("shown_findings") or 0)
+    total = int(truncation.get("total_findings") or 0)
+    return (
+        f"Showing top {shown} of {total} total findings; "
+        "query .vpp.db via vpp ui / vpp gui / vpp mcp for full pagination. "
+        f"Exact run totals — Prioritized: {int(truncation.get('total_prioritized') or 0)} "
+        f"(shown {int(truncation.get('shown_prioritized') or 0)}), "
+        f"Validly Deferred/Accepted/Mitigated: {int(truncation.get('total_deferred') or 0)} "
+        f"(shown {int(truncation.get('shown_deferred') or 0)}), "
+        f"Invalidated: {int(truncation.get('total_invalidated') or 0)} "
+        f"(shown {int(truncation.get('shown_invalidated') or 0)}), "
+        f"Deprioritized: {int(truncation.get('total_deprioritized') or 0)} "
+        f"(shown {int(truncation.get('shown_deprioritized') or 0)}), "
+        f"Shadow Assets: {int(truncation.get('total_shadow_assets') or 0)} "
+        f"(shown {int(truncation.get('shown_shadow_assets') or 0)})."
+    )
+
+
+def _inject_truncation_notice_markdown(
+    rendered: str,
+    truncation: Optional[Dict[str, Any]],
+) -> str:
+    if not isinstance(truncation, dict) or not bool(truncation.get("is_truncated")):
+        return rendered
+    notice = f"> **DISPLAY CAP NOTICE:** {_format_dossier_truncation_text(truncation)}"
+    for marker in ("\n> **How to Read Key Fields:**", "\n## Why Prioritized"):
+        if marker in rendered:
+            return rendered.replace(marker, f"\n{notice}\n{marker}", 1)
+    return rendered.rstrip() + f"\n\n{notice}\n"
+
+
+def _inject_truncation_notice_html(
+    rendered: str,
+    truncation: Optional[Dict[str, Any]],
+) -> str:
+    if not isinstance(truncation, dict) or not bool(truncation.get("is_truncated")):
+        return rendered
+    msg_html = _html_escape_clean(_format_dossier_truncation_text(truncation))
+    block = (
+        '    <div class="alert alert-warning" role="status">\n'
+        f"      <strong>DISPLAY CAP NOTICE:</strong> {msg_html}\n"
+        "    </div>\n"
+    )
+    for marker in ('    <details class="legend-box">', "    <section>", "</body>"):
+        if marker in rendered:
+            return rendered.replace(marker, f"{block}{marker}", 1)
+    return rendered + "\n" + block
+
+
+def _extract_vex_finding_text_fields(
+    finding: Dict[str, Any],
+    stmt_lookup: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> Tuple[str, str, str]:
+    """Return raw (justification, impact_statement, override_reasons_text) for a VEX-evaluated finding."""
+    vd = finding.get("vex_detail") if isinstance(finding.get("vex_detail"), dict) else {}
+    stmt_id = str(finding.get("vex_statement_id") or vd.get("statement_id") or "").strip()
+    stmt_row = stmt_lookup.get(stmt_id, {}) if (stmt_lookup and stmt_id) else {}
+    justification = str(vd.get("justification") or stmt_row.get("justification") or "").strip()
+    impact = str(
+        vd.get("impact_statement")
+        or vd.get("action_statement")
+        or stmt_row.get("impact_statement")
+        or stmt_row.get("action_statement")
+        or ""
+    ).strip()
+    raw_reasons = vd.get("override_reasons")
+    reasons_parts: List[str] = []
+    if isinstance(raw_reasons, list):
+        reasons_parts.extend(str(r).strip() for r in raw_reasons if str(r).strip())
+    elif isinstance(raw_reasons, str) and raw_reasons.strip():
+        reasons_parts.append(raw_reasons.strip())
+    rationale = str(finding.get("vex_rationale") or vd.get("rationale") or "").strip()
+    if rationale and rationale not in reasons_parts:
+        reasons_parts.append(rationale)
+    return justification, impact, "; ".join(reasons_parts)
+
+
+def _build_vex_statement_lookup(statements: Sequence[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+    out: Dict[str, Dict[str, Any]] = {}
+    for st in statements:
+        if isinstance(st, dict):
+            sid = str(st.get("statement_id") or "").strip()
+            if sid and sid not in out:
+                out[sid] = st
+    return out
+
+
+def _extract_vex_statement_format(st: Mapping[str, Any]) -> str:
+    for key in ("source_format", "vex_format"):
+        val = st.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return "vex"
+
+
+def _extract_vex_statement_products_display(st: Mapping[str, Any]) -> str:
+    seen: Set[str] = set()
+    combined: List[str] = []
+
+    def _collect(raw: Any) -> None:
+        if isinstance(raw, (list, tuple)):
+            items = raw
+        elif isinstance(raw, str) and raw.strip():
+            items = [raw]
+        else:
+            return
+        for entry in items:
+            if entry is None:
+                continue
+            s = str(entry).strip()
+            if s and s not in seen:
+                seen.add(s)
+                combined.append(s)
+
+    for key in ("product_purls", "product_refs", "asset_selectors"):
+        _collect(st.get(key))
+    if not combined:
+        _collect(st.get("products"))
+
+    if not combined:
+        return "N/A"
+    display = ", ".join(combined[:5])
+    if len(combined) > 5:
+        display += f" (+{len(combined) - 5} more)"
+    return display
+
+
+def _render_vex_governance_markdown(vex_gov: Dict[str, Any]) -> str:
+    stmt_cnt = int(vex_gov.get("statement_count") or 0)
+    na_cnt = int(vex_gov.get("not_affected_count") or 0)
+    ov_cnt = int(vex_gov.get("conflict_override_count") or 0)
+    vex_sha = vex_gov.get("vex_sha256")
+    overrides = list(vex_gov.get("override_findings") or [])
+    suppressed = list(vex_gov.get("suppressed_findings") or [])
+    statements = list(vex_gov.get("statements") or [])
+    stmt_lookup = _build_vex_statement_lookup(statements)
+
+    lines: List[str] = [
+        "## VEX Governance & Conflict Overrides",
+        "",
+        "Vendor Vulnerability Exploitability eXchange (VEX) documents provide product-level exploitability claims. "
+        "VulnParse-Pin suppresses `not_affected` findings only when a concrete justification or impact statement is provided "
+        "and no active exploitation, CISA KEV listing, or statutory BOD 26-04 guardrail contradicts the claim. "
+        "Conflicting vendor claims are preserved as `VEX_CONFLICT_OVERRIDE` audit records while keeping findings active.",
+        "",
+        f"- **VEX Statements Loaded:** {stmt_cnt}",
+        f"- **VEX Not-Affected Suppressed (`vex_not_affected`):** {na_cnt}",
+        f"- **VEX Conflict Overrides (`VEX_CONFLICT_OVERRIDE`):** {ov_cnt}",
+    ]
+    if vex_sha:
+        lines.append(f"- **VEX Aggregate SHA-256:** `{_inline_code_escape(vex_sha)}`")
+
+    if overrides:
+        lines.extend(
+            [
+                "",
+                "### VEX Conflict Overrides (`VEX_CONFLICT_OVERRIDE`)",
+                "",
+                "| Finding ID | Asset | CVE | VEX Statement ID | Priority / SLA | Justification | Impact Statement | Override Reason |",
+                "|------------|-------|-----|------------------|----------------|---------------|------------------|-----------------|",
+            ]
+        )
+        for f in overrides:
+            just_s, impact_s, reason_s = _extract_vex_finding_text_fields(f, stmt_lookup)
+            lines.append(
+                f"| {md_escape(f.get('finding_id'))} "
+                f"| {md_escape(f.get('asset_display'))} "
+                f"| {md_escape(f.get('primary_cve') or 'N/A')} "
+                f"| {md_escape(f.get('vex_statement_id') or 'N/A')} "
+                f"| {md_escape(f.get('priority_tier') or 'N/A')} / {md_escape(f.get('sla_bucket') or 'N/A')} "
+                f"| {md_escape(just_s or 'N/A')} "
+                f"| {md_escape(impact_s or 'N/A')} "
+                f"| {md_escape(reason_s or 'VEX_CONFLICT_OVERRIDE')} |"
+            )
+
+    if suppressed:
+        lines.extend(
+            [
+                "",
+                "### VEX Not-Affected Suppressions (`vex_not_affected`)",
+                "",
+                "| Finding ID | Asset | CVE | VEX Statement ID | Justification | Impact Statement / Rationale |",
+                "|------------|-------|-----|------------------|---------------|------------------------------|",
+            ]
+        )
+        for f in suppressed:
+            just_s, impact_s, reason_s = _extract_vex_finding_text_fields(f, stmt_lookup)
+            detail_text = impact_s or reason_s or "N/A"
+            lines.append(
+                f"| {md_escape(f.get('finding_id'))} "
+                f"| {md_escape(f.get('asset_display'))} "
+                f"| {md_escape(f.get('primary_cve') or 'N/A')} "
+                f"| {md_escape(f.get('vex_statement_id') or 'N/A')} "
+                f"| {md_escape(just_s or 'N/A')} "
+                f"| {md_escape(detail_text)} |"
+            )
+
+    if statements:
+        lines.extend(
+            [
+                "",
+                "### Loaded VEX Statements",
+                "",
+                "| Statement ID | Format | Vulnerability | Product / PURL | Status | Justification | Impact / Action Statement |",
+                "|--------------|--------|---------------|----------------|--------|---------------|---------------------------|",
+            ]
+        )
+        for st in statements[:200]:
+            if not isinstance(st, dict):
+                continue
+            prod_display = _extract_vex_statement_products_display(st)
+            fmt_display = _extract_vex_statement_format(st)
+            stmt_note = st.get("impact_statement") or st.get("action_statement") or "N/A"
+            lines.append(
+                f"| {md_escape(st.get('statement_id') or 'N/A')} "
+                f"| {md_escape(fmt_display)} "
+                f"| {md_escape(st.get('vuln_id') or 'N/A')} "
+                f"| {md_escape(prod_display)} "
+                f"| {md_escape(st.get('status') or 'N/A')} "
+                f"| {md_escape(st.get('justification') or 'N/A')} "
+                f"| {md_escape(stmt_note)} |"
+            )
+
+    return "\n".join(lines)
+
+
+def _render_extended_intel_markdown(ext_intel: Dict[str, Any]) -> str:
+    vc_cnt = int(ext_intel.get("vulncheck_kev_count") or 0)
+    euvd_cnt = int(ext_intel.get("euvd_exploited_count") or 0)
+    findings = list(ext_intel.get("findings") or [])
+
+    lines: List[str] = [
+        "## Extended Threat Intelligence (VulnCheck KEV++ & ENISA EUVD)",
+        "",
+        "> **Statutory Boundary:** VulnCheck KEV++ and ENISA EUVD provide supplementary exploitation intelligence "
+        "to improve operational prioritization. **CISA KEV remains the sole statutory `BOD 26-04` compliance trigger.**",
+        "",
+        f"- **VulnCheck KEV++ Matched Findings:** {vc_cnt}",
+        f"- **ENISA EUVD Exploited Findings:** {euvd_cnt}",
+    ]
+    if findings:
+        lines.extend(
+            [
+                "",
+                "| Finding ID | Asset | Primary CVE | CISA KEV (BOD 26-04) | VulnCheck KEV++ | ENISA EUVD | EUVD Score | Priority / SLA |",
+                "|------------|-------|-------------|----------------------|-----------------|------------|------------|----------------|",
+            ]
+        )
+        for f in findings:
+            if f.get("in_vulncheck_kev"):
+                vc_label = "Yes (Ransomware)" if f.get("vulncheck_ransomware") else "Yes"
+            else:
+                vc_label = "No"
+            euvd_parts: List[str] = []
+            if f.get("euvd_id"):
+                euvd_parts.append(str(f["euvd_id"]))
+            if f.get("euvd_exploited"):
+                euvd_parts.append("Exploited")
+            euvd_label = " — ".join(euvd_parts) if euvd_parts else "No"
+            euvd_score = _fmt_score(f.get("euvd_score"), 1) if f.get("euvd_score") is not None else "N/A"
+            lines.append(
+                f"| {md_escape(f.get('finding_id'))} "
+                f"| {md_escape(f.get('asset_display'))} "
+                f"| {md_escape(f.get('primary_cve') or 'N/A')} "
+                f"| {'Yes' if f.get('in_kev') else 'No'} "
+                f"| {md_escape(vc_label)} "
+                f"| {md_escape(euvd_label)} "
+                f"| {md_escape(euvd_score)} "
+                f"| {md_escape(f.get('priority_tier') or 'N/A')} / {md_escape(f.get('sla_bucket') or 'N/A')} |"
+            )
+
+    return "\n".join(lines)
+
+
+def _inject_vex_and_extended_intel_markdown(rendered: str, ctx: Dict[str, Any]) -> str:
+    vex_gov = ctx.get("vex_governance") if isinstance(ctx.get("vex_governance"), dict) else {}
+    ext_intel = ctx.get("extended_intel") if isinstance(ctx.get("extended_intel"), dict) else {}
+
+    stmt_cnt = int(vex_gov.get("statement_count") or 0)
+    na_cnt = int(vex_gov.get("not_affected_count") or 0)
+    ov_cnt = int(vex_gov.get("conflict_override_count") or 0)
+    has_vex = bool(
+        stmt_cnt > 0
+        or na_cnt > 0
+        or ov_cnt > 0
+        or vex_gov.get("statements")
+        or vex_gov.get("evaluated_findings")
+    )
+
+    vc_cnt = int(ext_intel.get("vulncheck_kev_count") or 0)
+    euvd_cnt = int(ext_intel.get("euvd_exploited_count") or 0)
+    has_ext = bool(vc_cnt > 0 or euvd_cnt > 0 or ext_intel.get("findings"))
+
+    out = rendered
+    if ov_cnt > 0:
+        alert_line = (
+            f"> **ALERT — VEX CONFLICT OVERRIDES DETECTED ({ov_cnt}):** "
+            "Vendor `not_affected` claims were overridden by active exploitation evidence, CISA KEV, "
+            "or statutory BOD 26-04 guardrails (`VEX_CONFLICT_OVERRIDE`). Findings remain active for remediation.\n\n"
+        )
+        snap_marker = "## Executive Posture Snapshot"
+        if snap_marker in out:
+            out = out.replace(snap_marker, f"{alert_line}{snap_marker}", 1)
+
+    extra_kpi_rows: List[str] = []
+    if has_vex:
+        extra_kpi_rows.append(f"| VEX Statements Loaded | {stmt_cnt} |")
+        extra_kpi_rows.append(f"| VEX Not-Affected Suppressed (`vex_not_affected`) | {na_cnt} |")
+        extra_kpi_rows.append(f"| VEX Conflict Overrides (`VEX_CONFLICT_OVERRIDE`) | {ov_cnt} |")
+    if has_ext:
+        extra_kpi_rows.append(f"| VulnCheck KEV++ Indicators (Advisory; non-BOD 26-04) | {vc_cnt} |")
+        extra_kpi_rows.append(f"| ENISA EUVD Exploited Indicators (Advisory; non-BOD 26-04) | {euvd_cnt} |")
+    if extra_kpi_rows:
+        kpi_block = "\n".join(extra_kpi_rows)
+        legend_marker = "\n\n> **How to Read Key Fields:**"
+        if legend_marker in out:
+            out = out.replace(legend_marker, f"\n{kpi_block}{legend_marker}", 1)
+
+    extra_sections: List[str] = []
+    if has_vex:
+        extra_sections.append(_render_vex_governance_markdown(vex_gov))
+    if has_ext:
+        extra_sections.append(_render_extended_intel_markdown(ext_intel))
+    if extra_sections:
+        joined = "\n\n---\n\n".join(extra_sections)
+        footer_marker = "\n---\n\n## Linked RunManifest & Feed Provenance Footer"
+        if footer_marker in out:
+            out = out.replace(footer_marker, f"\n---\n\n{joined}\n{footer_marker}", 1)
+        else:
+            out = out.rstrip() + f"\n\n---\n\n{joined}\n"
+
+    vex_sha = vex_gov.get("vex_sha256")
+    if vex_sha and "## Linked RunManifest & Feed Provenance Footer" in out:
+        out = out.rstrip() + f"\n| VEX Aggregate SHA-256 | {md_escape(vex_sha)} |\n"
+    return out
+
+
+def _render_vex_governance_html(vex_gov: Dict[str, Any]) -> str:
+    stmt_cnt = int(vex_gov.get("statement_count") or 0)
+    na_cnt = int(vex_gov.get("not_affected_count") or 0)
+    ov_cnt = int(vex_gov.get("conflict_override_count") or 0)
+    vex_sha = vex_gov.get("vex_sha256")
+    overrides = list(vex_gov.get("override_findings") or [])
+    suppressed = list(vex_gov.get("suppressed_findings") or [])
+    statements = list(vex_gov.get("statements") or [])
+    stmt_lookup = _build_vex_statement_lookup(statements)
+
+    parts: List[str] = [
+        "    <section>",
+        "      <h2>VEX Governance &amp; Conflict Overrides</h2>",
+        "      <p class=\"section-lead\">Vendor Vulnerability Exploitability eXchange (VEX) claims are evaluated conservatively. "
+        "Valid <code>not_affected</code> statements with documented justification suppress non-contradicted findings; "
+        "claims contradicted by CISA KEV, active exploit evidence, or statutory BOD 26-04 guardrails are flagged as "
+        "<code>VEX_CONFLICT_OVERRIDE</code> and remain active.</p>",
+        f"      <p><strong>Summary:</strong> {stmt_cnt} VEX statement(s) loaded | "
+        f"{na_cnt} suppressed (<code>vex_not_affected</code>) | "
+        f"{ov_cnt} overridden (<code>VEX_CONFLICT_OVERRIDE</code>)"
+        + (f" | VEX SHA-256: <code>{_html_escape_clean(vex_sha)}</code>" if vex_sha else "")
+        + "</p>",
+    ]
+
+    if overrides:
+        rows_html: List[str] = []
+        for f in overrides:
+            just_s, impact_s, reason_s = _extract_vex_finding_text_fields(f, stmt_lookup)
+            rows_html.append(
+                "          <tr>\n"
+                f"            <td><code>{_html_escape_clean(f.get('finding_id') or '')}</code></td>\n"
+                f"            <td>{_html_escape_clean(f.get('asset_display') or '')}</td>\n"
+                f"            <td><code>{_html_escape_clean(f.get('primary_cve') or 'N/A')}</code></td>\n"
+                f"            <td><code>{_html_escape_clean(f.get('vex_statement_id') or 'N/A')}</code></td>\n"
+                f"            <td><span class=\"badge badge-inv\">VEX_CONFLICT_OVERRIDE</span></td>\n"
+                f"            <td>{_html_escape_clean(f.get('priority_tier') or 'N/A')} / {_html_escape_clean(f.get('sla_bucket') or 'N/A')}</td>\n"
+                f"            <td>{_html_escape_clean(just_s or 'N/A')}</td>\n"
+                f"            <td>{_html_escape_clean(impact_s or 'N/A')}</td>\n"
+                f"            <td>{_html_escape_clean(reason_s or 'VEX_CONFLICT_OVERRIDE')}</td>\n"
+                "          </tr>"
+            )
+        parts.extend(
+            [
+                "      <h3>VEX Conflict Overrides (<code>VEX_CONFLICT_OVERRIDE</code>)</h3>",
+                "      <table>",
+                "        <thead>",
+                "          <tr>",
+                "            <th>Finding ID</th>",
+                "            <th>Asset</th>",
+                "            <th>CVE</th>",
+                "            <th>VEX Statement ID</th>",
+                "            <th>Override Status</th>",
+                "            <th>Priority / SLA</th>",
+                "            <th>Justification</th>",
+                "            <th>Impact Statement</th>",
+                "            <th>Override Reason</th>",
+                "          </tr>",
+                "        </thead>",
+                "        <tbody>",
+                "\n".join(rows_html),
+                "        </tbody>",
+                "      </table>",
+            ]
+        )
+
+    if suppressed:
+        rows_html = []
+        for f in suppressed:
+            just_s, impact_s, reason_s = _extract_vex_finding_text_fields(f, stmt_lookup)
+            detail_text = impact_s or reason_s or "N/A"
+            rows_html.append(
+                "          <tr>\n"
+                f"            <td><code>{_html_escape_clean(f.get('finding_id') or '')}</code></td>\n"
+                f"            <td>{_html_escape_clean(f.get('asset_display') or '')}</td>\n"
+                f"            <td><code>{_html_escape_clean(f.get('primary_cve') or 'N/A')}</code></td>\n"
+                f"            <td><code>{_html_escape_clean(f.get('vex_statement_id') or 'N/A')}</code></td>\n"
+                "            <td><span class=\"badge badge-ok\">vex_not_affected</span></td>\n"
+                f"            <td>{_html_escape_clean(just_s or 'N/A')}</td>\n"
+                f"            <td>{_html_escape_clean(detail_text)}</td>\n"
+                "          </tr>"
+            )
+        parts.extend(
+            [
+                "      <h3>VEX Not-Affected Suppressions (<code>vex_not_affected</code>)</h3>",
+                "      <table>",
+                "        <thead>",
+                "          <tr>",
+                "            <th>Finding ID</th>",
+                "            <th>Asset</th>",
+                "            <th>CVE</th>",
+                "            <th>VEX Statement ID</th>",
+                "            <th>Status</th>",
+                "            <th>Justification</th>",
+                "            <th>Impact Statement / Rationale</th>",
+                "          </tr>",
+                "        </thead>",
+                "        <tbody>",
+                "\n".join(rows_html),
+                "        </tbody>",
+                "      </table>",
+            ]
+        )
+
+    if statements:
+        rows_html = []
+        for st in statements[:200]:
+            if not isinstance(st, dict):
+                continue
+            prod_display = _extract_vex_statement_products_display(st)
+            fmt_display = _extract_vex_statement_format(st)
+            stmt_note = st.get("impact_statement") or st.get("action_statement") or "N/A"
+            rows_html.append(
+                "          <tr>\n"
+                f"            <td><code>{_html_escape_clean(st.get('statement_id') or 'N/A')}</code></td>\n"
+                f"            <td>{_html_escape_clean(fmt_display)}</td>\n"
+                f"            <td><code>{_html_escape_clean(st.get('vuln_id') or 'N/A')}</code></td>\n"
+                f"            <td><code>{_html_escape_clean(prod_display)}</code></td>\n"
+                f"            <td>{_html_escape_clean(st.get('status') or 'N/A')}</td>\n"
+                f"            <td>{_html_escape_clean(st.get('justification') or 'N/A')}</td>\n"
+                f"            <td>{_html_escape_clean(stmt_note)}</td>\n"
+                "          </tr>"
+            )
+        parts.extend(
+            [
+                "      <h3>Loaded VEX Statements</h3>",
+                "      <table>",
+                "        <thead>",
+                "          <tr>",
+                "            <th>Statement ID</th>",
+                "            <th>Format</th>",
+                "            <th>Vulnerability</th>",
+                "            <th>Product / PURL</th>",
+                "            <th>Status</th>",
+                "            <th>Justification</th>",
+                "            <th>Impact / Action Statement</th>",
+                "          </tr>",
+                "        </thead>",
+                "        <tbody>",
+                "\n".join(rows_html),
+                "        </tbody>",
+                "      </table>",
+            ]
+        )
+
+    parts.append("    </section>")
+    return "\n".join(parts) + "\n"
+
+
+def _render_extended_intel_html(ext_intel: Dict[str, Any]) -> str:
+    vc_cnt = int(ext_intel.get("vulncheck_kev_count") or 0)
+    euvd_cnt = int(ext_intel.get("euvd_exploited_count") or 0)
+    findings = list(ext_intel.get("findings") or [])
+
+    parts: List[str] = [
+        "    <section>",
+        "      <h2>Extended Threat Intelligence (VulnCheck KEV++ &amp; ENISA EUVD)</h2>",
+        "      <p class=\"section-lead\">Supplementary exploitation intelligence from VulnCheck KEV++ and ENISA EUVD "
+        "enhances operational prioritization. <strong>CISA KEV remains the sole statutory <code>BOD 26-04</code> trigger.</strong></p>",
+        f"      <p><strong>Summary:</strong> VulnCheck KEV++ matched findings: {vc_cnt} | "
+        f"ENISA EUVD exploited findings: {euvd_cnt}</p>",
+    ]
+    if findings:
+        rows_html: List[str] = []
+        for f in findings:
+            if f.get("in_vulncheck_kev"):
+                vc_badge = (
+                    "<span class=\"badge badge-p2\">VulnCheck KEV++ (Ransomware)</span>"
+                    if f.get("vulncheck_ransomware")
+                    else "<span class=\"badge badge-p2\">VulnCheck KEV++</span>"
+                )
+            else:
+                vc_badge = "No"
+            euvd_parts: List[str] = []
+            if f.get("euvd_id"):
+                euvd_parts.append(f"<code>{_html_escape_clean(f['euvd_id'])}</code>")
+            if f.get("euvd_exploited"):
+                euvd_parts.append("<span class=\"badge badge-p2\">ENISA EUVD Exploited</span>")
+            euvd_cell = " ".join(euvd_parts) if euvd_parts else "No"
+            euvd_score = (
+                _html_escape_clean(_fmt_score(f.get("euvd_score"), 1))
+                if f.get("euvd_score") is not None
+                else "N/A"
+            )
+            cisa_cell = "<span class=\"badge badge-kev\">Yes (Statutory)</span>" if f.get("in_kev") else "No"
+            rows_html.append(
+                "          <tr>\n"
+                f"            <td><code>{_html_escape_clean(f.get('finding_id') or '')}</code></td>\n"
+                f"            <td>{_html_escape_clean(f.get('asset_display') or '')}</td>\n"
+                f"            <td><code>{_html_escape_clean(f.get('primary_cve') or 'N/A')}</code></td>\n"
+                f"            <td>{cisa_cell}</td>\n"
+                f"            <td>{vc_badge}</td>\n"
+                f"            <td>{euvd_cell}</td>\n"
+                f"            <td>{euvd_score}</td>\n"
+                f"            <td>{_html_escape_clean(f.get('priority_tier') or 'N/A')} / {_html_escape_clean(f.get('sla_bucket') or 'N/A')}</td>\n"
+                "          </tr>"
+            )
+        parts.extend(
+            [
+                "      <table>",
+                "        <thead>",
+                "          <tr>",
+                "            <th>Finding ID</th>",
+                "            <th>Asset</th>",
+                "            <th>Primary CVE</th>",
+                "            <th>CISA KEV (BOD 26-04)</th>",
+                "            <th>VulnCheck KEV++</th>",
+                "            <th>ENISA EUVD</th>",
+                "            <th>EUVD Score</th>",
+                "            <th>Priority / SLA</th>",
+                "          </tr>",
+                "        </thead>",
+                "        <tbody>",
+                "\n".join(rows_html),
+                "        </tbody>",
+                "      </table>",
+            ]
+        )
+    parts.append("    </section>")
+    return "\n".join(parts) + "\n"
+
+
+def _inject_vex_and_extended_intel_html(rendered: str, ctx: Dict[str, Any]) -> str:
+    vex_gov = ctx.get("vex_governance") if isinstance(ctx.get("vex_governance"), dict) else {}
+    ext_intel = ctx.get("extended_intel") if isinstance(ctx.get("extended_intel"), dict) else {}
+
+    stmt_cnt = int(vex_gov.get("statement_count") or 0)
+    na_cnt = int(vex_gov.get("not_affected_count") or 0)
+    ov_cnt = int(vex_gov.get("conflict_override_count") or 0)
+    has_vex = bool(
+        stmt_cnt > 0
+        or na_cnt > 0
+        or ov_cnt > 0
+        or vex_gov.get("statements")
+        or vex_gov.get("evaluated_findings")
+    )
+
+    vc_cnt = int(ext_intel.get("vulncheck_kev_count") or 0)
+    euvd_cnt = int(ext_intel.get("euvd_exploited_count") or 0)
+    has_ext = bool(vc_cnt > 0 or euvd_cnt > 0 or ext_intel.get("findings"))
+
+    out = rendered
+    if ov_cnt > 0:
+        alert_html = (
+            '    <div class="alert alert-danger">\n'
+            f"      <strong>VEX CONFLICT OVERRIDE ALERT ({ov_cnt}):</strong>\n"
+            "      Vendor <code>not_affected</code> VEX claims were overridden by active exploitation evidence, CISA KEV, "
+            "or statutory BOD 26-04 guardrails (<code>VEX_CONFLICT_OVERRIDE</code>). Affected findings remain active.\n"
+            "    </div>\n\n"
+        )
+        kpi_open = '    <section class="kpi-grid">'
+        if kpi_open in out:
+            out = out.replace(kpi_open, f"{alert_html}{kpi_open}", 1)
+
+    kpi_cards: List[str] = []
+    if has_vex:
+        kpi_cards.append(
+            f'      <div class="kpi-card"><div class="kpi-label">VEX Statements</div><div class="kpi-val">{stmt_cnt}</div></div>'
+        )
+        kpi_cards.append(
+            f'      <div class="kpi-card"><div class="kpi-label">VEX Not-Affected</div><div class="kpi-val">{na_cnt}</div></div>'
+        )
+        kpi_cards.append(
+            f'      <div class="kpi-card"><div class="kpi-label">VEX Overrides</div><div class="kpi-val">{ov_cnt}</div></div>'
+        )
+    if has_ext:
+        kpi_cards.append(
+            f'      <div class="kpi-card"><div class="kpi-label">VulnCheck KEV++</div><div class="kpi-val">{vc_cnt}</div></div>'
+        )
+        kpi_cards.append(
+            f'      <div class="kpi-card"><div class="kpi-label">ENISA EUVD Exploited</div><div class="kpi-val">{euvd_cnt}</div></div>'
+        )
+    if kpi_cards:
+        cards_html = "\n".join(kpi_cards) + "\n"
+        kpi_close_marker = '    </section>\n\n    <details class="legend-box">'
+        if kpi_close_marker in out:
+            out = out.replace(kpi_close_marker, f"{cards_html}{kpi_close_marker}", 1)
+
+    sections_html = ""
+    if has_vex:
+        sections_html += _render_vex_governance_html(vex_gov)
+    if has_ext:
+        sections_html += _render_extended_intel_html(ext_intel)
+    if sections_html:
+        inserted = False
+        for marker in ("    <footer>", "<footer>", "</body>"):
+            if marker in out:
+                out = out.replace(marker, f"{sections_html}\n{marker}", 1)
+                inserted = True
+                break
+        if not inserted:
+            out = out + "\n" + sections_html
+
+    vex_sha = vex_gov.get("vex_sha256")
+    if vex_sha:
+        vex_footer_line = f"      <div>VEX Aggregate SHA-256: <code>{_html_escape_clean(vex_sha)}</code></div>\n"
+        for marker in ("    </footer>", "</footer>"):
+            if marker in out:
+                out = out.replace(marker, f"{vex_footer_line}{marker}", 1)
+                break
+    return out
 
 
 def render_dossier_markdown(
@@ -1614,11 +3185,23 @@ def render_dossier_markdown(
     finding_id: Optional[str] = None,
     diff_report: Optional[Any] = None,
     template_dir: Optional[Union[str, Path]] = None,
+    max_prioritized: int = _DEFAULT_DOSSIER_PRIORITIZED_LIMIT,
+    max_deprioritized: int = _DEFAULT_DOSSIER_DEPRIORITIZED_LIMIT,
 ) -> str:
     """Render the Decision Defense Dossier in Markdown for a run or single finding."""
     env = _build_jinja_env(template_dir)
-    ctx = _build_dossier_context(db, run_id, finding_id=finding_id, diff_report=diff_report)
-    return _render_jinja_template(env, "dossier.md.j2", ctx, template_dir=template_dir)
+    ctx = _build_dossier_context(
+        db,
+        run_id,
+        finding_id=finding_id,
+        diff_report=diff_report,
+        max_prioritized=max_prioritized,
+        max_deprioritized=max_deprioritized,
+    )
+    rendered = _render_jinja_template(env, "dossier.md.j2", ctx, template_dir=template_dir)
+    rendered = _inject_vex_and_extended_intel_markdown(rendered, ctx)
+    rendered = _inject_truncation_notice_markdown(rendered, ctx.get("truncation"))
+    return _inject_handoff_markdown_dossier(rendered, ctx.get("diff"))
 
 
 def render_dossier_html(
@@ -1628,11 +3211,34 @@ def render_dossier_html(
     finding_id: Optional[str] = None,
     diff_report: Optional[Any] = None,
     template_dir: Optional[Union[str, Path]] = None,
+    max_prioritized: int = _DEFAULT_DOSSIER_PRIORITIZED_LIMIT,
+    max_deprioritized: int = _DEFAULT_DOSSIER_DEPRIORITIZED_LIMIT,
 ) -> str:
     """Render a self-contained offline Decision Defense Dossier in HTML."""
     env = _build_jinja_env(template_dir)
-    ctx = _build_dossier_context(db, run_id, finding_id=finding_id, diff_report=diff_report)
-    return _render_jinja_template(env, "dossier.html.j2", ctx, template_dir=template_dir)
+    ctx = _build_dossier_context(
+        db,
+        run_id,
+        finding_id=finding_id,
+        diff_report=diff_report,
+        max_prioritized=max_prioritized,
+        max_deprioritized=max_deprioritized,
+    )
+    rendered = _render_jinja_template(env, "dossier.html.j2", ctx, template_dir=template_dir)
+    rendered = _inject_vex_and_extended_intel_html(rendered, ctx)
+    rendered = _inject_truncation_notice_html(rendered, ctx.get("truncation"))
+    return _inject_handoff_html_dossier(rendered, ctx.get("diff"))
+
+
+def _inject_handoff_markdown_roadmap(rendered: str, diff_ctx: Optional[Dict[str, Any]]) -> str:
+    verifications = (diff_ctx or {}).get("handoff_verifications") if isinstance(diff_ctx, dict) else None
+    if not verifications or "Closed-Loop Handoff Verification" in rendered:
+        return rendered
+    section = _render_handoff_verification_markdown(verifications, heading_level=2)
+    marker = "\n---\n\n## Provenance & Integrity Footer"
+    if marker in rendered:
+        return rendered.replace(marker, f"\n---\n\n{section}\n{marker}", 1)
+    return rendered.rstrip() + f"\n\n---\n\n{section}\n"
 
 
 def render_executive_roadmap_markdown(
@@ -1645,7 +3251,8 @@ def render_executive_roadmap_markdown(
     """Render the Wedge A Executive Summary & Client Remediation Roadmap in Markdown."""
     env = _build_jinja_env(template_dir)
     ctx = _build_roadmap_context(db, run_id, diff_report=diff_report)
-    return _render_jinja_template(env, "executive_roadmap.md.j2", ctx, template_dir=template_dir)
+    rendered = _render_jinja_template(env, "executive_roadmap.md.j2", ctx, template_dir=template_dir)
+    return _inject_handoff_markdown_roadmap(rendered, ctx.get("diff"))
 
 
 def render_executive_roadmap_html(
@@ -1658,7 +3265,10 @@ def render_executive_roadmap_html(
     """Render a self-contained offline Executive Summary & Client Roadmap in HTML."""
     env = _build_jinja_env(template_dir)
     ctx = _build_roadmap_context(db, run_id, diff_report=diff_report)
-    return _render_jinja_template(env, "executive_roadmap.html.j2", ctx, template_dir=template_dir)
+    rendered = _render_jinja_template(env, "executive_roadmap.html.j2", ctx, template_dir=template_dir)
+    if "Closed-Loop Handoff Verification" not in rendered:
+        rendered = _inject_handoff_html_dossier(rendered, ctx.get("diff"))
+    return rendered
 
 
 def render_diff_pr_comment(
@@ -1671,12 +3281,31 @@ def render_diff_pr_comment(
         raise ValueError("diff_report must not be None.")
     env = _build_jinja_env(template_dir)
     diff_ctx = _coerce_diff_report(diff_report)
-    return _render_jinja_template(
+    rendered = _render_jinja_template(
         env,
         "diff_pr_comment.md.j2",
         {"generated_at_utc": _utc_now_z(), "diff": diff_ctx},
         template_dir=template_dir,
     )
+    return _append_handoff_markdown_pr(rendered, diff_ctx)
+
+
+def render_diff_markdown(
+    diff_report: Any,
+    *,
+    template_dir: Optional[Union[str, Path]] = None,
+) -> str:
+    """Render a Markdown diff report (including Closed-Loop Handoff Verification when present)."""
+    return render_diff_pr_comment(diff_report, template_dir=template_dir)
+
+
+def render_pr_comment(
+    diff_report: Any,
+    *,
+    template_dir: Optional[Union[str, Path]] = None,
+) -> str:
+    """Alias for `render_diff_pr_comment` rendering a CI PR comment with handoff verification."""
+    return render_diff_pr_comment(diff_report, template_dir=template_dir)
 
 
 def _fetch_remediation_action_links(
@@ -1737,7 +3366,9 @@ def render_remediation_json(db: Any, run_id: str, *, limit: int = 1000) -> str:
     for action in actions:
         aid = str(action["action_id"])
         link_info = links.get(aid, {})
-        item = dict(action)
+        item = _sanitize_finite_json(dict(action))
+        item["operational_risk_reduced"] = round(_safe_float(item.get("operational_risk_reduced")) or 0.0, 4)
+        item["cumulative_risk_share"] = round(_safe_float(item.get("cumulative_risk_share")) or 0.0, 6)
         item["finding_ids"] = list(link_info.get("finding_ids", []))
         item["primary_finding_ids"] = list(link_info.get("primary_finding_ids", []))
         enriched_actions.append(item)
@@ -1757,23 +3388,25 @@ def render_remediation_json(db: Any, run_id: str, *, limit: int = 1000) -> str:
         else 0.0
     )
 
-    payload = {
-        "schema_version": "remediation.v1",
-        "generated_at_utc": _utc_now_z(),
-        "run_id": rid,
-        "profile": run_ctx.get("profile") or "default",
-        "summary": {
-            "action_count": len(enriched_actions),
-            "total_findings_covered": total_findings_covered,
-            "total_kev_covered": total_kev_covered,
-            "total_p1_covered": total_p1_covered,
-            "total_p2_covered": total_p2_covered,
-            "total_pre_kev_covered": total_pre_kev_covered,
-            "total_operational_risk_reduced": total_risk_reduced,
-            "max_cumulative_risk_share": round(max_cum_share, 6),
-        },
-        "actions": enriched_actions,
-    }
+    payload = _sanitize_finite_json(
+        {
+            "schema_version": "remediation.v1",
+            "generated_at_utc": _utc_now_z(),
+            "run_id": rid,
+            "profile": run_ctx.get("profile") or "default",
+            "summary": {
+                "action_count": len(enriched_actions),
+                "total_findings_covered": total_findings_covered,
+                "total_kev_covered": total_kev_covered,
+                "total_p1_covered": total_p1_covered,
+                "total_p2_covered": total_p2_covered,
+                "total_pre_kev_covered": total_pre_kev_covered,
+                "total_operational_risk_reduced": total_risk_reduced,
+                "max_cumulative_risk_share": round(max_cum_share, 6),
+            },
+            "actions": enriched_actions,
+        }
+    )
     return json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=True, allow_nan=False)
 
 
@@ -2182,65 +3815,60 @@ def _extract_sanitized_environment(raw_env: Any) -> Optional[str]:
     return ", ".join(items) if items else None
 
 
-def build_simulator_snapshot(db: Any, run_id: str) -> Dict[str, Any]:
+def _resolve_simulator_asset_label(
+    hostname: Any,
+    ip_address: Any,
+    target_uri: Any,
+    image_or_repo: Any,
+    asset_id: Any,
+) -> str:
+    for candidate in (hostname, ip_address, target_uri, image_or_repo, asset_id):
+        if candidate is None:
+            continue
+        cleaned = _strip_ansi_and_control(str(candidate), preserve_newlines=False)
+        if cleaned:
+            return cleaned
+    return "unknown-asset"
+
+
+def build_simulator_snapshot(
+    db: Any,
+    run_id: str,
+    *,
+    max_findings: int = _DEFAULT_SIMULATOR_MAX_FINDINGS,
+) -> Dict[str, Any]:
     """
     Build a compact, ANSI/control-stripped JSON-serializable snapshot (`vpp.simulator.v1`)
-    for strictly offline client-side counterfactual remediation simulation.
+    for strictly offline client-side counterfactual remediation simulation, bounding
+    embedded rows on massive (250k-1M) runs while preserving exact full-run KPIs.
     """
     from vulnparse_pin.core.passes.Remediation.remediation_pass import (
-        _asset_label,
-        _build_priority_breakdown,
-        _build_sla_breakdown,
-        _fetch_active_findings_from_db,
-        _metrics_from_findings,
         _normalize_priority_bucket,
         _normalize_sla_bucket,
     )
 
+    findings_cap = _validate_positive_limit(max_findings, label="max_findings")
     conn = _get_conn(db)
     rid = str(run_id)
     run_ctx = _load_run_context(conn, rid)
-    active_findings = _fetch_active_findings_from_db(conn, rid)
 
+    has_findings_table = _table_exists(conn, "findings")
+    has_assets_table = _table_exists(conn, "assets")
+    has_scores_table = _table_exists(conn, "scores")
+    has_snap_table = _table_exists(conn, "enrichment_snapshots")
+    has_fc_table = _table_exists(conn, "finding_cves")
     has_td_table = _table_exists(conn, "triage_decisions")
+
+    finding_cols = _table_columns(conn, "findings") if has_findings_table else set()
+    a_cols = _table_columns(conn, "assets") if has_assets_table else set()
+    snap_cols = _table_columns(conn, "enrichment_snapshots") if has_snap_table else set()
     td_cols = _table_columns(conn, "triage_decisions") if has_td_table else set()
-    td_by_fid: Dict[str, Tuple[str, Optional[str], str, Dict[str, Any]]] = {}
-    if has_td_table:
-        td_status_expr = "COALESCE(decision_status, 'active')" if "decision_status" in td_cols else "'active'"
-        td_did_expr = "decision_id" if "decision_id" in td_cols else "NULL"
-        td_rat_expr = "rationale_summary" if "rationale_summary" in td_cols else "''"
-        td_assumed_expr = "assumed_state_json" if "assumed_state_json" in td_cols else "NULL"
-        td_rows = conn.execute(
-            f"""
-            SELECT finding_id, {td_status_expr}, {td_did_expr},
-                   {td_rat_expr}, {td_assumed_expr}
-            FROM triage_decisions
-            WHERE run_id = ?
-            """,
-            [rid],
-        ).fetchall()
-        for td_fid, td_status, td_did, td_rat, td_assumed in td_rows:
-            parsed_assumed: Dict[str, Any] = {}
-            if td_assumed:
-                try:
-                    raw_obj = json.loads(str(td_assumed))
-                    if isinstance(raw_obj, dict):
-                        parsed_assumed = raw_obj
-                except Exception:
-                    parsed_assumed = {}
-            td_by_fid[str(td_fid)] = (
-                _strip_ansi_and_control(str(td_status or "active"), preserve_newlines=False).lower() or "active",
-                _strip_ansi_and_control(str(td_did), preserve_newlines=False) if td_did else None,
-                _strip_ansi_and_control(str(td_rat or ""), preserve_newlines=False),
-                parsed_assumed,
-            )
 
     fid_to_idx: Dict[str, int] = {}
     snapshot_findings: List[Dict[str, Any]] = []
     asset_agg: Dict[str, Dict[str, Any]] = {}
 
-    if _table_exists(conn, "assets"):
-        a_cols = _table_columns(conn, "assets")
+    if has_assets_table:
         sel_host = "hostname" if "hostname" in a_cols else "NULL"
         sel_ip = "ip_address" if "ip_address" in a_cols else "NULL"
         sel_uri = "target_uri" if "target_uri" in a_cols else "NULL"
@@ -2317,77 +3945,367 @@ def build_simulator_snapshot(db: Any, run_id: str) -> Dict[str, Any]:
                 "total_risk_raw": 0.0,
             }
 
-    for idx, f in enumerate(active_findings):
-        fid_to_idx[f.finding_id] = idx
-        clean_fid = _strip_ansi_and_control(f.finding_id, preserve_newlines=False)
-        clean_cve = (
-            _strip_ansi_and_control(f.primary_cve, preserve_newlines=False).upper()
-            if f.primary_cve
-            else None
-        )
-        clean_title = _strip_ansi_and_control(f.title, preserve_newlines=False)
-        clean_tier = _normalize_priority_bucket(f.priority_tier)
-        clean_sla = _normalize_sla_bucket(f.sla_bucket)
-        clean_aid = _strip_ansi_and_control(f.asset_id, preserve_newlines=False)
-        clean_label = _strip_ansi_and_control(_asset_label(f), preserve_newlines=False)
-        clean_inv = _strip_ansi_and_control(f.inventory_status, preserve_newlines=False) or "unknown"
-        clean_track = (
-            _strip_ansi_and_control(f.scoring_track, preserve_newlines=False).lower()
-            or "cve_threat"
-        )
-        score_val = round(float(f.operational_score), 4)
-        dec_status_val, dec_id_val, _, _ = td_by_fid.get(f.finding_id, ("active", None, "", {}))
+    total_active_count = 0
+    exposure_findings = 0
+    kev_count = 0
+    p1_count = 0
+    p2_count = 0
+    pre_kev_count = 0
+    total_operational_risk = 0.0
+    findings_truncated = False
+    by_sla_counts: Dict[str, int] = {
+        "3-day + Forensic Triage": 0,
+        "14-day": 0,
+        "60-day": 0,
+        "Fix on Upgrade": 0,
+    }
+    by_priority_counts: Dict[str, int] = {"P1": 0, "P2": 0, "P3": 0, "P4": 0}
 
-        snapshot_findings.append(
-            {
-                "id": clean_fid,
-                "cve": clean_cve,
-                "title": clean_title,
-                "score": score_val,
-                "tier": clean_tier,
-                "sla": clean_sla,
-                "scoring_track": clean_track,
-                "in_kev": bool(f.in_kev),
-                "pre_kev": bool(f.pre_kev_flag),
-                "asset_id": clean_aid,
-                "asset": clean_label,
-                "asset_label": clean_label,
-                "inventory_status": clean_inv,
-                "decision_status": dec_status_val,
-                "decision_id": dec_id_val,
-            }
+    if has_findings_table:
+        has_pre_kev = "pre_kev_flag" in snap_cols
+        pre_kev_col_sql = "COALESCE(e.pre_kev_flag, FALSE)" if (has_snap_table and has_pre_kev) else "FALSE"
+        fc_pre_kev_sql = (
+            "BOOL_OR(COALESCE(es.pre_kev_flag, FALSE))" if (has_snap_table and has_pre_kev) else "FALSE"
+        )
+        cte_sql = ""
+        cte_params: List[Any] = []
+        if has_fc_table and has_snap_table:
+            cte_sql = f"""
+            WITH fc_agg AS (
+                SELECT
+                    fc.finding_id,
+                    BOOL_OR(COALESCE(es.in_kev, FALSE)) AS any_in_kev,
+                    {fc_pre_kev_sql} AS any_pre_kev
+                FROM finding_cves fc
+                JOIN enrichment_snapshots es
+                  ON es.run_id = fc.run_id AND UPPER(es.cve_id) = UPPER(fc.cve_id)
+                WHERE fc.run_id = ?
+                GROUP BY fc.finding_id
+            )
+            """
+            cte_params.append(rid)
+
+        eff_cve_sql = (
+            "COALESCE(UPPER(NULLIF(json_extract_string(s.score_trace_json, '$.primary_cve'), '')), UPPER(f.primary_cve))"
+            if has_scores_table
+            else "UPPER(f.primary_cve)"
+        )
+        in_kev_parts: List[str] = []
+        if has_snap_table:
+            in_kev_parts.append("COALESCE(e.in_kev, FALSE)")
+        if has_fc_table and has_snap_table:
+            in_kev_parts.append("COALESCE(fc_agg.any_in_kev, FALSE)")
+        if has_scores_table:
+            in_kev_parts.append(
+                "COALESCE(TRY_CAST(json_extract(s.score_trace_json, '$.in_kev') AS BOOLEAN), FALSE)"
+            )
+        in_kev_sql = f"({' OR '.join(in_kev_parts)})" if in_kev_parts else "FALSE"
+        pre_kev_parts: List[str] = [pre_kev_col_sql]
+        if has_fc_table and has_snap_table:
+            pre_kev_parts.append("COALESCE(fc_agg.any_pre_kev, FALSE)")
+        pre_kev_sql = f"({' OR '.join(pre_kev_parts)})"
+
+        priority_col_sql = (
+            "COALESCE(td.priority_tier, '')" if (has_td_table and "priority_tier" in td_cols) else "''"
+        )
+        op_score_col_sql = (
+            "CASE WHEN s.operational_score IS NOT NULL "
+            "AND isfinite(CAST(s.operational_score AS DOUBLE)) "
+            "AND CAST(s.operational_score AS DOUBLE) > 0.0 "
+            "THEN CAST(s.operational_score AS DOUBLE) ELSE 0.0 END"
+            if has_scores_table
+            else "0.0"
+        )
+        decision_status_col_sql = (
+            "LOWER(TRIM(COALESCE(td.decision_status, 'active')))"
+            if (has_td_table and "decision_status" in td_cols)
+            else "'active'"
+        )
+        decision_id_col_sql = (
+            "td.decision_id" if (has_td_table and "decision_id" in td_cols) else "NULL"
+        )
+        sla_bucket_col_sql = (
+            "COALESCE(td.sla_bucket, '')" if (has_td_table and "sla_bucket" in td_cols) else "''"
+        )
+        scoring_track_col_sql = (
+            "COALESCE(NULLIF(TRIM(f.scoring_track), ''), 'cve_threat')"
+            if "scoring_track" in finding_cols
+            else "'cve_threat'"
+        )
+        hostname_col_sql = "a.hostname" if (has_assets_table and "hostname" in a_cols) else "NULL"
+        ip_col_sql = "a.ip_address" if (has_assets_table and "ip_address" in a_cols) else "NULL"
+        target_uri_col_sql = "a.target_uri" if (has_assets_table and "target_uri" in a_cols) else "NULL"
+        img_col_sql = "a.image_or_repo" if (has_assets_table and "image_or_repo" in a_cols) else "NULL"
+        inv_status_col_sql = (
+            "COALESCE(a.inventory_status, '')" if (has_assets_table and "inventory_status" in a_cols) else "''"
         )
 
-        a_entry = asset_agg.get(clean_aid)
-        if a_entry is None:
-            a_entry = {
-                "asset_id": clean_aid,
-                "label": clean_label,
-                "hostname": clean_label or None,
-                "ip_address": None,
-                "inventory_status": clean_inv,
-                "declared_criticality": None,
-                "derived_criticality": None,
-                "matched_rule_id": None,
-                "internet_facing": None,
-                "open_ports": [],
-                "owner": None,
-                "environment": None,
-                "finding_count": 0,
-                "kev_count": 0,
-                "p1_count": 0,
-                "pre_kev_count": 0,
-                "total_risk_raw": 0.0,
-            }
-            asset_agg[clean_aid] = a_entry
-        a_entry["finding_count"] += 1
-        if f.in_kev:
-            a_entry["kev_count"] += 1
-        if clean_tier == "P1":
-            a_entry["p1_count"] += 1
-        if f.pre_kev_flag:
-            a_entry["pre_kev_count"] += 1
-        a_entry["total_risk_raw"] += float(f.operational_score)
+        joins: List[str] = []
+        if has_assets_table:
+            joins.append("LEFT JOIN assets a ON a.run_id = f.run_id AND a.asset_id = f.asset_id")
+        if has_scores_table:
+            joins.append("LEFT JOIN scores s ON s.run_id = f.run_id AND s.finding_id = f.finding_id")
+        if has_snap_table:
+            joins.append(
+                f"LEFT JOIN enrichment_snapshots e ON e.run_id = f.run_id AND UPPER(e.cve_id) = {eff_cve_sql}"
+            )
+        if has_fc_table and has_snap_table:
+            joins.append("LEFT JOIN fc_agg ON fc_agg.finding_id = f.finding_id")
+        if has_td_table:
+            joins.append(
+                "LEFT JOIN triage_decisions td ON td.run_id = f.run_id AND td.finding_id = f.finding_id"
+            )
+
+        suppressed_filter_sql = (
+            """
+              AND LOWER(TRIM(COALESCE(td.decision_status, 'active'))) NOT IN (
+                  'deferred_valid', 'accepted_valid', 'mitigated', 'vex_not_affected', 'deferred', 'accepted'
+              )
+            """
+            if (has_td_table and "decision_status" in td_cols)
+            else ""
+        )
+        from_where_sql = f"""
+        FROM findings f
+        {' '.join(joins)}
+        WHERE f.run_id = ?
+        {suppressed_filter_sql}
+        """
+        base_params = [*cte_params, rid]
+
+        # 1. Exact full-run active baseline KPIs in SQL (never loads unbounded finding rows)
+        kpi_row = conn.execute(
+            f"""
+            {cte_sql}
+            SELECT
+                COUNT(*) AS finding_count,
+                SUM(CASE WHEN LOWER(TRIM({scoring_track_col_sql})) = 'exposure_weakness' THEN 1 ELSE 0 END) AS exposure_findings,
+                SUM(CASE WHEN {in_kev_sql} THEN 1 ELSE 0 END) AS kev_count,
+                SUM(CASE WHEN UPPER(TRIM({priority_col_sql})) IN ('P1', 'P1B', 'OAL-1', 'ACT') THEN 1 ELSE 0 END) AS p1_count,
+                SUM(CASE WHEN UPPER(TRIM({priority_col_sql})) IN ('P2', 'OAL-2', 'ATTEND') THEN 1 ELSE 0 END) AS p2_count,
+                SUM(CASE WHEN {pre_kev_sql} THEN 1 ELSE 0 END) AS pre_kev_count,
+                COALESCE(SUM({op_score_col_sql}), 0.0) AS total_risk_raw
+            {from_where_sql}
+            """,
+            base_params,
+        ).fetchone()
+        if kpi_row is not None:
+            total_active_count = int(kpi_row[0] or 0)
+            exposure_findings = int(kpi_row[1] or 0)
+            kev_count = int(kpi_row[2] or 0)
+            p1_count = int(kpi_row[3] or 0)
+            p2_count = int(kpi_row[4] or 0)
+            pre_kev_count = int(kpi_row[5] or 0)
+            total_operational_risk = round(_safe_float(kpi_row[6]) or 0.0, 4)
+
+        if total_active_count > 0:
+            # 2. Exact full-run SLA breakdown in SQL
+            sla_group_rows = conn.execute(
+                f"""
+                {cte_sql}
+                SELECT {sla_bucket_col_sql}, COUNT(*)
+                {from_where_sql}
+                GROUP BY 1
+                """,
+                base_params,
+            ).fetchall()
+            for raw_sla, cnt in sla_group_rows:
+                bucket = _normalize_sla_bucket(raw_sla)
+                by_sla_counts[bucket] = by_sla_counts.get(bucket, 0) + int(cnt or 0)
+
+            # 3. Exact full-run priority breakdown in SQL
+            prio_group_rows = conn.execute(
+                f"""
+                {cte_sql}
+                SELECT {priority_col_sql}, COUNT(*)
+                {from_where_sql}
+                GROUP BY 1
+                """,
+                base_params,
+            ).fetchall()
+            for raw_tier, cnt in prio_group_rows:
+                bucket = _normalize_priority_bucket(raw_tier)
+                by_priority_counts[bucket] = by_priority_counts.get(bucket, 0) + int(cnt or 0)
+
+            # 4. Exact per-asset active aggregates in SQL (1 row per active asset)
+            asset_agg_rows = conn.execute(
+                f"""
+                {cte_sql}
+                SELECT
+                    f.asset_id,
+                    COUNT(*) AS finding_count,
+                    SUM(CASE WHEN {in_kev_sql} THEN 1 ELSE 0 END) AS kev_count,
+                    SUM(CASE WHEN UPPER(TRIM({priority_col_sql})) IN ('P1', 'P1B', 'OAL-1', 'ACT') THEN 1 ELSE 0 END) AS p1_count,
+                    SUM(CASE WHEN {pre_kev_sql} THEN 1 ELSE 0 END) AS pre_kev_count,
+                    COALESCE(SUM({op_score_col_sql}), 0.0) AS total_risk_raw,
+                    MIN({hostname_col_sql}) AS fallback_host,
+                    MIN({ip_col_sql}) AS fallback_ip,
+                    MIN({target_uri_col_sql}) AS fallback_uri,
+                    MIN({img_col_sql}) AS fallback_img,
+                    MIN({inv_status_col_sql}) AS fallback_inv
+                {from_where_sql}
+                GROUP BY f.asset_id
+                """,
+                base_params,
+            ).fetchall()
+            for (
+                raw_aid,
+                f_cnt,
+                a_kev_cnt,
+                a_p1_cnt,
+                a_pre_kev_cnt,
+                a_risk_raw,
+                fb_host,
+                fb_ip,
+                fb_uri,
+                fb_img,
+                fb_inv,
+            ) in asset_agg_rows:
+                clean_aid = _strip_ansi_and_control(str(raw_aid or ""), preserve_newlines=False)
+                a_entry = asset_agg.get(clean_aid)
+                if a_entry is None:
+                    clean_label = _resolve_simulator_asset_label(fb_host, fb_ip, fb_uri, fb_img, raw_aid)
+                    clean_inv = _strip_ansi_and_control(str(fb_inv or ""), preserve_newlines=False) or "unknown"
+                    a_entry = {
+                        "asset_id": clean_aid,
+                        "label": clean_label,
+                        "hostname": clean_label or None,
+                        "ip_address": None,
+                        "inventory_status": clean_inv,
+                        "declared_criticality": None,
+                        "derived_criticality": None,
+                        "matched_rule_id": None,
+                        "internet_facing": None,
+                        "open_ports": [],
+                        "owner": None,
+                        "environment": None,
+                        "finding_count": 0,
+                        "kev_count": 0,
+                        "p1_count": 0,
+                        "pre_kev_count": 0,
+                        "total_risk_raw": 0.0,
+                    }
+                    asset_agg[clean_aid] = a_entry
+                a_entry["finding_count"] += int(f_cnt or 0)
+                a_entry["kev_count"] += int(a_kev_cnt or 0)
+                a_entry["p1_count"] += int(a_p1_cnt or 0)
+                a_entry["pre_kev_count"] += int(a_pre_kev_cnt or 0)
+                a_entry["total_risk_raw"] += _safe_float(a_risk_raw) or 0.0
+
+            # 5. Hydrate strictly bounded display active findings via SQL ORDER BY + LIMIT
+            findings_truncated = total_active_count > findings_cap
+            tier_rank_sql = (
+                f"CASE "
+                f"WHEN UPPER(TRIM({priority_col_sql})) IN ('P1', 'P1B', 'OAL-1', 'ACT') THEN 1 "
+                f"WHEN UPPER(TRIM({priority_col_sql})) IN ('P2', 'OAL-2', 'ATTEND') THEN 2 "
+                f"WHEN UPPER(TRIM({priority_col_sql})) IN ('P3', 'OAL-3', 'TRACK*') THEN 3 "
+                f"ELSE 4 END"
+            )
+            order_sql = (
+                f"CASE WHEN {in_kev_sql} THEN 0 ELSE 1 END ASC, "
+                f"{tier_rank_sql} ASC, "
+                f"{op_score_col_sql} DESC, "
+                f"f.finding_id ASC"
+                if findings_truncated
+                else "f.finding_id ASC"
+            )
+            display_rows = conn.execute(
+                f"""
+                {cte_sql}
+                SELECT
+                    f.finding_id,
+                    f.asset_id,
+                    f.title,
+                    {eff_cve_sql} AS eff_cve,
+                    {in_kev_sql} AS in_kev,
+                    {pre_kev_sql} AS pre_kev_flag,
+                    {priority_col_sql} AS priority_tier,
+                    {op_score_col_sql} AS operational_score,
+                    {sla_bucket_col_sql} AS sla_bucket,
+                    {hostname_col_sql} AS hostname,
+                    {ip_col_sql} AS ip_address,
+                    {target_uri_col_sql} AS target_uri,
+                    {img_col_sql} AS image_or_repo,
+                    {inv_status_col_sql} AS inventory_status,
+                    {scoring_track_col_sql} AS scoring_track,
+                    {decision_status_col_sql} AS decision_status,
+                    {decision_id_col_sql} AS decision_id
+                {from_where_sql}
+                ORDER BY {order_sql}
+                LIMIT ?
+                """,
+                [*base_params, findings_cap],
+            ).fetchall()
+
+            for idx, (
+                raw_fid,
+                raw_aid,
+                raw_title,
+                raw_cve,
+                raw_in_kev,
+                raw_pre_kev,
+                raw_tier,
+                raw_op_score,
+                raw_sla,
+                raw_host,
+                raw_ip,
+                raw_uri,
+                raw_img,
+                raw_inv,
+                raw_track,
+                raw_dec_status,
+                raw_dec_id,
+            ) in enumerate(display_rows):
+                fid_str = str(raw_fid)
+                fid_to_idx[fid_str] = idx
+                clean_fid = _strip_ansi_and_control(fid_str, preserve_newlines=False)
+                clean_cve = (
+                    _strip_ansi_and_control(str(raw_cve), preserve_newlines=False).upper()
+                    if raw_cve
+                    else None
+                )
+                clean_title = _strip_ansi_and_control(str(raw_title or ""), preserve_newlines=False)
+                clean_tier = _normalize_priority_bucket(raw_tier)
+                clean_sla = _normalize_sla_bucket(raw_sla)
+                clean_aid = _strip_ansi_and_control(str(raw_aid or ""), preserve_newlines=False)
+                clean_label = _resolve_simulator_asset_label(raw_host, raw_ip, raw_uri, raw_img, raw_aid)
+                clean_inv = _strip_ansi_and_control(str(raw_inv or ""), preserve_newlines=False) or "unknown"
+                clean_track = (
+                    _strip_ansi_and_control(str(raw_track or ""), preserve_newlines=False).lower()
+                    or "cve_threat"
+                )
+                score_val = round(_safe_float(raw_op_score) or 0.0, 4)
+                dec_status_val = (
+                    _strip_ansi_and_control(str(raw_dec_status or "active"), preserve_newlines=False).lower()
+                    or "active"
+                )
+                dec_id_val = (
+                    _strip_ansi_and_control(str(raw_dec_id), preserve_newlines=False)
+                    if raw_dec_id
+                    else None
+                )
+
+                snapshot_findings.append(
+                    {
+                        "id": clean_fid,
+                        "cve": clean_cve,
+                        "title": clean_title,
+                        "score": score_val,
+                        "tier": clean_tier,
+                        "sla": clean_sla,
+                        "scoring_track": clean_track,
+                        "in_kev": bool(raw_in_kev),
+                        "pre_kev": bool(raw_pre_kev),
+                        "asset_id": clean_aid,
+                        "asset": clean_label,
+                        "asset_label": clean_label,
+                        "inventory_status": clean_inv,
+                        "decision_status": dec_status_val,
+                        "decision_id": dec_id_val,
+                    }
+                )
+
+    cve_findings = total_active_count - exposure_findings
 
     assets_list: List[Dict[str, Any]] = []
     for entry in asset_agg.values():
@@ -2409,10 +4327,15 @@ def build_simulator_snapshot(db: Any, run_id: str) -> Dict[str, Any]:
                 "kev_count": int(entry["kev_count"]),
                 "p1_count": int(entry["p1_count"]),
                 "pre_kev_count": int(entry["pre_kev_count"]),
-                "total_risk": round(float(entry["total_risk_raw"]), 4),
+                "total_risk": round(_safe_float(entry["total_risk_raw"]) or 0.0, 4),
             }
         )
     assets_list.sort(key=lambda item: (-item["total_risk"], -item["finding_count"], item["asset_id"]))
+    total_assets_count = len(assets_list)
+    shadow_assets_total = sum(1 for a in assets_list if a["inventory_status"] == "unmatched_shadow")
+    assets_truncated = total_assets_count > _DEFAULT_SIMULATOR_MAX_ASSETS
+    if assets_truncated:
+        assets_list = assets_list[:_DEFAULT_SIMULATOR_MAX_ASSETS]
 
     raw_actions = query_remediation_actions(conn, rid, limit=10_000)
     total_remediation_actions = len(raw_actions)
@@ -2455,14 +4378,10 @@ def build_simulator_snapshot(db: Any, run_id: str) -> Dict[str, Any]:
             }
         )
 
-    exposure_findings = sum(
-        1 for item in snapshot_findings if item["scoring_track"] == "exposure_weakness"
-    )
-    cve_findings = len(snapshot_findings) - exposure_findings
-
     deferred_findings: List[Dict[str, Any]] = []
     by_decision_status: Dict[str, int] = {}
-    if has_td_table:
+    total_deferred_count = 0
+    if has_td_table and has_findings_table:
         td_tier_expr = "COALESCE(td.priority_tier, '')" if "priority_tier" in td_cols else "''"
         td_sla_expr = "COALESCE(td.sla_bucket, 'Unclassified')" if "sla_bucket" in td_cols else "'Unclassified'"
         td_status_join_expr = (
@@ -2473,52 +4392,70 @@ def build_simulator_snapshot(db: Any, run_id: str) -> Dict[str, Any]:
         td_did_join_expr = "td.decision_id" if "decision_id" in td_cols else "NULL"
         td_rat_join_expr = "td.rationale_summary" if "rationale_summary" in td_cols else "''"
         td_assumed_join_expr = "td.assumed_state_json" if "assumed_state_json" in td_cols else "NULL"
-        def_rows = conn.execute(
+
+        status_rows = conn.execute(
             f"""
-            SELECT
-                f.finding_id,
-                COALESCE(UPPER(NULLIF(json_extract_string(s.score_trace_json, '$.primary_cve'), '')), f.primary_cve) AS primary_cve,
-                f.title,
-                COALESCE(a.hostname, a.ip_address, a.target_uri, a.image_or_repo, f.asset_id) AS asset_label,
-                {td_tier_expr} AS priority_tier,
-                {td_sla_expr} AS sla_bucket,
-                COALESCE(s.operational_score, 0.0) AS op_score,
-                {td_status_join_expr} AS decision_status,
-                {td_did_join_expr} AS decision_id,
-                {td_rat_join_expr} AS rationale_summary,
-                {td_assumed_join_expr} AS assumed_state_json
+            SELECT {td_status_join_expr} AS decision_status, COUNT(*)
             FROM findings f
-            LEFT JOIN assets a ON a.run_id = f.run_id AND a.asset_id = f.asset_id
-            LEFT JOIN scores s ON s.run_id = f.run_id AND s.finding_id = f.finding_id
             LEFT JOIN triage_decisions td ON td.run_id = f.run_id AND td.finding_id = f.finding_id
             WHERE f.run_id = ?
-            ORDER BY s.operational_score DESC NULLS LAST, f.finding_id ASC
+            GROUP BY 1
             """,
             [rid],
         ).fetchall()
-        for (
-            d_fid,
-            d_cve,
-            d_title,
-            d_asset,
-            d_tier,
-            d_sla,
-            d_score,
-            d_status,
-            d_did,
-            d_rat,
-            d_assumed,
-        ) in def_rows:
-            st_clean = _strip_ansi_and_control(str(d_status or "active"), preserve_newlines=False).lower() or "active"
-            by_decision_status[st_clean] = by_decision_status.get(st_clean, 0) + 1
-            if st_clean == "active":
-                continue
-            violated: List[str] = []
-            owner_val: Optional[str] = None
-            expires_val: Optional[str] = None
-            if d_assumed:
-                try:
-                    a_obj = json.loads(str(d_assumed))
+        for raw_st, cnt in status_rows:
+            st_clean = _strip_ansi_and_control(str(raw_st or "active"), preserve_newlines=False).lower() or "active"
+            by_decision_status[st_clean] = by_decision_status.get(st_clean, 0) + int(cnt or 0)
+            if st_clean != "active":
+                total_deferred_count += int(cnt or 0)
+
+        if total_deferred_count > 0:
+            def_rows = conn.execute(
+                f"""
+                SELECT
+                    f.finding_id,
+                    COALESCE(UPPER(NULLIF(json_extract_string(s.score_trace_json, '$.primary_cve'), '')), f.primary_cve) AS primary_cve,
+                    f.title,
+                    COALESCE(a.hostname, a.ip_address, a.target_uri, a.image_or_repo, f.asset_id) AS asset_label,
+                    {td_tier_expr} AS priority_tier,
+                    {td_sla_expr} AS sla_bucket,
+                    COALESCE(s.operational_score, 0.0) AS op_score,
+                    {td_status_join_expr} AS decision_status,
+                    {td_did_join_expr} AS decision_id,
+                    {td_rat_join_expr} AS rationale_summary,
+                    {td_assumed_join_expr} AS assumed_state_json
+                FROM findings f
+                LEFT JOIN assets a ON a.run_id = f.run_id AND a.asset_id = f.asset_id
+                LEFT JOIN scores s ON s.run_id = f.run_id AND s.finding_id = f.finding_id
+                LEFT JOIN triage_decisions td ON td.run_id = f.run_id AND td.finding_id = f.finding_id
+                WHERE f.run_id = ?
+                  AND {td_status_join_expr} != 'active'
+                ORDER BY s.operational_score DESC NULLS LAST, f.finding_id ASC
+                LIMIT ?
+                """,
+                [rid, _DEFAULT_SIMULATOR_MAX_DEFERRED],
+            ).fetchall()
+            for (
+                d_fid,
+                d_cve,
+                d_title,
+                d_asset,
+                d_tier,
+                d_sla,
+                d_score,
+                d_status,
+                d_did,
+                d_rat,
+                d_assumed,
+            ) in def_rows:
+                st_clean = _strip_ansi_and_control(str(d_status or "active"), preserve_newlines=False).lower() or "active"
+                if st_clean == "active":
+                    continue
+                violated: List[str] = []
+                owner_val: Optional[str] = None
+                expires_val: Optional[str] = None
+                if d_assumed:
+                    a_obj = _json_loads_safe(str(d_assumed), None)
                     if isinstance(a_obj, dict):
                         raw_v = a_obj.get("violated_predicates")
                         if isinstance(raw_v, list):
@@ -2527,78 +4464,85 @@ def build_simulator_snapshot(db: Any, run_id: str) -> Dict[str, Any]:
                             owner_val = _strip_ansi_and_control(str(a_obj["owner"]), preserve_newlines=False)
                         if a_obj.get("expires_at"):
                             expires_val = _strip_ansi_and_control(str(a_obj["expires_at"]), preserve_newlines=False)
-                except Exception:
-                    pass
-            deferred_findings.append(
-                {
-                    "finding_id": _strip_ansi_and_control(str(d_fid), preserve_newlines=False),
-                    "primary_cve": _strip_ansi_and_control(str(d_cve), preserve_newlines=False).upper() if d_cve else None,
-                    "title": _strip_ansi_and_control(str(d_title or ""), preserve_newlines=False),
-                    "hostname": _strip_ansi_and_control(str(d_asset or ""), preserve_newlines=False),
-                    "priority_tier": _normalize_priority_bucket(d_tier),
-                    "sla_bucket": _normalize_sla_bucket(d_sla),
-                    "operational_score": round(_safe_float(d_score) or 0.0, 4),
-                    "decision_status": st_clean,
-                    "decision_id": _strip_ansi_and_control(str(d_did), preserve_newlines=False) if d_did else None,
-                    "rationale_summary": _strip_ansi_and_control(str(d_rat or ""), preserve_newlines=False),
-                    "owner": owner_val,
-                    "expires_at": expires_val,
-                    "violated_predicates": violated,
-                }
-            )
+                deferred_findings.append(
+                    {
+                        "finding_id": _strip_ansi_and_control(str(d_fid), preserve_newlines=False),
+                        "primary_cve": _strip_ansi_and_control(str(d_cve), preserve_newlines=False).upper() if d_cve else None,
+                        "title": _strip_ansi_and_control(str(d_title or ""), preserve_newlines=False),
+                        "hostname": _strip_ansi_and_control(str(d_asset or ""), preserve_newlines=False),
+                        "priority_tier": _normalize_priority_bucket(d_tier),
+                        "sla_bucket": _normalize_sla_bucket(d_sla),
+                        "operational_score": round(_safe_float(d_score) or 0.0, 4),
+                        "decision_status": st_clean,
+                        "decision_id": _strip_ansi_and_control(str(d_did), preserve_newlines=False) if d_did else None,
+                        "rationale_summary": _strip_ansi_and_control(str(d_rat or ""), preserve_newlines=False),
+                        "owner": owner_val,
+                        "expires_at": expires_val,
+                        "violated_predicates": violated,
+                    }
+                )
 
     waived_findings_count = sum(
         by_decision_status.get(k, 0)
-        for k in ("deferred_valid", "accepted_valid", "mitigated", "deferred", "accepted")
+        for k in ("deferred_valid", "accepted_valid", "mitigated", "deferred", "accepted", "vex_not_affected")
     )
     invalidated_findings_count = sum(
         by_decision_status.get(k, 0)
         for k in ("deferred_invalidated", "accepted_invalidated", "mitigated_invalidated")
     )
 
-    baseline_metrics = _metrics_from_findings(active_findings)
-    baseline_sla = _build_sla_breakdown(active_findings, set())
-    baseline_priority = _build_priority_breakdown(active_findings, set())
-    summary = {
-        "total_findings": baseline_metrics["finding_count"],
-        "finding_count": baseline_metrics["finding_count"],
+    summary: Dict[str, Any] = {
+        "total_findings": total_active_count,
+        "finding_count": total_active_count,
+        "findings_shown": len(snapshot_findings),
+        "findings_truncated": findings_truncated,
         "cve_findings": cve_findings,
         "exposure_findings": exposure_findings,
-        "kev_findings": baseline_metrics["kev_count"],
-        "kev_count": baseline_metrics["kev_count"],
-        "p1_count": baseline_metrics["p1_count"],
-        "p2_count": baseline_metrics["p2_count"],
-        "pre_kev_findings": baseline_metrics["pre_kev_count"],
-        "pre_kev_count": baseline_metrics["pre_kev_count"],
+        "kev_findings": kev_count,
+        "kev_count": kev_count,
+        "p1_count": p1_count,
+        "p2_count": p2_count,
+        "pre_kev_findings": pre_kev_count,
+        "pre_kev_count": pre_kev_count,
         "waived_findings": waived_findings_count,
         "invalidated_findings": invalidated_findings_count,
+        "total_deferred_findings": total_deferred_count,
+        "deferred_truncated": total_deferred_count > len(deferred_findings),
         "by_decision_status": by_decision_status,
-        "total_operational_risk": baseline_metrics["total_operational_risk"],
-        "total_assets": len(assets_list),
-        "shadow_assets": sum(1 for a in assets_list if a["inventory_status"] == "unmatched_shadow"),
+        "total_operational_risk": total_operational_risk,
+        "total_assets": total_assets_count,
+        "assets_truncated": assets_truncated,
+        "shadow_assets": shadow_assets_total,
         "remediation_action_count": len(snapshot_actions),
         "total_remediation_actions": total_remediation_actions,
         "actions_truncated": total_remediation_actions > len(snapshot_actions),
-        "by_sla": {k: int(v["before"]) for k, v in baseline_sla.items()},
-        "by_priority": {k: int(v["before"]) for k, v in baseline_priority.items()},
+        "by_sla": by_sla_counts,
+        "by_priority": by_priority_counts,
     }
+    if findings_truncated:
+        summary["truncation_note"] = (
+            f"Showing top {len(snapshot_findings)} of {total_active_count} total findings; "
+            "query .vpp.db via vpp ui / vpp gui / vpp mcp for full pagination."
+        )
 
-    return {
-        "schema_version": "vpp.simulator.v1",
-        "run_id": _strip_ansi_and_control(rid, preserve_newlines=False),
-        "profile": _strip_ansi_and_control(run_ctx.get("profile") or "default", preserve_newlines=False),
-        "generated_at_utc": _utc_now_z(),
-        "summary": summary,
-        "actions": snapshot_actions,
-        "findings": snapshot_findings,
-        "deferred_findings": deferred_findings,
-        "assets": assets_list,
-    }
+    return _sanitize_finite_json(
+        {
+            "schema_version": "vpp.simulator.v1",
+            "run_id": _strip_ansi_and_control(rid, preserve_newlines=False),
+            "profile": _strip_ansi_and_control(run_ctx.get("profile") or "default", preserve_newlines=False),
+            "generated_at_utc": _utc_now_z(),
+            "summary": summary,
+            "actions": snapshot_actions,
+            "findings": snapshot_findings,
+            "deferred_findings": deferred_findings,
+            "assets": assets_list,
+        }
+    )
 
 
 def render_simulator_html(db: Any, run_id: str) -> str:
     """Render a self-contained offline interactive Counterfactual Remediation Simulator HTML."""
-    snapshot = build_simulator_snapshot(db, run_id)
+    snapshot = _sanitize_finite_json(build_simulator_snapshot(db, run_id))
     raw_json = json.dumps(snapshot, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
     safe_json = (
         raw_json.replace("<", "\\u003c")
@@ -2625,25 +4569,120 @@ def export_dossier_bundle(
     diff_report: Optional[Any] = None,
     template_dir: Optional[Union[str, Path]] = None,
     pfh: Optional[Any] = None,
+    max_prioritized: int = _DEFAULT_DOSSIER_PRIORITIZED_LIMIT,
+    max_deprioritized: int = _DEFAULT_DOSSIER_DEPRIORITIZED_LIMIT,
 ) -> Dict[str, Path]:
     """
     Write Decision Defense Dossier Markdown and HTML files into `output_dir` and
     return `{"markdown": path_md, "html": path_html}`.
     """
-    out_dir = Path(output_dir)
-    if pfh is None:
-        ensure_safe_dir_non_pfh(out_dir, label="dossier bundle output directory")
-
+    out_dir = Path(output_dir).expanduser()
     prefix = f"{_safe_filename_stem(finding_id)}_dossier" if finding_id is not None else "dossier"
     path_md = out_dir / f"{prefix}.md"
     path_html = out_dir / f"{prefix}.html"
 
-    # Compute context once so both artifacts carry consistent data and timestamps
+    # Compute context and render both files BEFORE creating directories or touching disk
     env = _build_jinja_env(template_dir)
-    ctx = _build_dossier_context(db, run_id, finding_id=finding_id, diff_report=diff_report)
-    md_text = _render_jinja_template(env, "dossier.md.j2", ctx, template_dir=template_dir)
-    html_text = _render_jinja_template(env, "dossier.html.j2", ctx, template_dir=template_dir)
+    ctx = _build_dossier_context(
+        db,
+        run_id,
+        finding_id=finding_id,
+        diff_report=diff_report,
+        max_prioritized=max_prioritized,
+        max_deprioritized=max_deprioritized,
+    )
+    md_rendered = _render_jinja_template(env, "dossier.md.j2", ctx, template_dir=template_dir)
+    md_rendered = _inject_vex_and_extended_intel_markdown(md_rendered, ctx)
+    md_rendered = _inject_truncation_notice_markdown(md_rendered, ctx.get("truncation"))
+    md_text = _inject_handoff_markdown_dossier(md_rendered, ctx.get("diff"))
+    html_rendered = _render_jinja_template(env, "dossier.html.j2", ctx, template_dir=template_dir)
+    html_rendered = _inject_vex_and_extended_intel_html(html_rendered, ctx)
+    html_rendered = _inject_truncation_notice_html(html_rendered, ctx.get("truncation"))
+    html_text = _inject_handoff_html_dossier(html_rendered, ctx.get("diff"))
 
-    written_md = _write_text_safe(path_md, md_text, pfh=pfh, label="Dossier Markdown")
-    written_html = _write_text_safe(path_html, html_text, pfh=pfh, label="Dossier HTML")
+    from vulnparse_pin.app.runtime_helpers import authorize_output_dir, authorize_uncreated_overlay_dir
+    from vulnparse_pin.core.handoff import (
+        _atomic_restore_bytes,
+        _cleanup_missing_dirs,
+        _collect_missing_dirs,
+        _safe_unlink_regular_file,
+        _snapshot_existing_regular_bytes,
+        regular_file_matches_snapshot_strict,
+    )
+    from vulnparse_pin.io.pfhandler import FilePathError
+    from vulnparse_pin.storage.db import _check_no_symlinks_or_loops
+
+    _check_no_symlinks_or_loops(out_dir, label="dossier bundle output directory")
+    if pfh is not None:
+        out_dir = authorize_uncreated_overlay_dir(pfh, out_dir, label="Dossier Output Directory")
+        path_md = out_dir / f"{prefix}.md"
+        path_html = out_dir / f"{prefix}.html"
+    _check_no_symlinks_or_loops(path_md, label="Dossier Markdown")
+    _check_no_symlinks_or_loops(path_html, label="Dossier HTML")
+
+    missing_dirs = _collect_missing_dirs(out_dir)
+    default_mode = int(getattr(pfh, "file_mode", None) or 0o600) if pfh is not None else 0o600
+    pre_snaps: List[Tuple[Path, str, bool, Optional[bytes], int]] = []
+    for fpath, flabel in ((path_md, "Dossier Markdown"), (path_html, "Dossier HTML")):
+        existed = False
+        orig_b: Optional[bytes] = None
+        orig_m = default_mode
+        try:
+            st_p: Optional[os.stat_result] = os.lstat(str(fpath))
+        except FileNotFoundError:
+            st_p = None
+        except OSError as exc:
+            raise FilePathError(f"Could not inspect {flabel}: {fpath} ({exc})") from exc
+        if st_p is not None:
+            existed, orig_b = _snapshot_existing_regular_bytes(fpath, allow_oversized_identity_only=False)
+            if os.name == "posix":
+                orig_m = stat.S_IMODE(st_p.st_mode)
+        pre_snaps.append((fpath, flabel, existed, orig_b, orig_m))
+
+    try:
+        if pfh is None:
+            ensure_safe_dir_non_pfh(out_dir, label="dossier bundle output directory")
+        else:
+            authorize_output_dir(pfh, out_dir, label="Dossier Output Directory")
+        written_md = _write_text_safe(path_md, md_text, pfh=pfh, label="Dossier Markdown")
+        written_html = _write_text_safe(path_html, html_text, pfh=pfh, label="Dossier HTML")
+    except BaseException as orig_exc:
+        rb_errors: List[str] = []
+        for fpath, flabel, existed, orig_b, orig_m in reversed(pre_snaps):
+            try:
+                if existed and orig_b is not None:
+                    if not regular_file_matches_snapshot_strict(fpath, orig_b, label=flabel):
+                        _atomic_restore_bytes(fpath, orig_b, fmode=orig_m, label=flabel)
+                elif not existed:
+                    try:
+                        st_c: Optional[os.stat_result] = os.lstat(str(fpath))
+                    except FileNotFoundError:
+                        st_c = None
+                    except OSError as st_exc:
+                        raise FilePathError(
+                            f"Dossier bundle rollback failed for {flabel}: {st_exc}"
+                        ) from st_exc
+                    if st_c is not None:
+                        if stat.S_ISLNK(st_c.st_mode) or not stat.S_ISREG(st_c.st_mode):
+                            raise FilePathError(
+                                f"Dossier bundle rollback refusing non-regular/symlink {flabel}: {fpath}"
+                            )
+                        if os.name == "posix" and int(getattr(st_c, "st_nlink", 1)) > 1:
+                            raise FilePathError(
+                                f"Dossier bundle rollback refusing hardlinked {flabel}: {fpath}"
+                            )
+                        _safe_unlink_regular_file(fpath, label=flabel)
+            except Exception as rb_exc:
+                rb_errors.append(f"{flabel}: {rb_exc}")
+        if missing_dirs:
+            try:
+                _cleanup_missing_dirs(missing_dirs)
+            except Exception as rb_exc:
+                rb_errors.append(f"directory cleanup: {rb_exc}")
+        if rb_errors:
+            raise FilePathError(
+                f"Dossier bundle export failed ({orig_exc}) and rollback encountered errors: "
+                f"{'; '.join(rb_errors)}"
+            ) from orig_exc
+        raise
     return {"markdown": written_md, "html": written_html}

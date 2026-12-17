@@ -36,6 +36,11 @@ _BUILTIN_MODEL_MAP: Dict[str, str] = {
     "pre_kev_v1_core": "pre_kev_v1_core.json",
     "pre_kev_v1": "pre_kev_v1_core.json",
     "pre_kev@1.0": "pre_kev_v1_core.json",
+    "triage_archetype": "triage_archetype_v1_core.json",
+    "triage-archetype": "triage_archetype_v1_core.json",
+    "triage_archetype_v1_core": "triage_archetype_v1_core.json",
+    "triage_archetype_v1": "triage_archetype_v1_core.json",
+    "triage_archetype@1.0": "triage_archetype_v1_core.json",
 }
 
 BUILTIN_MODEL_CLI_ALIASES = frozenset(_BUILTIN_MODEL_MAP.keys())
@@ -110,6 +115,10 @@ def _read_verified_regular_bytes(
         raise ModelIntegrityError(f"Refusing symlink {label}: {target}")
     if not stat.S_ISREG(lst.st_mode):
         raise ModelIntegrityError(f"Refusing non-regular {label}: {target}")
+    if os.name == "posix" and stat.S_ISREG(lst.st_mode) and int(getattr(lst, "st_nlink", 1)) > 1:
+        raise ModelIntegrityError(
+            f"Refusing hardlinked regular {label} (st_nlink={lst.st_nlink}): {target}"
+        )
     if os.name != "nt" and bool(lst.st_mode & stat.S_IWOTH):
         raise ModelIntegrityError(f"Refusing world-writable {label}: {target}")
     if lst.st_size >= max_bytes:
@@ -133,6 +142,16 @@ def _read_verified_regular_bytes(
         fst = os.fstat(fd)
         if not stat.S_ISREG(fst.st_mode):
             raise ModelIntegrityError(f"Refusing non-regular {label}: {target}")
+        if (fst.st_dev, fst.st_ino) != (lst.st_dev, lst.st_ino):
+            raise ModelIntegrityError(
+                f"Refusing {label} modified concurrently during open (TOCTOU): {target}"
+            )
+        if os.name == "posix" and stat.S_ISREG(fst.st_mode) and int(getattr(fst, "st_nlink", 1)) > 1:
+            raise ModelIntegrityError(
+                f"Refusing hardlinked regular {label} (st_nlink={fst.st_nlink}): {target}"
+            )
+        if os.name != "nt" and bool(fst.st_mode & stat.S_IWOTH):
+            raise ModelIntegrityError(f"Refusing world-writable {label}: {target}")
         if fst.st_size >= max_bytes:
             raise ModelIntegrityError(
                 f"{label} '{target}' exceeds maximum size cap ({fst.st_size} >= {max_bytes} bytes)."
@@ -141,7 +160,7 @@ def _read_verified_regular_bytes(
         fd_owned = False
         with fh:
             data = fh.read(max_bytes + 1)
-    except Exception:
+    except BaseException:
         if fd_owned:
             try:
                 os.close(fd)
@@ -339,9 +358,43 @@ def _validate_model_payload_schema(
     return raw_model_id.strip(), raw_version.strip(), raw_task.strip()
 
 
+def _normalize_relative_onnx_ref(raw_ref: Any, *, field_label: str) -> str:
+    if not isinstance(raw_ref, str) or not raw_ref.strip() or "\x00" in raw_ref:
+        raise ModelIntegrityError(
+            f"Companion {field_label} inside model metadata must be a non-empty relative string."
+        )
+    cleaned = raw_ref.strip()
+    if "\\" in cleaned:
+        raise ModelIntegrityError(
+            f"Companion {field_label} inside model metadata must use POSIX relative path separators."
+        )
+    ref_p = Path(cleaned)
+    if ref_p.is_absolute() or ref_p.drive or ref_p.root:
+        raise ModelIntegrityError(f"Companion {field_label} inside model metadata must be relative.")
+    if ".." in ref_p.parts or not ref_p.parts or ref_p.parts == (".",):
+        raise ModelIntegrityError(f"Companion {field_label} must not traverse parent directories.")
+    return ref_p.as_posix()
+
+
+def _compute_onnx_manifest_hmac(
+    *,
+    key_bytes: bytes,
+    model_id: str,
+    version: str,
+    json_digest: str,
+    rel_onnx_posix: str,
+    onnx_digest: str,
+) -> str:
+    payload_str = f"{model_id}:{version}:{json_digest}:{rel_onnx_posix}:{onnx_digest}"
+    return hmac.new(key_bytes, payload_str.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
 def _load_optional_onnx_session(
     *,
     model_path: Path,
+    model_id: str,
+    version: str,
+    expected_json_digest: str,
     model_payload: Dict[str, Any],
     sig_payload: Dict[str, Any],
     provider: str,
@@ -367,30 +420,96 @@ def _load_optional_onnx_session(
             "Install optional extra 'vulnparse-pin[ml]' or configure ml.provider='auto'/'core'."
         )
 
+    has_sig_onnx_path = "onnx_path" in sig_payload and sig_payload["onnx_path"] is not None
+    has_sig_onnx_sha = "onnx_sha256" in sig_payload and sig_payload["onnx_sha256"] is not None
+    has_sig_onnx_sig = "onnx_signature" in sig_payload and sig_payload["onnx_signature"] is not None
+    has_model_onnx_path = "onnx_path" in model_payload and model_payload["onnx_path"] is not None
+
+    if has_sig_onnx_path != has_sig_onnx_sha:
+        raise ModelIntegrityError(
+            "Primary model signature must specify both 'onnx_path' and 'onnx_sha256' together."
+        )
+    if has_sig_onnx_sig and not (has_sig_onnx_path and has_sig_onnx_sha):
+        raise ModelIntegrityError(
+            "Primary model signature specifies 'onnx_signature' without 'onnx_path' and 'onnx_sha256'."
+        )
+    if has_sig_onnx_sig and secret is None:
+        raise ModelIntegrityError(
+            f"ML Model '{model_path.name}' uses 'onnx_signature', but {MODEL_HMAC_ENV} is not set."
+        )
+
+    sig_onnx_ref: Optional[str] = None
+    if has_sig_onnx_path:
+        sig_onnx_ref = _normalize_relative_onnx_ref(
+            sig_payload["onnx_path"],
+            field_label="onnx_path",
+        )
+
+    expected_onnx_sha = ""
+    if has_sig_onnx_sha:
+        raw_expected_onnx_sha = sig_payload["onnx_sha256"]
+        if not isinstance(raw_expected_onnx_sha, str) or not raw_expected_onnx_sha.strip():
+            raise ModelIntegrityError("Primary model signature 'onnx_sha256' must be a non-empty string.")
+        expected_onnx_sha = raw_expected_onnx_sha.strip().lower()
+
+    model_onnx_ref: Optional[str] = None
+    if has_model_onnx_path:
+        model_onnx_ref = _normalize_relative_onnx_ref(
+            model_payload["onnx_path"],
+            field_label="onnx_path",
+        )
+
+    onnx_manifest_declared = (
+        has_sig_onnx_path or has_sig_onnx_sha or has_sig_onnx_sig or has_model_onnx_path
+    )
+    onnx_manifest_verified = False
+    if secret is not None and onnx_manifest_declared:
+        if sig_onnx_ref is None or not expected_onnx_sha:
+            raise ModelIntegrityError(
+                "ONNX manifest HMAC signature verification failed: "
+                "primary model signature must bind 'onnx_path', 'onnx_sha256', and 'onnx_signature'."
+            )
+        raw_onnx_sig = sig_payload.get("onnx_signature")
+        if not isinstance(raw_onnx_sig, str) or not raw_onnx_sig.strip():
+            raise ModelIntegrityError(
+                "ONNX manifest HMAC signature verification failed: missing or malformed 'onnx_signature'."
+            )
+        expected_onnx_sig = raw_onnx_sig.strip().lower()
+        computed_onnx_sig = _compute_onnx_manifest_hmac(
+            key_bytes=secret,
+            model_id=model_id,
+            version=version,
+            json_digest=expected_json_digest,
+            rel_onnx_posix=sig_onnx_ref,
+            onnx_digest=expected_onnx_sha,
+        )
+        if not hmac.compare_digest(expected_onnx_sig, computed_onnx_sig):
+            raise ModelIntegrityError("ONNX manifest HMAC signature verification failed.")
+        onnx_manifest_verified = True
+
+    if sig_onnx_ref is not None and model_onnx_ref is not None and sig_onnx_ref != model_onnx_ref:
+        if not onnx_manifest_verified:
+            raise ModelIntegrityError(
+                "Primary model signature 'onnx_path' overrides a different model payload 'onnx_path' "
+                "without a verified HMAC 'onnx_signature'."
+            )
+
     candidate_onnx: Optional[Path] = None
     if onnx_path is not None:
+        if secret is not None and not onnx_manifest_verified:
+            raise ModelIntegrityError(
+                "ONNX manifest HMAC signature verification failed: "
+                "primary model signature lacks valid 'onnx_signature'."
+            )
         candidate_onnx = Path(onnx_path)
+    elif sig_onnx_ref is not None:
+        candidate_onnx = model_path.parent / Path(sig_onnx_ref)
+    elif model_onnx_ref is not None:
+        candidate_onnx = model_path.parent / Path(model_onnx_ref)
     else:
-        raw_ref = (
-            sig_payload["onnx_path"]
-            if "onnx_path" in sig_payload and sig_payload["onnx_path"] is not None
-            else model_payload.get("onnx_path")
-        )
-        if raw_ref is not None:
-            if not isinstance(raw_ref, str) or not raw_ref.strip():
-                raise ModelIntegrityError(
-                    "Companion onnx_path inside model metadata must be a non-empty relative string."
-                )
-            ref_p = Path(raw_ref.strip())
-            if ref_p.is_absolute():
-                raise ModelIntegrityError("Companion onnx_path inside model metadata must be relative.")
-            if ".." in ref_p.parts or ref_p.parts == (".",):
-                raise ModelIntegrityError("Companion onnx_path must not traverse parent directories.")
-            candidate_onnx = model_path.parent / ref_p
-        else:
-            default_companion = model_path.with_suffix(".onnx")
-            if os.path.lexists(str(default_companion)):
-                candidate_onnx = default_companion
+        default_companion = model_path.with_suffix(".onnx")
+        if os.path.lexists(str(default_companion)):
+            candidate_onnx = default_companion
 
     if candidate_onnx is None or not os.path.lexists(str(candidate_onnx)):
         if provider == "onnx":
@@ -408,13 +527,13 @@ def _load_optional_onnx_session(
     onnx_digest = hashlib.sha256(onnx_bytes).hexdigest()
 
     onnx_sig_path = Path(f"{candidate_onnx}.sig.json")
-    raw_expected_onnx_sha = sig_payload.get("onnx_sha256")
-    if "onnx_sha256" in sig_payload and raw_expected_onnx_sha is not None:
-        if not isinstance(raw_expected_onnx_sha, str) or not raw_expected_onnx_sha.strip():
-            raise ModelIntegrityError("Primary model signature 'onnx_sha256' must be a non-empty string.")
-        expected_onnx_sha = raw_expected_onnx_sha.strip().lower()
-    else:
-        expected_onnx_sha = ""
+    if secret is not None and not onnx_manifest_verified:
+        if provider == "onnx" or os.path.lexists(str(onnx_sig_path)):
+            raise ModelIntegrityError(
+                "ONNX manifest HMAC signature verification failed: "
+                "companion ONNX artifact is not bound by primary model 'onnx_signature'."
+            )
+        return "core", None, None, None
 
     verified = False
     # Enforce primary signature's onnx_sha256 UNCONDITIONALLY whenever present,
@@ -442,7 +561,8 @@ def _load_optional_onnx_session(
             secret=secret,
             label="ONNX Model Artifact",
         )
-        verified = True
+        if secret is None or onnx_manifest_verified:
+            verified = True
 
     if not verified:
         if provider == "onnx":
@@ -529,6 +649,9 @@ def load_signed_model(
 
         eff_provider, onnx_session, resolved_onnx_path, onnx_sha = _load_optional_onnx_session(
             model_path=model_path,
+            model_id=model_id,
+            version=version,
+            expected_json_digest=current_digest,
             model_payload=payload,
             sig_payload=sig_payload,
             provider=norm_provider,
@@ -620,8 +743,18 @@ def write_signed_model_artifact(
             label="ONNX Model Artifact",
         )
         onnx_digest = hashlib.sha256(onnx_bytes).hexdigest()
-        sig_payload["onnx_path"] = rel_onnx.as_posix()
+        rel_onnx_posix = rel_onnx.as_posix()
+        sig_payload["onnx_path"] = rel_onnx_posix
         sig_payload["onnx_sha256"] = onnx_digest
+        if secret is not None:
+            sig_payload["onnx_signature"] = _compute_onnx_manifest_hmac(
+                key_bytes=secret,
+                model_id=model_id,
+                version=version,
+                json_digest=digest,
+                rel_onnx_posix=rel_onnx_posix,
+                onnx_digest=onnx_digest,
+            )
 
     sig_path = Path(f"{target}.sig.json")
     sig_text = json.dumps(sig_payload, indent=2, sort_keys=True, allow_nan=False, ensure_ascii=True) + "\n"
@@ -685,6 +818,7 @@ def discover_signed_models_in_dir(
                     "signature_valid": True,
                     "signature_mode": loaded.signature_mode,
                     "provider": loaded.provider,
+                    "onnx_sha256": loaded.onnx_sha256,
                 }
             )
         except Exception as exc:

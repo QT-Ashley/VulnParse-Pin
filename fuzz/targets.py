@@ -5,11 +5,13 @@
 
 from __future__ import annotations
 
+import csv
 import json
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 from typing import Any, Callable
+import zlib
 
 import ijson
 from lxml import etree
@@ -23,9 +25,13 @@ from vulnparse_pin.parsers._xml_security import (
     validate_xml_prolog,
 )
 from vulnparse_pin.parsers.nessusXML_parser import NessusXMLParser
+from vulnparse_pin.parsers.nessus_csv_parser import NessusCSVParser
 from vulnparse_pin.parsers.nmap_parser import NmapXMLParser
 from vulnparse_pin.parsers.nuclei_jsonl_parser import NucleiJSONLParser
+from vulnparse_pin.parsers.ocsf_parser import OcsfParser
 from vulnparse_pin.parsers.openvasXML_parser import OpenVASXMLParser
+from vulnparse_pin.parsers.qualys_csv_parser import QualysCSVParser
+from vulnparse_pin.parsers.qualys_parser import QualysXMLParser
 from vulnparse_pin.parsers.sarif_parser import SarifParser
 
 MAX_FUZZ_INPUT_BYTES = 65536
@@ -38,6 +44,8 @@ EXPECTED_PARSE_ERRORS: tuple[type[BaseException], ...] = (
     FilePathError,
     etree.LxmlError,
     ijson.JSONError,
+    csv.Error,
+    zlib.error,
 )
 
 
@@ -78,12 +86,13 @@ class _SilentFuzzLogger:
 def _run_expected(fn: Callable[[], Any]) -> None:
     """Execute a fuzz probe, allowing only expected parse/validation errors.
 
-    KeyError and IndexError (subclasses of LookupError) are explicitly re-raised
-    so genuine parser indexing/key defects are never masked.
+    KeyError, IndexError (subclasses of LookupError), and AttributeError are
+    explicitly re-raised so genuine parser indexing/key/attribute defects are
+    never masked.
     """
     try:
         fn()
-    except (KeyError, IndexError):
+    except (KeyError, IndexError, AttributeError):
         raise
     except EXPECTED_PARSE_ERRORS:
         return
@@ -106,7 +115,7 @@ def fuzz_one_input(data: bytes) -> None:
     _run_expected(lambda: validate_xml_prolog(payload))
     _run_expected(lambda: sniff_xml_head_events(payload))
 
-    # 2. Exercise SchemaDetector and all 5 target streaming parsers inside an isolated workspace
+    # 2. Exercise SchemaDetector and all 9 target streaming parsers inside an isolated workspace
     logger = _SilentFuzzLogger()
     detector = SchemaDetector(PARSER_SPECS)
 
@@ -126,11 +135,17 @@ def fuzz_one_input(data: bytes) -> None:
         xml_path = tmp_root / "fuzz_input.xml"
         sarif_path = tmp_root / "fuzz_input.sarif"
         jsonl_path = tmp_root / "fuzz_input.jsonl"
+        json_path = tmp_root / "fuzz_input.json"
+        gz_path = tmp_root / "fuzz_input.json.gz"
+        csv_path = tmp_root / "fuzz_input.csv"
         xml_path.write_bytes(payload)
         sarif_path.write_bytes(payload)
         jsonl_path.write_bytes(payload)
+        json_path.write_bytes(payload)
+        gz_path.write_bytes(payload)
+        csv_path.write_bytes(payload)
 
-        for sample_path in (xml_path, sarif_path, jsonl_path):
+        for sample_path in (xml_path, sarif_path, jsonl_path, json_path, gz_path, csv_path):
             _run_expected(lambda p=sample_path: detector.select(ctx, p))
 
         parser_targets = (
@@ -139,6 +154,11 @@ def fuzz_one_input(data: bytes) -> None:
             (NessusXMLParser, xml_path),
             (OpenVASXMLParser, xml_path),
             (NmapXMLParser, xml_path),
+            (OcsfParser, json_path),
+            (OcsfParser, gz_path),
+            (QualysXMLParser, xml_path),
+            (QualysCSVParser, csv_path),
+            (NessusCSVParser, csv_path),
         )
         for parser_cls, target_path in parser_targets:
             _run_expected(lambda cls=parser_cls, p=target_path: _drain_parser(cls(ctx, p)))

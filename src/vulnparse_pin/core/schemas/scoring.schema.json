@@ -106,7 +106,22 @@
     },
     "exposure_track": {
       "type": "object",
-      "additionalProperties": true
+      "additionalProperties": false,
+      "properties": {
+        "severity_base": {
+          "type": "object",
+          "additionalProperties": { "type": "number", "minimum": 0.0, "maximum": 100.0 }
+        },
+        "aci_high_impact_caps": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1, "pattern": "\\S" }
+        },
+        "aci_high_impact_bonus": { "type": "number", "minimum": 0.0, "maximum": 100.0 },
+        "aci_exposure_bonus": { "type": "number", "minimum": 0.0, "maximum": 100.0 },
+        "aci_chain_bonus": { "type": "number", "minimum": 0.0, "maximum": 100.0 },
+        "cwe_high_impact_bonus": { "type": "number", "minimum": 0.0, "maximum": 100.0 },
+        "exposure_bonus": { "type": "number", "minimum": 0.0, "maximum": 100.0 }
+      }
     },
     "cvss_provenance_weights": {
       "type": "object",

@@ -1,0 +1,94 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.QT-Ashley/vulnparse-pin",
+  "title": "VulnParse-Pin MCP",
+  "description": "Offline multi-scanner vulnerability triage, BOD 26-04 3-day forensics, simulation & patch handoffs.",
+  "version": "2.2.0-rc1",
+  "websiteUrl": "https://vulnparse-pin.com",
+  "repository": {
+    "url": "https://github.com/QT-Ashley/VulnParse-Pin",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "vulnparse-pin",
+      "version": "2.2.0-rc1",
+      "runtimeHint": "uvx",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "mcp"
+        },
+        {
+          "type": "named",
+          "name": "--transport",
+          "value": "stdio"
+        },
+        {
+          "type": "named",
+          "name": "--db",
+          "value": ".vpp.db"
+        }
+      ],
+      "environmentVariables": [
+        {
+          "name": "VP_HANDOFF_HMAC_KEY",
+          "description": "Optional HMAC-SHA256 signing key for sealing and verifying RemediationHandoff@1.0 contracts.",
+          "isRequired": false,
+          "isSecret": true
+        },
+        {
+          "name": "VP_TRIAGE_HMAC_KEY",
+          "description": "Optional HMAC-SHA256 signing key for sealing and verifying BOD 26-04 forensic triage bundles.",
+          "isRequired": false,
+          "isSecret": true
+        },
+        {
+          "name": "VP_MODEL_HMAC_KEY",
+          "description": "Optional HMAC-SHA256 signing key for verifying custom offline ML model artifacts.",
+          "isRequired": false,
+          "isSecret": true
+        },
+        {
+          "name": "VPP_DUCKDB_MEMORY_LIMIT",
+          "description": "Optional DuckDB memory ceiling override for large workspaces (for example, 4GB).",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "VPP_DUCKDB_THREADS",
+          "description": "Optional DuckDB worker thread count override for local query execution.",
+          "isRequired": false,
+          "isSecret": false
+        }
+      ]
+    },
+    {
+      "registryType": "oci",
+      "identifier": "ghcr.io/qt-ashley/vulnparse-pin:2.2.0-rc1",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "mcp"
+        },
+        {
+          "type": "named",
+          "name": "--transport",
+          "value": "stdio"
+        },
+        {
+          "type": "named",
+          "name": "--db",
+          "value": "/work/.vpp.db"
+        }
+      ]
+    }
+  ]
+}

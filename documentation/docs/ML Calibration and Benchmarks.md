@@ -1,11 +1,12 @@
 # ML Calibration and Benchmarks
 
-VulnParse-Pin `v2.1.2` provides **Explainable Offline ML** across two signed, sub-200 KB distilled core models under `src/vulnparse_pin/resources/models/`:
+VulnParse-Pin **v2.2.0** provides **Explainable Offline ML** across three signed, sub-200 KB distilled core models under `src/vulnparse_pin/resources/models/`:
 
 - **`aci_v3_core` (`ACI@3.0`):** Calibrated 9-label linear text + structured-tag + numeric-primitive classifier predicting attack capabilities and false-positive negation cues, emitting signed top-K per-feature attributions inside `score_trace["ml_aci"]`.
 - **`pre_kev_v1_core` (`Pre-KEV@1.0`):** Calibrated logistic + Platt-scaled breakout predictor consuming 7-day / 30-day EPSS deltas, trailing log-odds OLS velocity slope (`epss_slope`), CVSS normalization, and exploit-momentum signals.
+- **`triage_archetype_v1_core` (`TriageArchetype@1.0`):** Calibrated 7-class playbook archetype classifier (`windows_iis_web_rce`, `linux_service_container_privesc`, `edge_appliance_fortios`, `edge_appliance_panos`, `edge_appliance_ivanti`, `windows_os_baseline`, `linux_os_baseline`) routing BOD 26-04 3-day findings to `TriagePlaybook@1.0` collector kits (`vpp triage plan --ml-mode active`, confidence threshold `0.65`).
 
-For governance rules and cryptographic invariants (`off` / `shadow` / `active`, `VP_MODEL_HMAC_KEY`, `RunManifest` `ml_governance`), see [ADR-0004: Explainable Offline ML Seam](adr/ADR-0004-explainable-offline-ml.md).
+For governance rules and cryptographic invariants (`off` / `shadow` / `active`, `VP_MODEL_HMAC_KEY`, `RunManifest` `ml_governance`), see [ADR-0004: Explainable Offline ML Seam](adr/ADR-0004-explainable-offline-ml.md). For the full `v2.2.0` 4-layer accuracy scorecard—including strict no-lookahead temporal backtesting (`cutoff_year=2025`, **`46.03%` alert-volume reduction at 80% recall** vs. `CVSS >= 7.0`, `roc_auc: 1.0`, `pr_auc: 1.0`, `ECE 0.037274`/`0.040083`) and the `1,000,000`-finding lifecycle benchmark—see [Accuracy and Validation Benchmarks](Accuracy%20and%20Validation%20Benchmarks.md).
 
 ---
 
@@ -19,6 +20,7 @@ Evaluated reproducibly offline via `benchmarks/ml/train_models.py` using stratif
 | :--- | :---: | :--- | ---: | :--- |
 | `aci_v3_core` | `3.0.0` | `src/vulnparse_pin/resources/models/aci_v3_core.json` | `116,257` | `sha256:93db4f760245654877454eeb2a9545d478768b7b70c73c7ea2ec096f623cafae` |
 | `pre_kev_v1_core` | `1.0.0` | `src/vulnparse_pin/resources/models/pre_kev_v1_core.json` | `9,858` | `sha256:e93becc88432de8c3c2dbba22870bad5a2fb30b909d73407f9aaf23700fff785` |
+| `triage_archetype_v1_core` | `1.0.0` | `src/vulnparse_pin/resources/models/triage_archetype_v1_core.json` | `70,831` | `sha256:c02017697de3be0a210b4f60b38504148c1041fc2f2deac2c04e54c2371da863` |
 
 Both artifacts stay well under the `2 MiB` (`2,097,152` bytes) fail-closed core model cap (`MAX_MODEL_ARTIFACT_BYTES`) and ship paired with `.sig.json` verification manifests.
 
@@ -46,12 +48,20 @@ Both artifacts stay well under the `2 MiB` (`2,097,152` bytes) fail-closed core 
 | `sql_injection` | `13` | `193` | `1.0` | `1.0` | `0.000743` | `0.013682` |
 | `ssrf` | `14` | `192` | `1.0` | `1.0` | `0.000646` | `0.011912` |
 
+### `triage_archetype_v1_core` Evaluation (`7` Playbook Archetype Labels)
+
+`triage_archetype_v1_core` (`src/vulnparse_pin/ml/triage_archetype.py`) routes BOD 26-04 3-day findings across `7` playbook archetypes (`windows_iis_web_rce`, `linux_service_container_privesc`, `edge_appliance_fortios`, `edge_appliance_panos`, `edge_appliance_ivanti`, `windows_os_baseline`, `linux_os_baseline`):
+
+- **Held-out Accuracy:** `0.9643`
+- **Macro ROC-AUC:** `0.9985`
+- **Out-of-Distribution (OOD) Refusal:** `11/11` OOD probes refused cleanly (falling back to deterministic OS baseline playbooks in `router.py` when confidence is below `0.65`)
+
 ### Shipped Reference Corpus (`src/vulnparse_pin/resources/models/corpus/`)
 
 To let operators verify model behavior and calibration offline without assembling external datasets first, VulnParse-Pin bundles a compact verified reference corpus inside `src/vulnparse_pin/resources/models/corpus/` (`src/vulnparse_pin/ml/corpus.py`):
 
-- **Total Size Budget:** `170,889` bytes across manifest and JSONL data (strictly under the `250 KiB` / `256,000`-byte `MAX_SHIPPED_CORPUS_BYTES` cap).
-- **Contents:** `110` ACI capability reference records (`aci_reference.jsonl`, `103,711` bytes) and `96` Pre-KEV reference records (`pre_kev_reference.jsonl`, `65,398` bytes; `48` positive / `48` negative).
+- **Total Size Budget:** `SHIPPED_CORPUS_FILES` (`aci` + `pre_kev` + `corpus_manifest.json`) totals `170,889` bytes; together with the optional shipped corpus `triage_archetype_reference.jsonl` (`168` records, `64,727` bytes), the total shipped corpus directory is `235,616` bytes (strictly under the `250 KiB` / `256,000`-byte `MAX_SHIPPED_CORPUS_BYTES` cap).
+- **Contents:** `110` ACI capability reference records (`aci_reference.jsonl`, `103,711` bytes), `96` Pre-KEV reference records (`pre_kev_reference.jsonl`, `65,398` bytes; `48` positive / `48` negative), and `168` Triage Archetype reference records (`triage_archetype_reference.jsonl`, `64,727` bytes).
 - **Manifest Verification:** Verified fail-closed against `corpus_manifest.json` (SHA-256 `10bdac303dc7d8b412d80129cde96552c718c25987604d4817dc53e96f9b1141`), enforcing regular non-symlink/non-world-writable files, exact byte counts, and sanitized feature namespaces.
 
 ---
@@ -82,6 +92,7 @@ Evaluate a bundled or custom model against the shipped reference corpus or your 
 ```bash
 # Built-in verified reference corpus
 vpp ml eval --model aci --corpus shipped --json
+vpp ml eval --model triage_archetype --corpus shipped --json
 
 # Custom labeled JSON/JSONL holdout file
 vpp ml eval --model aci --corpus holdout_aci.jsonl --json

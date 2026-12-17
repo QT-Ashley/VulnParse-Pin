@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2025-2026 Quashawn Ashley
+version: v2
+decisions:
+  - id: dec-internal-curl-valid
+    asset_pattern: "*10.40.1.10*"
+    cve_or_rule_id: CVE-2023-38545
+    status: deferred
+    rationale: "Internal batch worker isolated from outbound SOCKS5 egress; scheduled for Q1 OS refresh."
+    owner: app-eng@bench.test
+    created_at: "2026-10-01"
+    expires_at: "2028-06-01"
+    assumptions:
+      in_kev: false
+      max_epss: 0.04
+      internet_facing: false
+  - id: dec-edge-xz-stale
+    asset_pattern: "*203.0.113.20*"
+    cve_or_rule_id: CVE-2024-3094
+    status: deferred
+    rationale: "Deferred prior to CISA KEV addition and EPSS breakout; must invalidate immediately when threat posture shifts."
+    owner: platform-sec@bench.test
+    created_at: "2026-09-15"
+    expires_at: "2028-06-01"
+    assumptions:
+      in_kev: false
+      max_epss: 0.02

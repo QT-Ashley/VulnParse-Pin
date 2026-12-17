@@ -5,13 +5,16 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import math
 import os
 import re
+import stat
+import unicodedata
 from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Mapping, Optional, Tuple, Union
 
 import duckdb
 from rich.text import Text
@@ -40,6 +43,7 @@ from vulnparse_pin.core.apppaths import AppPaths
 from vulnparse_pin.core.assets_context import (
     AssetContextMatcher,
     DecisionsRegistry,
+    discover_yaml_overlay_files,
     locked_yaml_file,
     make_deterministic_decision_id,
     merge_decisions_registries,
@@ -50,14 +54,18 @@ from vulnparse_pin.core.config_projector import ConfigProjector, RuntimeConfigBu
 from vulnparse_pin.core.config_source import ConfigFileSet, ConfigSource
 from vulnparse_pin.core.config_validator import ConfigValidator
 from vulnparse_pin.core.deferral_tx import DeferralTxRequest, execute_transactional_deferral
-from vulnparse_pin.core.diff_engine import DiffEngine
+from vulnparse_pin.core.diff_engine import DiffEngine, NoBaselineRunError
 from vulnparse_pin.core.passes.Remediation.remediation_pass import RemediationPass
 from vulnparse_pin.core.passes.Triage.triage_pass import TriageDecisionPass
-from vulnparse_pin.storage.db import _check_no_symlinks_or_loops
-from vulnparse_pin.utils.cvss_utils import resolve_effective_cvss_fields
 from vulnparse_pin.io.pfhandler import PermFileHandler
-from vulnparse_pin.storage.db import VppDatabase
+from vulnparse_pin.storage.db import (
+    VppDatabase,
+    _check_no_symlinks_or_loops,
+    _validate_duckdb_paths,
+)
+from vulnparse_pin.utils.cvss_utils import resolve_effective_cvss_fields
 from vulnparse_pin.storage.repositories import (
+    _table_exists,
     get_finding_detail,
     get_run_summary_counts,
     get_shadow_assets,
@@ -67,6 +75,8 @@ from vulnparse_pin.storage.repositories import (
 )
 
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_TRIAGE_ID_RE = re.compile(r"^trg_v1_[0-9a-f]{16}$")
+_MANIFEST_SHA256_RE = re.compile(r"^(?:sha256:)?[0-9a-fA-F]{64}$")
 _OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\|$)")
 _DCS_RE = re.compile(r"\x1b[PX^_][^\x1b]*(?:\x1b\\|$)")
 _CSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
@@ -88,9 +98,11 @@ def _sanitize_tui_text(value: Any, *, single_line: bool = True) -> str:
     text = _ESC_SEQ_RE.sub("", text)
     if single_line:
         text = text.replace("\r", " ").replace("\n", " ").replace("\t", " ")
-        return _SINGLE_LINE_CTRL_RE.sub("", text)
+        text = _SINGLE_LINE_CTRL_RE.sub("", text)
+        return "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
     text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\t", "  ")
-    return _MULTI_LINE_CTRL_RE.sub("", text)
+    text = _MULTI_LINE_CTRL_RE.sub("", text)
+    return "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
 
 _DEFAULT_CSS = """
 Screen {
@@ -241,6 +253,23 @@ def _build_silent_ui_pfh(base_dir: Path) -> PermFileHandler:
         file_mode=0o600,
         dir_mode=0o700,
     )
+
+
+def _is_db_path_writable(db_path: Path) -> bool:
+    """Return True only when db_path and its parent directory are genuinely writable (POSIX root-safe)."""
+    if not os.access(db_path, os.W_OK) or not os.access(db_path.parent, os.W_OK):
+        return False
+    if os.name == "posix":
+        try:
+            st_db = os.lstat(db_path)
+            if (st_db.st_mode & 0o222) == 0:
+                return False
+            st_dir = os.lstat(db_path.parent)
+            if (st_dir.st_mode & 0o222) == 0:
+                return False
+        except OSError:
+            return False
+    return True
 
 
 def _format_score_trace_lines(detail: Dict[str, Any]) -> List[str]:
@@ -543,9 +572,17 @@ class DeferralModal(ModalScreen[Optional[Dict[str, Any]]]):
 
     BINDINGS = [Binding("escape", "cancel", "Cancel")]
 
-    def __init__(self, *, finding: Optional[Dict[str, Any]] = None) -> None:
+    def __init__(
+        self,
+        *,
+        finding: Optional[Dict[str, Any]] = None,
+        forensic_evidence: Optional[Mapping[str, Any]] = None,
+    ) -> None:
         super().__init__()
         self._finding = finding or {}
+        self._forensic_evidence: Optional[Dict[str, Any]] = (
+            dict(forensic_evidence) if isinstance(forensic_evidence, Mapping) else None
+        )
 
     def compose(self) -> ComposeResult:
         default_asset = _sanitize_tui_text(
@@ -566,8 +603,13 @@ class DeferralModal(ModalScreen[Optional[Dict[str, Any]]]):
             single_line=True,
         )
 
+        title_label = "Record / Update Triage Decision"
+        if self._forensic_evidence and self._forensic_evidence.get("triage_id"):
+            safe_tid = _sanitize_tui_text(self._forensic_evidence.get("triage_id"), single_line=True)
+            title_label = f"Record / Update Triage Decision [Forensic Verified: {safe_tid}]"
+
         with Vertical(id="defer-dialog"):
-            yield Label("Record / Update Triage Decision")
+            yield Label(title_label)
             with Horizontal(classes="defer-row"):
                 with Vertical(classes="defer-col"):
                     yield Label("Asset Pattern:")
@@ -656,10 +698,10 @@ class DeferralModal(ModalScreen[Optional[Dict[str, Any]]]):
             trace = {}
 
         finding_in_kev = bool(finding.get("in_kev") or trace.get("in_kev"))
-        raw_facing = trace.get("internet_facing")
+        raw_facing = finding.get("internet_facing")
         if raw_facing is None:
-            raw_facing = finding.get("internet_facing")
-        finding_facing: Optional[bool] = bool(raw_facing) if raw_facing is not None else None
+            raw_facing = trace.get("internet_facing")
+        finding_facing: Optional[bool] = raw_facing if isinstance(raw_facing, bool) else None
 
         raw_epss = finding.get("epss_score")
         if raw_epss is None:
@@ -754,6 +796,8 @@ class DeferralModal(ModalScreen[Optional[Dict[str, Any]]]):
         }
         if expires:
             payload["expires_at"] = expires
+        if self._forensic_evidence is not None:
+            payload["forensic_evidence"] = dict(self._forensic_evidence)
         self.dismiss(payload)
 
     @on(Input.Submitted)
@@ -1017,17 +1061,74 @@ class VppApp(App[None]):
         except Exception:
             pass
 
+    def _is_within_pfh_roots(self, pfh: PermFileHandler, candidate: Path) -> bool:
+        if not pfh.enforce_roots_on_read or not pfh.allowed_roots:
+            return True
+        try:
+            resolved = candidate.expanduser().resolve()
+        except (OSError, RuntimeError):
+            return False
+        for root in pfh.allowed_roots:
+            try:
+                resolved.relative_to(root)
+                return True
+            except ValueError:
+                continue
+        return False
+
+    def _resolve_existing_decisions_path(self, pfh: Optional[PermFileHandler] = None) -> Optional[Path]:
+        if self.decisions_path is not None:
+            candidate = Path(self.decisions_path).expanduser()
+            return candidate if os.path.lexists(str(candidate)) else None
+        if not self.db_path or str(self.db_path) == ":memory:":
+            return None
+        base = Path(self.db_path).expanduser().parent
+        cand_file = base / "decisions.yaml"
+        if os.path.lexists(str(cand_file)):
+            _check_no_symlinks_or_loops(cand_file, label="TUI Decisions Config")
+            if pfh is None or self._is_within_pfh_roots(pfh, cand_file):
+                return cand_file
+        cand_dir = base / "decisions.d"
+        if os.path.lexists(str(cand_dir)):
+            _check_no_symlinks_or_loops(cand_dir, label="TUI Decisions Config")
+            if stat.S_ISDIR(os.lstat(cand_dir).st_mode):
+                if pfh is None or self._is_within_pfh_roots(pfh, cand_dir):
+                    return cand_dir
+        return None
+
+    def _resolve_default_decisions_path(self) -> Path:
+        if self.decisions_path is not None:
+            return Path(self.decisions_path).expanduser()
+        base = (
+            Path(self.db_path).expanduser().parent
+            if (self.db_path and str(self.db_path) != ":memory:")
+            else Path.cwd()
+        )
+        cand_file = base / "decisions.yaml"
+        if os.path.lexists(str(cand_file)):
+            _check_no_symlinks_or_loops(cand_file, label="TUI Decisions Config")
+            return cand_file
+        cand_dir = base / "decisions.d"
+        if os.path.lexists(str(cand_dir)):
+            _check_no_symlinks_or_loops(cand_dir, label="TUI Decisions Config")
+            if stat.S_ISDIR(os.lstat(cand_dir).st_mode):
+                return cand_dir
+        return cand_file
+
     def _load_decisions_registry(self) -> Optional[DecisionsRegistry]:
         pfh = self._ensure_pfh()
         file_reg: Optional[DecisionsRegistry] = None
-        if self.decisions_path is not None and os.path.lexists(str(self.decisions_path)):
-            checked_dec = pfh.ensure_readable_file(self.decisions_path, label="TUI Decisions Config")
-            file_reg = DecisionsRegistry.from_file(checked_dec, pfh=pfh)
+        raw_dec = self._resolve_existing_decisions_path(pfh=pfh)
+        if raw_dec is not None and os.path.lexists(str(raw_dec)):
+            _check_no_symlinks_or_loops(raw_dec, label="TUI Decisions Config")
+            discover_yaml_overlay_files(raw_dec, label="TUI Decisions Config", pfh=pfh)
+            file_reg = DecisionsRegistry.from_file(raw_dec, pfh=pfh)
         inline_reg: Optional[DecisionsRegistry] = None
         raw_assets = getattr(self, "assets_path", None)
         if raw_assets is not None and os.path.lexists(str(raw_assets)):
-            checked_assets = pfh.ensure_readable_file(raw_assets, label="TUI Assets Config")
-            matcher = AssetContextMatcher.from_file(checked_assets, pfh=pfh)
+            raw_assets_p = Path(raw_assets).expanduser()
+            discover_yaml_overlay_files(raw_assets_p, label="TUI Assets Config", pfh=pfh)
+            matcher = AssetContextMatcher.from_file(raw_assets_p, pfh=pfh)
             if matcher.inline_decisions:
                 inline_reg = matcher.inline_decisions_registry()
         return merge_decisions_registries(file_reg, inline_reg)
@@ -1090,7 +1191,7 @@ class VppApp(App[None]):
                             target_run_id=self.run_id,
                             persist=False,
                         )
-                    except ValueError:
+                    except NoBaselineRunError:
                         self.diff_report = None
 
                 self._update_kpi_banner()
@@ -1574,7 +1675,16 @@ class VppApp(App[None]):
 
         lines.append("")
         if reg is not None and reg.entries:
-            source_label = str(self.decisions_path) if self.decisions_path is not None else "inline assets.yaml"
+            if self.decisions_path is not None:
+                source_label = str(self.decisions_path)
+            elif self.assets_path is not None:
+                source_label = "inline assets.yaml"
+            else:
+                try:
+                    resolved_dec = self._resolve_existing_decisions_path(pfh=self._ensure_pfh())
+                except Exception:
+                    resolved_dec = None
+                source_label = str(resolved_dec) if resolved_dec is not None else "inline assets.yaml"
             lines.append(f"Decisions Registry ({len(reg.entries)} rule(s) from {_sanitize_tui_text(source_label)}):")
             for ent in reg.entries[:100]:
                 pat = _sanitize_tui_text(ent.asset_pattern or ent.asset_id or "(all assets)")
@@ -1665,17 +1775,123 @@ class VppApp(App[None]):
     def action_export_full_dossier(self) -> None:
         self._export_dossier(finding_id=None)
 
+    def _lookup_verified_forensic_evidence_for_finding(
+        self,
+        db: VppDatabase,
+        detail: Mapping[str, Any],
+    ) -> Optional[Dict[str, Any]]:
+        """Look up newest verified CLEAN_NO_IOC_DETECTED attestation covering (run_id, asset_id, finding_id)."""
+        if not self.run_id or not _table_exists(db.conn, "triage_runs"):
+            return None
+        asset_id = str(detail.get("asset_id") or "").strip()
+        finding_id = str(detail.get("finding_id") or "").strip()
+        if not asset_id or not finding_id:
+            return None
+        try:
+            rows = db.execute(
+                """
+                SELECT
+                    triage_id,
+                    manifest_sha256,
+                    verdict,
+                    status,
+                    target_asset_ids_json,
+                    target_finding_ids_json,
+                    updated_at_utc,
+                    bundle_path
+                FROM triage_runs
+                WHERE run_id = ?
+                ORDER BY
+                    COALESCE(updated_at_utc, '') DESC,
+                    COALESCE(created_at_utc, '') DESC,
+                    CASE WHEN verdict = 'CLEAN_NO_IOC_DETECTED' THEN 1 ELSE 0 END ASC,
+                    triage_id ASC
+                """,
+                [str(self.run_id)],
+            ).fetchall()
+        except duckdb.Error:
+            return None
+
+        covering_rows: List[Tuple[Any, ...]] = []
+        for row in rows:
+            assets_json = row[4]
+            fids_json = row[5]
+            try:
+                asset_list = json.loads(assets_json) if isinstance(assets_json, str) else []
+                fid_list = json.loads(fids_json) if isinstance(fids_json, str) else []
+            except (ValueError, TypeError):
+                continue
+            if not isinstance(asset_list, list) or not isinstance(fid_list, list):
+                continue
+            if asset_id not in {str(x).strip() for x in asset_list}:
+                continue
+            if finding_id not in {str(x).strip() for x in fid_list}:
+                continue
+            covering_rows.append(row)
+
+        if not covering_rows:
+            return None
+
+        # Any active SUSPICIOUS_ESCALATE_IR row covering this finding blocks clean auto-attachment fail-closed.
+        for row in covering_rows:
+            if str(row[2] or "").strip() == "SUSPICIOUS_ESCALATE_IR":
+                return None
+
+        packed_covering = [
+            row for row in covering_rows if str(row[3] or "").strip().upper() in ("PACKED", "VERIFIED")
+        ]
+        if not packed_covering:
+            return None
+
+        newest_row = packed_covering[0]
+        newest_verdict = str(newest_row[2] or "").strip()
+        if newest_verdict != "CLEAN_NO_IOC_DETECTED":
+            return None
+        newest_clean_ts = str(newest_row[6] or "").strip()
+
+        # Non-clean packed/verified row with empty/NULL timestamp or >= newest_clean_ts overrides clean fail-closed.
+        for row in packed_covering:
+            if str(row[2] or "").strip() != "CLEAN_NO_IOC_DETECTED":
+                nc_ts = str(row[6] or "").strip()
+                if (not newest_clean_ts) or (not nc_ts) or (nc_ts >= newest_clean_ts):
+                    return None
+
+        tr_tid, tr_sha, _tr_verdict, _tr_status, _aj, _fj, updated_utc, bundle_path = newest_row
+        tid_s = str(tr_tid or "").strip()
+        sha_s = str(tr_sha or "").strip()
+        if not _TRIAGE_ID_RE.match(tid_s) or not _MANIFEST_SHA256_RE.match(sha_s):
+            return None
+        ev: Dict[str, Any] = {
+            "triage_id": tid_s,
+            "manifest_sha256": sha_s,
+            "verdict": newest_verdict,
+        }
+        if updated_utc:
+            ev["verified_at_utc"] = str(updated_utc)
+        if bundle_path:
+            ev["bundle_ref"] = str(bundle_path)[:512]
+        return ev
+
     def action_open_defer_modal(self) -> None:
         if not self.run_id or not self.selected_finding_id or not self.db_path.exists():
             self._set_status("[WARN] Select a finding first to defer.")
             return
+        if not _is_db_path_writable(self.db_path):
+            self._set_status(
+                f"[WARN] Workspace database '{self.db_path.name}' is read-only; deferrals require a writable database."
+            )
+            return
         try:
             with VppDatabase(self.db_path, read_only=True) as db:
                 detail = get_finding_detail(db, self.run_id, self.selected_finding_id)
+                verified_fe = self._lookup_verified_forensic_evidence_for_finding(db, detail)
         except (duckdb.Error, OSError, ValueError) as exc:
             self._set_status(f"[ERR] Unable to load finding details: {exc}")
             return
-        self.push_screen(DeferralModal(finding=detail), callback=self._on_defer_saved)
+        self.push_screen(
+            DeferralModal(finding=detail, forensic_evidence=verified_fe),
+            callback=self._on_defer_saved,
+        )
 
     def _resolve_active_config_bundle_and_paths(
         self,
@@ -1750,8 +1966,37 @@ class VppApp(App[None]):
 
         try:
             pfh = self._ensure_pfh()
-            decisions_src = self.decisions_path or (self.db_path.parent / "decisions.yaml")
-            decisions_target = authorize_output_path(pfh, decisions_src, label="TUI Decisions Config")
+            has_db = bool(self.run_id and self.db_path.exists())
+            writable_db_path: Optional[Path] = None
+            if has_db:
+                _check_no_symlinks_or_loops(self.db_path, label="TUI DuckDB Workspace")
+                _validate_duckdb_paths(self.db_path)
+                if not _is_db_path_writable(self.db_path):
+                    raise PermissionError(
+                        f"Workspace database '{self.db_path.name}' is read-only; deferrals require a writable database."
+                    )
+                writable_db_path = pfh.ensure_writable_file(
+                    self.db_path,
+                    label="TUI DuckDB Workspace",
+                    create_parents=False,
+                    overwrite=True,
+                    log=False,
+                )
+
+            decisions_src = self._resolve_default_decisions_path()
+            _check_no_symlinks_or_loops(decisions_src, label="TUI Decisions Config")
+            if os.path.lexists(str(decisions_src)):
+                st_dec = os.lstat(decisions_src)
+                if stat.S_ISDIR(st_dec.st_mode):
+                    decisions_target = authorize_output_dir(pfh, decisions_src, label="TUI Decisions Config")
+                elif stat.S_ISREG(st_dec.st_mode):
+                    decisions_target = authorize_output_path(pfh, decisions_src, label="TUI Decisions Config")
+                else:
+                    raise ValueError(f"Refusing non-regular file for TUI Decisions Config: {decisions_src}")
+            elif decisions_src.name.endswith(".d"):
+                decisions_target = authorize_output_dir(pfh, decisions_src, label="TUI Decisions Config")
+            else:
+                decisions_target = authorize_output_path(pfh, decisions_src, label="TUI Decisions Config")
 
             entry: Dict[str, Any] = {
                 "id": make_deterministic_decision_id(result["cve_or_rule_id"], result["asset_pattern"]),
@@ -1766,8 +2011,9 @@ class VppApp(App[None]):
                 entry["expires_at"] = result["expires_at"]
             if result.get("assumptions"):
                 entry["assumptions"] = result["assumptions"]
+            if isinstance(result.get("forensic_evidence"), dict):
+                entry["forensic_evidence"] = dict(result["forensic_evidence"])
 
-            has_db = bool(self.run_id and self.db_path.exists())
             cfg_bundle: Optional[RuntimeConfigBundle] = None
             paths: Optional[AppPaths] = None
             profile = "default"
@@ -1782,19 +2028,25 @@ class VppApp(App[None]):
             def _load_inline_decisions() -> Optional[DecisionsRegistry]:
                 raw_assets = getattr(self, "assets_path", None)
                 if raw_assets is not None and os.path.lexists(str(raw_assets)):
-                    checked_assets = pfh.ensure_readable_file(raw_assets, label="TUI Assets Config")
-                    matcher = AssetContextMatcher.from_file(checked_assets, pfh=pfh)
+                    raw_assets_p = Path(raw_assets).expanduser()
+                    discover_yaml_overlay_files(raw_assets_p, label="TUI Assets Config", pfh=pfh)
+                    matcher = AssetContextMatcher.from_file(raw_assets_p, pfh=pfh)
                     if matcher.inline_decisions:
                         return matcher.inline_decisions_registry()
                 return None
 
+            db_target_rw = writable_db_path
             tx_result = execute_transactional_deferral(
                 DeferralTxRequest(
                     decisions_path=decisions_target,
                     entry=entry,
                     decisions_pfh=pfh,
                     ctx_pfh=pfh,
-                    db_opener=(lambda: VppDatabase(self.db_path, read_only=False)) if has_db else None,
+                    db_opener=(
+                        (lambda: VppDatabase(db_target_rw, read_only=False))
+                        if (has_db and db_target_rw is not None)
+                        else None
+                    ),
                     requested_run_id=self.run_id if has_db else None,
                     bundle=cfg_bundle,
                     paths=paths,
@@ -1815,11 +2067,17 @@ class VppApp(App[None]):
 
             self.decisions_path = decisions_target
             self._reload_all()
+            dest_display = tx_result.written_fragment_path or decisions_target
             self._set_status(
-                f"[OK] Saved {saved['status']} '{saved['id']}' -> {decisions_target}"
+                f"[OK] Saved {saved['status']} '{saved['id']}' -> {dest_display}"
             )
         except Exception as exc:
-            self._set_status(f"[ERR] Failed to save deferral: {exc}")
+            err_msg = f"[ERR] Failed to save deferral: {exc}"
+            self._set_status(err_msg)
+            try:
+                self.notify(_sanitize_tui_text(err_msg, single_line=True), severity="error")
+            except Exception:
+                pass
 
 
 __all__ = ["DeferralModal", "HelpModal", "VppApp"]

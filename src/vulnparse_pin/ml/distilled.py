@@ -280,7 +280,7 @@ class DistilledLinearModel:
         self._onnx_vocab_index: Dict[str, int] = {f: idx for idx, f in enumerate(self._onnx_vocab)}
         self._cache_lock = threading.RLock()
         self._prob_cache: Dict[str, Dict[str, float]] = {}
-        self._sig_cache: Dict[Tuple[str, int, bool], Tuple[Dict[str, float], Dict[str, List[Dict[str, Any]]]]] = {}
+        self._sig_cache: Dict[Tuple[Any, ...], Tuple[Dict[str, float], Dict[str, List[Dict[str, Any]]]]] = {}
         self._vocab_sig_cache: Dict[Tuple[Any, ...], Dict[str, float]] = {}
 
     def _predict_onnx_probs(self, feats: Dict[str, float]) -> Optional[Dict[str, float]]:
@@ -378,37 +378,64 @@ class DistilledLinearModel:
         """Deduplicated signature evaluator with bounded thread-safe memoization."""
         if isinstance(top_k, bool):
             raise ValueError(f"top_k must be an integer, got {top_k!r}.")
+        validated_numeric: Tuple[Tuple[str, float], ...] = ()
         if numeric_features:
-            for key, val in numeric_features.items():
-                _require_finite_float(val, name=f"numeric_features[{key!r}]")
+            validated_numeric = tuple(
+                sorted(
+                    (str(key), _require_finite_float(val, name=f"numeric_features[{key!r}]"))
+                    for key, val in numeric_features.items()
+                )
+            )
+        raw_structured = tuple(structured_tokens) if structured_tokens else ()
+        structured_key = tuple(str(t) for t in raw_structured)
         k_lim = max(1, int(top_k))
         inc_attr = bool(include_attributions)
-        cache_key = (signature_key, k_lim, inc_attr)
+        cache_key: Tuple[Any, ...] = (
+            "sig",
+            signature_key,
+            text,
+            validated_numeric,
+            structured_key,
+            k_lim,
+            inc_attr,
+        )
         with self._cache_lock:
             cached = self._sig_cache.get(cache_key)
             if cached is not None:
-                return cached
+                cached_probs, cached_attrs = cached
+                return (
+                    dict(cached_probs),
+                    {k: [dict(item) for item in items] for k, items in cached_attrs.items()},
+                )
 
-        if numeric_features or structured_tokens:
+        if numeric_features or raw_structured:
             feats = extract_sparse_features(
                 text,
                 numeric_features=numeric_features,
-                structured_tokens=structured_tokens,
+                structured_tokens=raw_structured,
             )
         else:
             feats = extract_text_only_features_fast(text)
 
-        res = self.predict_features(
+        probs, attrs = self.predict_features(
             feats,
             top_k=k_lim,
             include_attributions=inc_attr,
         )
         with self._cache_lock:
             if len(self._sig_cache) < 100_000:
-                self._sig_cache[cache_key] = res
-            if not numeric_features and not structured_tokens and len(self._prob_cache) < 100_000:
-                self._prob_cache.setdefault(signature_key, res[0])
-        return res
+                self._sig_cache[cache_key] = (probs, attrs)
+            if (
+                not numeric_features
+                and not raw_structured
+                and signature_key == text
+                and len(self._prob_cache) < 100_000
+            ):
+                self._prob_cache.setdefault(signature_key, probs)
+        return (
+            dict(probs),
+            {k: [dict(item) for item in items] for k, items in attrs.items()},
+        )
 
     def score_signatures_batch(
         self,
@@ -468,12 +495,12 @@ class DistilledLinearModel:
                     if not inc_attr:
                         hit_p = prob_cache.get(sig)
                         if hit_p is not None:
-                            onnx_results.append(hit_p)
+                            onnx_results.append(dict(hit_p))
                             continue
                     else:
-                        hit_s = sig_cache.get((sig, k_lim, True))
+                        hit_s = sig_cache.get(("batch", sig, k_lim, True))
                         if hit_s is not None:
-                            onnx_results.append(hit_s[0])
+                            onnx_results.append(dict(hit_s[0]))
                             continue
                     feats = extract_text_only_features_fast(sig)
                     probs, attrs = self.predict_features(
@@ -482,12 +509,12 @@ class DistilledLinearModel:
                         include_attributions=inc_attr,
                     )
                     if inc_attr and sig_rem > 0:
-                        sig_cache[(sig, k_lim, True)] = (probs, attrs)
+                        sig_cache[("batch", sig, k_lim, True)] = (probs, attrs)
                         sig_rem -= 1
                     if prob_rem > 0 and sig not in prob_cache:
                         prob_cache[sig] = probs
                         prob_rem -= 1
-                    onnx_results.append(probs)
+                    onnx_results.append(dict(probs))
             return onnx_results
         with self._cache_lock:
             prob_cache = self._prob_cache
@@ -513,6 +540,7 @@ class DistilledLinearModel:
             m_exp = math.exp
             results: List[Dict[str, float]] = []
             append_res = results.append
+            copy_dict = dict
             tok_findall = _TOKEN_RE.findall
             specs = self._label_specs
             prob_rem = 100_000 - len(prob_cache)
@@ -521,7 +549,7 @@ class DistilledLinearModel:
             for sig in signatures:
                 hit_p = prob_get(sig)
                 if hit_p is not None and not inc_attr:
-                    append_res(hit_p)
+                    append_res(copy_dict(hit_p))
                     continue
 
                 low = sig.lower()
@@ -664,7 +692,7 @@ class DistilledLinearModel:
                     probs = probs_d
 
                 if inc_attr:
-                    s_key = (sig, k_lim, True)
+                    s_key: Tuple[Any, ...] = ("batch", sig, k_lim, True)
                     if s_key not in sig_cache:
                         attrs: Dict[str, List[Dict[str, Any]]] = {}
                         feats = extract_text_only_features_fast(sig)
@@ -691,7 +719,7 @@ class DistilledLinearModel:
                     prob_cache[sig] = probs
                     prob_rem -= 1
 
-                append_res(probs)
+                append_res(copy_dict(probs))
 
             return results
 

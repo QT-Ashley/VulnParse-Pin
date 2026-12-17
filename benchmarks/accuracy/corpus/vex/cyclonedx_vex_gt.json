@@ -1,0 +1,145 @@
+{
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.6",
+  "serialNumber": "urn:uuid:7c6e4b90-8e2a-4c3f-9d1a-2f0a5c8b1e44",
+  "version": 1,
+  "metadata": {
+    "timestamp": "2026-11-18T12:00:00Z",
+    "authors": [
+      {
+        "name": "Quashawn Ashley",
+        "email": "security@vulnparse-pin.bench.test"
+      }
+    ],
+    "licenses": [
+      {
+        "license": {
+          "id": "Apache-2.0"
+        }
+      }
+    ],
+    "component": {
+      "type": "application",
+      "bom-ref": "app-internal-bench",
+      "name": "internal-app",
+      "version": "2.2.0"
+    }
+  },
+  "components": [
+    {
+      "type": "library",
+      "bom-ref": "comp-libcurl4",
+      "name": "libcurl4",
+      "version": "8.2.1",
+      "purl": "pkg:deb/ubuntu/libcurl4@8.2.1"
+    },
+    {
+      "type": "library",
+      "bom-ref": "comp-bench-http",
+      "name": "bench-http",
+      "version": "2.1.0",
+      "purl": "pkg:pypi/bench-http@2.1.0"
+    },
+    {
+      "type": "library",
+      "bom-ref": "comp-bench-db-driver",
+      "name": "bench-db-driver",
+      "version": "1.4.0",
+      "purl": "pkg:pypi/bench-db-driver@1.4.0"
+    },
+    {
+      "type": "library",
+      "bom-ref": "comp-openssl",
+      "name": "openssl",
+      "version": "3.0.11-1",
+      "purl": "pkg:deb/debian/openssl@3.0.11-1"
+    },
+    {
+      "type": "library",
+      "bom-ref": "comp-bench-tls",
+      "name": "bench-tls",
+      "version": "3.0.1",
+      "purl": "pkg:pypi/bench-tls@3.0.1"
+    }
+  ],
+  "vulnerabilities": [
+    {
+      "bom-ref": "cdx-vex-curl-not-affected",
+      "id": "CVE-2023-38545",
+      "description": "libcurl SOCKS5 heap buffer overflow; outbound SOCKS5 proxy paths are unreachable.",
+      "analysis": {
+        "state": "not_affected",
+        "justification": "code_not_reachable",
+        "detail": "Internal batch workers disable SOCKS5 proxy resolution and pin outbound HTTP clients to direct TLS connectors.",
+        "lastUpdated": "2026-11-18T11:20:00Z"
+      },
+      "affects": [
+        {
+          "ref": "comp-libcurl4"
+        }
+      ]
+    },
+    {
+      "bom-ref": "cdx-vex-http-false-positive",
+      "id": "CVE-2024-90002",
+      "description": "Scanner flagged vulnerable HTTP/2 configuration that requires an optional disabled module.",
+      "analysis": {
+        "state": "false_positive",
+        "justification": "requires_configuration",
+        "detail": "Affected experimental HTTP/2 trailer parser is disabled in production configuration and verified off by startup assertions.",
+        "lastUpdated": "2026-11-18T11:25:00Z"
+      },
+      "affects": [
+        {
+          "ref": "comp-bench-http"
+        }
+      ]
+    },
+    {
+      "bom-ref": "cdx-vex-db-driver-resolved",
+      "id": "CVE-2024-90003",
+      "description": "Vendor backported patch applied to database driver package.",
+      "analysis": {
+        "state": "resolved_with_pedigree",
+        "detail": "Patched via vendor pedigree backport; remains non-suppressing unless scanner confirms patched revision.",
+        "lastUpdated": "2026-11-18T11:30:00Z"
+      },
+      "affects": [
+        {
+          "ref": "comp-bench-db-driver"
+        }
+      ]
+    },
+    {
+      "bom-ref": "cdx-vex-openssl-exploitable",
+      "id": "CVE-2024-21762",
+      "description": "TLS out-of-bounds write confirmed exploitable in exposed worker package.",
+      "analysis": {
+        "state": "exploitable",
+        "detail": "Vulnerable OpenSSL 3.0.11-1 TLS handshake handler is actively linked and reachable.",
+        "lastUpdated": "2026-11-18T11:35:00Z"
+      },
+      "recommendation": "Upgrade openssl to 3.0.13-1 or later immediately.",
+      "affects": [
+        {
+          "ref": "comp-openssl"
+        }
+      ]
+    },
+    {
+      "bom-ref": "cdx-vex-tls-in-triage",
+      "id": "CVE-2024-90005",
+      "description": "Reachability analysis underway for optional TLS renegotiation path.",
+      "analysis": {
+        "state": "in_triage",
+        "detail": "Engineering is verifying call graph reachability in staging telemetry.",
+        "lastUpdated": "2026-11-18T11:40:00Z"
+      },
+      "affects": [
+        {
+          "ref": "comp-bench-tls"
+        }
+      ]
+    }
+  ]
+}

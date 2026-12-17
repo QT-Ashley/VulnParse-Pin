@@ -1,0 +1,47 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2025-2026 Quashawn Ashley
+version: v2
+defaults:
+  criticality: medium
+  internet_facing: false
+rules:
+  - id: edge-gw
+    aliases:
+      - "203.0.113.20"
+      - "203.0.113.21"
+      - "edge-gw.bench.test"
+      - "edge-gw-nic2.bench.test"
+      - "https://edge-gw.bench.test"
+      - "ghcr.io/bench/edge-gw"
+    internet_facing: true
+    criticality: critical
+    owner: platform-sec@bench.test
+    env:
+      - prod
+      - dmz
+    tags:
+      tier: tier0
+  - id: internal-app
+    aliases:
+      - "10.40.1.10"
+      - "app-01.internal.bench.test"
+    internet_facing: false
+    criticality: high
+    owner: app-eng@bench.test
+    env:
+      - prod
+      - internal
+    tags:
+      tier: tier1
+  - id: internal-db
+    aliases:
+      - "10.40.1.20"
+      - "db-01.internal.bench.test"
+    internet_facing: false
+    criticality: medium
+    owner: data-eng@bench.test
+    env:
+      - prod
+      - internal
+    tags:
+      tier: tier2

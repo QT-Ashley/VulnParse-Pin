@@ -111,20 +111,20 @@ jobs:
           set -euo pipefail
           echo "Validating release cut for ${RELEASE_VERSION}"
 
-          if ! grep -q "^## \[${RELEASE_VERSION}\]" CHANGELOG.md; then
+          unreleased_line="$(awk 'index($0, "## [Unreleased]") == 1 { print NR; exit }' CHANGELOG.md)"
+          release_line="$(awk 'BEGIN { heading = "## [" ENVIRON["RELEASE_VERSION"] "]" } index($0, heading) == 1 { print NR; exit }' CHANGELOG.md)"
+
+          if [[ -z "$release_line" ]]; then
             echo "CHANGELOG.md is missing a cut for ${RELEASE_VERSION}" >&2
             exit 1
           fi
 
-          if ! grep -q "^## \[Unreleased\]" CHANGELOG.md; then
+          if [[ -z "$unreleased_line" ]]; then
             echo "CHANGELOG.md must keep an Unreleased section" >&2
             exit 1
           fi
 
-          unreleased_line="$(grep -n "^## \[Unreleased\]" CHANGELOG.md | head -n1 | cut -d: -f1)"
-          release_line="$(grep -n "^## \[${RELEASE_VERSION}\]" CHANGELOG.md | head -n1 | cut -d: -f1)"
-
-          if [[ -z "$unreleased_line" || -z "$release_line" || "$unreleased_line" -ge "$release_line" ]]; then
+          if [[ "$unreleased_line" -ge "$release_line" ]]; then
             echo "Unreleased must appear before the current release section" >&2
             exit 1
           fi
@@ -484,7 +484,7 @@ jobs:
             --out-dir bottle-out \
             --metadata-out "bottle-meta/bottle-${BOTTLE_TAG}.json"
 
-          BOTTLE_TAR="bottle-out/vulnparse-pin--${RELEASE_VERSION}.${BOTTLE_TAG}.bottle.tar.gz"
+          BOTTLE_TAR="bottle-out/vulnparse-pin-${RELEASE_VERSION}.${BOTTLE_TAG}.bottle.tar.gz"
           tar -xzf "${BOTTLE_TAR}" -C "${SMOKE_DIR}"
           BOTTLE_BIN="${SMOKE_DIR}/vulnparse-pin/${RELEASE_VERSION}/bin"
           "${BOTTLE_BIN}/vpp" --version | grep -F "${RELEASE_VERSION}"
@@ -743,6 +743,7 @@ jobs:
                       "--sdist-url", sdist_url,
                       "--sdist-sha256", sdist_sha,
                       "--bottle-metadata-dir", str(meta_dir),
+                      "--verify-bottle-dir", str(dist_dir),
                       "--out", str(formula_out),
                   ],
                   check=True,

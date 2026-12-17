@@ -337,6 +337,210 @@ def normalize_image_or_repo(image_or_repo: Optional[str]) -> Optional[str]:
     return f"{lowered}{digest_suffix}" if digest_suffix else lowered
 
 
+_AWS_PARTITION_RE = re.compile(r"^aws(?:-[a-z0-9-]+)?$")
+_AWS_SERVICE_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+_GCP_API_URL_RE = re.compile(
+    r"^https?://(?:www\.googleapis\.com/([a-z0-9_-]+)/v[0-9a-z._-]+|([a-z0-9-]+)\.googleapis\.com/(?:[a-z0-9_-]+/)?v[0-9a-z._-]+)/(projects/.+)$",
+    re.IGNORECASE,
+)
+_GCP_FULL_RESOURCE_RE = re.compile(
+    r"^//([a-z0-9-]+)\.googleapis\.com/(.+)$",
+    re.IGNORECASE,
+)
+_GCP_REL_RESOURCE_RE = re.compile(
+    r"^/?(projects/[^/]+/(?:[^/]+/[^/]+(?:/[^/]+)*))$",
+    re.IGNORECASE,
+)
+_AZURE_RESOURCE_RE = re.compile(
+    r"^/?subscriptions/([^/]+)(?:/resourcegroups/([^/]+))?(?:/providers/([^/]+)/(.+))?$",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True)
+class CloudResourceIdentity:
+    """Canonical structured identity parsed from an AWS ARN, GCP resource path, or Azure Resource ID."""
+
+    provider: str
+    canonical_id: str
+    resource_id: Optional[str] = None
+    resource_type: Optional[str] = None
+    account_id: Optional[str] = None
+    region: Optional[str] = None
+    service: Optional[str] = None
+    partition: Optional[str] = None
+    resource_group: Optional[str] = None
+    relative_path: Optional[str] = None
+
+
+def extract_cloud_resource_identity(raw: Optional[str]) -> Optional[CloudResourceIdentity]:
+    """
+    Parse an AWS ARN, GCP resource path/URL, or Azure ARM Resource ID into a
+    canonical CloudResourceIdentity, or return None if not a recognized cloud ID.
+    """
+    if not raw or not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if not s or s.lower() in _PLACEHOLDER_TARGETS or any(c.isspace() for c in s):
+        return None
+
+    low = s.lower()
+
+    # 1. AWS ARN: arn:<partition>:<service>:<region>:<account>:<resource>
+    if low.startswith("arn:"):
+        parts = s.split(":", 5)
+        if len(parts) != 6:
+            return None
+        _, partition_raw, service_raw, region_raw, account_raw, resource_raw = parts
+        partition = partition_raw.strip().lower()
+        service = service_raw.strip().lower()
+        region = region_raw.strip().lower()
+        account = account_raw.strip().lower()
+        resource = re.sub(r"/+", "/", resource_raw.strip()).rstrip("/").lower()
+        if not _AWS_PARTITION_RE.match(partition) or not _AWS_SERVICE_RE.match(service) or not resource:
+            return None
+
+        rtype: Optional[str] = None
+        rid: Optional[str] = None
+        if service == "s3":
+            rtype = "bucket"
+            rid = resource.split("/", 1)[0] or None
+        else:
+            slash_idx = resource.find("/")
+            colon_idx = resource.find(":")
+            if slash_idx != -1 and (colon_idx == -1 or slash_idx < colon_idx):
+                rtype = resource[:slash_idx] or None
+                rid = resource[slash_idx + 1 :] or None
+            elif colon_idx != -1:
+                rtype = resource[:colon_idx] or None
+                rid = resource[colon_idx + 1 :] or None
+            else:
+                rid = resource
+
+        canonical = f"arn:{partition}:{service}:{region}:{account}:{resource}"
+        return CloudResourceIdentity(
+            provider="aws",
+            canonical_id=canonical,
+            resource_id=rid,
+            resource_type=rtype,
+            account_id=account or None,
+            region=region or None,
+            service=service,
+            partition=partition,
+        )
+
+    # 2. GCP full API URL, //service.googleapis.com/... path, or projects/... relative path
+    cleaned_no_qf = s.split("#", 1)[0].split("?", 1)[0].strip()
+    gcp_service: Optional[str] = None
+    gcp_rest: Optional[str] = None
+    gcp_is_full = False
+
+    api_m = _GCP_API_URL_RE.match(cleaned_no_qf)
+    if api_m is not None:
+        gcp_service = (api_m.group(1) or api_m.group(2) or "").lower()
+        gcp_rest = re.sub(r"/+", "/", api_m.group(3)).strip("/").lower()
+        gcp_is_full = True
+    else:
+        full_m = _GCP_FULL_RESOURCE_RE.match(cleaned_no_qf)
+        if full_m is not None:
+            gcp_service = full_m.group(1).lower()
+            gcp_rest = re.sub(r"/+", "/", full_m.group(2)).strip("/").lower()
+            gcp_is_full = True
+        else:
+            rel_m = _GCP_REL_RESOURCE_RE.match(cleaned_no_qf)
+            if rel_m is not None:
+                gcp_rest = re.sub(r"/+", "/", rel_m.group(1)).strip("/").lower()
+
+    if gcp_rest:
+        segs = [seg for seg in gcp_rest.split("/") if seg]
+        if len(segs) >= 2:
+            account_id: Optional[str] = None
+            region_val: Optional[str] = None
+            for i in range(len(segs) - 1):
+                if segs[i] == "projects" and account_id is None:
+                    proj = segs[i + 1]
+                    if proj and proj != "_":
+                        account_id = proj
+                elif segs[i] in ("zones", "regions", "locations") and region_val is None:
+                    region_val = segs[i + 1]
+
+            if len(segs) >= 2:
+                rtype = segs[-2] if len(segs) >= 4 else (segs[0] if len(segs) == 2 else None)
+                rid = segs[-1]
+            else:
+                rtype = None
+                rid = segs[0]
+
+            rel_path = gcp_rest if gcp_rest.startswith("projects/") else None
+            canonical = (
+                f"//{gcp_service}.googleapis.com/{gcp_rest}"
+                if gcp_is_full and gcp_service
+                else gcp_rest
+            )
+            return CloudResourceIdentity(
+                provider="gcp",
+                canonical_id=canonical,
+                resource_id=rid,
+                resource_type=rtype,
+                account_id=account_id,
+                region=region_val,
+                service=gcp_service,
+                relative_path=rel_path,
+            )
+
+    # 3. Azure ARM Resource ID: /subscriptions/<sub>/resourceGroups/<rg>/providers/<ns>/<type>/<name>
+    az_collapsed = re.sub(r"/+", "/", cleaned_no_qf).rstrip("/")
+    az_m = _AZURE_RESOURCE_RE.match(az_collapsed)
+    if az_m is not None:
+        sub_id = az_m.group(1).strip().lower()
+        rg_name = az_m.group(2).strip().lower() if az_m.group(2) else None
+        provider_ns = az_m.group(3).strip().lower() if az_m.group(3) else None
+        tail = az_m.group(4).strip("/").lower() if az_m.group(4) else None
+        if not sub_id:
+            return None
+
+        parts_out = ["", "subscriptions", sub_id]
+        if rg_name:
+            parts_out.extend(["resourcegroups", rg_name])
+        rtype = None
+        rid = None
+        if provider_ns and tail:
+            tail_segs = [seg for seg in tail.split("/") if seg]
+            if len(tail_segs) < 2 or len(tail_segs) % 2 != 0:
+                return None
+            parts_out.extend(["providers", provider_ns, *tail_segs])
+            rtype = tail_segs[-2]
+            rid = tail_segs[-1]
+        elif rg_name:
+            rtype = "resourcegroups"
+            rid = rg_name
+        else:
+            rtype = "subscriptions"
+            rid = sub_id
+
+        canonical = "/".join(parts_out)
+        return CloudResourceIdentity(
+            provider="azure",
+            canonical_id=canonical,
+            resource_id=rid,
+            resource_type=rtype,
+            account_id=sub_id,
+            service=provider_ns,
+            resource_group=rg_name,
+        )
+
+    return None
+
+
+def normalize_cloud_resource_id(raw: Optional[str]) -> Optional[str]:
+    """
+    Normalize an AWS ARN, GCP resource path/URL, or Azure ARM Resource ID into a
+    canonical lowercase identifier string, or return None if unrecognized.
+    """
+    ident = extract_cloud_resource_identity(raw)
+    return ident.canonical_id if ident is not None else None
+
+
 def canonicalize_target_key(
     ip: Optional[str] = None,
     hostname: Optional[str] = None,
@@ -345,9 +549,10 @@ def canonicalize_target_key(
     *,
     ip_address: Optional[str] = None,
     explicit_asset_id: Optional[str] = None,
+    cloud_resource_id: Optional[str] = None,
 ) -> str:
     """
-    Build a deterministic canonical target key across IP, FQDN/hostname, URI, and image/repo.
+    Build a deterministic canonical target key across IP, FQDN/hostname, URI, image/repo, and cloud resource IDs.
     """
     if explicit_asset_id and str(explicit_asset_id).strip():
         return f"id={str(explicit_asset_id).strip()}"
@@ -365,6 +570,11 @@ def canonicalize_target_key(
 
     norm_image = normalize_image_or_repo(image_or_repo)
     norm_uri = normalize_target_uri(target_uri)
+    norm_cloud = normalize_cloud_resource_id(cloud_resource_id)
+    if norm_cloud is None and cloud_resource_id:
+        raw_c = str(cloud_resource_id).strip().lower()
+        if raw_c and raw_c not in _PLACEHOLDER_TARGETS:
+            norm_cloud = raw_c
 
     if norm_image is not None:
         parts = [f"image={norm_image}"]
@@ -381,6 +591,9 @@ def canonicalize_target_key(
         if norm_ip is not None:
             parts.append(f"ip={norm_ip}")
         return "|".join(parts)
+
+    if norm_cloud is not None:
+        return f"cloud={norm_cloud}"
 
     if norm_uri is not None:
         return f"uri={norm_uri}"

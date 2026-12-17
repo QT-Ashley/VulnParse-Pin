@@ -32,11 +32,14 @@ _LEADING_STRIP_RE = re.compile(
 SENTINEL_SCORE = -1.0
 
 _ANSI_ESCAPE_RE = re.compile(
-    r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"
+    r"\x1b\][^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)"
+    r"|\x9d[^\x07\x1b\x9c\x9d]*(?:\x07|\x1b\\|\x9c)"
+    r"|\x1b[PX^_][^\x1b\x9c\x07]*(?:\x1b\\|\x9c|\x07)"
+    r"|[\x90\x98\x9e\x9f][^\x1b\x9c\x07\x90\x98\x9e\x9f]*(?:\x1b\\|\x9c|\x07)"
     r"|\x1b\[[0-?]*[ -/]*[@-~]"
-    r"|\x1b[PX^_][^\x1b]*(?:\x1b\\|\x07)"
-    r"|\x1b[@-Z\\-_]"
     r"|\x9b[0-?]*[ -/]*[@-~]"
+    r"|\x1b[ -/]+[@-~]"
+    r"|\x1b[@-Z\\-_]"
 )
 
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0B\x0C\x0E-\x1F\x7F-\x9F]")
@@ -246,13 +249,21 @@ def _sanitize_csv_cell(value: str) -> Any:
         .replace("\u2029", "\\n")
         .replace("\x85", "\\n")
     )
-    # Remove control chars
+    # Remove control chars before formula-trigger checks
     s = _CONTROL_RE.sub("", s)
 
-    stripped = _LEADING_STRIP_RE.sub("", s)
+    # Skip leading whitespace and Unicode Cf/Zs format characters to detect hidden formula triggers
+    idx = 0
+    n = len(s)
+    while idx < n:
+        ch = s[idx]
+        if _LEADING_STRIP_RE.match(ch) or unicodedata.category(ch) in ("Cf", "Zs"):
+            idx += 1
+        else:
+            break
+    stripped = s[idx:]
     if stripped and stripped[0] in _DANGEROUS_PREFIXES:
-        leading_len = len(s) - len(stripped)
-        leading = s[:leading_len]
+        leading = s[:idx]
         return leading + "'" + stripped
 
     if s and s[0] == "\t":
@@ -739,9 +750,20 @@ def export_duckdb_csv(
 
     if out_path is None or (isinstance(out_path, str) and not out_path.strip()):
         raise ValueError("out_path must be a non-empty file path.")
+    if "\x00" in str(out_path):
+        raise ValueError("CSV output path contains forbidden NUL byte.")
     target = Path(out_path)
-    if pfh is None:
+    resolved_target: Path = target
+    if pfh is not None:
         _check_no_symlinks_or_loops(target, label="CSV output path")
+        resolved_target = Path(
+            pfh.ensure_writable_file(target, label="CSV-Output", create_parents=True, overwrite=True)
+        )
+        _check_no_symlinks_or_loops(resolved_target, label="CSV output path")
+    else:
+        _check_no_symlinks_or_loops(target, label="CSV output path")
+        if target.exists() and target.is_dir():
+            raise ValueError(f"CSV output path is a directory: {target}")
         ensure_safe_dir_non_pfh(target.parent, label="CSV output parent directory")
         _check_no_symlinks_or_loops(target, label="CSV output path")
 
@@ -1036,10 +1058,9 @@ def export_duckdb_csv(
                     writer.writerow(row_out)
 
         if pfh is not None:
-            resolved = pfh.ensure_writable_file(target, label="CSV-Output", create_parents=True, overwrite=True)
-            with pfh.open_for_write(resolved, mode="w", encoding="utf-8", label="CSV-Output", newline="") as fh:
+            with pfh.open_for_write(resolved_target, mode="w", encoding="utf-8", label="CSV-Output", newline="") as fh:
                 _write_rows(fh)
-            return Path(resolved)
+            return resolved_target
 
         with open_for_write_non_pfh(target, label="CSV-Output", encoding="utf-8", newline="") as fh:
             _write_rows(fh)

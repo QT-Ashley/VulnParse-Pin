@@ -66,15 +66,10 @@ _ALLOWED_ML_FEATURE_PREFIXES = ("num:", "tag:", "neg:", "bg:", "neg_bg:")
 
 
 def _load_yaml_safe(raw_text: str) -> Any:
-    """Parse YAML safely using ruamel.yaml (runtime dep) with PyYAML fallback for stdlib test runs."""
-    try:
-        from ruamel.yaml import YAML
+    """Parse YAML safely using ruamel.yaml (mandatory YAML 1.2 runtime dependency)."""
+    from ruamel.yaml import YAML
 
-        return YAML(typ="safe", pure=True).load(raw_text)
-    except ImportError:
-        import yaml
-
-        return yaml.safe_load(raw_text)
+    return YAML(typ="safe", pure=True).load(raw_text)
 
 
 def _get_workflow_triggers(wf: Mapping[str, Any]) -> Any:

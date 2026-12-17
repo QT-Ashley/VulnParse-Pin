@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from hashlib import sha256
 import hmac
 import json
+import math
 import os
 import platform
 from pathlib import Path
@@ -60,7 +61,7 @@ def _open_regular_readonly_fd(path: Path, *, allow_symlinks: bool = False, label
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise ValueError(f"Refusing non-regular {label}: {path}")
-    except Exception:
+    except BaseException:
         os.close(fd)
         raise
     return fd
@@ -95,11 +96,39 @@ def _get_conn(db: Any) -> duckdb.DuckDBPyConnection:
     raise TypeError(f"Expected VppDatabase or DuckDBPyConnection, got {type(db).__name__}")
 
 
+def _reject_non_finite_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant not permitted: {token!r}")
+
+
+def _safe_finite_float(val: Any, default: Optional[float] = None) -> Optional[float]:
+    if val is None or isinstance(val, bool) or val == "":
+        return default
+    try:
+        num = float(val)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if not math.isfinite(num):
+        return default
+    return num
+
+
+def _sanitize_finite_json(value: Any) -> Any:
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {k: _sanitize_finite_json(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_sanitize_finite_json(v) for v in value]
+    if isinstance(value, tuple):
+        return [_sanitize_finite_json(v) for v in value]
+    return value
+
+
 def _json_loads_safe(raw: Optional[str], default: Any) -> Any:
     if not raw:
         return default
     try:
-        loaded = json.loads(raw)
+        loaded = json.loads(raw, parse_constant=_reject_non_finite_json_constant)
         return loaded if loaded is not None else default
     except Exception:
         return default
@@ -160,13 +189,13 @@ def _summarize_pass_metrics(pass_name: str, data: Any) -> Dict[str, Any]:
             "scored_findings": int(
                 coverage.get("scored_findings", len(scored_findings) if isinstance(scored_findings, dict) else 0) or 0
             ),
-            "coverage_ratio": float(coverage.get("coverage_ratio", 0.0) or 0.0),
+            "coverage_ratio": _safe_finite_float(coverage.get("coverage_ratio"), 0.0),
             "assets_scored": len(asset_scores) if isinstance(asset_scores, dict) else 0,
             "assets_with_criticality": len(asset_criticality) if isinstance(asset_criticality, dict) else 0,
             "highest_risk_asset": data.get("highest_risk_asset"),
-            "highest_risk_asset_score": data.get("highest_risk_asset_score"),
-            "avg_scored_risk": data.get("avg_scored_risk"),
-            "avg_operational_risk": data.get("avg_operational_risk"),
+            "highest_risk_asset_score": _safe_finite_float(data.get("highest_risk_asset_score")),
+            "avg_scored_risk": _safe_finite_float(data.get("avg_scored_risk")),
+            "avg_operational_risk": _safe_finite_float(data.get("avg_operational_risk")),
             "whole_cve_trace_findings": whole_cve_traces,
             "union_exploit_findings": union_exploit_findings,
             "union_kev_findings": union_kev_findings,
@@ -232,7 +261,7 @@ def _summarize_pass_metrics(pass_name: str, data: Any) -> Dict[str, Any]:
         return {
             "total_findings": int(metrics.get("total_findings", 0) or 0),
             "inferred_findings": int(metrics.get("inferred_findings", 0) or 0),
-            "coverage_ratio": float(metrics.get("coverage_ratio", 0.0) or 0.0),
+            "coverage_ratio": _safe_finite_float(metrics.get("coverage_ratio"), 0.0),
             "uplifted_findings": int(metrics.get("uplifted_findings", 0) or 0),
             "capability_types": len(caps),
             "chain_types": len(chains),
@@ -385,6 +414,36 @@ def _build_relative_outputs(
     return rel_map
 
 
+def _assert_raw_output_path_safe(raw_path: str) -> str:
+    raw_str = str(raw_path)
+    if "\x00" in raw_str:
+        raise ValueError(f"Unsafe output path containing NUL byte in RunManifest: {raw_path!r}")
+    raw_norm = raw_str.replace("\\", "/")
+    if ".." in raw_norm.split("/"):
+        raise ValueError(f"Unsafe traversal segment in RunManifest output path: {raw_path}")
+    return raw_str
+
+
+def _assert_rel_matches_raw_output_path(raw_str: str, rel_path: str) -> None:
+    raw_posix = raw_str.replace("\\", "/").rstrip("/")
+    rel_posix = Path(rel_path).as_posix().rstrip("/")
+    raw_is_abs = (
+        Path(raw_str).is_absolute()
+        or raw_posix.startswith("/")
+        or (len(raw_posix) >= 3 and raw_posix[0].isalpha() and raw_posix[1] == ":" and raw_posix[2] == "/")
+    )
+    if raw_is_abs:
+        if not raw_posix.endswith("/" + rel_posix):
+            raise ValueError(
+                f"RunManifest output path '{raw_str}' is inconsistent with outputs_rel '{rel_path}'."
+            )
+    else:
+        if Path(raw_posix).as_posix().rstrip("/") != rel_posix:
+            raise ValueError(
+                f"RunManifest relative output path '{raw_str}' does not match outputs_rel '{rel_path}'."
+            )
+
+
 def _resolve_output_artifact_path(
     raw_path: str,
     *,
@@ -398,26 +457,30 @@ def _resolve_output_artifact_path(
             raise ValueError(
                 "RunManifest output verification requires base_dir for path confinement unless allow_external=True."
             )
-        if rel_path:
+        raw_str = _assert_raw_output_path_safe(raw_path)
+        if rel_path is not None:
             if not _is_safe_relpath(rel_path):
                 raise ValueError(f"Unsafe relative output path in RunManifest: {rel_path}")
+            _assert_rel_matches_raw_output_path(raw_str, rel_path)
             return Path(rel_path)
-        return Path(str(raw_path))
+        return Path(raw_str)
 
+    raw_str = _assert_raw_output_path_safe(raw_path)
     base_resolved = base_dir.resolve()
-    if rel_path:
+    if rel_path is not None:
         if not _is_safe_relpath(rel_path):
             raise ValueError(f"Unsafe relative output path in RunManifest: {rel_path}")
+        _assert_rel_matches_raw_output_path(raw_str, rel_path)
         joined = base_dir / rel_path
         _assert_inside_base_dir(joined, base_resolved, raw_label=rel_path)
         return joined
 
-    candidate = Path(str(raw_path))
+    candidate = Path(raw_str)
     if not candidate.is_absolute():
-        if not _is_safe_relpath(str(raw_path)):
+        if not _is_safe_relpath(raw_str):
             raise ValueError(f"Unsafe relative output path in RunManifest: {raw_path}")
         joined = base_dir / candidate
-        _assert_inside_base_dir(joined, base_resolved, raw_label=str(raw_path))
+        _assert_inside_base_dir(joined, base_resolved, raw_label=raw_str)
         return joined
 
     try:
@@ -429,7 +492,7 @@ def _resolve_output_artifact_path(
     if allow_relocated and candidate.name and candidate.name not in (".", ".."):
         relocated = base_dir / candidate.name
         if os.path.lexists(str(relocated)):
-            _assert_inside_base_dir(relocated, base_resolved, raw_label=str(raw_path))
+            _assert_inside_base_dir(relocated, base_resolved, raw_label=raw_str)
             return relocated
 
     if allow_external:
@@ -448,10 +511,14 @@ def _collect_output_hashes(
     for key, raw_path in (outputs or {}).items():
         if not raw_path:
             continue
-        out_path = Path(str(raw_path))
+        raw_str = str(raw_path)
+        if "\x00" in raw_str:
+            raise ValueError(f"Unsafe output path containing NUL byte for '{key}'.")
+        out_path = Path(raw_str)
         if not out_path.is_absolute() and resolved_base is not None:
             out_path = resolved_base / out_path
-        if out_path.is_symlink() or not out_path.is_file():
+        _check_no_symlinks_or_loops(out_path, label=f"output artifact '{key}'")
+        if not out_path.is_file():
             continue
         digest = _file_sha256(out_path)
         if digest:
@@ -463,8 +530,12 @@ def _collect_input_file_hashes(input_files: List[str]) -> Dict[str, Optional[str
     """Compute per-file SHA-256 digests for recorded scan inputs."""
     hashes: Dict[str, Optional[str]] = {}
     for raw_path in input_files:
-        p = Path(str(raw_path))
-        hashes[str(raw_path)] = None if (p.is_symlink() or not p.is_file()) else _file_sha256(p)
+        raw_str = str(raw_path)
+        if "\x00" in raw_str:
+            raise ValueError(f"Unsafe input file path containing NUL byte: {raw_path!r}")
+        p = Path(raw_str)
+        _check_no_symlinks_or_loops(p, label=f"input artifact '{raw_str}'")
+        hashes[raw_str] = None if not p.is_file() else _file_sha256(p)
     return hashes
 
 
@@ -683,6 +754,38 @@ def _resolve_ml_governance_from_db(
     }
 
 
+def _normalize_optional_vex_sha256(value: Any) -> Optional[str]:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"RunManifest integrity failed: vex_sha256 must be a string, got {type(value).__name__}.")
+    cleaned = value.strip()
+    return cleaned if cleaned else None
+
+
+def _resolve_vex_sha256_from_ctx_or_sources(ctx: Any, sources: Optional[Dict[str, Any]]) -> Optional[str]:
+    if isinstance(sources, dict) and sources.get("vex_sha256") is not None:
+        return _normalize_optional_vex_sha256(sources.get("vex_sha256"))
+    services = getattr(ctx, "services", None) if ctx is not None else None
+    vex_reg = getattr(ctx, "vex_registry", None) if ctx is not None else None
+    if vex_reg is None and services is not None:
+        vex_reg = getattr(services, "vex_registry", None)
+    if vex_reg is None:
+        return None
+    raw_agg = getattr(vex_reg, "aggregate_sha256", None)
+    if isinstance(raw_agg, str) and raw_agg.strip():
+        cleaned = raw_agg.strip()
+        return cleaned if cleaned.startswith("sha256:") else f"sha256:{cleaned}"
+    stmts = getattr(vex_reg, "statements", None)
+    if stmts:
+        pairs = sorted(
+            (str(getattr(s, "document_sha256", "")), str(getattr(s, "statement_id", "")))
+            for s in stmts
+        )
+        return _sha256_text(_canonical_json(pairs))
+    return None
+
+
 def verify_runmanifest_integrity(manifest: Dict[str, Any]) -> None:
     if not isinstance(manifest, dict):
         raise ValueError("RunManifest integrity failed: manifest must be an object.")
@@ -733,6 +836,26 @@ def verify_runmanifest_integrity(manifest: Dict[str, Any]) -> None:
     if "ml_governance" in manifest:
         _verify_ml_governance_block(manifest.get("ml_governance"))
 
+    observed_vex_hashes: Dict[str, str] = {}
+    for loc_label, container in (
+        ("vex_sha256", manifest),
+        ("inputs.vex_sha256", manifest.get("inputs") if isinstance(manifest.get("inputs"), dict) else {}),
+        (
+            "config_hashes.vex_sha256",
+            manifest.get("config_hashes") if isinstance(manifest.get("config_hashes"), dict) else {},
+        ),
+    ):
+        if "vex_sha256" in container and container["vex_sha256"] is not None:
+            raw_v = container["vex_sha256"]
+            if not isinstance(raw_v, str) or not raw_v.strip():
+                raise ValueError(f"RunManifest integrity failed: {loc_label} must be a non-empty string.")
+            observed_vex_hashes[loc_label] = raw_v.strip()
+    if len(set(observed_vex_hashes.values())) > 1:
+        raise ValueError(
+            "RunManifest integrity failed: inconsistent vex_sha256 values across manifest sections: "
+            + ", ".join(f"{k}={v}" for k, v in sorted(observed_vex_hashes.items()))
+        )
+
     verification = manifest.get("verification")
     if not isinstance(verification, dict):
         raise ValueError("RunManifest integrity failed: verification must be an object.")
@@ -775,9 +898,15 @@ def verify_runmanifest_outputs(
         if not raw_path:
             continue
         rel_val = outputs_rel.get(key)
+        if rel_val is not None:
+            if not isinstance(rel_val, str) or not rel_val.strip():
+                raise ValueError(f"Unsafe relative output path in RunManifest: {rel_val!r}")
+            rel_arg: Optional[str] = rel_val
+        else:
+            rel_arg = None
         out_path = _resolve_output_artifact_path(
             str(raw_path),
-            rel_path=str(rel_val) if rel_val else None,
+            rel_path=rel_arg,
             base_dir=resolved_base,
             allow_relocated=allow_relocated,
             allow_external=allow_external,
@@ -831,7 +960,7 @@ def verify_runmanifest_file(
         raise ValueError(f"RunManifest validation failed: invalid UTF-8 ({e}).") from e
 
     try:
-        payload = json.loads(raw_text, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(f"Invalid constant {c}")))
+        payload = json.loads(raw_text, parse_constant=_reject_non_finite_json_constant)
     except (json.JSONDecodeError, ValueError) as e:
         raise ValueError(f"RunManifest validation failed: invalid JSON ({e}).") from e
 
@@ -958,7 +1087,7 @@ def build_runmanifest(
             "epss_enabled": bool(sources.get("epss")),
             "nvd_enabled": sources.get("nvd"),
             "exploit_enabled": bool(sources.get("exploitdb")),
-            "stats": dict(sources.get("stats", {})),
+            "stats": _sanitize_finite_json(dict(sources.get("stats", {}))),
         },
         "pass_summaries": pass_summaries,
         "decision_ledger": ledger_block,
@@ -969,6 +1098,12 @@ def build_runmanifest(
             "manifest_digest": None,
         },
     }
+
+    eff_vex_sha = _resolve_vex_sha256_from_ctx_or_sources(ctx, sources)
+    if eff_vex_sha is not None:
+        manifest["vex_sha256"] = eff_vex_sha
+        manifest["inputs"]["vex_sha256"] = eff_vex_sha
+        manifest["config_hashes"]["vex_sha256"] = eff_vex_sha
 
     digest = _compute_manifest_digest(manifest)
     manifest["verification"]["manifest_digest"] = digest
@@ -1019,11 +1154,13 @@ def _build_db_pass_summaries(
     ).fetchone()
     total_findings = int((conn.execute("SELECT COUNT(*) FROM findings WHERE run_id = ?", [run_id]).fetchone() or (0,))[0] or 0)
     if score_row and int(score_row[0] or 0) > 0:
+        avg_raw = _safe_finite_float(score_row[1])
+        avg_op = _safe_finite_float(score_row[2])
         sc_metrics: Dict[str, Any] = {
             "total_findings": total_findings,
             "scored_findings": int(score_row[0] or 0),
-            "avg_raw_score": round(float(score_row[1]), 4) if score_row[1] is not None else None,
-            "avg_operational_score": round(float(score_row[2]), 4) if score_row[2] is not None else None,
+            "avg_raw_score": round(avg_raw, 4) if avg_raw is not None else None,
+            "avg_operational_score": round(avg_op, 4) if avg_op is not None else None,
         }
         if mode == "expanded":
             sc_metrics["by_risk_band"] = _db_group_counts(
@@ -1198,6 +1335,7 @@ def build_runmanifest_from_db(
     mode: str = "compact",
     manifest_dir: Optional[Union[Path, str]] = None,
     ml_governance: Optional[Dict[str, Any]] = None,
+    vex_sha256: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Build a schema-validated, hash-chain-verifiable RunManifest v2 directly from
@@ -1210,11 +1348,18 @@ def build_runmanifest_from_db(
     if runmanifest_mode not in {"compact", "expanded"}:
         raise ValueError(f"Invalid runmanifest mode '{mode}'. Expected 'compact' or 'expanded'.")
 
+    run_cols = {
+        str(r[1]).lower()
+        for r in conn.execute("PRAGMA table_info('runs')").fetchall()
+        if r and len(r) > 1
+    }
+    vex_col_sql = "vex_sha256" if "vex_sha256" in run_cols else "NULL AS vex_sha256"
     run_row = conn.execute(
-        """
+        f"""
         SELECT run_id, created_at_utc, vpp_version, profile,
                config_sha256, assets_sha256, decisions_sha256,
-               intel_metadata_json, manifest_digest, input_files_json, baseline_run_id
+               intel_metadata_json, manifest_digest, input_files_json, baseline_run_id,
+               {vex_col_sql}
         FROM runs
         WHERE run_id = ?
         """,
@@ -1232,6 +1377,7 @@ def build_runmanifest_from_db(
         db_config_sha = None
         db_assets_sha = None
         db_decisions_sha = None
+        db_vex_sha = None
         intel_meta: Dict[str, Any] = {}
         input_files: List[str] = []
         baseline_run_id = None
@@ -1248,17 +1394,23 @@ def build_runmanifest_from_db(
             _,
             input_files_raw,
             baseline_run_id,
+            db_vex_sha,
         ) = run_row
         vpp_version = vpp_version or __version__
         intel_meta = _json_loads_safe(intel_meta_raw, {})
         if not isinstance(intel_meta, dict):
             intel_meta = {}
+        else:
+            intel_meta = _sanitize_finite_json(intel_meta)
         raw_files = _json_loads_safe(input_files_raw, [])
         input_files = [str(f) for f in raw_files] if isinstance(raw_files, list) else []
 
     cfg_h = dict(config_hashes or {})
     assets_sha = cfg_h.get("assets_sha256") or cfg_h.get("assets_yaml_sha256") or db_assets_sha
     decisions_sha = cfg_h.get("decisions_sha256") or cfg_h.get("decisions_yaml_sha256") or db_decisions_sha
+    eff_vex_sha = _normalize_optional_vex_sha256(
+        vex_sha256 if vex_sha256 is not None else (cfg_h.get("vex_sha256") or db_vex_sha)
+    )
 
     normalized_config_hashes: Dict[str, Optional[str]] = {
         "config_yaml_sha256": cfg_h.get("config_yaml_sha256", db_config_sha),
@@ -1268,8 +1420,12 @@ def build_runmanifest_from_db(
         "decisions_sha256": decisions_sha,
     }
     for k, v in cfg_h.items():
+        if k == "vex_sha256":
+            continue
         if k not in normalized_config_hashes:
             normalized_config_hashes[str(k)] = v
+    if eff_vex_sha is not None:
+        normalized_config_hashes["vex_sha256"] = eff_vex_sha
 
     out_in = dict(outputs or {})
     normalized_outputs: Dict[str, Optional[str]] = {
@@ -1388,6 +1544,10 @@ def build_runmanifest_from_db(
         },
     }
 
+    if eff_vex_sha is not None:
+        manifest["vex_sha256"] = eff_vex_sha
+        manifest["inputs"]["vex_sha256"] = eff_vex_sha
+
     digest = _compute_manifest_digest(manifest)
     manifest["verification"]["manifest_digest"] = digest
     validate_runmanifest_schema(manifest)
@@ -1397,20 +1557,60 @@ def build_runmanifest_from_db(
 def write_runmanifest(ctx, manifest: Dict[str, Any], output_path: Union[Path, str]) -> None:
     validate_runmanifest_schema(manifest)
     verify_runmanifest_integrity(manifest)
-    out_p = Path(output_path)
+    rm_text = json.dumps(manifest, indent=2, allow_nan=False) + "\n"
+    out_p = Path(output_path).expanduser()
+
+    from vulnparse_pin.core.handoff import (
+        _atomic_restore_bytes,
+        _cleanup_missing_dirs,
+        _collect_missing_dirs,
+        _safe_unlink_regular_file,
+        _snapshot_existing_regular_bytes,
+        regular_file_matches_snapshot_strict,
+    )
+    from vulnparse_pin.io.pfhandler import FilePathError
+    from vulnparse_pin.storage.db import _check_no_symlinks_or_loops
 
     if ctx is None:
-        with open_for_write_non_pfh(out_p, label="RunManifest output", encoding="utf-8") as f:
-            json.dump(manifest, f, indent=2, allow_nan=False)
-            f.write("\n")
+        _check_no_symlinks_or_loops(out_p, label="RunManifest output")
+        missing_dirs = _collect_missing_dirs(out_p.parent)
+        pre_existed, pre_bytes = _snapshot_existing_regular_bytes(out_p, allow_oversized_identity_only=False)
+        pre_mode = stat.S_IMODE(os.lstat(str(out_p)).st_mode) if (pre_existed and os.name == "posix") else 0o600
+        try:
+            with open_for_write_non_pfh(out_p, label="RunManifest output", encoding="utf-8") as f:
+                f.write(rm_text)
+        except BaseException as orig_exc:
+            rb_errs: List[Tuple[Exception, str]] = []
+            try:
+                if pre_existed and pre_bytes is not None:
+                    if not regular_file_matches_snapshot_strict(out_p, pre_bytes, label="RunManifest output"):
+                        _atomic_restore_bytes(out_p, pre_bytes, fmode=pre_mode, label="RunManifest output")
+                elif not pre_existed and os.path.lexists(str(out_p)):
+                    _safe_unlink_regular_file(out_p, label="RunManifest output")
+            except Exception as file_rb_exc:
+                rb_errs.append((file_rb_exc, f"file rollback failed: {file_rb_exc}"))
+            if missing_dirs:
+                try:
+                    _cleanup_missing_dirs(missing_dirs)
+                except Exception as dir_rb_exc:
+                    rb_errs.append((dir_rb_exc, f"dir rollback failed: {dir_rb_exc}"))
+            if rb_errs:
+                if len(rb_errs) == 1 and isinstance(rb_errs[0][0], FilePathError):
+                    raise rb_errs[0][0] from orig_exc
+                msg = f"RunManifest write failed ({orig_exc}); rollback errors: {'; '.join(m for _, m in rb_errs)}"
+                if any(isinstance(e, FilePathError) for e, _ in rb_errs):
+                    raise FilePathError(msg) from orig_exc
+                raise RuntimeError(msg) from orig_exc
+            raise
         return
 
-    if hasattr(ctx, "open_for_write"):
-        with ctx.open_for_write(out_p, mode="w", encoding="utf-8", label="RunManifest Output") as f:
-            json.dump(manifest, f, indent=2, allow_nan=False)
-            f.write("\n")
+    pfh_obj = ctx if hasattr(ctx, "open_for_write") else getattr(ctx, "pfh", None)
+    if pfh_obj is not None:
+        from vulnparse_pin.app.output import rollback_safe_export_target
+
+        with rollback_safe_export_target(pfh_obj, out_p, label="RunManifest Output") as target:
+            with pfh_obj.open_for_write(target, mode="w", encoding="utf-8", label="RunManifest Output") as f:
+                f.write(rm_text)
         return
 
-    with ctx.pfh.open_for_write(out_p, mode="w", encoding="utf-8", label="RunManifest Output") as f:
-        json.dump(manifest, f, indent=2, allow_nan=False)
-        f.write("\n")
+    raise FilePathError("RunManifest writer requires a valid PermFileHandler or None context.")

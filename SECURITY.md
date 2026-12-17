@@ -6,9 +6,10 @@ We appreciate your interest in responsibly disclosing security vulnerabilities i
 
 | Version | License | Support Status |
 | --- | --- | --- |
-| `2.1.x` | Apache-2.0 | Supported (current active release line) |
-| `2.0.x` | Apache-2.0 | Supported (security fixes; upgrade to `2.1.x` recommended) |
-| `1.0.0 – 1.2.2` | AGPL-3.0-or-later | End of Life (legacy AGPLv3+ releases; upgrade to `2.1.x`) |
+| `2.2.x` | Apache-2.0 | Supported (current active release line) |
+| `2.1.x` | Apache-2.0 | Supported (security fixes; upgrade to `2.2.x` recommended) |
+| `2.0.x` | Apache-2.0 | Supported (security fixes; upgrade to `2.2.x` recommended) |
+| `1.0.0 – 1.2.2` | AGPL-3.0-or-later | End of Life (legacy AGPLv3+ releases; upgrade to `2.2.x`) |
 
 ## How to Report a Security Vulnerability
 

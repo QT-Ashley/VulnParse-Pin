@@ -1,0 +1,71 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<!-- Copyright 2025-2026 Quashawn Ashley -->
+<report id="accuracy-gt-openvas-wave1">
+  <creation_time>2026-11-15T10:00:00Z</creation_time>
+  <results>
+    <result id="ov-gt-001">
+      <name>Apache Log4j2 JNDI Remote Code Execution (Log4Shell)</name>
+      <creation_time>2026-11-15T10:00:00Z</creation_time>
+      <modification_time>2026-11-15T10:00:00Z</modification_time>
+      <host>203.0.113.21<hostname>edge-gw-nic2.bench.test</hostname></host>
+      <port>8443/tcp</port>
+      <description>Apache Log4j2 JNDI lookup allows unauthenticated remote code execution via secondary gateway NIC.</description>
+      <nvt oid="1.3.6.1.4.1.25623.1.0.910001">
+        <name>Apache Log4j2 JNDI Remote Code Execution (Log4Shell)</name>
+        <family>Web Servers</family>
+        <cvss_base>10.0</cvss_base>
+        <tags>cvss_base_vector=CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:H|summary=Detected Log4j2 2.14.1 on secondary NIC of edge-gw.|solution=Upgrade Apache Log4j2 to 2.17.1 or later.|solution_type=VendorFix</tags>
+        <solution type="VendorFix">Upgrade Apache Log4j2 to 2.17.1 or later.</solution>
+        <refs>
+          <ref type="cve" id="CVE-2021-44228"/>
+        </refs>
+      </nvt>
+      <qod><value>95</value><type>package</type></qod>
+      <threat>Critical</threat>
+      <severity>10.0</severity>
+    </result>
+    <result id="ov-gt-002">
+      <name>BenchNet VPN Gateway TLS Out-of-Bounds Write RCE</name>
+      <creation_time>2026-11-15T10:01:00Z</creation_time>
+      <modification_time>2026-11-15T10:01:00Z</modification_time>
+      <host>10.40.1.10<hostname>app-01.internal.bench.test</hostname></host>
+      <port>443/tcp</port>
+      <description>Out-of-bounds write in internal TLS management handler allows unauthenticated remote code execution.</description>
+      <nvt oid="1.3.6.1.4.1.25623.1.0.910002">
+        <name>BenchNet VPN Gateway TLS Out-of-Bounds Write RCE</name>
+        <family>General</family>
+        <cvss_base>9.8</cvss_base>
+        <tags>cvss_base_vector=CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H|summary=Vulnerable TLS management listener detected on internal-app.|solution=Apply BenchNet VPN Gateway security update immediately.|solution_type=VendorFix</tags>
+        <solution type="VendorFix">Apply BenchNet VPN Gateway security update immediately.</solution>
+        <refs>
+          <ref type="cve" id="CVE-2024-21762"/>
+        </refs>
+      </nvt>
+      <qod><value>95</value><type>package</type></qod>
+      <threat>Critical</threat>
+      <severity>9.8</severity>
+    </result>
+    <result id="ov-gt-003">
+      <name>Reverse Proxy Tenant Header Disclosure (NAT Host B)</name>
+      <creation_time>2026-11-15T10:02:00Z</creation_time>
+      <modification_time>2026-11-15T10:02:00Z</modification_time>
+      <host>198.51.100.40<hostname>tenant-b.nat.bench.test</hostname></host>
+      <port>8443/tcp</port>
+      <description>Reverse proxy leaks internal routing headers on tenant-b virtual host behind shared NAT IP.</description>
+      <nvt oid="1.3.6.1.4.1.25623.1.0.910003">
+        <name>Reverse Proxy Tenant Header Disclosure (NAT Host B)</name>
+        <family>Web application abuses</family>
+        <cvss_base>7.5</cvss_base>
+        <tags>cvss_base_vector=CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N|summary=Detected vulnerable proxy build on tenant-b.nat.bench.test.|solution=Upgrade reverse proxy and sanitize forwarded headers.|solution_type=VendorFix</tags>
+        <solution type="VendorFix">Upgrade reverse proxy and sanitize forwarded headers.</solution>
+        <refs>
+          <ref type="cve" id="CVE-2023-29017"/>
+        </refs>
+      </nvt>
+      <qod><value>80</value><type>package</type></qod>
+      <threat>High</threat>
+      <severity>7.5</severity>
+    </result>
+  </results>
+</report>

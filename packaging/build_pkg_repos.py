@@ -35,8 +35,8 @@ RPM_MAIN_HEADER_MAGIC = b"\x8e\xad\xe8\x01"
 SUPPORTED_APT_ARCHES: tuple[str, ...] = ("amd64", "arm64")
 ALLOWED_CONTROL_ARCHES: frozenset[str] = frozenset({"amd64", "arm64", "all"})
 
-DEB_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*\.deb\Z")
-RPM_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*\.rpm\Z")
+DEB_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+~-]*\.deb\Z")
+RPM_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+~-]*\.rpm\Z")
 DEB_PACKAGE_RE = re.compile(r"^[a-z0-9][a-z0-9+.-]*\Z")
 DEB_VERSION_RE = re.compile(r"^[0-9A-Za-z.+:~-]+\Z")
 CONTROL_FIELD_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]*\Z")

@@ -287,7 +287,7 @@ class TopNPass(Pass):
             )
 
             # trim to max_assets
-            ranked_assets = ranked_assets[: self.cfg.topn.max_assets]
+            ranked_assets = ranked_assets[: max(0, int(self.cfg.topn.max_assets))]
 
             # 5 Optional global top findings
             global_top: Tuple[RankedFindingRef, ...] = ()
@@ -451,7 +451,8 @@ class TopNPass(Pass):
         idx = getattr(getattr(ctx, "services", None), "post_enrichment_index", None)
         if idx is not None:
             for aid, obs in idx.asset_observations.items():
-                criticality = asset_criticality_by_id.get(aid, obs.criticality)
+                current_crit = asset_criticality_by_id.get(aid)
+                criticality = current_crit if current_crit is not None else obs.criticality
                 asset_obs_by_id[aid] = {
                     "asset_id": aid,
                     "ip": obs.ip,
@@ -536,8 +537,9 @@ class TopNPass(Pass):
 
         inference_by_asset: Dict[str, ExposureInference] = {}
         findings_by_asset_ranked: Dict[str, Tuple[RankedFindingRef, ...]] = {}
-        asset_rows: List[Tuple[float, float, int, int, int, int, int, int, str, Tuple[float, ...]]] = []
-        global_candidates: List[Tuple[float, float, str, str, int, int, int, int, Dict[str, Any]]] = []
+        asset_rows: List[Tuple[float, float, int, int, int, int, int, int, int, str, Tuple[float, ...]]] = []
+        global_candidates: List[Tuple[float, float, int, int, int, int, str, str, Dict[str, Any]]] = []
+        nmap_serializable = {aid: set(ports) for aid, ports in nmap_open_ports_by_asset.items()}
 
         try:
             with cf.ProcessPoolExecutor(max_workers=num_workers) as executor:
@@ -561,6 +563,7 @@ class TopNPass(Pass):
                         self.cfg.topn.decay,
                         self.cfg.topn.include_global_top_findings,
                         self.cfg.topn.global_top_findings,
+                        nmap_serializable,
                     ): index
                     for index, chunk in enumerate(chunks)
                 }
@@ -637,7 +640,7 @@ class TopNPass(Pass):
                 ctx=ctx,
                 nmap_open_ports_by_asset=nmap_open_ports_by_asset,
             )
-            ranked_assets = ranked_assets[: self.cfg.topn.max_assets]
+            ranked_assets = ranked_assets[: max(0, int(self.cfg.topn.max_assets))]
 
             global_top: Tuple[RankedFindingRef, ...] = ()
             if self.cfg.topn.include_global_top_findings:
@@ -653,7 +656,7 @@ class TopNPass(Pass):
                 )
             return inference_by_asset, findings_by_asset_ranked, ranked_assets, global_top
 
-        asset_rows.sort(key=lambda x: (-x[0], -x[1], -x[2], -x[3], -x[4], -x[5], -x[6], -x[7], x[8]))
+        asset_rows.sort(key=lambda x: (-x[0], -x[1], -x[2], -x[3], -x[4], -x[5], -x[6], -x[7], -x[8], x[9]))
         ranked_assets: List[RankedAssetRef] = []
         for i, (
             asset_score,
@@ -664,10 +667,11 @@ class TopNPass(Pass):
             _cve_breadth,
             _crit_rank,
             scorable_count,
+            _nmap_confirmed,
             asset_id,
             top_scores,
         ) in enumerate(
-            asset_rows[: self.cfg.topn.max_assets],
+            asset_rows[: max(0, int(self.cfg.topn.max_assets))],
             start=1,
         ):
             ranked_assets.append(
@@ -683,9 +687,9 @@ class TopNPass(Pass):
             )
 
         global_top: Tuple[RankedFindingRef, ...] = ()
-        if self.cfg.topn.include_global_top_findings:
-            global_candidates.sort(key=lambda x: (-x[0], -x[1], -x[4], -x[5], -x[6], -x[7], x[2], x[3]))
-            selected = global_candidates[: self.cfg.topn.global_top_findings]
+        if self.cfg.topn.include_global_top_findings and int(self.cfg.topn.global_top_findings) > 0:
+            global_candidates.sort(key=lambda x: (-x[0], -x[1], -x[2], -x[3], -x[4], -x[5], x[6], x[7]))
+            selected = global_candidates[: int(self.cfg.topn.global_top_findings)]
             refs: List[RankedFindingRef] = []
             for i, (_, _, _, _, _, _, _, _, d) in enumerate(selected, start=1):
                 refs.append(
@@ -992,8 +996,9 @@ class TopNPass(Pass):
 
         rows.sort(key=lambda x: (-x[0], -x[1], -x[2], -x[3], -x[4], -x[5], x[6]))
 
+        limit = max(0, int(max_findings))
         output: List[RankedFindingRef] = []
-        for i, (_, _, _, _, _, _, _, ref) in enumerate(rows[:max_findings], start=1):
+        for i, (_, _, _, _, _, _, _, ref) in enumerate(rows[:limit], start=1):
             output.append(_replace_rank(ref, i))
         return tuple(output)
 
@@ -1006,6 +1011,7 @@ class TopNPass(Pass):
         aci: "DerivedPassResult",
         asset_to_findings: Dict[str, List[str]],
         rank_basis: str,
+        nmap_open_ports_by_asset: Optional[Dict[str, set]] = None,
     ) -> Dict[str, Tuple[RankedFindingRef, ...]]:
         """
         Use process pool to rank findings for all assets in parallel.
@@ -1057,6 +1063,18 @@ class TopNPass(Pass):
         
         findings_by_asset_ranked: Dict[str, Tuple[RankedFindingRef, ...]] = {}
         
+        nmap_open_ports_by_asset = nmap_open_ports_by_asset or {}
+        nmap_serializable = {aid: set(ports) for aid, ports in nmap_open_ports_by_asset.items()}
+
+        aci_finding_data: Dict[str, Dict[str, Any]] = {}
+        aci_data = getattr(aci, "data", None)
+        if isinstance(aci_data, dict):
+            raw_findings = aci_data.get("finding_semantics", {})
+            if isinstance(raw_findings, dict):
+                for fid, rec in raw_findings.items():
+                    if isinstance(rec, dict):
+                        aci_finding_data[fid] = rec
+
         try:
             with cf.ProcessPoolExecutor(max_workers=num_workers) as executor:
                 futures = {
@@ -1066,6 +1084,11 @@ class TopNPass(Pass):
                         scoring_data,
                         finding_attrs,
                         self.cfg.topn.max_findings_per_asset,
+                        nmap_serializable,
+                        aci_finding_data,
+                        bool(self.cfg.aci.enabled),
+                        float(self.cfg.aci.min_confidence),
+                        float(self.cfg.aci.max_uplift),
                     ): index
                     for index, chunk in enumerate(chunks)
                 }
@@ -1111,6 +1134,7 @@ class TopNPass(Pass):
                     rank_basis=rank_basis,
                     ctx=ctx,
                     max_findings=self.cfg.topn.max_findings_per_asset,
+                    nmap_confirmed_ports=nmap_open_ports_by_asset.get(asset_id, set()),
                 )
                 findings_by_asset_ranked[asset_id] = ranked
             return findings_by_asset_ranked
@@ -1227,6 +1251,9 @@ class TopNPass(Pass):
         nmap_open_ports_by_asset: Optional[Dict[str, set]] = None,
     ) -> Tuple[RankedFindingRef, ...]:
         nmap_open_ports_by_asset = nmap_open_ports_by_asset or {}
+        limit = int(max_findings)
+        if limit <= 0:
+            return ()
 
         rows: List[Tuple[float, float, int, int, int, int, str, str, RankedFindingRef]] = []
 
@@ -1271,10 +1298,10 @@ class TopNPass(Pass):
                 nmap_hit = 1 if isinstance(port, int) and port in nmap_ports else 0
                 rows.append((score, aci_uplift, exploit_count, kev_count, cve_count, nmap_hit, asset_id, fid, ref))
 
-            rows.sort(key=lambda x: (-x[0], -x[1], -x[2], -x[3], -x[4], -x[5], x[6], x[7]))
+        rows.sort(key=lambda x: (-x[0], -x[1], -x[2], -x[3], -x[4], -x[5], x[6], x[7]))
 
         output: List[RankedFindingRef] = []
-        for i, (_, _, _, _, _, _, _, _, ref) in enumerate(rows[:max_findings], start=1):
+        for i, (_, _, _, _, _, _, _, _, ref) in enumerate(rows[:limit], start=1):
             output.append(_replace_rank(ref, i))
         return tuple(output)
 

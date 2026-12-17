@@ -110,6 +110,7 @@
     }
     .kpi-label { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.03em; }
     .kpi-val { font-size: 22px; font-weight: 700; margin-top: 4px; }
+    .kpi-sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
     .badge {
       display: inline-block;
       padding: 2px 8px;
@@ -208,28 +209,28 @@
 
     {% if invalidated_findings %}
     <div class="alert alert-danger">
-      <strong>STALE-ASSUMPTION / INVALIDATED DEFERRALS ALERT ({{ invalidated_findings | length }}):</strong>
+      <strong>STALE-ASSUMPTION / INVALIDATED DEFERRALS ALERT ({{ truncation.total_invalidated if (not single_finding_mode and truncation and (truncation.total_invalidated | default(0, true)) > (invalidated_findings | length)) else (invalidated_findings | length) }}):</strong>
       Previously deferred or risk-accepted findings violated their recorded assumption predicates and have been re-elevated for immediate review.
     </div>
     {% endif %}
 
     {% if shadow_assets %}
     <div class="alert alert-warning">
-      <strong>SHADOW ASSET DISCLOSURE ({{ shadow_assets | length }} unmatched asset(s)):</strong>
+      <strong>SHADOW ASSET DISCLOSURE ({{ truncation.total_shadow_assets if (not single_finding_mode and truncation and (truncation.total_shadow_assets | default(0, true)) > (shadow_assets | length)) else (shadow_assets | length) }} unmatched asset(s)):</strong>
       Findings were detected on infrastructure not matched by <code>assets.yaml</code>. Review Shadow / Unmatched Asset Disclosure below.
     </div>
     {% endif %}
 
     <section class="kpi-grid">
       <div class="kpi-card"><div class="kpi-label">Total Findings</div><div class="kpi-val">{{ summary.total_findings | default(0) }}</div></div>
-      <div class="kpi-card"><div class="kpi-label">Prioritized</div><div class="kpi-val">{{ prioritized_findings | length }}</div></div>
-      <div class="kpi-card"><div class="kpi-label">Validly Deferred</div><div class="kpi-val">{{ deferred_findings | length }}</div></div>
-      <div class="kpi-card"><div class="kpi-label">Invalidated Alerts</div><div class="kpi-val">{{ invalidated_findings | length }}</div></div>
+      <div class="kpi-card"><div class="kpi-label">Prioritized{% if not single_finding_mode and truncation and (truncation.total_prioritized | default(0, true)) > (prioritized_findings | length) %} (Shown){% endif %}</div><div class="kpi-val">{{ prioritized_findings | length }}</div>{% if not single_finding_mode and truncation and (truncation.total_prioritized | default(0, true)) > (prioritized_findings | length) %}<div class="kpi-sub">of {{ truncation.total_prioritized }} total</div>{% endif %}</div>
+      <div class="kpi-card"><div class="kpi-label">Validly Deferred{% if not single_finding_mode and truncation and (truncation.total_deferred | default(0, true)) > (deferred_findings | length) %} (Shown){% endif %}</div><div class="kpi-val">{{ deferred_findings | length }}</div>{% if not single_finding_mode and truncation and (truncation.total_deferred | default(0, true)) > (deferred_findings | length) %}<div class="kpi-sub">of {{ truncation.total_deferred }} total</div>{% endif %}</div>
+      <div class="kpi-card"><div class="kpi-label">Invalidated Alerts{% if not single_finding_mode and truncation and (truncation.total_invalidated | default(0, true)) > (invalidated_findings | length) %} (Shown){% endif %}</div><div class="kpi-val">{{ invalidated_findings | length }}</div>{% if not single_finding_mode and truncation and (truncation.total_invalidated | default(0, true)) > (invalidated_findings | length) %}<div class="kpi-sub">of {{ truncation.total_invalidated }} total</div>{% endif %}</div>
       <div class="kpi-card"><div class="kpi-label">CISA KEV (Run)</div><div class="kpi-val">{{ summary.kev_findings | default(0) }}</div></div>
       {% if summary.pre_kev_findings | default(0) > 0 %}
       <div class="kpi-card"><div class="kpi-label">Pre-KEV Watch</div><div class="kpi-val">{{ summary.pre_kev_findings }}</div></div>
       {% endif %}
-      <div class="kpi-card"><div class="kpi-label">Shadow Assets</div><div class="kpi-val">{{ shadow_assets | length }}</div></div>
+      <div class="kpi-card"><div class="kpi-label">Shadow Assets{% if not single_finding_mode and truncation and (truncation.total_shadow_assets | default(0, true)) > (shadow_assets | length) %} (Shown){% endif %}</div><div class="kpi-val">{{ shadow_assets | length }}</div>{% if not single_finding_mode and truncation and (truncation.total_shadow_assets | default(0, true)) > (shadow_assets | length) %}<div class="kpi-sub">of {{ truncation.total_shadow_assets }} total</div>{% endif %}</div>
     </section>
 
     <details class="legend-box">
@@ -632,6 +633,55 @@
       <p>All scanned assets matched known inventory rules (<code>0</code> unmatched shadow assets).</p>
       {% endif %}
     </section>
+
+    {% if forensic_triage and (forensic_triage.three_day_total | default(0) > 0 or forensic_triage.runs) %}
+    <section>
+      <h2>BOD 26-04 3-Day Forensic Triage Readiness &amp; Evidence Ledger</h2>
+      <p class="section-lead">Forensic compromise-assessment coverage for urgent 3-day tier vulnerabilities (<strong>{{ forensic_triage.covered_3day_findings | default(0) }} / {{ forensic_triage.three_day_total | default(0) }}</strong> covered; <strong>{{ forensic_triage.verified_clean_3day_findings | default(0) }}</strong> verified clean).</p>
+      {% if forensic_triage.runs %}
+      <table>
+        <thead>
+          <tr>
+            <th>Triage ID</th>
+            <th>Playbooks</th>
+            <th>Status</th>
+            <th>Verdict</th>
+            <th>Assets / Findings</th>
+            <th>IOC Hits</th>
+            <th>Sealed Manifest SHA-256</th>
+            <th>Updated (UTC)</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for tr in forensic_triage.runs %}
+          <tr>
+            <td><code>{{ tr.triage_id }}</code></td>
+            <td>{{ tr.playbooks | join(', ') or 'N/A' }}</td>
+            <td>{{ tr.status }}</td>
+            <td>
+              {% if tr.verdict == 'CLEAN_NO_IOC_DETECTED' %}
+              <span class="badge badge-ok">{{ tr.verdict }}</span>
+              {% elif tr.verdict == 'SUSPICIOUS_ESCALATE_IR' %}
+              <span class="badge badge-p1">{{ tr.verdict }}</span>
+              {% elif tr.verdict %}
+              <span class="badge badge-p2">{{ tr.verdict }}</span>
+              {% else %}
+              PENDING
+              {% endif %}
+            </td>
+            <td>{{ tr.target_asset_count }} / {{ tr.target_finding_count }}</td>
+            <td>{{ tr.ioc_hit_count }}</td>
+            <td>{% if tr.manifest_sha256 %}<code>{{ tr.manifest_sha256 }}</code>{% else %}Pending pack{% endif %}</td>
+            <td>{{ tr.updated_at_utc or 'N/A' }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+      {% else %}
+      <p>No forensic triage plans or sealed evidence bundles have been recorded for this run yet. Run <code>vpp triage plan</code> to generate offline collection scripts.</p>
+      {% endif %}
+    </section>
+    {% endif %}
 
     {% if diff %}
     <section>

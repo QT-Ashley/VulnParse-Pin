@@ -19,18 +19,23 @@
     "deduplicated_findings": 15,
     "kev_findings": 1,
     "pre_kev_findings": 0,
+    "vulncheck_kev_findings": 0,
+    "euvd_exploited_findings": 0,
     "remediation_action_count": 14,
+    "vex_statement_count": 0,
+    "vex_not_affected_findings": 0,
+    "vex_conflict_override_findings": 0,
     "by_priority_tier": {
-      "P2": 12,
-      "P4": 29,
       "P1": 24,
-      "P3": 177
+      "P3": 177,
+      "P2": 12,
+      "P4": 29
     },
     "by_sla_bucket": {
-      "60-day": 12,
-      "Fix on Upgrade": 206,
       "3-day + Forensic Triage": 4,
-      "14-day": 20
+      "14-day": 20,
+      "60-day": 12,
+      "Fix on Upgrade": 206
     },
     "by_decision_status": {
       "active": 240,
@@ -38,10 +43,10 @@
     },
     "by_risk_band": {
       "Low": 41,
-      "High": 46,
-      "Informational": 7,
       "Critical": 8,
-      "Medium": 140
+      "Medium": 140,
+      "High": 46,
+      "Informational": 7
     },
     "by_severity": {
       "High": 87,
@@ -66,29 +71,34 @@
     "deduplicated_findings": 15,
     "kev_findings": 4,
     "pre_kev_findings": 2,
+    "vulncheck_kev_findings": 0,
+    "euvd_exploited_findings": 0,
     "remediation_action_count": 14,
+    "vex_statement_count": 0,
+    "vex_not_affected_findings": 0,
+    "vex_conflict_override_findings": 0,
     "by_priority_tier": {
-      "P4": 29,
-      "P1": 27,
       "P2": 12,
+      "P1": 27,
+      "P4": 29,
       "P3": 175
     },
     "by_sla_bucket": {
       "14-day": 21,
-      "Fix on Upgrade": 204,
       "3-day + Forensic Triage": 6,
-      "60-day": 12
+      "60-day": 12,
+      "Fix on Upgrade": 204
     },
     "by_decision_status": {
-      "active": 241,
-      "deferred_invalidated": 2
+      "deferred_invalidated": 2,
+      "active": 241
     },
     "by_risk_band": {
       "Low": 41,
+      "Informational": 7,
       "High": 45,
       "Critical": 12,
-      "Medium": 138,
-      "Informational": 7
+      "Medium": 138
     },
     "by_severity": {
       "Low": 27,
@@ -525,7 +535,11 @@
       "invalidated_assumptions": 2,
       "shadow_assets_new": 0,
       "shadow_assets_resolved": 0,
-      "new_pre_kev_count": 2
+      "new_pre_kev_count": 2,
+      "handoffs_verified": 0,
+      "handoffs_closed": 0,
+      "handoffs_unverified": 0,
+      "unverified_3day_triage_count": 6
     }
   },
   "simulations": {
@@ -596,6 +610,6 @@
   },
   "runmanifest": {
     "verify_status": "PASS",
-    "manifest_digest": "sha256:5b647e2e2e4437da972a1e4c578e1449d1426fe1a8d6ddf0e635a8c0b0fed549"
+    "manifest_digest": "sha256:446f9f3c9b5353d200b16877b032027908aa981c1ff214560a1d075b176e8a4c"
   }
 }

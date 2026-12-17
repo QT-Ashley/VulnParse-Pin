@@ -1,0 +1,234 @@
+{
+  "resultsPerPage": 8,
+  "startIndex": 0,
+  "totalResults": 8,
+  "format": "NVD_CVE",
+  "version": "2.0",
+  "timestamp": "2026-11-15T00:00:00.000",
+  "vulnerabilities": [
+    {
+      "cve": {
+        "id": "CVE-2021-44228",
+        "sourceIdentifier": "nvd@nist.gov",
+        "published": "2021-12-10T10:15:09.143",
+        "lastModified": "2026-10-15T12:00:00.000",
+        "descriptions": [
+          {
+            "lang": "en",
+            "value": "Apache Log4j2 2.0-beta9 through 2.15.0 JNDI features do not protect against attacker controlled LDAP endpoints."
+          }
+        ],
+        "metrics": {
+          "cvssMetricV31": [
+            {
+              "source": "nvd@nist.gov",
+              "type": "Primary",
+              "cvssData": {
+                "version": "3.1",
+                "vectorString": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:H",
+                "baseScore": 10.0,
+                "baseSeverity": "CRITICAL"
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "cve": {
+        "id": "CVE-2024-3094",
+        "sourceIdentifier": "secalert@redhat.com",
+        "published": "2024-03-29T17:15:00.000",
+        "lastModified": "2026-10-30T08:00:00.000",
+        "descriptions": [
+          {
+            "lang": "en",
+            "value": "Malicious code discovered in upstream tarballs of xz starting with version 5.6.0."
+          }
+        ],
+        "metrics": {
+          "cvssMetricV31": [
+            {
+              "source": "nvd@nist.gov",
+              "type": "Primary",
+              "cvssData": {
+                "version": "3.1",
+                "vectorString": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:H",
+                "baseScore": 10.0,
+                "baseSeverity": "CRITICAL"
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "cve": {
+        "id": "CVE-2024-21762",
+        "sourceIdentifier": "nvd@nist.gov",
+        "published": "2024-02-09T12:00:00.000",
+        "lastModified": "2026-10-01T00:00:00.000",
+        "descriptions": [
+          {
+            "lang": "en",
+            "value": "Out-of-bounds write in TLS management handler enables unauthenticated remote code execution."
+          }
+        ],
+        "metrics": {
+          "cvssMetricV31": [
+            {
+              "source": "nvd@nist.gov",
+              "type": "Primary",
+              "cvssData": {
+                "version": "3.1",
+                "vectorString": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+                "baseScore": 9.8,
+                "baseSeverity": "CRITICAL"
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "cve": {
+        "id": "CVE-2023-38545",
+        "sourceIdentifier": "nvd@nist.gov",
+        "published": "2023-10-11T07:15:00.000",
+        "lastModified": "2026-08-12T00:00:00.000",
+        "descriptions": [
+          {
+            "lang": "en",
+            "value": "Heap-based buffer overflow in curl SOCKS5 proxy handshake."
+          }
+        ],
+        "metrics": {
+          "cvssMetricV31": [
+            {
+              "source": "nvd@nist.gov",
+              "type": "Primary",
+              "cvssData": {
+                "version": "3.1",
+                "vectorString": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+                "baseScore": 9.8,
+                "baseSeverity": "CRITICAL"
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "cve": {
+        "id": "CVE-2024-90001",
+        "sourceIdentifier": "nvd@nist.gov",
+        "published": "2024-06-15T10:00:00.000",
+        "lastModified": "2026-09-01T00:00:00.000",
+        "descriptions": [
+          {
+            "lang": "en",
+            "value": "Resource exhaustion denial of service in database wire protocol parser."
+          }
+        ],
+        "metrics": {
+          "cvssMetricV31": [
+            {
+              "source": "nvd@nist.gov",
+              "type": "Primary",
+              "cvssData": {
+                "version": "3.1",
+                "vectorString": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H",
+                "baseScore": 7.5,
+                "baseSeverity": "HIGH"
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "cve": {
+        "id": "CVE-2024-90002",
+        "sourceIdentifier": "psirt@vendor.example",
+        "published": "2024-07-20T10:00:00.000",
+        "lastModified": "2026-09-15T00:00:00.000",
+        "descriptions": [
+          {
+            "lang": "en",
+            "value": "Race condition in internal session broker allows elevated request replay under concurrent load."
+          }
+        ],
+        "metrics": {
+          "cvssMetricV31": [
+            {
+              "source": "psirt@vendor.example",
+              "type": "Secondary",
+              "cvssData": {
+                "version": "3.1",
+                "vectorString": "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:H/A:H",
+                "baseScore": 8.1,
+                "baseSeverity": "HIGH"
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "cve": {
+        "id": "CVE-2023-29017",
+        "sourceIdentifier": "nvd@nist.gov",
+        "published": "2023-05-12T10:00:00.000",
+        "lastModified": "2026-08-01T00:00:00.000",
+        "descriptions": [
+          {
+            "lang": "en",
+            "value": "Information disclosure in reverse proxy header forwarding across tenant routes."
+          }
+        ],
+        "metrics": {
+          "cvssMetricV31": [
+            {
+              "source": "nvd@nist.gov",
+              "type": "Primary",
+              "cvssData": {
+                "version": "3.1",
+                "vectorString": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N",
+                "baseScore": 7.5,
+                "baseSeverity": "HIGH"
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "cve": {
+        "id": "CVE-2024-90005",
+        "sourceIdentifier": "nvd@nist.gov",
+        "published": "2024-08-10T10:00:00.000",
+        "lastModified": "2026-09-20T00:00:00.000",
+        "descriptions": [
+          {
+            "lang": "en",
+            "value": "Verbose error trace disclosure in diagnostics endpoint."
+          }
+        ],
+        "metrics": {
+          "cvssMetricV31": [
+            {
+              "source": "nvd@nist.gov",
+              "type": "Primary",
+              "cvssData": {
+                "version": "3.1",
+                "vectorString": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N",
+                "baseScore": 5.3,
+                "baseSeverity": "MEDIUM"
+              }
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

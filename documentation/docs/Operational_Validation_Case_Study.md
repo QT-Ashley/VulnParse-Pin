@@ -14,7 +14,7 @@ This case study walks through an end-to-end, 100% offline **6-scanner validation
 - **Top 3 Rebuilds Eliminate 95.8% of Total Operational Risk:** Adding the third ranked container rebuild resolves **232 of 243 findings** (`95.5%` of the entire backlog) and reduces total operational risk from `1241.97` down to `52.16` (**95.8%** reduction).
 - **Stale Waivers Caught Before an Audit:** Between Wave 1 and Wave 2, **2 previously deferred findings** on `CVE-2021-33503` violated their safety assumptions (`in_kev: false`, `max_epss: 0.05`) and triggered `vpp diff --fail-on stale-assumption` to halt with exit code **`2`**.
 - **Pre-KEV Early Warning & SAST Signal Guardrails:** Surfaced **2 Pre-KEV breakout alerts** on `CVE-2023-43804` before KEV listing, fused **OpenVAS + Nuclei + Nmap** detections onto Shadow IT host `198.51.100.99` with zero duplicate asset rows, and applied the **`0.55` static SAST guardrail** across **3 static findings** (capping **2** at `P2`/`60-day` while allowing **1** ML-corroborated exposed shell-injection path at `P1`/`14-day`).
-- **Cryptographic Audit Proof Offline:** Sealed the Wave 2 run with a hash-chained `RunManifest` digest (`sha256:5b647e2e2e4437da972a1e4c578e1449d1426fe1a8d6ddf0e635a8c0b0fed549`) that passed `vpp verify` cleanly (`PASS`) with zero external network calls.
+- **Cryptographic Audit Proof Offline:** Sealed the Wave 2 run with a hash-chained `RunManifest` digest (`sha256:446f9f3c9b5353d200b16877b032027908aa981c1ff214560a1d075b176e8a4c`) that passed `vpp verify` cleanly (`PASS`) with zero external network calls.
 
 ---
 

@@ -1,0 +1,190 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2025-2026 Quashawn Ashley
+schema_version: "TriagePlaybook@1.0"
+playbook_id: "windows_os_baseline"
+title: "Windows Host Universal Baseline Forensic Triage (Fallback)"
+description: >-
+  Universal CISA BOD 26-04 3-day forensic triage baseline playbook for Windows assets
+  when a specific CVE or application archetype playbook does not match.
+execution_mode: "host_script"
+target_platform: "windows"
+archetype_id: "windows_os_baseline"
+
+match_criteria:
+  cves: []
+  cwes:
+    - "CWE-78"
+    - "CWE-94"
+    - "CWE-269"
+    - "CWE-287"
+    - "CWE-787"
+  aci_capabilities:
+    - "remote_execution"
+    - "command_execution"
+    - "privilege_escalation"
+    - "auth_bypass"
+    - "initial_access"
+  vendor_product_tokens:
+    - "windows"
+    - "microsoft"
+  os_tokens:
+    - "windows"
+    - "windows server"
+    - "win32"
+    - "win64"
+  ports:
+    - 135
+    - 139
+    - 445
+    - 3389
+    - 5985
+    - 5986
+  mitre_attack_ids:
+    - "T1190"
+    - "T1059.001"
+    - "T1059.003"
+    - "T1053.005"
+    - "T1543.003"
+    - "T1547.001"
+  mitre_mitigation_ids:
+    - "M1051"
+    - "M1030"
+    - "M1026"
+    - "M1047"
+
+step_1_scoping:
+  sla_hours: 72
+  exposure_verification:
+    - "Verify exposed network services, local administrators, and recent process execution history on the Windows host."
+    - "Capture universal volatile process, socket, persistence, and event log artifacts within disk and bundle limits."
+  target_services:
+    - "LanmanServer"
+    - "TermService"
+    - "WinRM"
+  notes:
+    - "BOD 26-04 Mandate: Execute the read-only Windows baseline collector BEFORE applying OS patches or rebooting."
+
+step_2_preserve_and_collect:
+  - artifact_id: "windows_processes"
+    category: "volatile_processes"
+    description: "Read-only active Windows process tree with PID, PPID, Name, ExecutablePath, and CommandLine."
+    collector_kind: "win_process_tree"
+    source_spec:
+      output_filename: "windows_processes.json"
+      expected_format: "json"
+    max_bytes: 16777216
+    required: true
+  - artifact_id: "windows_net_connections"
+    category: "network_sockets"
+    description: "Read-only active and listening TCP connection snapshot."
+    collector_kind: "win_netstat"
+    source_spec:
+      output_filename: "windows_net_connections.json"
+      expected_format: "json"
+    max_bytes: 8388608
+    required: true
+  - artifact_id: "windows_persistence"
+    category: "persistence"
+    description: "Read-only export of Scheduled Tasks, Services, and Registry Run/RunOnce persistence keys."
+    collector_kind: "win_persistence"
+    source_spec:
+      output_filename: "windows_persistence.json"
+      expected_format: "json"
+    max_bytes: 16777216
+    required: true
+  - artifact_id: "windows_event_logs"
+    category: "event_logs"
+    description: "Read-only Security and System event export filtered for Event IDs 4624, 4625, 4688, and 7045."
+    collector_kind: "win_event_logs"
+    source_spec:
+      channels:
+        - "Security"
+        - "System"
+      event_ids:
+        - 4624
+        - 4625
+        - 4688
+        - 7045
+      lookback_hours: 336
+      output_filename: "windows_security_system_events.json"
+      expected_format: "evtx_json"
+    max_bytes: 33554432
+    required: false
+
+step_3_critical_patching_stabilization:
+  pre_patch_gate: "Confirm collection_manifest.json is sealed and transferred off-host BEFORE installing Windows updates."
+  patch_guidance:
+    - "Install the required Microsoft security updates or vendor patches addressing all targeted CVEs."
+    - "Re-scan the Windows asset and verify closure with 'vpp diff' within the 72-hour BOD 26-04 SLA."
+  reboot_warning: "Do not reboot the Windows host before Step 2 volatile process and socket snapshots are preserved off-host."
+
+step_4_contain_and_control:
+  network_controls:
+    - "Restrict exposed management ports (RDP/WinRM/SMB) strictly to authorized administrative subnets."
+  credential_actions:
+    - "Audit local Administrators membership and rotate privileged service credentials if suspicious artifacts appear."
+  hva_stabilization:
+    - "Audit newly registered services, scheduled tasks, and Registry Run/RunOnce persistence entries."
+
+step_5_triage_analysis:
+  - rule_id: "win_base_service_shell_spawn"
+    title: "Windows Network/System Service Spawned Suspicious Shell or Script Host"
+    severity: "high"
+    mitre_attack_id: "T1059.001"
+    artifact_ids:
+      - "windows_processes"
+    rule_kind: "process_lineage"
+    match:
+      parent_names:
+        - "w3wp.exe"
+        - "sqlservr.exe"
+        - "spoolsv.exe"
+        - "httpd.exe"
+        - "tomcat9.exe"
+      child_names:
+        - "cmd.exe"
+        - "powershell.exe"
+        - "pwsh.exe"
+        - "mshta.exe"
+        - "certutil.exe"
+        - "rundll32.exe"
+    rationale: "Network-exposed Windows services spawning interactive shells or LOLBins strongly indicates active exploitation."
+  - rule_id: "win_base_encoded_ps_or_cradle"
+    title: "Encoded PowerShell or Download Cradle Detected in Windows Baseline Artifacts"
+    severity: "high"
+    mitre_attack_id: "T1059.001"
+    artifact_ids:
+      - "windows_processes"
+      - "windows_persistence"
+      - "windows_event_logs"
+    rule_kind: "line_regex"
+    match:
+      pattern: "(?:-(?:enc|encodedcommand)[ \\t]+[A-Za-z0-9+/=]{16,}|Invoke-Expression|DownloadString\\(|certutil(?:\\.exe)?[ \\t]+-urlcache)"
+      case_insensitive: true
+    rationale: "Obfuscated encoded PowerShell commands and download cradles are common post-exploitation staging patterns."
+  - rule_id: "win_base_event_7045_suspicious"
+    title: "Suspicious Service Installation Event Message Detected"
+    severity: "high"
+    mitre_attack_id: "T1543.003"
+    artifact_ids:
+      - "windows_event_logs"
+    rule_kind: "field_match"
+    match:
+      field: "Message"
+      contains:
+        - "powershell"
+        - "\\Temp\\"
+        - "cmd.exe"
+      case_insensitive: true
+    rationale: "Detects newly created services executing PowerShell, cmd.exe, or payloads from Temp directories."
+
+step_6_escalation_decision:
+  escalate_on_severities:
+    - "high"
+    - "critical"
+  cisa_reporting_guidance:
+    - "ESCALATE IMMEDIATELY TO INCIDENT RESPONSE (IR) if verdict is SUSPICIOUS_ESCALATE_IR."
+    - "Isolate the Windows host, preserve volatile memory and this sealed evidence bundle, and begin DFIR investigation."
+  clean_clearance_criteria:
+    - "All required Windows baseline artifacts are present, verified, and free of high/critical IOCs."
+    - "Proceed with patching and post-patch 'vpp diff' verification within the 72-hour BOD 26-04 SLA."

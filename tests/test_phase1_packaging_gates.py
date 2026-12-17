@@ -157,12 +157,12 @@ from vulnparse_pin.cli.args import build_parser
 
 p_default, subs_default = build_parser()
 assert p_default.prog == "vpp"
-assert len(subs_default) == 13
+assert len(subs_default) == 14
 
 p_alt, subs_alt = build_parser(prog="vulnparse-pin")
 assert p_alt.prog == "vulnparse-pin"
 assert "usage: vulnparse-pin" in p_alt.format_help()
-assert len(subs_alt) == 13
+assert len(subs_alt) == 14
 print("STDLIB_ONLY_BUILD_PARSER_OK")
 """
     proc = subprocess.run(

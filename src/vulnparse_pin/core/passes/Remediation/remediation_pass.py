@@ -14,6 +14,7 @@ import json
 import math
 import re
 from typing import Any, Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tuple, TYPE_CHECKING
+import unicodedata
 
 from vulnparse_pin.core.classes.pass_classes import DerivedPassResult, Pass, PassMeta
 from vulnparse_pin.core.id import normalize_image_or_repo, normalize_target_uri
@@ -28,7 +29,7 @@ if TYPE_CHECKING:
 
 
 SUPPRESSED_DECISION_STATUSES: FrozenSet[str] = frozenset(
-    {"deferred_valid", "accepted_valid", "mitigated", "deferred", "accepted"}
+    {"deferred_valid", "accepted_valid", "mitigated", "vex_not_affected", "deferred", "accepted"}
 )
 _P1_TIERS: FrozenSet[str] = frozenset({"P1", "P1B", "OAL-1", "ACT"})
 _P2_TIERS: FrozenSet[str] = frozenset({"P2", "OAL-2", "ATTEND"})
@@ -205,7 +206,7 @@ def _normalize_cwe(val: Any) -> Optional[str]:
 
 
 def _strip_ansi_and_control(value: Any) -> str:
-    """Strip ANSI/OSC escape sequences and C0/C1 control characters from cluster strings."""
+    """Strip ANSI/OSC escape sequences, C0/C1 controls, and Unicode Cf/BiDi format chars."""
     if value is None:
         return ""
     s = str(value)
@@ -221,7 +222,8 @@ def _strip_ansi_and_control(value: Any) -> str:
         .replace("\u2028", " ")
         .replace("\u2029", " ")
     )
-    return _CTRL_ALL_RE.sub("", s).strip()
+    s = _CTRL_ALL_RE.sub("", s)
+    return "".join(ch for ch in s if unicodedata.category(ch) != "Cf").strip()
 
 
 def _normalize_purl_base(raw_purl: Optional[str]) -> Optional[Tuple[str, str, str]]:
@@ -769,7 +771,7 @@ def _fetch_active_findings_from_db(conn: Any, run_id: str) -> List[_ActiveFindin
     suppressed_filter_sql = (
         """
           AND LOWER(TRIM(COALESCE(td.decision_status, 'active'))) NOT IN (
-              'deferred_valid', 'accepted_valid', 'mitigated', 'deferred', 'accepted'
+              'deferred_valid', 'accepted_valid', 'mitigated', 'vex_not_affected', 'deferred', 'accepted'
           )
         """
         if (has_td and "decision_status" in td_cols)

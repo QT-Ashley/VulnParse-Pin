@@ -1,0 +1,176 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2025-2026 Quashawn Ashley
+schema_version: "TriagePlaybook@1.0"
+playbook_id: "appliance_fortinet_fortios"
+title: "Fortinet FortiOS / FortiGate Edge Appliance Forensic Triage"
+description: >-
+  CISA BOD 26-04 3-day vendor-guided DFIR forensic triage playbook for internet-facing
+  Fortinet FortiGate, FortiProxy, and FortiOS SSL-VPN / management interface vulnerabilities.
+execution_mode: "appliance_manual"
+target_platform: "fortios"
+archetype_id: "edge_appliance_fortios"
+
+match_criteria:
+  cves:
+    - "CVE-2024-21762"
+    - "CVE-2024-55591"
+    - "CVE-2023-27997"
+    - "CVE-2022-40684"
+    - "CVE-2022-42475"
+    - "CVE-2024-23113"
+  cwes:
+    - "CWE-787"
+    - "CWE-288"
+    - "CWE-122"
+    - "CWE-134"
+  aci_capabilities:
+    - "remote_execution"
+    - "auth_bypass"
+    - "initial_access"
+  vendor_product_tokens:
+    - "fortios"
+    - "fortigate"
+    - "fortinet"
+    - "fortiproxy"
+    - "fortimanager"
+    - "sslvpnd"
+  os_tokens:
+    - "fortios"
+    - "fortigate"
+  ports:
+    - 443
+    - 8443
+    - 10443
+    - 541
+  mitre_attack_ids:
+    - "T1190"
+    - "T1133"
+    - "T1078"
+    - "T1098"
+    - "T1542"
+  mitre_mitigation_ids:
+    - "M1051"
+    - "M1030"
+    - "M1026"
+    - "M1047"
+    - "M1032"
+
+step_1_scoping:
+  sla_hours: 72
+  exposure_verification:
+    - "Verify FortiOS firmware version, exposed WAN SSL-VPN/admin ports, and HA cluster members."
+    - "Confirm off-box SIEM/FortiAnalyzer log forwarding is intact and inspect for log gaps."
+    - "Capture vendor crashlogs, system status, and config revisions prior to reboot or firmware upgrade."
+  target_services:
+    - "sslvpnd"
+    - "httpsd"
+    - "jsconsole"
+  notes:
+    - "BOD 26-04 Mandate: Do NOT reboot or upgrade FortiOS before capturing crashlogs, active session summaries, admin audit logs, and config diffs via out-of-band CLI/GUI."
+
+step_2_preserve_and_collect:
+  - artifact_id: "fortios_syslog"
+    category: "vendor_export"
+    description: "Exported FortiOS event, SSL-VPN, and system syslog records covering the triage window."
+    collector_kind: "appliance_manual_export"
+    source_spec:
+      output_filename: "fortios_syslog.log"
+      expected_format: "log"
+      commands_guide:
+        - "Export System Event and VPN logs from FortiAnalyzer/SIEM or GUI (Log & Report -> System Events -> Download) as 'fortios_syslog.log'."
+        - "Verify exported records include sslvpnd crashes, websocket/admin logins, and configuration changes."
+    max_bytes: 67108864
+    required: true
+  - artifact_id: "fortios_crashlog"
+    category: "vendor_export"
+    description: "Output of FortiOS 'diagnose debug crashlog read' and 'get system status'."
+    collector_kind: "appliance_manual_export"
+    source_spec:
+      output_filename: "fortios_crashlog.txt"
+      expected_format: "txt"
+      commands_guide:
+        - "Connect over out-of-band management SSH/console and run: 'get system status'."
+        - "Run: 'diagnose debug crashlog read' and save full terminal output as 'fortios_crashlog.txt'."
+        - "Run: 'diagnose sys session list' summary if active C2 sessions are suspected."
+    max_bytes: 16777216
+    required: true
+  - artifact_id: "fortios_admin_audit"
+    category: "vendor_export"
+    description: "Exported administrative configuration change audit log and local super_admin account diff."
+    collector_kind: "appliance_manual_export"
+    source_spec:
+      output_filename: "fortios_admin_audit.log"
+      expected_format: "log"
+      commands_guide:
+        - "Run: 'show system admin' and diff against last known-good configuration backup."
+        - "Export admin login and configuration-change audit logs into 'fortios_admin_audit.log'."
+    max_bytes: 33554432
+    required: true
+
+step_3_critical_patching_stabilization:
+  pre_patch_gate: "Preserve crashlogs, admin audit exports, and config diffs off-box BEFORE upgrading FortiOS firmware."
+  patch_guidance:
+    - "Apply the patched FortiOS firmware release per Fortinet PSIRT advisories and validate firmware signature integrity."
+    - "Disable WAN-facing HTTP/HTTPS management interfaces and migrate remote access off deprecated SSL-VPN where feasible."
+  reboot_warning: "Engage Fortinet TAC / DFIR before wiping or rebooting if sslvpnd crashlog or unauthorized super_admin indicators appear."
+
+step_4_contain_and_control:
+  network_controls:
+    - "Apply strict 'set trusthost1' allowlists on every FortiOS administrator account and isolate management to out-of-band VLANs."
+    - "Disable public WAN administrative interfaces and block unauthorized jsconsole/websocket access."
+  credential_actions:
+    - "Rotate all local admin, LDAP/RADIUS bind, IPSec PSK, API tokens, and VPN user credentials if compromise indicators exist."
+  hva_stabilization:
+    - "Ship immutable syslog streams to an external SIEM and alert on local super_admin creation or sslvpnd crashes."
+
+step_5_triage_analysis:
+  - rule_id: "fortios_sslvpnd_crash_signal11"
+    title: "FortiOS sslvpnd Segmentation Fault / Crash Signature (CVE-2024-21762 / CVE-2023-27997)"
+    severity: "critical"
+    mitre_attack_id: "T1190"
+    artifact_ids:
+      - "fortios_crashlog"
+      - "fortios_syslog"
+    rule_kind: "line_regex"
+    match:
+      pattern: "(?:application[ \\t]+sslvpnd[^\\r\\n]{0,80}(?:signal[ \\t]+11|SIGSEGV|signal[ \\t]+6)|sslvpnd[ \\t]+crashed[ \\t]+with[ \\t]+signal[ \\t]+(?:11|6))"
+      case_insensitive: true
+    rationale: "Repeated sslvpnd SIGSEGV (signal 11) or SIGABRT (signal 6) crashes strongly indicate out-of-bounds memory exploitation."
+  - rule_id: "fortios_unauth_super_admin_creation"
+    title: "Unauthorized Local super_admin Account or jsconsole Auth Bypass (CVE-2024-55591)"
+    severity: "critical"
+    mitre_attack_id: "T1078"
+    artifact_ids:
+      - "fortios_admin_audit"
+      - "fortios_syslog"
+    rule_kind: "line_regex"
+    match:
+      pattern: "(?:ui=\"?jsconsole\"?|accprofile=\"?super_admin\"?[^\\r\\n]{0,80}action=\"?Add\"?|action=\"?Add\"?[^\\r\\n]{0,80}accprofile=\"?super_admin\"?)"
+      case_insensitive: true
+    rationale: "Matches Node.js websocket jsconsole auth bypass and unauthorized creation of local super_admin accounts."
+  - rule_id: "fortios_config_backdoor_field"
+    title: "High-Risk Administrative Login via Local_Process_Access or Suspicious Source"
+    severity: "high"
+    mitre_attack_id: "T1098"
+    artifact_ids:
+      - "fortios_admin_audit"
+      - "fortios_syslog"
+    rule_kind: "field_match"
+    match:
+      field: "user"
+      in_set:
+        - "Local_Process_Access"
+        - "jsconsole_admin"
+      case_insensitive: true
+    rationale: "Flags administrative events executed under Local_Process_Access or rogue jsconsole_admin identifiers."
+
+step_6_escalation_decision:
+  escalate_on_severities:
+    - "high"
+    - "critical"
+  cisa_reporting_guidance:
+    - "ESCALATE IMMEDIATELY TO INCIDENT RESPONSE (IR) AND FORTINET TAC if verdict is SUSPICIOUS_ESCALATE_IR."
+    - "Treat appliance configs and stored secrets as compromised, capture vendor DFIR diagnostics, and plan a clean factory-reset rebuild."
+  clean_clearance_criteria:
+    - "All three required FortiOS exports (fortios_syslog.log, fortios_crashlog.txt, fortios_admin_audit.log) are present and clean of crashlog/super_admin IOCs."
+    - "Proceed with firmware upgrade and trusted-host hardening within the 72-hour BOD 26-04 SLA."

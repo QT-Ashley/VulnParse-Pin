@@ -202,7 +202,7 @@ def _is_readonly_subcommand(args: Any) -> bool:
         return bool(explicit)
     cmd = str(getattr(args, "command", "") or "").strip().lower()
     action = str(getattr(args, "action", "") or "").strip().lower()
-    if cmd in {"export", "diff", "simulate", "verify"}:
+    if cmd in {"export", "diff", "simulate", "verify", "ui"}:
         return True
     if cmd == "assets" and action == "audit":
         return True
@@ -214,20 +214,21 @@ def _is_readonly_subcommand(args: Any) -> bool:
 
 
 def _is_ro_fs_error(exc: BaseException | None) -> bool:
-    """Return True strictly for read-only/permission OS errors (PermissionError, EACCES, EROFS)."""
+    """Return True strictly for genuine OS read-only/permission errors (EACCES, EROFS, EPERM), never security PermissionErrors with errno=None."""
     if exc is None:
         return False
-    if isinstance(exc, PermissionError):
-        return True
-    if isinstance(exc, OSError) and exc.errno in (errno.EACCES, errno.EROFS):
+    if isinstance(exc, OSError) and getattr(exc, "errno", None) in (errno.EACCES, errno.EROFS, errno.EPERM):
         return True
     return False
 
 
 def _is_pfh_ro_write_error(exc: BaseException) -> bool:
-    """Return True when a PFH write check failed solely due to read-only/EACCES/EROFS permissions, never symlinks."""
+    """Return True ONLY when a PFH write check failed solely due to read-only/EACCES/EROFS/EPERM write denial, never read denials or security/tamper errors."""
     if isinstance(exc, FilePermissionError):
-        return True
+        msg = str(exc).lower()
+        if "not readable" in msg:
+            return False
+        return "not writable" in msg or _is_ro_fs_error(exc.__cause__)
     if isinstance(exc, FilePathError):
         return _is_ro_fs_error(exc.__cause__)
     return _is_ro_fs_error(exc)
@@ -442,17 +443,29 @@ def initialize_runtime(
     nvdpol_start_y = nvd_policy["start_year"]
     nvdpol_end_y = nvd_policy["end_year"]
     if not bool(getattr(args, "no_nvd", False)):
+        nvd_db_existed = os.path.lexists(str(paths.cache_dir / "nvd_cache.sqlite3"))
         try:
             nvd_cache = NVDFeedCache(ctx)
             nvd_status = "Enabled"
         except (FilePermissionError, FilePathError, OSError) as exc:
             err_lower = str(exc).lower()
-            is_security_reject = (
-                "symlink" in err_lower
-                or "non-regular" in err_lower
-                or "world-writable" in err_lower
+            is_security_reject = any(
+                tok in err_lower
+                for tok in (
+                    "symlink",
+                    "non-regular",
+                    "world-writable",
+                    "signature",
+                    "integrity",
+                    "tamper",
+                    "corrupt",
+                    "unverified",
+                    "nul",
+                    "not readable",
+                    "sidecar",
+                )
             )
-            if is_readonly and not is_security_reject and _is_pfh_ro_write_error(exc):
+            if is_readonly and not nvd_db_existed and not is_security_reject and _is_pfh_ro_write_error(exc):
                 nvd_cache = None
                 nvd_status = "Disabled (read-only cache)"
             else:

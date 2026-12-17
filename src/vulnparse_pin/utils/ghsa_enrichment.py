@@ -8,18 +8,20 @@ Provides enrichment via GHSA vulnerability advisory data.
 Supports both online (GitHub REST API) and offline (local database) modes.
 """
 
-from typing import Dict, Optional, List, Any, Set, Tuple
+from typing import Dict, Iterator, Optional, List, Any, Set, Tuple
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
 import concurrent.futures
 import contextlib
+import errno
 import inspect
 import math
 import os
 import re
 import requests
 import json
+import secrets
 import sqlite3
 import hashlib
 import hmac
@@ -27,10 +29,11 @@ import stat
 import threading
 
 from vulnparse_pin.core.classes.dataclass import RunContext, ScanResult
-from vulnparse_pin.io.pfhandler import FilePathError
+from vulnparse_pin.io.pfhandler import FilePathError, _is_trusted_darwin_root_symlink
 from vulnparse_pin.utils.cvss_utils import compute_cvss_base_score, detect_cvss_exact_version, is_valid_cvss_vector
 from vulnparse_pin.utils.logger import colorize
 from vulnparse_pin.utils.sqlite_hardening import (
+    assert_no_sqlite_journal_sidecars,
     assert_sqlite_regular_non_symlink,
     harden_sqlite_permissions,
     inspect_sqlite_sig_safe,
@@ -62,6 +65,66 @@ _PURL_ECOSYSTEM_ALIASES: Dict[str, str] = {
 }
 
 
+def _normalize_ecosystem(eco: Any) -> str:
+    """Normalize package ecosystem names consistently across PURLs and advisory payloads."""
+    if not isinstance(eco, str):
+        return ""
+    raw = eco.strip().lower()
+    if not raw:
+        return ""
+    return _PURL_ECOSYSTEM_ALIASES.get(raw, raw)
+
+
+def _check_sqlite_no_symlinks(path: Any, *, label: str) -> None:
+    """Fail closed with PermissionError if any path segment or target is a symlink or loop."""
+    raw_str = str(path)
+    if "\x00" in raw_str:
+        raise PermissionError(f"Refusing path containing NUL byte for {label}.")
+    target = Path(raw_str).expanduser()
+    if not target.is_absolute():
+        target = Path(os.getcwd()) / target
+
+    anchor = Path(target.anchor) if target.anchor else Path("/")
+    parts = target.parts[1:] if target.anchor else target.parts
+    cur = anchor
+    for part in parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            cur = cur.parent
+            continue
+        cur = cur / part
+        try:
+            st = os.lstat(cur)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise PermissionError(f"Refusing symlink loop in {label}: {cur}") from exc
+            raise PermissionError(f"Could not inspect {label} for symlinks: {cur}") from exc
+        if stat.S_ISLNK(st.st_mode):
+            darwin_target = _is_trusted_darwin_root_symlink(cur, st)
+            if darwin_target is not None:
+                cur = darwin_target
+                continue
+            raise PermissionError(f"Refusing symlink {label}: {cur}")
+
+
+def _is_ro_mount_error(exc: BaseException) -> bool:
+    """Return True strictly for read-only filesystem/permission errors (never symlink/world-writable/sidecar)."""
+    msg = str(exc).lower()
+    if any(k in msg for k in ("symlink", "non-regular", "world-writable", "not readable", "sidecar")):
+        return False
+    if isinstance(exc, OSError) and getattr(exc, "errno", None) in (errno.EROFS, errno.EACCES, errno.EPERM):
+        return True
+    cause = getattr(exc, "__cause__", None)
+    if isinstance(cause, OSError) and getattr(cause, "errno", None) in (errno.EROFS, errno.EACCES, errno.EPERM):
+        return True
+    if isinstance(exc, sqlite3.OperationalError) and "readonly" in msg:
+        return True
+    return False
+
+
 def parse_purl(purl: Optional[str]) -> Tuple[Optional[str], Optional[str]]:
     """
     Parse a Package URL (PURL) into normalized (ecosystem, package_name).
@@ -79,7 +142,7 @@ def parse_purl(purl: Optional[str]) -> Tuple[Optional[str], Optional[str]]:
     if "/" not in body:
         return None, None
     eco_raw, rest = body.split("/", 1)
-    eco = _PURL_ECOSYSTEM_ALIASES.get(eco_raw.strip().lower(), eco_raw.strip().lower())
+    eco = _normalize_ecosystem(eco_raw)
     if not eco or not rest:
         return None, None
     # Strip version suffix '@...' from the final segment (after namespace if any)
@@ -152,6 +215,7 @@ class GHSAEnrichmentSource:
         self._cve_search_cache: Dict[str, List[Dict[str, Any]]] = {}
         self._lock = threading.Lock()
         self._sqlite_enabled = False
+        self._sqlite_read_only = False
         self._sqlite_path: Optional[str] = None
         self._sqlite_sig_path: Optional[str] = None
         self._sqlite_prune_stats: Dict[str, int] = {
@@ -214,6 +278,89 @@ class GHSAEnrichmentSource:
             "CREATE INDEX IF NOT EXISTS idx_ghsa_pkg_eco_name ON ghsa_package_index(ecosystem, package_name)"
         )
 
+    @contextlib.contextmanager
+    def _open_sqlite_safe(
+        self,
+        *,
+        read_only: bool,
+        secure_create: bool = False,
+    ) -> Iterator[sqlite3.Connection]:
+        """Open GHSA SQLite safely using `?mode=ro` + `PRAGMA query_only = ON` for read operations."""
+        if not self._sqlite_path:
+            raise PermissionError("GHSA SQLite Index path is not initialized.")
+        _check_sqlite_no_symlinks(self._sqlite_path, label="GHSA SQLite Index")
+        assert_sqlite_regular_non_symlink(self._sqlite_path, label="GHSA SQLite Index")
+        assert_no_sqlite_journal_sidecars(
+            self._sqlite_path,
+            label="GHSA SQLite Index",
+            symlink_checker=_check_sqlite_no_symlinks,
+        )
+        if os.name != "nt" and os.path.lexists(self._sqlite_path):
+            st = os.lstat(self._sqlite_path)
+            if bool(st.st_mode & stat.S_IWOTH):
+                raise PermissionError("GHSA SQLite Index is world-writable; refusing to continue.")
+            if (st.st_mode & 0o444) == 0:
+                raise PermissionError(f"GHSA SQLite Index is not readable: {self._sqlite_path}")
+
+        if read_only:
+            abs_path = os.path.abspath(self._sqlite_path)
+            if os.name == "nt":
+                ro_uri = f"{Path(abs_path).as_uri()}?mode=ro"
+            else:
+                ro_uri = f"file:{quote(abs_path)}?mode=ro"
+            conn = sqlite3.connect(ro_uri, uri=True)
+            try:
+                conn.execute("PRAGMA query_only = ON")
+                yield conn
+            finally:
+                conn.close()
+            return
+
+        if self._sqlite_read_only:
+            raise PermissionError("GHSA SQLite Index is read-only; refusing write connection.")
+        with open_sqlite_connection(self._sqlite_path, secure_create=secure_create) as conn:
+            yield conn
+
+    def _verify_existing_readonly(self, db_path: Path, sig_path: str) -> None:
+        """Verify an existing signed GHSA SQLite cache on a read-only mount without writes or chmod."""
+        self._sqlite_read_only = True
+        _check_sqlite_no_symlinks(db_path, label="GHSA SQLite Index")
+        _check_sqlite_no_symlinks(sig_path, label="GHSA SQLite Signature")
+        assert_sqlite_regular_non_symlink(db_path, label="GHSA SQLite Index")
+        assert_sqlite_regular_non_symlink(sig_path, label="GHSA SQLite Signature")
+        assert_no_sqlite_journal_sidecars(
+            db_path,
+            label="GHSA SQLite Index",
+            symlink_checker=_check_sqlite_no_symlinks,
+        )
+        if os.name != "nt":
+            st_db = os.lstat(str(db_path))
+            if stat.S_ISLNK(st_db.st_mode):
+                raise PermissionError(f"Refusing symlink GHSA SQLite Index: {db_path}")
+            if not stat.S_ISREG(st_db.st_mode):
+                raise PermissionError(f"Refusing non-regular GHSA SQLite Index: {db_path}")
+            if bool(st_db.st_mode & stat.S_IWOTH):
+                raise PermissionError("GHSA SQLite Index is world-writable; refusing to continue.")
+            if (st_db.st_mode & 0o444) == 0:
+                raise PermissionError(f"GHSA SQLite Index is not readable: {db_path}")
+        if not self._sqlite_verify_signature():
+            self._sqlite_enabled = False
+            self._sqlite_path = None
+            self._sqlite_sig_path = None
+            raise PermissionError(
+                "GHSA SQLite signature verification failed on read-only cache; refusing unverified data."
+            )
+        try:
+            with self._open_sqlite_safe(read_only=True) as conn:
+                row = conn.execute("PRAGMA quick_check").fetchone()
+                if not row or str(row[0]).lower() != "ok":
+                    raise sqlite3.DatabaseError("PRAGMA quick_check failed")
+        except (OSError, sqlite3.DatabaseError) as exc:
+            self._sqlite_enabled = False
+            self._sqlite_path = None
+            self._sqlite_sig_path = None
+            raise PermissionError(f"GHSA SQLite integrity check failed on read-only cache: {exc}") from exc
+
     def _init_sqlite_index(self) -> None:
         """Initialize optional GHSA SQLite index for warm-run CVE & package/PURL lookups."""
         try:
@@ -224,53 +371,113 @@ class GHSAEnrichmentSource:
 
             db_path = Path(cache_dir) / "ghsa_cache.sqlite3"
             sig_path = f"{db_path}.sig.json"
+            _check_sqlite_no_symlinks(db_path, label="GHSA SQLite Index")
+            _check_sqlite_no_symlinks(sig_path, label="GHSA SQLite Signature")
             assert_sqlite_regular_non_symlink(db_path, label="GHSA SQLite Index")
             assert_sqlite_regular_non_symlink(sig_path, label="GHSA SQLite Signature")
+            assert_no_sqlite_journal_sidecars(
+                db_path,
+                label="GHSA SQLite Index",
+                symlink_checker=_check_sqlite_no_symlinks,
+            )
             db_existed = os.path.lexists(str(db_path))
 
-            if not db_existed:
-                db_path = Path(
-                    self.ctx.pfh.ensure_writable_file(
-                        db_path,
-                        label="GHSA SQLite Index",
-                        create_parents=True,
-                        overwrite=False,
-                    )
-                )
-            else:
-                assert_sqlite_regular_non_symlink(db_path, label="GHSA SQLite Index")
-                if not os.access(db_path, os.W_OK):
-                    raise PermissionError(
-                        f"GHSA SQLite index is not writable: {self.ctx.pfh.format_for_log(db_path)}"
-                    )
+            if db_existed:
+                if os.name != "nt":
+                    st_db = os.lstat(str(db_path))
+                    if stat.S_ISLNK(st_db.st_mode):
+                        raise PermissionError(f"Refusing symlink GHSA SQLite Index: {db_path}")
+                    if not stat.S_ISREG(st_db.st_mode):
+                        raise PermissionError(f"Refusing non-regular GHSA SQLite Index: {db_path}")
+                    if bool(st_db.st_mode & stat.S_IWOTH):
+                        raise PermissionError("GHSA SQLite Index is world-writable; refusing to continue.")
+                    if (st_db.st_mode & 0o444) == 0:
+                        raise PermissionError(f"GHSA SQLite Index is not readable: {db_path}")
+                self.ctx.pfh.ensure_readable_file(db_path, label="GHSA SQLite Index")
+                is_ro = (not os.access(db_path, os.W_OK)) or (not os.access(db_path.parent, os.W_OK))
+                if not is_ro and os.name == "posix":
+                    try:
+                        st_dir = os.lstat(str(db_path.parent))
+                        if (st_db.st_mode & 0o222) == 0 or (st_dir.st_mode & 0o222) == 0:
+                            is_ro = True
+                    except OSError:
+                        is_ro = True
+                self._sqlite_enabled = True
+                self._sqlite_path = str(db_path)
+                self._sqlite_sig_path = sig_path
+                self._sqlite_read_only = is_ro
 
+                if is_ro:
+                    self._verify_existing_readonly(db_path, sig_path)
+                    self.ctx.logger.debug(
+                        f"GHSA SQLite index enabled (read-only) at {self.ctx.pfh.format_for_log(db_path)}"
+                    )
+                    return
+
+                try:
+                    self._sqlite_harden_permissions()
+                    if not self._sqlite_verify_signature():
+                        self.ctx.logger.warning(
+                            "GHSA SQLite signature verification failed; quarantining and rebuilding index."
+                        )
+                        self._sqlite_quarantine_and_reset()
+                    else:
+                        try:
+                            with self._open_sqlite_safe(read_only=False, secure_create=False) as conn:
+                                with conn:
+                                    self._ensure_ghsa_schema(conn)
+                                    ic_row = conn.execute("PRAGMA integrity_check").fetchone()
+                                    if not ic_row or str(ic_row[0]).lower() != "ok":
+                                        raise sqlite3.DatabaseError("PRAGMA integrity_check failed")
+                        except sqlite3.DatabaseError as db_exc:
+                            if _is_ro_mount_error(db_exc):
+                                raise
+                            self._sqlite_enabled = False
+                            self._sqlite_path = None
+                            self._sqlite_sig_path = None
+                            raise PermissionError(
+                                f"GHSA SQLite integrity check failed despite matching signature: {db_exc}"
+                            ) from db_exc
+                    self._sqlite_harden_permissions()
+                    self._sqlite_prune()
+                    # Re-sign after all schema operations so the sig reflects the
+                    # post-init file state (schema-DDL no-ops can touch SQLite header bytes).
+                    self._sqlite_write_signature()
+                except (PermissionError, OSError, sqlite3.OperationalError) as rw_exc:
+                    if _is_ro_mount_error(rw_exc):
+                        self._verify_existing_readonly(db_path, sig_path)
+                        self.ctx.logger.debug(
+                            f"GHSA SQLite index enabled (read-only) at {self.ctx.pfh.format_for_log(db_path)}"
+                        )
+                        return
+                    raise
+
+                self.ctx.logger.debug(
+                    f"GHSA SQLite index enabled at {self.ctx.pfh.format_for_log(db_path)}"
+                )
+                return
+
+            db_path = Path(
+                self.ctx.pfh.ensure_writable_file(
+                    db_path,
+                    label="GHSA SQLite Index",
+                    create_parents=True,
+                    overwrite=False,
+                )
+            )
+            _check_sqlite_no_symlinks(db_path, label="GHSA SQLite Index")
             self._sqlite_enabled = True
+            self._sqlite_read_only = False
             self._sqlite_path = str(db_path)
             self._sqlite_sig_path = sig_path
 
-            if db_existed:
-                self._sqlite_harden_permissions()
-                if not self._sqlite_verify_signature():
-                    self.ctx.logger.warning(
-                        "GHSA SQLite signature verification failed; quarantining and rebuilding index."
-                    )
-                    self._sqlite_quarantine_and_reset()
-                else:
-                    with open_sqlite_connection(db_path, secure_create=False) as conn:
-                        with conn:
-                            self._ensure_ghsa_schema(conn)
-                            conn.execute("PRAGMA integrity_check")
-            else:
-                with open_sqlite_connection(db_path, secure_create=True) as conn:
-                    with conn:
-                        self._ensure_ghsa_schema(conn)
-                        conn.execute("PRAGMA integrity_check")
+            with self._open_sqlite_safe(read_only=False, secure_create=True) as conn:
+                with conn:
+                    self._ensure_ghsa_schema(conn)
+                    conn.execute("PRAGMA integrity_check")
 
             self._sqlite_harden_permissions()
             self._sqlite_prune()
-
-            # Re-sign after all schema operations so the sig reflects the
-            # post-init file state (schema-DDL no-ops can touch SQLite header bytes).
             self._sqlite_write_signature()
 
             self.ctx.logger.debug(
@@ -280,6 +487,7 @@ class GHSAEnrichmentSource:
             raise
         except (OSError, sqlite3.DatabaseError, ValueError, TypeError, AttributeError) as e:
             self._sqlite_enabled = False
+            self._sqlite_read_only = False
             self._sqlite_path = None
             self._sqlite_sig_path = None
             self.ctx.logger.warning(f"GHSA SQLite index disabled (init failed): {e}")
@@ -388,13 +596,15 @@ class GHSAEnrichmentSource:
         """Prune stale and excess GHSA SQLite rows per retention policy."""
         if not self._sqlite_enabled or not self._sqlite_path:
             return
+        if self._sqlite_read_only:
+            raise PermissionError("GHSA SQLite Index is read-only; refusing prune.")
 
         policy = self._sqlite_cache_policy()
         max_age_hours = policy["max_age_hours"]
         max_rows = policy["max_rows"]
 
         try:
-            with contextlib.closing(sqlite3.connect(self._sqlite_path)) as conn:
+            with self._open_sqlite_safe(read_only=False) as conn:
                 with conn:
                     before_changes = conn.total_changes
                     if max_age_hours > 0:
@@ -449,12 +659,17 @@ class GHSAEnrichmentSource:
                 self._sqlite_prune_stats["cap_deleted"],
                 self._sqlite_prune_stats["last_row_count"],
             )
+        except PermissionError:
+            raise
         except (OSError, sqlite3.DatabaseError, ValueError, TypeError) as e:
             self.ctx.logger.warning(f"GHSA SQLite prune failed; continuing without prune: {e}")
 
     def _sqlite_harden_permissions(self) -> None:
         if not self._sqlite_path:
             return
+        if self._sqlite_read_only:
+            raise PermissionError("GHSA SQLite Index is read-only; refusing chmod.")
+        _check_sqlite_no_symlinks(self._sqlite_path, label="GHSA SQLite Index")
         harden_sqlite_permissions(
             self.ctx.pfh,
             self._sqlite_path,
@@ -466,6 +681,8 @@ class GHSAEnrichmentSource:
     def _sqlite_compute_digest(self) -> Optional[str]:
         if not self._sqlite_path:
             return None
+        _check_sqlite_no_symlinks(self._sqlite_path, label="GHSA SQLite Index")
+        assert_sqlite_regular_non_symlink(self._sqlite_path, label="GHSA SQLite Index")
         digest = hashlib.sha256()
         with self.ctx.pfh.open_for_read(self._sqlite_path, mode="rb", label="GHSA SQLite Index", log=False) as f:
             for chunk in iter(lambda: f.read(1024 * 1024), b""):
@@ -475,6 +692,13 @@ class GHSAEnrichmentSource:
     def _sqlite_write_signature(self) -> None:
         if not self._sqlite_enabled or not self._sqlite_path or not self._sqlite_sig_path:
             return
+        if self._sqlite_read_only:
+            raise PermissionError("GHSA SQLite Index is read-only; refusing signature write.")
+        assert_no_sqlite_journal_sidecars(
+            self._sqlite_path,
+            label="GHSA SQLite Index",
+            symlink_checker=_check_sqlite_no_symlinks,
+        )
         digest = self._sqlite_compute_digest()
         if not digest:
             return
@@ -491,24 +715,76 @@ class GHSAEnrichmentSource:
             "updated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
             "schema": 1,
         }
-        sig_path = self.ctx.pfh.ensure_writable_file(
-            self._sqlite_sig_path,
-            label="GHSA SQLite Signature",
-            create_parents=True,
-            overwrite=True,
+        _check_sqlite_no_symlinks(self._sqlite_sig_path, label="GHSA SQLite Signature")
+        assert_sqlite_regular_non_symlink(self._sqlite_sig_path, label="GHSA SQLite Signature")
+        sig_path = Path(
+            self.ctx.pfh.ensure_writable_file(
+                self._sqlite_sig_path,
+                label="GHSA SQLite Signature",
+                create_parents=True,
+                overwrite=True,
+            )
         )
-        with self.ctx.pfh.open_for_write(sig_path, mode="w", encoding="utf-8", label="GHSA SQLite Signature") as f:
-            json.dump(payload, f, indent=2)
-        if os.name != "nt":
+        _check_sqlite_no_symlinks(sig_path, label="GHSA SQLite Signature")
+        assert_sqlite_regular_non_symlink(sig_path, label="GHSA SQLite Signature")
+        serialized = json.dumps(payload, indent=2, allow_nan=False)
+        if os.name == "posix":
+            tmp_path = sig_path.with_name(f".{sig_path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp")
+            _check_sqlite_no_symlinks(tmp_path, label="GHSA SQLite Signature Temp")
+            open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+            if hasattr(os, "O_NOFOLLOW"):
+                open_flags |= os.O_NOFOLLOW
+            fd = os.open(str(tmp_path), open_flags, 0o600)
             try:
-                os.chmod(sig_path, 0o600)
-            except OSError:
-                pass
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    raise PermissionError(f"Refusing non-regular GHSA SQLite Signature temp file: {tmp_path}")
+                if hasattr(os, "fchmod"):
+                    os.fchmod(fd, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    fd = -1
+                    f.write(serialized)
+                    f.flush()
+                os.replace(str(tmp_path), str(sig_path))
+            except BaseException:
+                if fd >= 0:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                try:
+                    os.unlink(str(tmp_path))
+                except OSError:
+                    pass
+                raise
+        else:
+            with self.ctx.pfh.open_for_write(
+                sig_path,
+                mode="w",
+                encoding="utf-8",
+                label="GHSA SQLite Signature",
+            ) as f:
+                f.write(serialized)
 
     def _sqlite_verify_signature(self) -> bool:
         """Return False when signature is missing, downgraded, tampered, or corrupt."""
         if not self._sqlite_enabled or not self._sqlite_path:
             return False
+        _check_sqlite_no_symlinks(self._sqlite_path, label="GHSA SQLite Index")
+        assert_sqlite_regular_non_symlink(self._sqlite_path, label="GHSA SQLite Index")
+        assert_no_sqlite_journal_sidecars(
+            self._sqlite_path,
+            label="GHSA SQLite Index",
+            symlink_checker=_check_sqlite_no_symlinks,
+        )
+        if os.name != "nt" and os.path.lexists(self._sqlite_path):
+            st_db = os.lstat(self._sqlite_path)
+            if bool(st_db.st_mode & stat.S_IWOTH):
+                raise PermissionError("GHSA SQLite Index is world-writable; refusing to continue.")
+            if (st_db.st_mode & 0o444) == 0:
+                raise PermissionError(f"GHSA SQLite Index is not readable: {self._sqlite_path}")
+        if self._sqlite_sig_path:
+            _check_sqlite_no_symlinks(self._sqlite_sig_path, label="GHSA SQLite Signature")
         if not inspect_sqlite_sig_safe(self._sqlite_sig_path, label="GHSA SQLite Signature"):
             return False
         try:
@@ -537,7 +813,8 @@ class GHSAEnrichmentSource:
                 return False
             return hmac.compare_digest(expected_sig, current_sig)
         except PermissionError as exc:
-            if "symlink" in str(exc).lower() or "non-regular" in str(exc).lower():
+            msg = str(exc).lower()
+            if any(k in msg for k in ("symlink", "non-regular", "world-writable", "not readable", "sidecar")):
                 raise
             return False
         except (OSError, ValueError, TypeError, json.JSONDecodeError):
@@ -545,17 +822,39 @@ class GHSAEnrichmentSource:
 
     def _sqlite_quarantine_and_reset(self) -> None:
         """Rename tampered files and rebuild a clean empty index."""
+        if self._sqlite_read_only:
+            raise PermissionError("GHSA SQLite Index is read-only; refusing quarantine or reset.")
+        if self._sqlite_path:
+            assert_no_sqlite_journal_sidecars(
+                self._sqlite_path,
+                label="GHSA SQLite Index",
+                symlink_checker=_check_sqlite_no_symlinks,
+            )
         ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        try:
-            if self._sqlite_path and os.path.lexists(self._sqlite_path):
-                os.replace(self._sqlite_path, f"{self._sqlite_path}.tampered.{ts}")
-            if self._sqlite_sig_path and os.path.lexists(self._sqlite_sig_path):
-                os.replace(self._sqlite_sig_path, f"{self._sqlite_sig_path}.tampered.{ts}")
-        except OSError:
-            pass
+        suffix = f"{ts}.{os.getpid()}.{secrets.token_hex(6)}"
+        for src_path, lbl in (
+            (self._sqlite_path, "GHSA SQLite Index"),
+            (self._sqlite_sig_path, "GHSA SQLite Signature"),
+        ):
+            if not src_path or not os.path.lexists(src_path):
+                continue
+            parent_dir = Path(src_path).parent
+            _check_sqlite_no_symlinks(parent_dir, label=f"{lbl} Parent Directory")
+            _check_sqlite_no_symlinks(src_path, label=lbl)
+            assert_sqlite_regular_non_symlink(src_path, label=lbl)
+            dst_path = f"{src_path}.tampered.{suffix}"
+            _check_sqlite_no_symlinks(dst_path, label=f"{lbl} Quarantine Destination")
+            if os.path.lexists(dst_path):
+                assert_sqlite_regular_non_symlink(dst_path, label=f"{lbl} Quarantine Destination")
+            try:
+                os.replace(src_path, dst_path)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                raise PermissionError(f"{lbl} quarantine move failed: {exc}") from exc
         if not self._sqlite_path:
             return
-        with open_sqlite_connection(self._sqlite_path, secure_create=True) as conn:
+        with self._open_sqlite_safe(read_only=False, secure_create=True) as conn:
             with conn:
                 self._ensure_ghsa_schema(conn)
         self._sqlite_harden_permissions()
@@ -574,17 +873,22 @@ class GHSAEnrichmentSource:
         if not self._sqlite_enabled or not self._sqlite_path:
             return False
         if not self._sqlite_verify_signature():
+            if self._sqlite_read_only:
+                raise PermissionError(
+                    "GHSA SQLite signature verification failed on read-only cache; refusing unverified data."
+                )
             self.ctx.logger.warning(
                 "GHSA SQLite signature check failed during row-count; quarantining and rebuilding."
             )
             self._sqlite_quarantine_and_reset()
             return False
         try:
-            with contextlib.closing(sqlite3.connect(self._sqlite_path)) as conn:
-                with conn:
-                    cve_count = conn.execute("SELECT COUNT(*) FROM ghsa_cve_index").fetchone()[0]
-                    pkg_count = conn.execute("SELECT COUNT(*) FROM ghsa_package_index").fetchone()[0]
+            with self._open_sqlite_safe(read_only=True) as conn:
+                cve_count = conn.execute("SELECT COUNT(*) FROM ghsa_cve_index").fetchone()[0]
+                pkg_count = conn.execute("SELECT COUNT(*) FROM ghsa_package_index").fetchone()[0]
             return (cve_count + pkg_count) > 0
+        except PermissionError:
+            raise
         except (OSError, sqlite3.DatabaseError):
             return False
 
@@ -594,6 +898,10 @@ class GHSAEnrichmentSource:
             return set(target_cves)
 
         if not self._sqlite_verify_signature():
+            if self._sqlite_read_only:
+                raise PermissionError(
+                    "GHSA SQLite signature verification failed on read-only cache; refusing unverified data."
+                )
             self.ctx.logger.warning(
                 "GHSA SQLite signature check failed during hydrate; quarantining and rebuilding."
             )
@@ -608,15 +916,14 @@ class GHSAEnrichmentSource:
 
         try:
             all_rows: List[Tuple[str, str]] = []
-            with contextlib.closing(sqlite3.connect(self._sqlite_path)) as conn:
-                with conn:
-                    batch = list(valid_targets)
-                    for i in range(0, len(batch), _SQLITE_CHUNK_SIZE):
-                        chunk = batch[i:i + _SQLITE_CHUNK_SIZE]
-                        placeholders = ",".join("?" for _ in chunk)
-                        sql = f"SELECT cve_id, advisory_json FROM ghsa_cve_index WHERE cve_id IN ({placeholders})"
-                        rows = conn.execute(sql, tuple(chunk)).fetchall()
-                        all_rows.extend(rows)
+            with self._open_sqlite_safe(read_only=True) as conn:
+                batch = list(valid_targets)
+                for i in range(0, len(batch), _SQLITE_CHUNK_SIZE):
+                    chunk = batch[i:i + _SQLITE_CHUNK_SIZE]
+                    placeholders = ",".join("?" for _ in chunk)
+                    sql = f"SELECT cve_id, advisory_json FROM ghsa_cve_index WHERE cve_id IN ({placeholders})"
+                    rows = conn.execute(sql, tuple(chunk)).fetchall()
+                    all_rows.extend(rows)
 
             for cve_id, advisory_json in all_rows:
                 try:
@@ -630,7 +937,9 @@ class GHSAEnrichmentSource:
                 self.ctx.logger.debug(
                     f"GHSA SQLite warm-hit: hydrated={len(all_rows)} unresolved={len(unresolved)}"
                 )
-        except Exception as e:
+        except PermissionError:
+            raise
+        except (OSError, sqlite3.DatabaseError, ValueError, TypeError) as e:
             self.ctx.logger.warning(f"GHSA SQLite hydrate failed; falling back to JSON source parse: {e}")
 
         return unresolved
@@ -693,7 +1002,7 @@ class GHSAEnrichmentSource:
         out: List[Tuple[str, str]] = []
         pkg_name = advisory.get("package_name")
         if isinstance(pkg_name, str) and pkg_name.strip():
-            eco = str(advisory.get("ecosystem") or "").strip().lower()
+            eco = _normalize_ecosystem(advisory.get("ecosystem"))
             out.append((eco, pkg_name.strip().lower()))
 
         affected = advisory.get("affected")
@@ -705,7 +1014,7 @@ class GHSAEnrichmentSource:
                 if not isinstance(package, dict):
                     continue
                 name = package.get("name")
-                eco = str(package.get("ecosystem") or "").strip().lower()
+                eco = _normalize_ecosystem(package.get("ecosystem"))
                 if isinstance(name, str) and name.strip():
                     out.append((eco, name.strip().lower()))
                 purl = package.get("purl")
@@ -767,7 +1076,11 @@ class GHSAEnrichmentSource:
         rows: List[Tuple[str, str, str, str]],
         package_rows: Optional[List[Tuple[Any, ...]]] = None,
     ) -> None:
-        if not self._sqlite_enabled or not self._sqlite_path or (not rows and not package_rows):
+        if not self._sqlite_enabled or not self._sqlite_path:
+            return
+        if self._sqlite_read_only:
+            raise PermissionError("GHSA SQLite Index is read-only; refusing write operation.")
+        if not rows and not package_rows:
             return
         if not self._sqlite_verify_signature():
             self.ctx.logger.warning(
@@ -775,7 +1088,7 @@ class GHSAEnrichmentSource:
             )
             self._sqlite_quarantine_and_reset()
         try:
-            with contextlib.closing(sqlite3.connect(self._sqlite_path)) as conn:
+            with self._open_sqlite_safe(read_only=False) as conn:
                 with conn:
                     if rows:
                         conn.executemany(
@@ -809,6 +1122,8 @@ class GHSAEnrichmentSource:
                         )
             self._sqlite_prune()
             self._sqlite_write_signature()
+        except PermissionError:
+            raise
         except (OSError, sqlite3.DatabaseError) as e:
             self.ctx.logger.warning(f"GHSA SQLite upsert failed; continuing with in-memory index only: {e}")
 
@@ -817,6 +1132,7 @@ class GHSAEnrichmentSource:
         *,
         target_packages: Optional[Set[str]] = None,
         target_purls: Optional[Set[str]] = None,
+        target_ecosystem_packages: Optional[Set[Tuple[str, str]]] = None,
     ) -> int:
         """Hydrate ghsa_by_package & ghsa_by_ecosystem_package from SQLite ghsa_package_index."""
         if not self._sqlite_enabled or not self._sqlite_path:
@@ -833,11 +1149,21 @@ class GHSAEnrichmentSource:
                 pkg_names.add(name)
                 if eco:
                     eco_pkg_pairs.add((eco, name))
+        for raw_eco, raw_pkg in target_ecosystem_packages or set():
+            eco_n = _normalize_ecosystem(raw_eco)
+            pkg_n = str(raw_pkg or "").strip().lower()
+            if eco_n and pkg_n:
+                pkg_names.add(pkg_n)
+                eco_pkg_pairs.add((eco_n, pkg_n))
 
         if not pkg_names and not eco_pkg_pairs:
             return 0
 
         if not self._sqlite_verify_signature():
+            if self._sqlite_read_only:
+                raise PermissionError(
+                    "GHSA SQLite signature verification failed on read-only cache; refusing unverified data."
+                )
             self.ctx.logger.warning(
                 "GHSA SQLite signature check failed during package hydrate; quarantining and rebuilding."
             )
@@ -848,23 +1174,22 @@ class GHSAEnrichmentSource:
         try:
             all_rows: List[Tuple[Any, ...]] = []
             batch = sorted(pkg_names)
-            with contextlib.closing(sqlite3.connect(self._sqlite_path)) as conn:
-                with conn:
-                    for i in range(0, len(batch), _SQLITE_CHUNK_SIZE):
-                        chunk = batch[i:i + _SQLITE_CHUNK_SIZE]
-                        placeholders = ",".join("?" for _ in chunk)
-                        sql = (
-                            "SELECT ecosystem, package_name, advisory_id, cve_id, "
-                            "cvss_score, cvss_vector, severity, summary, advisory_json "
-                            f"FROM ghsa_package_index WHERE LOWER(package_name) IN ({placeholders})"
-                        )
-                        all_rows.extend(conn.execute(sql, tuple(chunk)).fetchall())
+            with self._open_sqlite_safe(read_only=True) as conn:
+                for i in range(0, len(batch), _SQLITE_CHUNK_SIZE):
+                    chunk = batch[i:i + _SQLITE_CHUNK_SIZE]
+                    placeholders = ",".join("?" for _ in chunk)
+                    sql = (
+                        "SELECT ecosystem, package_name, advisory_id, cve_id, "
+                        "cvss_score, cvss_vector, severity, summary, advisory_json "
+                        f"FROM ghsa_package_index WHERE LOWER(package_name) IN ({placeholders})"
+                    )
+                    all_rows.extend(conn.execute(sql, tuple(chunk)).fetchall())
 
+            target_pkg_names_lower = {str(p).strip().lower() for p in (target_packages or set()) if p}
             for eco, pkg_name, adv_id, cve_id, cvss_score, cvss_vector, severity, summary, adv_json in all_rows:
-                eco_norm = str(eco or "").strip().lower()
+                eco_norm = _normalize_ecosystem(eco)
                 pkg_norm = str(pkg_name or "").strip().lower()
-                target_pkg_names_lower = {str(p).strip().lower() for p in (target_packages or set()) if p}
-                if eco_pkg_pairs and eco_norm and (eco_norm, pkg_norm) not in eco_pkg_pairs and pkg_norm not in target_pkg_names_lower:
+                if eco_pkg_pairs and (eco_norm, pkg_norm) not in eco_pkg_pairs and pkg_norm not in target_pkg_names_lower:
                     continue
                 advisory: Optional[Dict[str, Any]] = None
                 if isinstance(adv_json, str) and adv_json:
@@ -894,7 +1219,9 @@ class GHSAEnrichmentSource:
                     if not any(self._advisory_id(a) == adv_id for a in eco_list):
                         eco_list.append(advisory)
                 hydrated += 1
-        except Exception as e:
+        except PermissionError:
+            raise
+        except (OSError, sqlite3.DatabaseError, ValueError, TypeError) as e:
             self.ctx.logger.warning(f"GHSA SQLite package hydrate failed: {e}")
 
         return hydrated
@@ -902,12 +1229,16 @@ class GHSAEnrichmentSource:
     def _sqlite_clear(self) -> None:
         if not self._sqlite_enabled or not self._sqlite_path:
             return
+        if self._sqlite_read_only:
+            raise PermissionError("GHSA SQLite Index is read-only; refusing clear.")
         try:
-            with contextlib.closing(sqlite3.connect(self._sqlite_path)) as conn:
+            with self._open_sqlite_safe(read_only=False) as conn:
                 with conn:
                     conn.execute("DELETE FROM ghsa_cve_index")
                     conn.execute("DELETE FROM ghsa_package_index")
             self._sqlite_write_signature()
+        except PermissionError:
+            raise
         except (OSError, sqlite3.DatabaseError) as e:
             self.ctx.logger.warning(f"GHSA SQLite reset failed: {e}")
 
@@ -926,17 +1257,23 @@ class GHSAEnrichmentSource:
             return False
         return parts[1].isdigit() and len(parts[1]) == 4 and parts[2].isdigit() and len(parts[2]) >= 4
 
-    @staticmethod
-    def _extract_cves(advisory: Dict[str, Any]) -> List[str]:
+    @classmethod
+    def _extract_cves(cls, advisory: Dict[str, Any]) -> List[str]:
+        if not isinstance(advisory, dict):
+            return []
         out: List[str] = []
-        cve = advisory.get("cve") or advisory.get("cve_id")
-        if isinstance(cve, str) and cve.strip().upper().startswith("CVE-"):
-            out.append(cve.strip().upper())
-        aliases = advisory.get("aliases")
-        if isinstance(aliases, list):
-            for alias in aliases:
-                if isinstance(alias, str) and alias.strip().upper().startswith("CVE-"):
-                    out.append(alias.strip().upper())
+        candidates: List[Any] = []
+        for key in ("cve", "cve_id", "id", "cves", "aliases", "related", "upstream"):
+            vals = advisory.get(key)
+            if isinstance(vals, str):
+                candidates.append(vals)
+            elif isinstance(vals, (list, tuple, set)):
+                candidates.extend(vals)
+        for item in candidates:
+            if isinstance(item, str):
+                norm = item.strip().upper()
+                if norm.startswith("CVE-") and cls._is_valid_cve_id(norm):
+                    out.append(norm)
         # Preserve order while deduplicating
         return list(dict.fromkeys(out))
 
@@ -1226,13 +1563,17 @@ class GHSAEnrichmentSource:
         if not pkg_name:
             return []
 
-        if eco and (eco, pkg_name) in self.ghsa_by_ecosystem_package:
-            return list(self.ghsa_by_ecosystem_package[(eco, pkg_name)])
-
-        if self._sqlite_enabled:
-            self._sqlite_hydrate_packages(target_purls={purl})
-            if eco and (eco, pkg_name) in self.ghsa_by_ecosystem_package:
+        if eco:
+            if (eco, pkg_name) in self.ghsa_by_ecosystem_package:
                 return list(self.ghsa_by_ecosystem_package[(eco, pkg_name)])
+            if self._sqlite_enabled:
+                self._sqlite_hydrate_packages(target_purls={purl})
+                if (eco, pkg_name) in self.ghsa_by_ecosystem_package:
+                    return list(self.ghsa_by_ecosystem_package[(eco, pkg_name)])
+            return []
+
+        if self._sqlite_enabled and not any(str(k).strip().lower() == pkg_name for k in self.ghsa_by_package):
+            self._sqlite_hydrate_packages(target_packages={pkg_name})
 
         matched: List[Dict[str, Any]] = []
         for k, advs in self.ghsa_by_package.items():
@@ -1246,6 +1587,16 @@ class GHSAEnrichmentSource:
 
         purl = getattr(finding, "package_purl", None)
         if isinstance(purl, str) and purl.strip():
+            eco, pkg_name = parse_purl(purl)
+            if eco:
+                if pkg_name:
+                    for advisory in self.lookup_by_purl(purl):
+                        aid = self._advisory_id(advisory)
+                        if aid in seen_ids:
+                            continue
+                        seen_ids.add(aid)
+                        matched.append(advisory)
+                return matched
             for advisory in self.lookup_by_purl(purl):
                 aid = self._advisory_id(advisory)
                 if aid in seen_ids:
@@ -1255,7 +1606,24 @@ class GHSAEnrichmentSource:
             if matched:
                 return matched
 
+        explicit_eco = _normalize_ecosystem(
+            getattr(finding, "ecosystem", None) or getattr(finding, "package_ecosystem", None)
+        )
         tokens = self._extract_package_tokens_from_finding(finding)
+        if explicit_eco:
+            if self._sqlite_enabled and tokens:
+                self._sqlite_hydrate_packages(
+                    target_ecosystem_packages={(explicit_eco, tok) for tok in tokens}
+                )
+            for token in sorted(tokens):
+                for advisory in self.ghsa_by_ecosystem_package.get((explicit_eco, token), []):
+                    aid = self._advisory_id(advisory)
+                    if aid in seen_ids:
+                        continue
+                    seen_ids.add(aid)
+                    matched.append(advisory)
+            return matched
+
         if (not self.ghsa_by_package) and self._sqlite_enabled and tokens:
             self._sqlite_hydrate_packages(target_packages=tokens)
 
@@ -1268,7 +1636,7 @@ class GHSAEnrichmentSource:
             if key and isinstance(advisories, list):
                 pkg_lookup.setdefault(key, []).extend(a for a in advisories if isinstance(a, dict))
 
-        for token in tokens:
+        for token in sorted(tokens):
             for advisory in pkg_lookup.get(token, []):
                 aid = str(advisory.get("id") or advisory.get("ghsa_id") or "")
                 if aid and aid in seen_ids:
@@ -1488,6 +1856,8 @@ class GHSAEnrichmentSource:
             )
             return True
 
+        except PermissionError:
+            raise
         except (IOError, json.JSONDecodeError) as e:
             self.ctx.logger.warning(f"GHSA database load failed: {e}")
             return False
@@ -1513,13 +1883,20 @@ class GHSAEnrichmentSource:
         """
         if not self._is_loaded and not online:
             return None
+
+        finding_cves: Set[str] = {
+            c.strip().upper()
+            for c in (getattr(finding, "cves", None) or [])
+            if isinstance(c, str) and self._is_valid_cve_id(c)
+        }
         
         # Try CVE lookup first (offline or online)
         if by_cve and hasattr(finding, 'cves') and finding.cves:
             for cve in finding.cves:
+                norm_cve = cve.strip().upper() if isinstance(cve, str) else ""
                 # Check offline cache first
-                if cve in self.ghsa_by_cve:
-                    advisories = self.ghsa_by_cve[cve]
+                if norm_cve and norm_cve in self.ghsa_by_cve:
+                    advisories = self.ghsa_by_cve[norm_cve]
                     return {
                         "source": "ghsa",
                         "match_type": "cve",
@@ -1529,8 +1906,8 @@ class GHSAEnrichmentSource:
                     }
                 
                 # Try online lookup if enabled
-                if online and self._is_valid_cve_id(cve):
-                    advisories = self._fetch_advisories_by_cve(cve, timeout=timeout)
+                if online and self._is_valid_cve_id(norm_cve):
+                    advisories = self._fetch_advisories_by_cve(norm_cve, timeout=timeout)
                     if advisories:
                         for advisory in advisories:
                             self._index_advisory(advisory)
@@ -1545,6 +1922,12 @@ class GHSAEnrichmentSource:
         # Package-based lookup scaffolded for v1.2.1+
         if by_package:
             package_advisories = self._lookup_by_package(finding)
+            if finding_cves:
+                package_advisories = [
+                    adv
+                    for adv in package_advisories
+                    if bool(set(self._extract_cves(adv)) & finding_cves)
+                ]
             if package_advisories:
                 return {
                     "source": "ghsa",

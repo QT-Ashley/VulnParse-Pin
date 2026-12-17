@@ -106,6 +106,9 @@ jobs:
           cp -a src/vulnparse_pin/resources/models/corpus/*.json src/vulnparse_pin/resources/models/corpus/*.jsonl /tmp/ml-refresh-bundle/src/vulnparse_pin/resources/models/corpus/
           cp -a examples/validation-reports/*.md examples/validation-reports/*.json examples/validation-reports/*.html /tmp/ml-refresh-bundle/examples/validation-reports/
           test -f /tmp/ml-refresh-bundle/refresh_summary.json
+          test -f /tmp/ml-refresh-bundle/src/vulnparse_pin/resources/models/triage_archetype_v1_core.json
+          test -f /tmp/ml-refresh-bundle/src/vulnparse_pin/resources/models/triage_archetype_v1_core.json.sig.json
+          test -f /tmp/ml-refresh-bundle/src/vulnparse_pin/resources/models/corpus/triage_archetype_reference.jsonl
 
       - name: Upload verified ML refresh bundle
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7

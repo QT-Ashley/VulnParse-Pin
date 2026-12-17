@@ -1200,9 +1200,11 @@ def test_pillar4_scorecard_pinned_dependencies_and_manifest_version_parity(tmp_p
     assert proc_ok.returncode == 0, proc_ok.stderr
 
     # Offline PIP_NO_INDEX=1 mode: verify exact wheel version match, prerelease normalization, and fail-closed mismatches
+    # Real `python -m build` emits the PEP 440-normalized version in wheel filenames (2.2.0-rc1 -> 2.2.0rc1).
+    wheel_version = re.sub(r"[._-]?(alpha|a|beta|b|rc|c|pre|preview)[._-]?([0-9]+)\Z", r"\1\2", __version__)
     wh_ok = tmp_path / "wh_ok"
     wh_ok.mkdir()
-    (wh_ok / f"vulnparse_pin-{__version__}-py3-none-any.whl").write_bytes(b"PK\x05\x06" + b"\x00" * 18)
+    (wh_ok / f"vulnparse_pin-{wheel_version}-py3-none-any.whl").write_bytes(b"PK\x05\x06" + b"\x00" * 18)
     proc_off_ok = subprocess.run(
         [sys.executable, "-c", val_script],
         env={
@@ -1241,7 +1243,7 @@ def test_pillar4_scorecard_pinned_dependencies_and_manifest_version_parity(tmp_p
     (wh_mismatch / "vulnparse_pin-2.1.0-py3-none-any.whl").write_bytes(b"PK\x05\x06" + b"\x00" * 18)
     wh_dup = tmp_path / "wh_dup"
     wh_dup.mkdir()
-    (wh_dup / f"vulnparse_pin-{__version__}-py3-none-any.whl").write_bytes(b"PK\x05\x06" + b"\x00" * 18)
+    (wh_dup / f"vulnparse_pin-{wheel_version}-py3-none-any.whl").write_bytes(b"PK\x05\x06" + b"\x00" * 18)
     (wh_dup / "vulnparse_pin-2.1.0-py3-none-any.whl").write_bytes(b"PK\x05\x06" + b"\x00" * 18)
     wh_empty = tmp_path / "wh_empty"
     wh_empty.mkdir()

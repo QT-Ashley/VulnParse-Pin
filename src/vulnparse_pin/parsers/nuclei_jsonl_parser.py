@@ -52,11 +52,68 @@ def _strip_url_userinfo(raw_url: Optional[str]) -> Optional[str]:
     try:
         parts = urlsplit(text)
     except ValueError:
-        return text
+        scheme, rest = text.split("://", 1)
+        delim_positions = [idx for ch in ("/", "?", "#") if (idx := rest.find(ch)) != -1]
+        auth_end = min(delim_positions) if delim_positions else len(rest)
+        authority = rest[:auth_end]
+        tail = rest[auth_end:]
+        if "@" not in authority:
+            return text
+        host_port = authority.rsplit("@", 1)[1]
+        return f"{scheme}://{host_port}{tail}"
     if not parts.netloc or "@" not in parts.netloc:
         return text
     host_port = parts.netloc.rsplit("@", 1)[1]
     return urlunsplit((parts.scheme, host_port, parts.path, parts.query, parts.fragment))
+
+
+def _safe_parse_url_parts(
+    raw_url: Optional[str],
+) -> tuple[Optional[str], Optional[str], Optional[int]]:
+    """Safely extract (scheme, hostname, port) from a URL, guarding malformed bracketed authorities."""
+    if not raw_url or "://" not in raw_url:
+        return None, None, None
+    try:
+        parsed = urlparse(raw_url)
+    except ValueError:
+        return None, None, None
+    scheme = (parsed.scheme or "").strip().lower() or None
+    try:
+        raw_host = parsed.hostname
+    except ValueError:
+        raw_host = None
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+    host = raw_host.strip() if isinstance(raw_host, str) and raw_host.strip() else None
+    return scheme, host, port
+
+
+def _parse_bare_host_port(raw_host: Optional[str]) -> tuple[Optional[str], Optional[int]]:
+    """Parse a non-URL host[:port] or [ipv6]:port string."""
+    if not raw_host or "://" in raw_host:
+        return None, None
+    text = raw_host.strip()
+    if not text or "/" in text or any(c.isspace() for c in text):
+        return None, None
+    if _is_ip(text):
+        return text, None
+    if text.startswith("[") and "]" in text:
+        inner, rest = text[1:].split("]", 1)
+        inner = inner.strip()
+        if not inner or (rest and not (rest.startswith(":") and rest[1:].isdigit())):
+            return None, None
+        port: Optional[int] = int(rest[1:]) if rest else None
+        return inner, port
+    if "[" in text or "]" in text:
+        return None, None
+    if text.count(":") == 1:
+        h_part, p_part = text.split(":", 1)
+        h_clean = h_part.strip() or None
+        port = int(p_part.strip()) if p_part.strip().isdigit() else None
+        return h_clean, port
+    return text, None
 
 
 def _coerce_list(val: Any) -> List[str]:
@@ -320,57 +377,34 @@ class NucleiJSONLParser(BaseParser):
         ip_raw = str(obj.get("ip") or "").strip() or None
         matched_at = _strip_url_userinfo(str(obj.get("matched-at") or "").strip() or None)
 
-        parsed_url = None
-        uri_candidate = matched_at or host_raw
-        if uri_candidate and "://" in uri_candidate:
-            try:
-                parsed_url = urlparse(uri_candidate)
-            except Exception:
-                parsed_url = None
+        if matched_at and "://" in matched_at:
+            matched_scheme, matched_host, matched_port = _safe_parse_url_parts(matched_at)
+        else:
+            matched_scheme = None
+            matched_host, matched_port = _parse_bare_host_port(matched_at)
+
+        if host_raw and "://" in host_raw:
+            host_scheme, host_extracted, host_port = _safe_parse_url_parts(host_raw)
+        else:
+            host_scheme = None
+            host_extracted, host_port = _parse_bare_host_port(host_raw)
 
         target_uri = matched_at or (host_raw if host_raw and "://" in host_raw else None)
 
         hostname: Optional[str] = None
-        if parsed_url and parsed_url.hostname:
-            if not _is_ip(parsed_url.hostname):
-                hostname = parsed_url.hostname
-            elif not ip_raw:
-                ip_raw = parsed_url.hostname
-
-        host_only: Optional[str] = None
-        host_port: Optional[int] = None
-        if host_raw and "://" not in host_raw:
-            if _is_ip(host_raw):
-                host_only = host_raw
-            elif host_raw.startswith("[") and "]" in host_raw:
-                inner, rest = host_raw[1:].split("]", 1)
-                inner = inner.strip()
-                host_only = inner or None
-                if rest.startswith(":") and rest[1:].isdigit():
-                    host_port = int(rest[1:])
-            elif host_raw.count(":") == 1:
-                h_part, p_part = host_raw.split(":", 1)
-                host_only = h_part.strip() or None
-                if p_part.strip().isdigit():
-                    host_port = int(p_part.strip())
-            else:
-                host_only = host_raw
-
-        if not hostname and host_only:
-            if _is_ip(host_only):
+        for host_cand in (matched_host, host_extracted):
+            if not host_cand:
+                continue
+            if _is_ip(host_cand):
                 if not ip_raw:
-                    ip_raw = host_only
-            else:
-                hostname = host_only
+                    ip_raw = host_cand
+            elif not hostname:
+                hostname = host_cand
 
         raw_port = obj.get("port")
         affected_port = None if isinstance(raw_port, bool) else self._safe_int(raw_port)
-        if affected_port is None and parsed_url:
-            try:
-                if parsed_url.port:
-                    affected_port = parsed_url.port
-            except ValueError:
-                affected_port = None
+        if affected_port is None and matched_port is not None:
+            affected_port = matched_port
         if affected_port is None and host_port is not None:
             affected_port = host_port
         if affected_port is not None and not (0 <= affected_port <= 65535):
@@ -386,7 +420,8 @@ class NucleiJSONLParser(BaseParser):
 
         service_name = (
             str(obj.get("scheme") or "").strip().lower()
-            or (parsed_url.scheme.lower() if parsed_url and parsed_url.scheme else "")
+            or matched_scheme
+            or host_scheme
             or (proto_raw if proto_raw else "")
             or None
         )
@@ -412,7 +447,7 @@ class NucleiJSONLParser(BaseParser):
 
         return {
             "ip_address": ip_raw,
-            "hostname": hostname or ip_raw or (parsed_url.hostname if parsed_url else None),
+            "hostname": hostname or ip_raw,
             "target_uri": target_uri,
             "image_or_repo": None,
             "os": None,

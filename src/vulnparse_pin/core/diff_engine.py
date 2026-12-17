@@ -8,17 +8,61 @@ from datetime import date, datetime, time, timezone
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+import re
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 import duckdb
 
 from vulnparse_pin.core.assets_context import DecisionEvaluation, DecisionsRegistry
-from vulnparse_pin.storage.repositories import insert_diff_events
+from vulnparse_pin.core.config_validator import normalize_triage_profile
+from vulnparse_pin.core.handoff import load_handoff_file, verify_handoff_integrity
+from vulnparse_pin.core.passes.Triage.triage_pass import (
+    TriageDecisionPass,
+    _evaluate_vex_across_asset_candidates,
+)
+from vulnparse_pin.core.vex import (
+    VexEvaluation,
+    VexRegistry,
+    load_vex_registry_from_db,
+)
+from vulnparse_pin.storage.repositories import (
+    _db_transaction,
+    _table_columns,
+    _table_exists,
+    get_remediation_handoff,
+    insert_diff_events,
+    list_remediation_handoffs,
+)
 from vulnparse_pin.utils.cvss_utils import resolve_effective_cvss_fields
 
 
-VALID_FAIL_ON_VALUES = frozenset({"none", "p1", "p2", "kev", "stale-assumption", "pre-kev"})
+VALID_FAIL_ON_VALUES = frozenset(
+    {"none", "p1", "p2", "kev", "stale-assumption", "pre-kev", "handoff-unverified", "triage-unverified"}
+)
+_HANDOFF_ID_RE = re.compile(r"^hof_v1_[0-9a-f]{16}$")
+_FORENSIC_CLEAN_VERDICT = "CLEAN_NO_IOC_DETECTED"
+_FORENSIC_SUSPICIOUS_VERDICT = "SUSPICIOUS_ESCALATE_IR"
+_FORENSIC_SHA256_RE = re.compile(r"^(?:sha256:)?[0-9a-fA-F]{64}$")
+
+
+def _is_3day_sla_bucket(sla_bucket: Optional[str]) -> bool:
+    return str(sla_bucket or "").strip().lower().startswith("3-day")
+
+
+def _normalize_profile_safe(raw_profile: Any) -> str:
+    """Normalize profile aliases ('bod_26_04'/'ssvc' -> 'bod-26-04', 'oal'/'legacy_oal' -> 'default')."""
+    if raw_profile is None or not str(raw_profile).strip():
+        return "default"
+    try:
+        return normalize_triage_profile(raw_profile)
+    except RuntimeError:
+        return str(raw_profile).strip().lower()
+
+
+class NoBaselineRunError(ValueError):
+    """Raised when implicit diff run resolution finds no preceding baseline run."""
 EPSS_SCORE_THRESHOLDS: Tuple[float, ...] = (0.04, 0.10)
 EPSS_PERCENTILE_THRESHOLDS: Tuple[float, ...] = (0.90, 0.95)
 CVSS_DELTA_THRESHOLD: float = 1.0
@@ -34,7 +78,7 @@ _KNOWN_OALS = frozenset({"OAL-1", "OAL-2", "OAL-3"})
 _KNOWN_SSVC = frozenset({"act", "attend", "track*", "track"})
 
 _VALID_SUPPRESSED_STATUSES = frozenset(
-    {"deferred_valid", "accepted_valid", "mitigated", "deferred", "accepted"}
+    {"deferred_valid", "accepted_valid", "mitigated", "deferred", "accepted", "vex_not_affected"}
 )
 _EXPLICIT_INVALIDATED_STATUSES = frozenset(
     {"deferred_invalidated", "accepted_invalidated", "mitigated_invalidated"}
@@ -67,6 +111,7 @@ _FINDING_RUN_CTE_PRE_KEV_TEMPLATE = """
             f.primary_cve
         ) AS primary_cve,
         f.cves_json,
+        {finding_vex_cols_sql}
         f.title,
         f.scanner_severity,
         f.scanner_cvss_score,
@@ -106,8 +151,11 @@ _FINDING_RUN_CTE_PRE_KEV_TEMPLATE = """
         td.decision_status,
         td.decision_id,
         td.assumed_state_json,
-        td.rationale_summary
+        td.rationale_summary,
+        COALESCE(NULLIF(TRIM(rn.profile), ''), NULLIF(TRIM(td.profile), '')) AS run_profile
     FROM findings f
+    LEFT JOIN runs rn
+        ON rn.run_id = f.run_id
     LEFT JOIN assets a
         ON a.run_id = f.run_id AND a.asset_id = f.asset_id
     LEFT JOIN scores s
@@ -210,23 +258,25 @@ def _json_loads_safe(raw: Optional[str], default: Any) -> Any:
 
 
 def _safe_float(val: Any) -> Optional[float]:
-    if val is None or val == "":
+    if val is None or isinstance(val, bool) or val == "":
         return None
     try:
         f = float(val)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
-    if math.isnan(f) or math.isinf(f):
+    if not math.isfinite(f):
         return None
     return f
 
 
 def _safe_int(val: Any) -> Optional[int]:
-    if val is None or val == "":
+    if val is None or isinstance(val, bool) or val == "":
+        return None
+    if isinstance(val, float) and not math.isfinite(val):
         return None
     try:
         return int(val)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
@@ -395,61 +445,120 @@ def _effective_cvss_provenance(
 def _evaluate_assumed_state_predicates(
     assumed_state: Dict[str, Any],
     *,
-    target_in_kev: bool,
-    target_epss: Optional[float],
-    target_epss_pct: Optional[float],
-    target_facing: Optional[bool],
-    target_cvss: Optional[float],
+    target_in_kev: Any,
+    target_epss: Any,
+    target_epss_pct: Any,
+    target_facing: Any,
+    target_cvss: Any,
     now_dt: datetime,
 ) -> Tuple[List[str], List[str]]:
-    """Evaluate raw assumed_state dict predicates against target run state."""
+    """Evaluate raw assumed_state dict predicates against target run state (fail-closed)."""
     violated: List[str] = []
     reasons: List[str] = []
 
+    if not isinstance(assumed_state, dict):
+        return ["assumed_state_invalid"], [f"assumed_state_invalid: expected mapping, got {type(assumed_state).__name__}"]
+
     exp_raw = assumed_state.get("expires_at")
-    if exp_raw:
-        try:
-            exp_dt = _parse_iso_datetime(exp_raw, end_of_day_for_date=True)
-            if now_dt > exp_dt:
-                violated.append("expired")
-                reasons.append(f"expired: decision expired at {exp_raw}")
-        except Exception:
+    if exp_raw is not None and exp_raw != "":
+        if isinstance(exp_raw, bool):
             violated.append("expired")
-            reasons.append(f"expired: invalid expires_at '{exp_raw}'")
+            reasons.append(f"expired: invalid expires_at {exp_raw!r}")
+        else:
+            try:
+                exp_dt = _parse_iso_datetime(exp_raw, end_of_day_for_date=True)
+                if now_dt > exp_dt:
+                    violated.append("expired")
+                    reasons.append(f"expired: decision expired at {exp_raw}")
+            except Exception:
+                violated.append("expired")
+                reasons.append(f"expired: invalid expires_at '{exp_raw}'")
 
     if assumed_state.get("in_kev") is not None:
-        expected_kev = bool(assumed_state["in_kev"])
-        if bool(target_in_kev) != expected_kev:
+        raw_expected_kev = assumed_state["in_kev"]
+        if not isinstance(raw_expected_kev, bool):
+            violated.append("in_kev_invalid")
+            reasons.append(f"in_kev_invalid: expected boolean in_kev, got {raw_expected_kev!r}")
+        elif not isinstance(target_in_kev, bool):
+            violated.append("in_kev_invalid")
+            reasons.append(f"in_kev_invalid: non-boolean target in_kev={target_in_kev!r}")
+        elif target_in_kev != raw_expected_kev:
             violated.append("kev_flipped")
-            reasons.append(f"kev_flipped: expected in_kev={expected_kev}, actual={bool(target_in_kev)}")
+            reasons.append(f"kev_flipped: expected in_kev={raw_expected_kev}, actual={target_in_kev}")
 
-    if assumed_state.get("max_epss") is not None and target_epss is not None:
-        max_epss = float(assumed_state["max_epss"])
-        if target_epss > max_epss:
-            violated.append("epss_exceeded")
-            reasons.append(f"epss_exceeded: epss={target_epss:.4f} > max_epss={max_epss:.4f}")
+    if assumed_state.get("max_epss") is not None:
+        raw_max_epss = assumed_state["max_epss"]
+        max_epss = _safe_float(raw_max_epss)
+        if max_epss is None:
+            violated.append("max_epss_invalid")
+            reasons.append(f"max_epss_invalid: non-finite or malformed max_epss={raw_max_epss!r}")
+        elif target_epss is not None:
+            eff_epss = _safe_float(target_epss)
+            if eff_epss is None:
+                violated.append("epss_invalid")
+                reasons.append(f"epss_invalid: non-finite or malformed epss_score={target_epss!r}")
+            elif eff_epss > max_epss:
+                violated.append("epss_exceeded")
+                reasons.append(f"epss_exceeded: epss={eff_epss:.4f} > max_epss={max_epss:.4f}")
 
-    if assumed_state.get("max_epss_percentile") is not None and target_epss_pct is not None:
-        max_pct = float(assumed_state["max_epss_percentile"])
-        if target_epss_pct > max_pct:
-            violated.append("epss_percentile_exceeded")
+    if assumed_state.get("max_epss_percentile") is not None:
+        raw_max_pct = assumed_state["max_epss_percentile"]
+        max_pct = _safe_float(raw_max_pct)
+        if max_pct is None:
+            violated.append("max_epss_percentile_invalid")
             reasons.append(
-                f"epss_percentile_exceeded: percentile={target_epss_pct:.4f} > max_epss_percentile={max_pct:.4f}"
+                f"max_epss_percentile_invalid: non-finite or malformed max_epss_percentile={raw_max_pct!r}"
             )
+        elif target_epss_pct is not None:
+            eff_pct = _safe_float(target_epss_pct)
+            if eff_pct is None:
+                violated.append("epss_percentile_invalid")
+                reasons.append(
+                    f"epss_percentile_invalid: non-finite or malformed epss_percentile={target_epss_pct!r}"
+                )
+            elif eff_pct > max_pct:
+                violated.append("epss_percentile_exceeded")
+                reasons.append(
+                    f"epss_percentile_exceeded: percentile={eff_pct:.4f} > max_epss_percentile={max_pct:.4f}"
+                )
 
-    if assumed_state.get("internet_facing") is not None and target_facing is not None:
-        expected_facing = bool(assumed_state["internet_facing"])
-        if bool(target_facing) != expected_facing:
+    if assumed_state.get("internet_facing") is not None:
+        raw_expected_facing = assumed_state["internet_facing"]
+        if not isinstance(raw_expected_facing, bool):
+            violated.append("internet_facing_invalid")
+            reasons.append(
+                f"internet_facing_invalid: expected boolean internet_facing, got {raw_expected_facing!r}"
+            )
+        elif target_facing is None:
+            violated.append("exposure_unknown")
+            reasons.append(
+                f"exposure_unknown: expected internet_facing={raw_expected_facing}, actual=None"
+            )
+        elif not isinstance(target_facing, bool):
+            violated.append("internet_facing_invalid")
+            reasons.append(
+                f"internet_facing_invalid: non-boolean target internet_facing={target_facing!r}"
+            )
+        elif target_facing != raw_expected_facing:
             violated.append("exposure_flipped")
             reasons.append(
-                f"exposure_flipped: expected internet_facing={expected_facing}, actual={bool(target_facing)}"
+                f"exposure_flipped: expected internet_facing={raw_expected_facing}, actual={target_facing}"
             )
 
-    if assumed_state.get("max_cvss") is not None and target_cvss is not None:
-        max_cvss = float(assumed_state["max_cvss"])
-        if target_cvss > max_cvss:
-            violated.append("cvss_exceeded")
-            reasons.append(f"cvss_exceeded: cvss={target_cvss:.1f} > max_cvss={max_cvss:.1f}")
+    if assumed_state.get("max_cvss") is not None:
+        raw_max_cvss = assumed_state["max_cvss"]
+        max_cvss = _safe_float(raw_max_cvss)
+        if max_cvss is None:
+            violated.append("max_cvss_invalid")
+            reasons.append(f"max_cvss_invalid: non-finite or malformed max_cvss={raw_max_cvss!r}")
+        elif target_cvss is not None:
+            eff_cvss = _safe_float(target_cvss)
+            if eff_cvss is None:
+                violated.append("cvss_invalid")
+                reasons.append(f"cvss_invalid: non-finite or malformed cvss_score={target_cvss!r}")
+            elif eff_cvss > max_cvss:
+                violated.append("cvss_exceeded")
+                reasons.append(f"cvss_exceeded: cvss={eff_cvss:.1f} > max_cvss={max_cvss:.1f}")
 
     for key in ("violated_predicates", "violations"):
         extra = assumed_state.get(key)
@@ -478,6 +587,117 @@ def _coerce_decisions_registry(
     raise TypeError(f"Unsupported decisions_registry type: {type(decisions_registry).__name__}")
 
 
+def _reject_non_finite_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant: {token}")
+
+
+def _validate_bod_3day_forensic_waiver(
+    *,
+    fe_obj: Any,
+    asset_id: str,
+    finding_id: str,
+    triage_runs_by_id: Optional[Dict[str, Dict[str, Any]]],
+    run_id_label: str = "",
+) -> Tuple[List[str], List[str]]:
+    """Fail-closed BOD 26-04 3-day forensic_evidence + DuckDB triage_runs attestation validator."""
+    violated: List[str] = []
+    reasons: List[str] = []
+    if not isinstance(fe_obj, dict):
+        violated.append("forensic_triage_missing")
+        reasons.append(
+            "BOD-26-04: 3-day tier waiver requires verified CLEAN_NO_IOC_DETECTED forensic_evidence"
+        )
+        return violated, reasons
+
+    fe_verdict = str(fe_obj.get("verdict") or "").strip()
+    fe_tid = str(fe_obj.get("triage_id") or "").strip()
+    raw_sha = str(fe_obj.get("manifest_sha256") or "").strip().lower()
+    if raw_sha.startswith("sha256:"):
+        raw_sha = raw_sha[7:].strip()
+    fe_sha = (
+        raw_sha
+        if len(raw_sha) == 64 and all(c in "0123456789abcdef" for c in raw_sha)
+        else ""
+    )
+    if fe_verdict != _FORENSIC_CLEAN_VERDICT:
+        violated.append("forensic_triage_not_clean")
+        reasons.append(
+            f"BOD-26-04: forensic_evidence verdict is '{fe_verdict or 'missing'}', "
+            f"expected {_FORENSIC_CLEAN_VERDICT}"
+        )
+    elif not fe_sha:
+        violated.append("forensic_triage_digest_mismatch")
+        reasons.append(
+            "BOD-26-04: forensic_evidence is missing a valid 64-hex manifest_sha256 digest"
+        )
+    else:
+        att_viols, att_reasons = TriageDecisionPass._validate_forensic_triage_db_attestation(
+            fe_tid=fe_tid,
+            fe_sha=fe_sha,
+            asset_id=asset_id,
+            finding_id=finding_id,
+            triage_runs_by_id=triage_runs_by_id if triage_runs_by_id is not None else {},
+            run_id_label=run_id_label,
+        )
+        for av in att_viols:
+            if av not in violated:
+                violated.append(av)
+        for ar in att_reasons:
+            if ar not in reasons:
+                reasons.append(ar)
+    return violated, reasons
+
+
+def _evaluate_db_vex_fallback(
+    vex_registry: Optional[VexRegistry],
+    *,
+    primary_cve: Optional[str],
+    cves: Sequence[str],
+    ghsa_ids: Sequence[str] = (),
+    finding_cves: Sequence[str] = (),
+    package_purl: Optional[str],
+    image_or_repo: Optional[str],
+    asset_candidates: Sequence[Optional[str]],
+    in_kev: bool,
+    profile: Optional[str],
+    priority_tier: Optional[str],
+    sla_bucket: Optional[str],
+    detection_mode: Optional[str],
+    exploit_evidence: bool,
+) -> Optional[VexEvaluation]:
+    """Evaluate persisted DB VEX statements using TriageDecisionPass conservative/KEV/BOD semantics."""
+    if vex_registry is None or not getattr(vex_registry, "statements", ()):
+        return None
+    cand_vuln_ids: List[str] = []
+    seen_vids: Set[str] = set()
+    for raw_vid in (primary_cve, *cves, *ghsa_ids, *finding_cves):
+        if isinstance(raw_vid, str) and raw_vid.strip():
+            u_vid = raw_vid.strip().upper()
+            if u_vid not in seen_vids:
+                seen_vids.add(u_vid)
+                cand_vuln_ids.append(u_vid)
+    if not cand_vuln_ids:
+        return None
+    eff_profile = _normalize_profile_safe(profile)
+    tier_up = str(priority_tier or "").strip().upper()
+    would_be_bod_p1 = eff_profile == "bod-26-04" and (
+        tier_up in ("P1", "P1B") or _is_3day_sla_bucket(sla_bucket)
+    )
+    det_mode = str(detection_mode or "").strip().lower()
+    return _evaluate_vex_across_asset_candidates(
+        vex_registry,
+        cve_ids=cand_vuln_ids,
+        package_purl=package_purl,
+        image_or_repo=image_or_repo,
+        asset_candidates=asset_candidates,
+        in_kev=bool(in_kev),
+        profile=eff_profile,
+        would_be_bod_p1=would_be_bod_p1,
+        detection_mode=det_mode,
+        exploit_evidence=bool(exploit_evidence),
+    )
+
+
 def _resolve_target_decision_state(
     *,
     r: Dict[str, Any],
@@ -488,21 +708,52 @@ def _resolve_target_decision_state(
     target_sigs_by_finding: Dict[str, List[str]],
     t_cves: List[str],
     t_in_kev: bool,
-    t_epss: Optional[float],
-    t_epss_pct: Optional[float],
-    t_cvss: Optional[float],
+    t_epss: Any,
+    t_epss_pct: Any,
+    t_cvss: Any,
     t_facing: Optional[bool],
     now_dt: datetime,
+    run_profile: Optional[str] = None,
+    triage_runs_by_id: Optional[Dict[str, Dict[str, Any]]] = None,
+    run_id_label: str = "",
+    vex_registry: Optional[VexRegistry] = None,
+    target_fc_cves_by_finding: Optional[Dict[str, List[str]]] = None,
+    t_score_trace: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Optional[str], Optional[str], bool, bool, List[str], List[str], Dict[str, Any]]:
     """
     Resolve effective decision status, active flag, and any explicit invalidation details
     from DecisionsRegistry (if supplied) or DuckDB triage_decisions.
     """
-    t_assumed_state_db = _json_loads_safe(r["t_assumed_state_json"], {})
-    if not isinstance(t_assumed_state_db, dict):
+    raw_assumed_db = r.get("t_assumed_state_json")
+    corrupt_db_assumed = False
+    if isinstance(raw_assumed_db, str):
+        raw_assumed_text = raw_assumed_db.strip()
+        if raw_assumed_text:
+            try:
+                parsed_assumed = json.loads(
+                    raw_assumed_text,
+                    parse_constant=_reject_non_finite_json_constant,
+                )
+            except Exception:
+                t_assumed_state_db: Dict[str, Any] = {}
+                corrupt_db_assumed = True
+            else:
+                if isinstance(parsed_assumed, dict):
+                    t_assumed_state_db = parsed_assumed
+                else:
+                    t_assumed_state_db = {}
+                    corrupt_db_assumed = True
+        else:
+            t_assumed_state_db = {}
+    elif raw_assumed_db is not None:
+        t_assumed_state_db = {}
+        corrupt_db_assumed = True
+    else:
         t_assumed_state_db = {}
 
     inner_assumed = t_assumed_state_db.get("assumed_state")
+    if "assumed_state" in t_assumed_state_db and inner_assumed is not None and not isinstance(inner_assumed, dict):
+        corrupt_db_assumed = True
     if isinstance(inner_assumed, dict):
         eval_assumed: Dict[str, Any] = dict(inner_assumed)
         if "expires_at" not in eval_assumed and t_assumed_state_db.get("expires_at"):
@@ -558,54 +809,160 @@ def _resolve_target_decision_state(
     explicit_assumed: Dict[str, Any] = dict(eval_assumed)
     is_explicit_invalidated = False
 
+    eff_profile = _normalize_profile_safe(run_profile or r.get("t_run_profile"))
+    sla_bucket = r.get("t_sla_bucket")
+    require_bod_3day = eff_profile == "bod-26-04" and _is_3day_sla_bucket(sla_bucket)
+
+    def _has_valid_db_vex_suppression() -> bool:
+        if vex_registry is None or not getattr(vex_registry, "statements", ()):
+            return False
+        t_ghsa_raw = _json_loads_safe(r.get("t_ghsa_ids_json"), [])
+        t_ghsa = [str(x) for x in t_ghsa_raw if isinstance(x, str)] if isinstance(t_ghsa_raw, list) else []
+        fc_cves = (target_fc_cves_by_finding or {}).get(finding_id, ())
+        det_mode = str(
+            r.get("t_detection_mode") or (t_score_trace or {}).get("detection_mode") or ""
+        ).strip().lower()
+        asset_cands: Tuple[Optional[str], ...] = (
+            r.get("t_hostname"),
+            r.get("t_ip_address"),
+            r.get("t_target_uri"),
+            r.get("t_canonical_key"),
+            asset_id,
+        ) + tuple(target_aliases_by_asset.get(asset_id, ()))
+        vex_eval = _evaluate_db_vex_fallback(
+            vex_registry,
+            primary_cve=r.get("t_primary_cve"),
+            cves=t_cves,
+            ghsa_ids=t_ghsa,
+            finding_cves=fc_cves,
+            package_purl=r.get("t_package_purl"),
+            image_or_repo=r.get("t_image_or_repo"),
+            asset_candidates=asset_cands,
+            in_kev=t_in_kev,
+            profile=eff_profile or "default",
+            priority_tier=r.get("t_priority_tier"),
+            sla_bucket=sla_bucket,
+            detection_mode=det_mode,
+            exploit_evidence=bool(r.get("t_exploit_evidence")),
+        )
+        return bool(vex_eval is not None and vex_eval.matched and vex_eval.suppress and not vex_eval.conflict_override)
+
     if reg_eval is not None and reg_eval.matched:
         effective_id = reg_eval.decision_id
         explicit_assumed = dict(reg_eval.assumed_state)
         if reg_eval.expires_at is not None:
             explicit_assumed.setdefault("expires_at", reg_eval.expires_at)
         base_stat = (reg_eval.decision_status or "deferred").strip().lower()
-        if reg_eval.status == "invalidated":
-            effective_status = f"{base_stat}_invalidated"
-            explicit_violated = list(reg_eval.violated_predicates)
-            explicit_reasons = list(reg_eval.reasons)
-            is_explicit_invalidated = True
+        violated: List[str] = list(reg_eval.violated_predicates)
+        reasons: List[str] = list(reg_eval.reasons)
+        if require_bod_3day and base_stat in ("deferred", "accepted", "mitigated"):
+            fe_viols, fe_reasons = _validate_bod_3day_forensic_waiver(
+                fe_obj=reg_eval.forensic_evidence,
+                asset_id=asset_id,
+                finding_id=finding_id,
+                triage_runs_by_id=triage_runs_by_id,
+                run_id_label=run_id_label,
+            )
+            for fv in fe_viols:
+                if fv not in violated:
+                    violated.append(fv)
+            for fr in fe_reasons:
+                if fr not in reasons:
+                    reasons.append(fr)
+        if reg_eval.status == "invalidated" or violated:
+            vex_fallback_applies = _has_valid_db_vex_suppression()
+            if vex_fallback_applies:
+                effective_status = "vex_not_affected"
+                effective_id = r["t_decision_id"] or (
+                    str(t_assumed_state_db["decision_id"]).strip()
+                    if t_assumed_state_db.get("decision_id")
+                    else None
+                )
+                is_explicit_invalidated = False
+            else:
+                effective_status = f"{base_stat}_invalidated"
+                explicit_violated = violated or ["decision_invalidated"]
+                explicit_reasons = reasons or [f"Decision status is {effective_status}"]
+                is_explicit_invalidated = True
         else:
             effective_status = "mitigated" if base_stat == "mitigated" else f"{base_stat}_valid"
     else:
         db_stat_low = (db_decision_status or "").lower()
         if db_stat_low in _EXPLICIT_INVALIDATED_STATUSES:
-            is_explicit_invalidated = True
-            v_preds, v_reasons = _evaluate_assumed_state_predicates(
-                eval_assumed,
-                target_in_kev=t_in_kev,
-                target_epss=t_epss,
-                target_epss_pct=t_epss_pct,
-                target_facing=t_facing,
-                target_cvss=t_cvss,
-                now_dt=now_dt,
-            )
-            explicit_violated = v_preds or ["decision_invalidated"]
-            explicit_reasons = v_reasons or (
-                [str(r["t_rationale_summary"])]
-                if r["t_rationale_summary"]
-                else [f"Decision status is {db_decision_status}"]
-            )
-        elif db_stat_low in _VALID_SUPPRESSED_STATUSES and eval_assumed:
-            v_preds, v_reasons = _evaluate_assumed_state_predicates(
-                eval_assumed,
-                target_in_kev=t_in_kev,
-                target_epss=t_epss,
-                target_epss_pct=t_epss_pct,
-                target_facing=t_facing,
-                target_cvss=t_cvss,
-                now_dt=now_dt,
-            )
-            if v_preds:
+            if _has_valid_db_vex_suppression():
+                effective_status = "vex_not_affected"
+                is_explicit_invalidated = False
+                explicit_violated = []
+                explicit_reasons = []
+            else:
                 is_explicit_invalidated = True
-                base_stat = db_stat_low.removesuffix("_valid")
-                effective_status = f"{base_stat}_invalidated"
-                explicit_violated = v_preds
-                explicit_reasons = v_reasons
+                v_preds, v_reasons = _evaluate_assumed_state_predicates(
+                    eval_assumed,
+                    target_in_kev=t_in_kev,
+                    target_epss=t_epss,
+                    target_epss_pct=t_epss_pct,
+                    target_facing=t_facing,
+                    target_cvss=t_cvss,
+                    now_dt=now_dt,
+                )
+                if corrupt_db_assumed:
+                    if "corrupt_assumed_state_json" not in v_preds:
+                        v_preds.append("corrupt_assumed_state_json")
+                    v_reasons.append("Stored assumed_state_json in triage_decisions is malformed JSON")
+                explicit_violated = v_preds or ["decision_invalidated"]
+                explicit_reasons = v_reasons or (
+                    [str(r["t_rationale_summary"])]
+                    if r["t_rationale_summary"]
+                    else [f"Decision status is {db_decision_status}"]
+                )
+        elif db_stat_low in _VALID_SUPPRESSED_STATUSES and db_stat_low != "vex_not_affected":
+            v_preds, v_reasons = (
+                _evaluate_assumed_state_predicates(
+                    eval_assumed,
+                    target_in_kev=t_in_kev,
+                    target_epss=t_epss,
+                    target_epss_pct=t_epss_pct,
+                    target_facing=t_facing,
+                    target_cvss=t_cvss,
+                    now_dt=now_dt,
+                )
+                if eval_assumed
+                else ([], [])
+            )
+            if corrupt_db_assumed:
+                if "corrupt_assumed_state_json" not in v_preds:
+                    v_preds.append("corrupt_assumed_state_json")
+                v_reasons.append("Stored assumed_state_json in triage_decisions is malformed JSON")
+            if require_bod_3day:
+                fe_viols, fe_reasons = _validate_bod_3day_forensic_waiver(
+                    fe_obj=t_assumed_state_db.get("forensic_evidence"),
+                    asset_id=asset_id,
+                    finding_id=finding_id,
+                    triage_runs_by_id=triage_runs_by_id,
+                    run_id_label=run_id_label,
+                )
+                for fv in fe_viols:
+                    if fv not in v_preds:
+                        v_preds.append(fv)
+                for fr in fe_reasons:
+                    if fr not in v_reasons:
+                        v_reasons.append(fr)
+            if v_preds:
+                if _has_valid_db_vex_suppression():
+                    effective_status = "vex_not_affected"
+                    is_explicit_invalidated = False
+                    explicit_violated = []
+                    explicit_reasons = []
+                else:
+                    is_explicit_invalidated = True
+                    base_stat = "mitigated" if db_stat_low == "mitigated" else db_stat_low.removesuffix("_valid")
+                    effective_status = f"{base_stat}_invalidated"
+                    explicit_violated = v_preds
+                    explicit_reasons = v_reasons
+        elif db_stat_low == "vex_not_affected":
+            if not _has_valid_db_vex_suppression():
+                effective_status = "open"
+                effective_id = None
 
     is_valid_suppressed = (not is_explicit_invalidated) and _is_validly_suppressed_status(effective_status)
     return (
@@ -962,6 +1319,30 @@ class RunMetadataDelta:
 
 
 @dataclass(frozen=True)
+class HandoffVerificationResult:
+    """Closed-loop post-patch verification result for a RemediationHandoff@1.0 contract."""
+
+    handoff_id: str
+    source: str
+    base_run_id: str
+    target_run_id: str
+    status: str
+    expected_findings_count: int
+    closed_finding_ids: List[str]
+    remaining_finding_ids: List[str]
+    new_p1_or_kev_finding_ids: List[str]
+    projected_risk_reduced: float
+    observed_risk_reduced: float
+    integrity_verified: bool
+    summary: str
+    forensic_triage_status: str = "NOT_REQUIRED"
+    unverified_3day_finding_ids: List[str] = field(default_factory=list)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
 class DiffSummary:
     """Aggregate summary counts for a DiffReport."""
 
@@ -980,6 +1361,10 @@ class DiffSummary:
     shadow_assets_new: int
     shadow_assets_resolved: int
     new_pre_kev_count: int = 0
+    handoffs_verified: int = 0
+    handoffs_closed: int = 0
+    handoffs_unverified: int = 0
+    unverified_3day_triage_count: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -1005,6 +1390,8 @@ class DiffReport:
     persisted_events_count: int = 0
     pre_kev_breakouts: List[PreKEVBreakoutFinding] = field(default_factory=list)
     new_pre_kev_count: int = 0
+    handoff_verifications: List[HandoffVerificationResult] = field(default_factory=list)
+    unverified_3day_finding_ids: List[str] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -1022,6 +1409,8 @@ class DiffReport:
             "invalidated_assumptions": [x.to_dict() for x in self.invalidated_assumptions],
             "pre_kev_breakouts": [x.to_dict() for x in self.pre_kev_breakouts],
             "new_pre_kev_count": self.new_pre_kev_count,
+            "handoff_verifications": [x.to_dict() for x in self.handoff_verifications],
+            "unverified_3day_finding_ids": list(self.unverified_3day_finding_ids),
             "shadow_assets_delta": self.shadow_assets_delta.to_dict(),
             "persisted_events_count": self.persisted_events_count,
         }
@@ -1058,7 +1447,13 @@ def resolve_run_ids(
         return str(base_run_id), str(target_run_id)
 
     if len(rows) < 2:
-        raise ValueError(
+        if target_run_id is not None:
+            _, _, explicit_baseline = run_map[str(target_run_id)]
+            if explicit_baseline and explicit_baseline != target_run_id and explicit_baseline not in run_map:
+                raise ValueError(
+                    f"Target run_id '{target_run_id}' references missing baseline_run_id '{explicit_baseline}'."
+                )
+        raise NoBaselineRunError(
             f"At least 2 runs are required to resolve default diff runs (found {len(rows)})."
         )
 
@@ -1071,7 +1466,11 @@ def resolve_run_ids(
             return str(explicit_baseline), str(target_run_id)
         if target_idx + 1 < len(rows):
             return str(rows[target_idx + 1][0]), str(target_run_id)
-        raise ValueError(
+        if explicit_baseline and explicit_baseline != target_run_id and explicit_baseline not in run_map:
+            raise ValueError(
+                f"Target run_id '{target_run_id}' references missing baseline_run_id '{explicit_baseline}'."
+            )
+        raise NoBaselineRunError(
             f"Target run_id '{target_run_id}' is the oldest recorded run and has no preceding baseline run."
         )
 
@@ -1134,45 +1533,84 @@ def clone_run_for_re_enrichment(
     be re-evaluated cleanly without mutating the source run.
     """
     conn = _get_conn(db)
-    row = conn.execute(
-        """
-        SELECT vpp_version, profile, config_sha256, assets_sha256,
-               decisions_sha256, input_files_json
-        FROM runs
-        WHERE run_id = ?
-        """,
-        [str(source_run_id)],
-    ).fetchone()
+    run_cols = _table_columns(conn, "runs")
+    has_vex_sha_col = "vex_sha256" in run_cols
+    if has_vex_sha_col:
+        row = conn.execute(
+            """
+            SELECT vpp_version, profile, config_sha256, assets_sha256,
+                   decisions_sha256, input_files_json, vex_sha256
+            FROM runs
+            WHERE run_id = ?
+            """,
+            [str(source_run_id)],
+        ).fetchone()
+    else:
+        row = conn.execute(
+            """
+            SELECT vpp_version, profile, config_sha256, assets_sha256,
+                   decisions_sha256, input_files_json
+            FROM runs
+            WHERE run_id = ?
+            """,
+            [str(source_run_id)],
+        ).fetchone()
     if row is None:
         raise ValueError(f"Target run_id '{source_run_id}' does not exist in runs.")
 
-    vpp_version, stored_profile, cfg_sha, assets_sha, stored_dec_sha, input_files_json = row
+    if has_vex_sha_col:
+        vpp_version, stored_profile, cfg_sha, assets_sha, stored_dec_sha, input_files_json, stored_vex_sha = row
+    else:
+        vpp_version, stored_profile, cfg_sha, assets_sha, stored_dec_sha, input_files_json = row
+        stored_vex_sha = None
     eff_profile = profile or stored_profile or "default"
     eff_dec_sha = decisions_sha256 or stored_dec_sha
 
-    conn.execute("BEGIN TRANSACTION")
-    try:
-        conn.execute(
-            """
-            INSERT INTO runs (
-                run_id, created_at_utc, vpp_version, profile,
-                config_sha256, assets_sha256, decisions_sha256,
-                intel_metadata_json, manifest_digest, input_files_json, baseline_run_id
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)
-            """,
-            [
-                str(new_run_id),
-                _utc_now_z(),
-                vpp_version,
-                eff_profile,
-                cfg_sha,
-                assets_sha,
-                eff_dec_sha,
-                input_files_json,
-                baseline_run_id,
-            ],
-        )
-        conn.execute(
+    with _db_transaction(db) as tx_conn:
+        if has_vex_sha_col:
+            tx_conn.execute(
+                """
+                INSERT INTO runs (
+                    run_id, created_at_utc, vpp_version, profile,
+                    config_sha256, assets_sha256, decisions_sha256, vex_sha256,
+                    intel_metadata_json, manifest_digest, input_files_json, baseline_run_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)
+                """,
+                [
+                    str(new_run_id),
+                    _utc_now_z(),
+                    vpp_version,
+                    eff_profile,
+                    cfg_sha,
+                    assets_sha,
+                    eff_dec_sha,
+                    stored_vex_sha,
+                    input_files_json,
+                    baseline_run_id,
+                ],
+            )
+        else:
+            tx_conn.execute(
+                """
+                INSERT INTO runs (
+                    run_id, created_at_utc, vpp_version, profile,
+                    config_sha256, assets_sha256, decisions_sha256,
+                    intel_metadata_json, manifest_digest, input_files_json, baseline_run_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)
+                """,
+                [
+                    str(new_run_id),
+                    _utc_now_z(),
+                    vpp_version,
+                    eff_profile,
+                    cfg_sha,
+                    assets_sha,
+                    eff_dec_sha,
+                    input_files_json,
+                    baseline_run_id,
+                ],
+            )
+        tx_conn.execute(
             """
             INSERT INTO assets (
                 run_id, asset_id, canonical_key, hostname, ip_address, target_uri,
@@ -1190,7 +1628,7 @@ def clone_run_for_re_enrichment(
             """,
             [str(new_run_id), str(source_run_id)],
         )
-        conn.execute(
+        tx_conn.execute(
             """
             INSERT INTO asset_aliases (run_id, asset_id, alias_type, alias_value)
             SELECT ?, asset_id, alias_type, alias_value
@@ -1199,7 +1637,7 @@ def clone_run_for_re_enrichment(
             """,
             [str(new_run_id), str(source_run_id)],
         )
-        conn.execute(
+        tx_conn.execute(
             """
             INSERT INTO findings (
                 run_id, finding_id, asset_id, scoring_track, primary_cve, cves_json,
@@ -1223,7 +1661,7 @@ def clone_run_for_re_enrichment(
             """,
             [str(new_run_id), str(source_run_id)],
         )
-        conn.execute(
+        tx_conn.execute(
             """
             INSERT INTO finding_evidence (
                 run_id, finding_id, evidence_idx, source_format, scanner_sig,
@@ -1237,7 +1675,7 @@ def clone_run_for_re_enrichment(
             """,
             [str(new_run_id), str(source_run_id)],
         )
-        conn.execute(
+        tx_conn.execute(
             """
             INSERT INTO finding_cves (run_id, finding_id, cve_id)
             SELECT ?, finding_id, cve_id
@@ -1246,13 +1684,77 @@ def clone_run_for_re_enrichment(
             """,
             [str(new_run_id), str(source_run_id)],
         )
-        conn.execute("COMMIT")
-    except Exception:
-        try:
-            conn.execute("ROLLBACK")
-        except Exception:
-            pass
-        raise
+        if _table_exists(tx_conn, "vex_statements"):
+            vex_cols = _table_columns(tx_conn, "vex_statements")
+            if "requires_subcomponent_purl" in vex_cols:
+                tx_conn.execute(
+                    """
+                    INSERT INTO vex_statements (
+                        run_id, statement_id, source_format, document_id, document_sha256,
+                        source_file, vuln_id, status, justification, impact_statement,
+                        action_statement, timestamp, product_purls_json, product_refs_json,
+                        asset_selectors_json, author, valid_for_suppression, validation_note,
+                        requires_subcomponent_purl
+                    )
+                    SELECT
+                        ?, statement_id, source_format, document_id, document_sha256,
+                        source_file, vuln_id, status, justification, impact_statement,
+                        action_statement, timestamp, product_purls_json, product_refs_json,
+                        asset_selectors_json, author, valid_for_suppression, validation_note,
+                        COALESCE(requires_subcomponent_purl, FALSE)
+                    FROM vex_statements
+                    WHERE run_id = ?
+                    """,
+                    [str(new_run_id), str(source_run_id)],
+                )
+            else:
+                tx_conn.execute(
+                    """
+                    INSERT INTO vex_statements (
+                        run_id, statement_id, source_format, document_id, document_sha256,
+                        source_file, vuln_id, status, justification, impact_statement,
+                        action_statement, timestamp, product_purls_json, product_refs_json,
+                        asset_selectors_json, author, valid_for_suppression, validation_note
+                    )
+                    SELECT
+                        ?, statement_id, source_format, document_id, document_sha256,
+                        source_file, vuln_id, status, justification, impact_statement,
+                        action_statement, timestamp, product_purls_json, product_refs_json,
+                        asset_selectors_json, author, valid_for_suppression, validation_note
+                    FROM vex_statements
+                    WHERE run_id = ?
+                    """,
+                    [str(new_run_id), str(source_run_id)],
+                )
+        if _table_exists(tx_conn, "triage_runs"):
+            existing_tr_cnt = tx_conn.execute(
+                "SELECT COUNT(*) FROM triage_runs WHERE run_id = ?",
+                [str(new_run_id)],
+            ).fetchone()
+            if existing_tr_cnt is not None and int(existing_tr_cnt[0] or 0) > 0:
+                raise ValueError(
+                    f"Destination run_id '{new_run_id}' already has pre-existing triage_runs rows."
+                )
+            tx_conn.execute(
+                """
+                INSERT INTO triage_runs (
+                    triage_id, run_id, handoff_id, created_at_utc, updated_at_utc,
+                    schema_version, status, verdict, selector_json,
+                    target_asset_ids_json, target_finding_ids_json, playbook_ids_json,
+                    routing_trace_json, plan_sha256, manifest_sha256, plan_json,
+                    manifest_json, bundle_path, ioc_hit_count, metadata_json
+                )
+                SELECT
+                    triage_id, ?, handoff_id, created_at_utc, updated_at_utc,
+                    schema_version, status, verdict, selector_json,
+                    target_asset_ids_json, target_finding_ids_json, playbook_ids_json,
+                    routing_trace_json, plan_sha256, manifest_sha256, plan_json,
+                    manifest_json, bundle_path, ioc_hit_count, metadata_json
+                FROM triage_runs
+                WHERE run_id = ?
+                """,
+                [str(new_run_id), str(source_run_id)],
+            )
     return str(new_run_id)
 
 
@@ -1489,6 +1991,26 @@ def evaluate_fail_gate(report: DiffReport, fail_on: Optional[str]) -> int:
             return 2
         return 0
 
+    if mode == "handoff-unverified":
+        verifications = getattr(report, "handoff_verifications", ()) or ()
+        if len(verifications) == 0:
+            return 2
+        if any(getattr(item, "status", None) != "VERIFIED_CLOSED" for item in verifications):
+            return 2
+        return 0
+
+    if mode == "triage-unverified":
+        verifications = getattr(report, "handoff_verifications", ()) or ()
+        if any(
+            getattr(item, "forensic_triage_status", "NOT_REQUIRED")
+            in ("ESCALATED_IR", "UNVERIFIED_MISSING")
+            for item in verifications
+        ):
+            return 2
+        if len(getattr(report, "unverified_3day_finding_ids", ()) or ()) > 0:
+            return 2
+        return 0
+
     raise ValueError(f"Unhandled fail_on mode: {fail_on}")
 
 
@@ -1535,29 +2057,48 @@ class DiffEngine:
         self,
         target_run_id: str,
         registry: Optional[DecisionsRegistry],
-    ) -> Tuple[Dict[str, List[str]], Dict[str, List[str]]]:
+        *,
+        vex_registry: Optional[VexRegistry] = None,
+    ) -> Tuple[Dict[str, List[str]], Dict[str, List[str]], Dict[str, List[str]]]:
         aliases_by_asset: Dict[str, List[str]] = {}
         sigs_by_finding: Dict[str, List[str]] = {}
-        if registry is None or not registry.entries:
-            return aliases_by_asset, sigs_by_finding
-        for aid, aval in self.conn.execute(
-            "SELECT asset_id, alias_value FROM asset_aliases WHERE run_id = ? ORDER BY asset_id, alias_value",
-            [target_run_id],
-        ).fetchall():
-            if aid and aval:
-                aliases_by_asset.setdefault(str(aid), []).append(str(aval))
-        for fid, sig in self.conn.execute(
-            """
-            SELECT DISTINCT finding_id, scanner_sig
-            FROM finding_evidence
-            WHERE run_id = ? AND scanner_sig IS NOT NULL AND scanner_sig <> ''
-            ORDER BY finding_id, scanner_sig
-            """,
-            [target_run_id],
-        ).fetchall():
-            if fid and sig:
-                sigs_by_finding.setdefault(str(fid), []).append(str(sig))
-        return aliases_by_asset, sigs_by_finding
+        fc_cves_by_finding: Dict[str, List[str]] = {}
+        need_reg = bool(registry is not None and registry.entries)
+        need_vex = bool(vex_registry is not None and getattr(vex_registry, "statements", ()))
+        if not need_reg and not need_vex:
+            return aliases_by_asset, sigs_by_finding, fc_cves_by_finding
+        if _table_exists(self.conn, "asset_aliases"):
+            for aid, aval in self.conn.execute(
+                "SELECT asset_id, alias_value FROM asset_aliases WHERE run_id = ? ORDER BY asset_id, alias_value",
+                [target_run_id],
+            ).fetchall():
+                if aid and aval:
+                    aliases_by_asset.setdefault(str(aid), []).append(str(aval))
+        if need_reg and _table_exists(self.conn, "finding_evidence"):
+            for fid, sig in self.conn.execute(
+                """
+                SELECT DISTINCT finding_id, scanner_sig
+                FROM finding_evidence
+                WHERE run_id = ? AND scanner_sig IS NOT NULL AND scanner_sig <> ''
+                ORDER BY finding_id, scanner_sig
+                """,
+                [target_run_id],
+            ).fetchall():
+                if fid and sig:
+                    sigs_by_finding.setdefault(str(fid), []).append(str(sig))
+        if need_vex and _table_exists(self.conn, "finding_cves"):
+            for fid, cve in self.conn.execute(
+                """
+                SELECT DISTINCT finding_id, UPPER(TRIM(cve_id))
+                FROM finding_cves
+                WHERE run_id = ? AND cve_id IS NOT NULL AND TRIM(cve_id) <> ''
+                ORDER BY finding_id, 2
+                """,
+                [target_run_id],
+            ).fetchall():
+                if fid and cve:
+                    fc_cves_by_finding.setdefault(str(fid), []).append(str(cve))
+        return aliases_by_asset, sigs_by_finding, fc_cves_by_finding
 
     def _query_joined_findings(self, base_run_id: str, target_run_id: str) -> List[Dict[str, Any]]:
         snap_cols = {
@@ -1565,6 +2106,21 @@ class DiffEngine:
             for row in self.conn.execute("PRAGMA table_info('enrichment_snapshots')").fetchall()
             if row and len(row) > 1
         }
+        finding_cols = {
+            str(row[1]).lower()
+            for row in self.conn.execute("PRAGMA table_info('findings')").fetchall()
+            if row and len(row) > 1
+        }
+        finding_vex_cols_sql = "\n".join(
+            [
+                "f.package_purl," if "package_purl" in finding_cols else "CAST(NULL AS VARCHAR) AS package_purl,",
+                "f.ghsa_ids_json," if "ghsa_ids_json" in finding_cols else "'[]' AS ghsa_ids_json,",
+                "f.detection_mode," if "detection_mode" in finding_cols else "CAST(NULL AS VARCHAR) AS detection_mode,",
+                "COALESCE(f.exploit_evidence, FALSE) AS exploit_evidence,"
+                if "exploit_evidence" in finding_cols
+                else "FALSE AS exploit_evidence,",
+            ]
+        )
         has_pre_kev = "pre_kev_flag" in snap_cols
         if has_pre_kev:
             pre_kev_cols_sql = """
@@ -1588,6 +2144,7 @@ class DiffEngine:
             fc_pre_kev_agg_sql = ""
 
         cte_sql = _FINDING_RUN_CTE_PRE_KEV_TEMPLATE.format(
+            finding_vex_cols_sql=finding_vex_cols_sql,
             pre_kev_cols_sql=pre_kev_cols_sql,
             fc_pre_kev_agg_sql=fc_pre_kev_agg_sql,
         )
@@ -1641,6 +2198,10 @@ class DiffEngine:
                 t.scoring_track AS t_scoring_track,
                 t.primary_cve AS t_primary_cve,
                 t.cves_json AS t_cves_json,
+                t.package_purl AS t_package_purl,
+                t.ghsa_ids_json AS t_ghsa_ids_json,
+                t.detection_mode AS t_detection_mode,
+                t.exploit_evidence AS t_exploit_evidence,
                 t.title AS t_title,
                 t.scanner_cvss_score AS t_scanner_cvss_score,
                 t.scanner_cvss_vector AS t_scanner_cvss_vector,
@@ -1676,7 +2237,8 @@ class DiffEngine:
                 t.decision_status AS t_decision_status,
                 t.decision_id AS t_decision_id,
                 t.assumed_state_json AS t_assumed_state_json,
-                t.rationale_summary AS t_rationale_summary
+                t.rationale_summary AS t_rationale_summary,
+                t.run_profile AS t_run_profile
             FROM base_rows b
             FULL OUTER JOIN target_rows t
                 ON b.asset_id = t.asset_id AND b.finding_id = t.finding_id
@@ -1689,6 +2251,437 @@ class DiffEngine:
         cols = [d[0] for d in cursor.description]
         return [dict(zip(cols, raw)) for raw in cursor.fetchall()]
 
+    def _load_and_verify_handoffs(
+        self,
+        *,
+        base_run_id: str,
+        verify_handoffs: Optional[Sequence[Union[str, Path, Dict[str, Any]]]],
+        handoff_hmac_key: Optional[str],
+        auto_verify_recorded_handoffs: bool,
+        pfh: Optional[Any],
+    ) -> List[Tuple[str, Dict[str, Any]]]:
+        if handoff_hmac_key is not None and (
+            not isinstance(handoff_hmac_key, str) or not handoff_hmac_key
+        ):
+            raise ValueError("handoff_hmac_key must be a non-empty string when provided.")
+
+        require_hmac = handoff_hmac_key is not None
+        loaded: List[Tuple[str, Dict[str, Any]]] = []
+        seen_ids: Set[str] = set()
+
+        if verify_handoffs is not None:
+            if isinstance(verify_handoffs, (bytes, bytearray)):
+                raise TypeError("verify_handoffs must not be bytes.")
+            if isinstance(verify_handoffs, (str, Path, dict)):
+                raw_items: Sequence[Any] = [verify_handoffs]
+            else:
+                raw_items = list(verify_handoffs)
+
+            for item in raw_items:
+                if isinstance(item, dict):
+                    verify_handoff_integrity(
+                        item,
+                        hmac_key=handoff_hmac_key,
+                        require_hmac=require_hmac,
+                    )
+                    payload = item
+                    source = "inline"
+                elif isinstance(item, Path):
+                    payload = load_handoff_file(
+                        item,
+                        pfh=pfh,
+                        hmac_key=handoff_hmac_key,
+                        require_hmac=require_hmac,
+                    )
+                    source = f"file:{item}"
+                elif isinstance(item, str):
+                    ref = item.strip()
+                    if not ref:
+                        raise ValueError("Empty handoff reference in verify_handoffs.")
+                    if _HANDOFF_ID_RE.fullmatch(ref) and not os.path.lexists(ref):
+                        rec = get_remediation_handoff(self.conn, ref, run_id=base_run_id)
+                        if rec is None:
+                            raise ValueError(
+                                f"Recorded remediation handoff '{ref}' not found in database for baseline run '{base_run_id}'."
+                            )
+                        payload = rec["handoff"]
+                        verify_handoff_integrity(
+                            payload,
+                            hmac_key=handoff_hmac_key,
+                            require_hmac=require_hmac,
+                        )
+                        source = f"db:{ref}"
+                    else:
+                        payload = load_handoff_file(
+                            Path(ref),
+                            pfh=pfh,
+                            hmac_key=handoff_hmac_key,
+                            require_hmac=require_hmac,
+                        )
+                        source = f"file:{ref}"
+                else:
+                    raise TypeError(
+                        f"Unsupported verify_handoffs entry type: {type(item).__name__}"
+                    )
+
+                hid = str(payload["handoff_id"])
+                payload_run_id = str(payload.get("run_id") or "")
+                if payload_run_id != str(base_run_id):
+                    raise ValueError(
+                        f"Remediation handoff '{hid}' baseline run_id '{payload_run_id}' "
+                        f"does not match diff base_run_id '{base_run_id}'."
+                    )
+                if hid not in seen_ids:
+                    seen_ids.add(hid)
+                    loaded.append((source, payload))
+
+        if auto_verify_recorded_handoffs:
+            recorded_rows = list_remediation_handoffs(
+                self.conn,
+                run_id=base_run_id,
+                limit=1000,
+            )
+            for rec in recorded_rows:
+                hid = str(rec.get("handoff_id") or "")
+                if not hid or hid in seen_ids:
+                    continue
+                payload = rec["handoff"]
+                verify_handoff_integrity(
+                    payload,
+                    hmac_key=handoff_hmac_key,
+                    require_hmac=require_hmac,
+                )
+                payload_run_id = str(payload.get("run_id") or "")
+                if payload_run_id != str(base_run_id):
+                    raise ValueError(
+                        f"Recorded remediation handoff '{hid}' baseline run_id '{payload_run_id}' "
+                        f"does not match diff base_run_id '{base_run_id}'."
+                    )
+                seen_ids.add(hid)
+                loaded.append((f"db:{hid}", payload))
+
+        return loaded
+
+    def _load_single_run_forensic_coverage(
+        self,
+        run_id: str,
+        asset_by_fid: Optional[Dict[str, str]] = None,
+    ) -> Tuple[Set[str], Set[str], Set[str]]:
+        """Return (clean_fids, suspicious_fids, non_clean_fids) for a single run, bound to asset_id."""
+        if not _table_exists(self.conn, "triage_runs"):
+            return set(), set(), set()
+        clean_fids: Set[str] = set()
+        suspicious_fids: Set[str] = set()
+        clean_empty_ts_fids: Set[str] = set()
+        non_clean_empty_ts_fids: Set[str] = set()
+        latest_clean_ts: Dict[str, str] = {}
+        latest_non_clean_ts: Dict[str, str] = {}
+        seen_tids: Set[str] = set()
+        rows = self.conn.execute(
+            """
+            SELECT triage_id, verdict, status, target_asset_ids_json, target_finding_ids_json, updated_at_utc, manifest_sha256
+            FROM triage_runs
+            WHERE run_id = ?
+            """,
+            [str(run_id)],
+        ).fetchall()
+        for r_tid, r_verdict, r_status, r_aids_json, r_fids_json, r_updated, r_manifest_sha in rows:
+            tid_key = str(r_tid or "")
+            if tid_key in seen_tids:
+                continue
+            seen_tids.add(tid_key)
+            verdict = str(r_verdict or "").strip()
+            status_u = str(r_status or "").strip().upper()
+            ts = str(r_updated or "").strip()
+            has_valid_sha = isinstance(r_manifest_sha, str) and bool(
+                _FORENSIC_SHA256_RE.fullmatch(r_manifest_sha.strip())
+            )
+            try:
+                raw_aids = json.loads(r_aids_json) if isinstance(r_aids_json, str) else []
+            except (ValueError, TypeError):
+                raw_aids = []
+            aids_set = (
+                {str(a).strip() for a in raw_aids if str(a or "").strip()}
+                if isinstance(raw_aids, list)
+                else set()
+            )
+            try:
+                raw_fids = json.loads(r_fids_json) if isinstance(r_fids_json, str) else []
+            except (ValueError, TypeError):
+                raw_fids = []
+            if not isinstance(raw_fids, list):
+                raw_fids = []
+            fids: List[str] = []
+            for raw_f in raw_fids:
+                fid_s = str(raw_f or "").strip()
+                if not fid_s:
+                    continue
+                if asset_by_fid is not None:
+                    expected_aid = str(asset_by_fid.get(fid_s) or "").strip()
+                    if not expected_aid or expected_aid not in aids_set:
+                        continue
+                fids.append(fid_s)
+            if verdict == _FORENSIC_SUSPICIOUS_VERDICT:
+                suspicious_fids.update(fids)
+            elif status_u in ("PACKED", "VERIFIED"):
+                if verdict == _FORENSIC_CLEAN_VERDICT:
+                    if has_valid_sha:
+                        for fid in fids:
+                            clean_fids.add(fid)
+                            if not ts:
+                                clean_empty_ts_fids.add(fid)
+                            elif ts > latest_clean_ts.get(fid, ""):
+                                latest_clean_ts[fid] = ts
+                else:
+                    for fid in fids:
+                        if not ts:
+                            non_clean_empty_ts_fids.add(fid)
+                        elif ts >= latest_non_clean_ts.get(fid, ""):
+                            latest_non_clean_ts[fid] = ts
+        non_clean_override_fids: Set[str] = set(non_clean_empty_ts_fids)
+        for fid, nc_ts in latest_non_clean_ts.items():
+            if (
+                fid not in clean_fids
+                or fid in clean_empty_ts_fids
+                or nc_ts >= latest_clean_ts.get(fid, "")
+            ):
+                non_clean_override_fids.add(fid)
+        clean_fids.difference_update(suspicious_fids)
+        clean_fids.difference_update(non_clean_override_fids)
+        return clean_fids, suspicious_fids, non_clean_override_fids
+
+    def _load_forensic_triage_coverage(
+        self,
+        base_run_id: str,
+        target_run_id: str,
+        *,
+        base_asset_by_fid: Optional[Dict[str, str]] = None,
+        target_asset_by_fid: Optional[Dict[str, str]] = None,
+    ) -> Tuple[Set[str], Set[str], Set[str], Set[str], Set[str], Set[str]]:
+        """Return per-run asset-bound (base_clean, base_susp, base_non_clean, target_clean, target_susp, target_non_clean)."""
+        base_map = (
+            {**(target_asset_by_fid or {}), **(base_asset_by_fid or {})}
+            if (base_asset_by_fid is not None or target_asset_by_fid is not None)
+            else None
+        )
+        target_map = (
+            {**(base_asset_by_fid or {}), **(target_asset_by_fid or {})}
+            if (base_asset_by_fid is not None or target_asset_by_fid is not None)
+            else None
+        )
+        base_clean, base_susp, base_non_clean = self._load_single_run_forensic_coverage(
+            base_run_id, asset_by_fid=base_map
+        )
+        target_clean, target_susp, target_non_clean = self._load_single_run_forensic_coverage(
+            target_run_id, asset_by_fid=target_map
+        )
+        return base_clean, base_susp, base_non_clean, target_clean, target_susp, target_non_clean
+
+    @staticmethod
+    def _evaluate_handoff_verifications(
+        *,
+        loaded_handoffs: Sequence[Tuple[str, Dict[str, Any]]],
+        base_run_id: str,
+        target_run_id: str,
+        base_score_by_fid: Dict[str, float],
+        base_asset_by_fid: Dict[str, str],
+        target_asset_ids: Set[str],
+        target_state_by_fid: Dict[str, Tuple[bool, Optional[str], bool]],
+        new_p1_or_kev_by_asset: Dict[str, List[str]],
+        base_3day_fids: Optional[Set[str]] = None,
+        target_3day_fids: Optional[Set[str]] = None,
+        clean_triage_fids: Optional[Set[str]] = None,
+        suspicious_triage_fids: Optional[Set[str]] = None,
+        base_clean_triage_fids: Optional[Set[str]] = None,
+        base_suspicious_triage_fids: Optional[Set[str]] = None,
+        target_clean_triage_fids: Optional[Set[str]] = None,
+        target_suspicious_triage_fids: Optional[Set[str]] = None,
+        target_non_clean_triage_fids: Optional[Set[str]] = None,
+    ) -> List[HandoffVerificationResult]:
+        results: List[HandoffVerificationResult] = []
+        for source, payload in loaded_handoffs:
+            handoff_id = str(payload["handoff_id"])
+            payload_run_id = str(payload.get("run_id") or "")
+            if payload_run_id != str(base_run_id):
+                raise ValueError(
+                    f"Remediation handoff '{handoff_id}' baseline run_id '{payload_run_id}' "
+                    f"does not match diff base_run_id '{base_run_id}'."
+                )
+            vc = payload.get("verification_contract")
+            if not isinstance(vc, dict):
+                raise ValueError(
+                    f"Remediation handoff '{handoff_id}' is missing a valid verification_contract."
+                )
+            expected_fids = sorted(
+                {str(fid) for fid in (vc.get("expected_closed_finding_ids") or []) if fid}
+            )
+            touched_assets = sorted(
+                {str(aid) for aid in (vc.get("touched_asset_ids") or []) if aid}
+            )
+            expected_count = len(expected_fids)
+            if expected_count == 0:
+                raise ValueError(
+                    f"Remediation handoff '{handoff_id}' has zero expected_closed_finding_ids."
+                )
+            if not touched_assets:
+                raise ValueError(
+                    f"Remediation handoff '{handoff_id}' has zero touched_asset_ids."
+                )
+            if vc.get("disallow_new_p1_or_kev_on_touched_assets") is not True:
+                raise ValueError(
+                    f"Remediation handoff '{handoff_id}' must enforce "
+                    "disallow_new_p1_or_kev_on_touched_assets=True."
+                )
+            unknown_base_fids = [fid for fid in expected_fids if fid not in base_asset_by_fid]
+            if unknown_base_fids:
+                sample = ", ".join(unknown_base_fids[:10])
+                raise ValueError(
+                    f"Remediation handoff '{handoff_id}' references {len(unknown_base_fids)} "
+                    f"expected_closed_finding_id(s) absent from baseline run '{base_run_id}': {sample}"
+                )
+
+            proj_risk = round(
+                max(0.0, _safe_float(vc.get("expected_risk_reduced")) or 0.0),
+                4,
+            )
+
+            closed_fids: List[str] = []
+            remaining_fids: List[str] = []
+            observed_risk_raw = 0.0
+
+            for fid in expected_fids:
+                st = target_state_by_fid.get(fid)
+                if st is None:
+                    base_aid = base_asset_by_fid.get(fid)
+                    is_closed = bool(base_aid) and (base_aid in target_asset_ids)
+                else:
+                    is_active_t, eff_status_t, is_inv_t = st
+                    is_closed = (
+                        (not is_active_t)
+                        and (not is_inv_t)
+                        and str(eff_status_t or "").strip().lower() == "mitigated"
+                    )
+                if is_closed:
+                    closed_fids.append(fid)
+                    observed_risk_raw += base_score_by_fid.get(fid, 0.0)
+                else:
+                    remaining_fids.append(fid)
+
+            missing_touched_assets = [aid for aid in touched_assets if aid not in target_asset_ids]
+
+            new_reg_set: Set[str] = set()
+            for aid in touched_assets:
+                for fid in new_p1_or_kev_by_asset.get(aid, ()):
+                    new_reg_set.add(fid)
+            new_p1_or_kev_fids = sorted(new_reg_set)
+
+            observed_risk = round(max(0.0, observed_risk_raw), 4)
+
+            if len(new_p1_or_kev_fids) > 0:
+                status = "REGRESSED_OR_NEW_EXPOSURE"
+                summary_text = (
+                    f"Regression detected: {len(new_p1_or_kev_fids)} new P1/KEV finding(s) "
+                    f"introduced on touched assets ({len(closed_fids)}/{expected_count} expected "
+                    f"finding(s) closed; observed risk reduced {observed_risk:.2f}/{proj_risk:.2f})."
+                )
+            elif len(missing_touched_assets) > 0:
+                status = "UNVERIFIED_ASSET_MISSING"
+                summary_text = (
+                    f"Unverified asset missing: {len(missing_touched_assets)}/{len(touched_assets)} "
+                    f"touched asset(s) absent from target run ({len(closed_fids)}/{expected_count} "
+                    f"expected finding(s) closed, {len(remaining_fids)} remaining; "
+                    f"observed risk reduced {observed_risk:.2f}/{proj_risk:.2f})."
+                )
+            elif len(remaining_fids) == 0:
+                status = "VERIFIED_CLOSED"
+                summary_text = (
+                    f"Verified closed: all {expected_count} expected finding(s) resolved "
+                    f"(observed risk reduced {observed_risk:.2f}/{proj_risk:.2f}); "
+                    "0 new P1/KEV regressions on touched assets."
+                )
+            elif len(closed_fids) > 0:
+                status = "PARTIALLY_CLOSED"
+                summary_text = (
+                    f"Partially closed: {len(closed_fids)}/{expected_count} expected finding(s) "
+                    f"resolved, {len(remaining_fids)} remaining "
+                    f"(observed risk reduced {observed_risk:.2f}/{proj_risk:.2f})."
+                )
+            else:
+                status = "UNRESOLVED"
+                summary_text = (
+                    f"Unresolved: 0/{expected_count} expected finding(s) resolved "
+                    f"({len(remaining_fids)} still active in target run)."
+                )
+
+            target_3day_set = target_3day_fids or set()
+            scoped_3day_pool = (base_3day_fids or set()) | target_3day_set
+            closed_fids_set = set(closed_fids)
+            use_split = (
+                base_clean_triage_fids is not None
+                or target_clean_triage_fids is not None
+                or base_suspicious_triage_fids is not None
+                or target_suspicious_triage_fids is not None
+                or target_non_clean_triage_fids is not None
+            )
+            b_clean = base_clean_triage_fids or set()
+            b_susp = base_suspicious_triage_fids or set()
+            t_clean = target_clean_triage_fids or set()
+            t_susp = target_suspicious_triage_fids or set()
+            t_non_clean = target_non_clean_triage_fids or set()
+            legacy_clean = clean_triage_fids or set()
+            legacy_susp = suspicious_triage_fids or set()
+            scoped_3day = [fid for fid in expected_fids if fid in scoped_3day_pool]
+            if not scoped_3day:
+                forensic_triage_status = "NOT_REQUIRED"
+                unverified_3day_fids: List[str] = []
+            else:
+                esc_3day: List[str] = []
+                miss_3day: List[str] = []
+                for fid in scoped_3day:
+                    if not use_split:
+                        if fid in legacy_susp:
+                            esc_3day.append(fid)
+                        elif fid not in legacy_clean:
+                            miss_3day.append(fid)
+                    elif (fid in target_3day_set) or (fid not in closed_fids_set):
+                        if fid in t_susp or fid in b_susp:
+                            esc_3day.append(fid)
+                        elif fid not in t_clean:
+                            miss_3day.append(fid)
+                    else:
+                        if fid in b_susp or fid in t_susp:
+                            esc_3day.append(fid)
+                        elif (fid in t_non_clean) or ((fid not in b_clean) and (fid not in t_clean)):
+                            miss_3day.append(fid)
+                unverified_3day_fids = sorted(set(esc_3day) | set(miss_3day))
+                if esc_3day:
+                    forensic_triage_status = "ESCALATED_IR"
+                elif miss_3day:
+                    forensic_triage_status = "UNVERIFIED_MISSING"
+                else:
+                    forensic_triage_status = "VERIFIED_CLEAN"
+
+            results.append(
+                HandoffVerificationResult(
+                    handoff_id=handoff_id,
+                    source=source,
+                    base_run_id=base_run_id,
+                    target_run_id=target_run_id,
+                    status=status,
+                    expected_findings_count=expected_count,
+                    closed_finding_ids=closed_fids,
+                    remaining_finding_ids=remaining_fids,
+                    new_p1_or_kev_finding_ids=new_p1_or_kev_fids,
+                    projected_risk_reduced=proj_risk,
+                    observed_risk_reduced=observed_risk,
+                    integrity_verified=True,
+                    summary=summary_text,
+                    forensic_triage_status=forensic_triage_status,
+                    unverified_3day_finding_ids=unverified_3day_fids,
+                )
+            )
+        return results
+
     def compare(
         self,
         base_run_id: Optional[str] = None,
@@ -1699,12 +2692,24 @@ class DiffEngine:
             Union[DecisionsRegistry, Path, str, Dict[str, Any], Sequence[Dict[str, Any]]]
         ] = None,
         now_utc: Optional[Union[datetime, date, str]] = None,
+        verify_handoffs: Optional[Sequence[Union[str, Path, Dict[str, Any]]]] = None,
+        handoff_hmac_key: Optional[str] = None,
+        auto_verify_recorded_handoffs: bool = True,
+        pfh: Optional[Any] = None,
     ) -> DiffReport:
         """
         Execute cross-run comparison across all 4 Playbook delta categories +
-        shadow assets delta, optionally persisting events into `diff_events`.
+        shadow assets delta and closed-loop handoff verification, optionally
+        persisting events into `diff_events`.
         """
         resolved_base, resolved_target = self.resolve_run_ids(base_run_id, target_run_id)
+        loaded_handoffs = self._load_and_verify_handoffs(
+            base_run_id=resolved_base,
+            verify_handoffs=verify_handoffs,
+            handoff_hmac_key=handoff_hmac_key,
+            auto_verify_recorded_handoffs=auto_verify_recorded_handoffs,
+            pfh=pfh,
+        )
         metadata_delta = compare_run_metadata(self.conn, resolved_base, resolved_target)
         registry = (
             _coerce_decisions_registry(decisions_registry)
@@ -1718,8 +2723,27 @@ class DiffEngine:
             else datetime.now(timezone.utc)
         )
 
-        target_aliases_by_asset, target_sigs_by_finding = self._load_target_decision_lookups(
-            resolved_target, registry
+        target_vex_registry = load_vex_registry_from_db(self.conn, resolved_target)
+        (
+            target_aliases_by_asset,
+            target_sigs_by_finding,
+            target_fc_cves_by_finding,
+        ) = self._load_target_decision_lookups(
+            resolved_target,
+            registry,
+            vex_registry=target_vex_registry,
+        )
+        target_profile_row = self.conn.execute(
+            "SELECT profile FROM runs WHERE run_id = ?",
+            [resolved_target],
+        ).fetchone()
+        target_run_profile: Optional[str] = (
+            str(target_profile_row[0]).strip()
+            if target_profile_row and target_profile_row[0] is not None
+            else None
+        )
+        target_triage_runs_by_id = TriageDecisionPass._load_run_triage_runs_map(
+            self.conn, resolved_target
         )
         joined_rows = self._query_joined_findings(resolved_base, resolved_target)
 
@@ -1730,6 +2754,14 @@ class DiffEngine:
         verified_remediated: List[VerifiedRemediatedFinding] = []
         invalidated_assumptions: List[InvalidatedAssumptionFinding] = []
         pre_kev_breakouts: List[PreKEVBreakoutFinding] = []
+
+        base_score_by_fid: Dict[str, float] = {}
+        base_asset_by_fid: Dict[str, str] = {}
+        target_asset_by_fid: Dict[str, str] = {}
+        base_3day_fids: Set[str] = set()
+        target_3day_fids: Set[str] = set()
+        target_state_by_fid: Dict[str, Tuple[bool, Optional[str], bool]] = {}
+        new_p1_or_kev_by_asset: Dict[str, List[str]] = {}
 
         base_total_findings = 0
         target_total_findings = 0
@@ -1743,8 +2775,14 @@ class DiffEngine:
 
             if in_base:
                 base_total_findings += 1
+                b_op_score = _safe_float(r["b_operational_score"])
+                base_score_by_fid[finding_id] = max(0.0, b_op_score) if b_op_score is not None else 0.0
+                base_asset_by_fid[finding_id] = asset_id
+                if _is_3day_sla_bucket(r["b_sla_bucket"]):
+                    base_3day_fids.add(finding_id)
             if in_target:
                 target_total_findings += 1
+                target_asset_by_fid[finding_id] = asset_id
 
             # Category 3: verified_remediated (in base, absent in target)
             if in_base and not in_target:
@@ -1815,6 +2853,21 @@ class DiffEngine:
                 bool(r["t_internet_facing"]) if r["t_internet_facing"] is not None else None
             )
 
+            raw_t_epss = r["t_epss_score"] if r["t_epss_score"] is not None else t_score_trace.get("epss_score")
+            eval_t_epss = t_epss if (raw_t_epss is None or _safe_float(raw_t_epss) is not None) else raw_t_epss
+            raw_t_epss_pct = (
+                r["t_epss_percentile"] if r["t_epss_percentile"] is not None else t_score_trace.get("epss_percentile")
+            )
+            eval_t_epss_pct = (
+                t_epss_pct if (raw_t_epss_pct is None or _safe_float(raw_t_epss_pct) is not None) else raw_t_epss_pct
+            )
+            raw_t_cvss = r["t_cvss_score"]
+            if raw_t_cvss is None:
+                raw_t_cvss = r["t_scanner_cvss_score"]
+            if raw_t_cvss is None:
+                raw_t_cvss = t_score_trace.get("cvss_score")
+            eval_t_cvss = t_cvss if (raw_t_cvss is None or _safe_float(raw_t_cvss) is not None) else raw_t_cvss
+
             (
                 effective_decision_status,
                 effective_decision_id,
@@ -1832,18 +2885,42 @@ class DiffEngine:
                 target_sigs_by_finding=target_sigs_by_finding,
                 t_cves=t_cves,
                 t_in_kev=t_in_kev,
-                t_epss=t_epss,
-                t_epss_pct=t_epss_pct,
-                t_cvss=t_cvss,
+                t_epss=eval_t_epss,
+                t_epss_pct=eval_t_epss_pct,
+                t_cvss=eval_t_cvss,
                 t_facing=t_facing,
                 now_dt=now_dt,
+                run_profile=r.get("t_run_profile") or target_run_profile,
+                triage_runs_by_id=target_triage_runs_by_id,
+                run_id_label=resolved_target,
+                vex_registry=target_vex_registry,
+                target_fc_cves_by_finding=target_fc_cves_by_finding,
+                t_score_trace=t_score_trace,
             )
+
+            target_state_by_fid[finding_id] = (
+                is_active,
+                effective_decision_status,
+                is_explicit_invalidated,
+            )
+            if in_target and _is_3day_sla_bucket(r["t_sla_bucket"]):
+                target_3day_fids.add(finding_id)
 
             # Category 1: newly_introduced_high_risk (absent in base)
             if not in_base and in_target:
                 newly_introduced_all += 1
                 if is_active and t_in_kev:
                     newly_introduced_active_kev_count += 1
+                if is_active and (
+                    t_in_kev
+                    or _is_p1(
+                        r["t_priority_tier"],
+                        r["t_sla_bucket"],
+                        oal_compat=r["t_oal_compat"],
+                        ssvc_action=r["t_ssvc_action"],
+                    )
+                ):
+                    new_p1_or_kev_by_asset.setdefault(asset_id, []).append(finding_id)
                 if t_pre_kev_flag:
                     pre_kev_breakouts.append(
                         PreKEVBreakoutFinding(
@@ -2142,6 +3219,72 @@ class DiffEngine:
         # Category 5: shadow_assets_delta
         shadow_delta = self._compute_shadow_assets_delta(resolved_base, resolved_target)
 
+        # Category 6: closed-loop remediation handoff verifications
+        target_asset_ids: Set[str] = {
+            str(r[0])
+            for r in self.conn.execute(
+                "SELECT asset_id FROM assets WHERE run_id = ?",
+                [resolved_target],
+            ).fetchall()
+            if r and r[0]
+        }
+        (
+            base_clean_fids,
+            base_susp_fids,
+            _base_non_clean_fids,
+            target_clean_fids,
+            target_susp_fids,
+            target_non_clean_fids,
+        ) = self._load_forensic_triage_coverage(
+            resolved_base,
+            resolved_target,
+            base_asset_by_fid=base_asset_by_fid,
+            target_asset_by_fid=target_asset_by_fid,
+        )
+        handoff_verifications = self._evaluate_handoff_verifications(
+            loaded_handoffs=loaded_handoffs,
+            base_run_id=resolved_base,
+            target_run_id=resolved_target,
+            base_score_by_fid=base_score_by_fid,
+            base_asset_by_fid=base_asset_by_fid,
+            target_asset_ids=target_asset_ids,
+            target_state_by_fid=target_state_by_fid,
+            new_p1_or_kev_by_asset=new_p1_or_kev_by_asset,
+            base_3day_fids=base_3day_fids,
+            target_3day_fids=target_3day_fids,
+            base_clean_triage_fids=base_clean_fids,
+            base_suspicious_triage_fids=base_susp_fids,
+            target_clean_triage_fids=target_clean_fids,
+            target_suspicious_triage_fids=target_susp_fids,
+            target_non_clean_triage_fids=target_non_clean_fids,
+        )
+        handoffs_verified_count = len(handoff_verifications)
+        handoffs_closed_count = sum(
+            1 for item in handoff_verifications if item.status == "VERIFIED_CLOSED"
+        )
+        handoffs_unverified_count = handoffs_verified_count - handoffs_closed_count
+
+        closed_3day_fids: Set[str] = {
+            item.finding_id
+            for item in verified_remediated
+            if _is_3day_sla_bucket(item.base_sla_bucket)
+        }
+        unverified_3day_set: Set[str] = set()
+        for fid in target_3day_fids:
+            if (fid not in target_clean_fids) or (fid in target_susp_fids) or (fid in base_susp_fids):
+                unverified_3day_set.add(fid)
+        for fid in closed_3day_fids:
+            if (
+                (fid in base_susp_fids)
+                or (fid in target_susp_fids)
+                or (fid in target_non_clean_fids)
+                or ((fid not in base_clean_fids) and (fid not in target_clean_fids))
+            ):
+                unverified_3day_set.add(fid)
+        for hv in handoff_verifications:
+            unverified_3day_set.update(hv.unverified_3day_finding_ids)
+        unverified_3day_finding_ids = sorted(unverified_3day_set)
+
         diff_id = compute_diff_id(resolved_base, resolved_target)
         new_pre_kev_count = len(pre_kev_breakouts)
         summary = DiffSummary(
@@ -2162,6 +3305,10 @@ class DiffEngine:
             shadow_assets_new=len(shadow_delta.newly_observed),
             shadow_assets_resolved=len(shadow_delta.resolved),
             new_pre_kev_count=new_pre_kev_count,
+            handoffs_verified=handoffs_verified_count,
+            handoffs_closed=handoffs_closed_count,
+            handoffs_unverified=handoffs_unverified_count,
+            unverified_3day_triage_count=len(unverified_3day_finding_ids),
         )
 
         persisted_count = 0
@@ -2176,6 +3323,7 @@ class DiffEngine:
                 invalidated_assumptions=invalidated_assumptions,
                 shadow_assets_delta=shadow_delta,
                 pre_kev_breakouts=pre_kev_breakouts,
+                handoff_verifications=handoff_verifications,
             )
 
         return DiffReport(
@@ -2195,6 +3343,8 @@ class DiffEngine:
             persisted_events_count=persisted_count,
             pre_kev_breakouts=pre_kev_breakouts,
             new_pre_kev_count=new_pre_kev_count,
+            handoff_verifications=handoff_verifications,
+            unverified_3day_finding_ids=unverified_3day_finding_ids,
         )
 
     def _compute_shadow_assets_delta(self, base_run_id: str, target_run_id: str) -> ShadowAssetsDelta:
@@ -2305,6 +3455,7 @@ class DiffEngine:
         invalidated_assumptions: Sequence[InvalidatedAssumptionFinding],
         shadow_assets_delta: ShadowAssetsDelta,
         pre_kev_breakouts: Sequence[PreKEVBreakoutFinding] = (),
+        handoff_verifications: Sequence[HandoffVerificationResult] = (),
     ) -> int:
         events: List[Dict[str, Any]] = []
         finding_groups: Tuple[Tuple[str, Sequence[Any]], ...] = (
@@ -2325,6 +3476,17 @@ class DiffEngine:
                         "details": item.to_dict(),
                     }
                 )
+
+        for hv in handoff_verifications:
+            events.append(
+                {
+                    "category": "handoff_verification",
+                    "finding_id": hv.handoff_id,
+                    "asset_id": None,
+                    "cve_id": None,
+                    "details": hv.to_dict(),
+                }
+            )
 
         for item in (
             *shadow_assets_delta.newly_observed,
@@ -2351,10 +3513,11 @@ class DiffEngine:
             )
         )
 
-        self.conn.execute(
-            "DELETE FROM diff_events WHERE diff_id = ? AND base_run_id = ? AND target_run_id = ?",
-            [diff_id, base_run_id, target_run_id],
+        return insert_diff_events(
+            self.db,
+            diff_id,
+            base_run_id,
+            target_run_id,
+            events,
+            replace_existing=True,
         )
-        if not events:
-            return 0
-        return insert_diff_events(self.conn, diff_id, base_run_id, target_run_id, events)

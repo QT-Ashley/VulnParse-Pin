@@ -1,0 +1,1767 @@
+{
+  "accuracy_validation": {
+    "extensions": {
+      "ocsf": {
+        "extension": "ocsf",
+        "failures": [],
+        "fixtures_checked": 3,
+        "passed": true,
+        "status": "passed"
+      },
+      "vex": {
+        "extension": "vex",
+        "failures": [],
+        "fixtures_checked": 2,
+        "passed": true,
+        "status": "passed"
+      }
+    },
+    "gate_thresholds": {
+      "max_false_merge_rate": 0.0,
+      "min_bod_26_04_sla_accuracy": 1.0,
+      "min_closed_loop_handoff_accuracy": 1.0,
+      "min_cvss_provenance_accuracy": 1.0,
+      "min_dedup_f1": 0.95,
+      "min_deferral_invalidation_accuracy": 1.0,
+      "min_extraction_completeness": 1.0,
+      "min_negation_sast_guardrail_accuracy": 1.0
+    },
+    "ground_truth_manifest_sha256": "3baa55671b89dd9ec6c8b175ad68bf29439865d04201f757a3abb5564c2c73e6",
+    "layer1_temporal_backtest": {
+      "baselines": {
+        "baseline_cvss_7": {
+          "confusion_matrix": {
+            "alert_count": 365,
+            "alert_rate": 0.683521,
+            "f1": 0.687398,
+            "fn": 36,
+            "fp": 155,
+            "precision": 0.575342,
+            "recall": 0.853659,
+            "threshold": 7.0,
+            "tn": 133,
+            "tp": 210
+          },
+          "pr_auc": 0.666463,
+          "ranking_at_k": {
+            "k_10": {
+              "hits": 10,
+              "k_effective": 10,
+              "k_requested": 10,
+              "lift_at_k": 2.170732,
+              "precision_at_k": 1.0,
+              "recall_at_k": 0.04065
+            },
+            "k_100": {
+              "hits": 68,
+              "k_effective": 100,
+              "k_requested": 100,
+              "lift_at_k": 1.476098,
+              "precision_at_k": 0.68,
+              "recall_at_k": 0.276423
+            },
+            "k_25": {
+              "hits": 18,
+              "k_effective": 25,
+              "k_requested": 25,
+              "lift_at_k": 1.562927,
+              "precision_at_k": 0.72,
+              "recall_at_k": 0.073171
+            },
+            "k_50": {
+              "hits": 36,
+              "k_effective": 50,
+              "k_requested": 50,
+              "lift_at_k": 1.562927,
+              "precision_at_k": 0.72,
+              "recall_at_k": 0.146341
+            }
+          },
+          "roc_auc": 0.698404,
+          "sample_count": 534
+        },
+        "baseline_cvss_9": {
+          "confusion_matrix": {
+            "alert_count": 106,
+            "alert_rate": 0.198502,
+            "f1": 0.414773,
+            "fn": 173,
+            "fp": 33,
+            "precision": 0.688679,
+            "recall": 0.296748,
+            "threshold": 9.0,
+            "tn": 255,
+            "tp": 73
+          },
+          "pr_auc": 0.666463,
+          "ranking_at_k": {
+            "k_10": {
+              "hits": 10,
+              "k_effective": 10,
+              "k_requested": 10,
+              "lift_at_k": 2.170732,
+              "precision_at_k": 1.0,
+              "recall_at_k": 0.04065
+            },
+            "k_100": {
+              "hits": 68,
+              "k_effective": 100,
+              "k_requested": 100,
+              "lift_at_k": 1.476098,
+              "precision_at_k": 0.68,
+              "recall_at_k": 0.276423
+            },
+            "k_25": {
+              "hits": 18,
+              "k_effective": 25,
+              "k_requested": 25,
+              "lift_at_k": 1.562927,
+              "precision_at_k": 0.72,
+              "recall_at_k": 0.073171
+            },
+            "k_50": {
+              "hits": 36,
+              "k_effective": 50,
+              "k_requested": 50,
+              "lift_at_k": 1.562927,
+              "precision_at_k": 0.72,
+              "recall_at_k": 0.146341
+            }
+          },
+          "roc_auc": 0.698404,
+          "sample_count": 534
+        },
+        "baseline_epss_10": {
+          "confusion_matrix": {
+            "alert_count": 246,
+            "alert_rate": 0.460674,
+            "f1": 1.0,
+            "fn": 0,
+            "fp": 0,
+            "precision": 1.0,
+            "recall": 1.0,
+            "threshold": 0.1,
+            "tn": 288,
+            "tp": 246
+          },
+          "pr_auc": 1.0,
+          "ranking_at_k": {
+            "k_10": {
+              "hits": 10,
+              "k_effective": 10,
+              "k_requested": 10,
+              "lift_at_k": 2.170732,
+              "precision_at_k": 1.0,
+              "recall_at_k": 0.04065
+            },
+            "k_100": {
+              "hits": 100,
+              "k_effective": 100,
+              "k_requested": 100,
+              "lift_at_k": 2.170732,
+              "precision_at_k": 1.0,
+              "recall_at_k": 0.406504
+            },
+            "k_25": {
+              "hits": 25,
+              "k_effective": 25,
+              "k_requested": 25,
+              "lift_at_k": 2.170732,
+              "precision_at_k": 1.0,
+              "recall_at_k": 0.101626
+            },
+            "k_50": {
+              "hits": 50,
+              "k_effective": 50,
+              "k_requested": 50,
+              "lift_at_k": 2.170732,
+              "precision_at_k": 1.0,
+              "recall_at_k": 0.203252
+            }
+          },
+          "roc_auc": 1.0,
+          "sample_count": 534
+        },
+        "baseline_epss_50": {
+          "confusion_matrix": {
+            "alert_count": 98,
+            "alert_rate": 0.183521,
+            "f1": 0.569767,
+            "fn": 148,
+            "fp": 0,
+            "precision": 1.0,
+            "recall": 0.398374,
+            "threshold": 0.5,
+            "tn": 288,
+            "tp": 98
+          },
+          "pr_auc": 1.0,
+          "ranking_at_k": {
+            "k_10": {
+              "hits": 10,
+              "k_effective": 10,
+              "k_requested": 10,
+              "lift_at_k": 2.170732,
+              "precision_at_k": 1.0,
+              "recall_at_k": 0.04065
+            },
+            "k_100": {
+              "hits": 100,
+              "k_effective": 100,
+              "k_requested": 100,
+              "lift_at_k": 2.170732,
+              "precision_at_k": 1.0,
+              "recall_at_k": 0.406504
+            },
+            "k_25": {
+              "hits": 25,
+              "k_effective": 25,
+              "k_requested": 25,
+              "lift_at_k": 2.170732,
+              "precision_at_k": 1.0,
+              "recall_at_k": 0.101626
+            },
+            "k_50": {
+              "hits": 50,
+              "k_effective": 50,
+              "k_requested": 50,
+              "lift_at_k": 2.170732,
+              "precision_at_k": 1.0,
+              "recall_at_k": 0.203252
+            }
+          },
+          "roc_auc": 1.0,
+          "sample_count": 534
+        }
+      },
+      "corpus_manifest_sha256": "3032bc00be8619c7ea42e96e82c81250c364d34fdaf4cf34139153e37ee1366b",
+      "error_analysis": {
+        "decision_threshold": 0.5,
+        "false_negatives_count": 0,
+        "false_positives_count": 0
+      },
+      "gates": {
+        "failures": [],
+        "passed": true
+      },
+      "models": {
+        "vpp_composite": {
+          "alert_volume_details": {
+            "recall_80": {
+              "cvss_ge_7_achieved_recall": 0.853659,
+              "cvss_ge_7_alerts": 365,
+              "cvss_rank_alerts_needed": 317,
+              "recall_target": 0.8,
+              "reduction_vs_cvss_ge_7_pct": 46.03,
+              "reduction_vs_cvss_rank_pct": 37.85,
+              "vpp_alerts_needed": 197
+            },
+            "recall_90": {
+              "cvss_ge_7_achieved_recall": 0.853659,
+              "cvss_ge_7_alerts": 365,
+              "cvss_rank_alerts_needed": 510,
+              "recall_target": 0.9,
+              "reduction_vs_cvss_ge_7_pct": 39.18,
+              "reduction_vs_cvss_rank_pct": 56.47,
+              "vpp_alerts_needed": 222
+            }
+          },
+          "alert_volume_reduction_at_recall_80_pct": 46.03,
+          "alert_volume_reduction_at_recall_90_pct": 39.18,
+          "brier_score": 0.002663,
+          "confusion_matrix": {
+            "alert_count": 246,
+            "alert_rate": 0.460674,
+            "f1": 1.0,
+            "fn": 0,
+            "fp": 0,
+            "precision": 1.0,
+            "recall": 1.0,
+            "threshold": 0.5,
+            "tn": 288,
+            "tp": 246
+          },
+          "ece_10bin": 0.037274,
+          "negative_count": 288,
+          "positive_count": 246,
+          "pr_auc": 1.0,
+          "ranking_at_k": {
+            "k_10": {
+              "hits": 10,
+              "k_effective": 10,
+              "k_requested": 10,
+              "lift_at_k": 2.170732,
+              "precision_at_k": 1.0,
+              "recall_at_k": 0.04065
+            },
+            "k_100": {
+              "hits": 100,
+              "k_effective": 100,
+              "k_requested": 100,
+              "lift_at_k": 2.170732,
+              "precision_at_k": 1.0,
+              "recall_at_k": 0.406504
+            },
+            "k_25": {
+              "hits": 25,
+              "k_effective": 25,
+              "k_requested": 25,
+              "lift_at_k": 2.170732,
+              "precision_at_k": 1.0,
+              "recall_at_k": 0.101626
+            },
+            "k_50": {
+              "hits": 50,
+              "k_effective": 50,
+              "k_requested": 50,
+              "lift_at_k": 2.170732,
+              "precision_at_k": 1.0,
+              "recall_at_k": 0.203252
+            }
+          },
+          "roc_auc": 1.0,
+          "sample_count": 534
+        },
+        "vpp_pre_kev": {
+          "alert_volume_details": {
+            "recall_80": {
+              "cvss_ge_7_achieved_recall": 0.853659,
+              "cvss_ge_7_alerts": 365,
+              "cvss_rank_alerts_needed": 317,
+              "recall_target": 0.8,
+              "reduction_vs_cvss_ge_7_pct": 46.03,
+              "reduction_vs_cvss_rank_pct": 37.85,
+              "vpp_alerts_needed": 197
+            },
+            "recall_90": {
+              "cvss_ge_7_achieved_recall": 0.853659,
+              "cvss_ge_7_alerts": 365,
+              "cvss_rank_alerts_needed": 510,
+              "recall_target": 0.9,
+              "reduction_vs_cvss_ge_7_pct": 39.18,
+              "reduction_vs_cvss_rank_pct": 56.47,
+              "vpp_alerts_needed": 222
+            }
+          },
+          "alert_volume_reduction_at_recall_80_pct": 46.03,
+          "alert_volume_reduction_at_recall_90_pct": 39.18,
+          "brier_score": 0.002494,
+          "confusion_matrix": {
+            "alert_count": 246,
+            "alert_rate": 0.460674,
+            "f1": 1.0,
+            "fn": 0,
+            "fp": 0,
+            "precision": 1.0,
+            "recall": 1.0,
+            "threshold": 0.5,
+            "tn": 288,
+            "tp": 246
+          },
+          "ece_10bin": 0.040083,
+          "negative_count": 288,
+          "positive_count": 246,
+          "pr_auc": 1.0,
+          "ranking_at_k": {
+            "k_10": {
+              "hits": 10,
+              "k_effective": 10,
+              "k_requested": 10,
+              "lift_at_k": 2.170732,
+              "precision_at_k": 1.0,
+              "recall_at_k": 0.04065
+            },
+            "k_100": {
+              "hits": 100,
+              "k_effective": 100,
+              "k_requested": 100,
+              "lift_at_k": 2.170732,
+              "precision_at_k": 1.0,
+              "recall_at_k": 0.406504
+            },
+            "k_25": {
+              "hits": 25,
+              "k_effective": 25,
+              "k_requested": 25,
+              "lift_at_k": 2.170732,
+              "precision_at_k": 1.0,
+              "recall_at_k": 0.101626
+            },
+            "k_50": {
+              "hits": 50,
+              "k_effective": 50,
+              "k_requested": 50,
+              "lift_at_k": 2.170732,
+              "precision_at_k": 1.0,
+              "recall_at_k": 0.203252
+            }
+          },
+          "roc_auc": 1.0,
+          "sample_count": 534
+        }
+      },
+      "temporal_split": {
+        "cutoff_year": 2025,
+        "cve_overlap_count": 0,
+        "eval_negative_count": 288,
+        "eval_positive_count": 246,
+        "eval_records": 534,
+        "eval_unique_cves": 534,
+        "eval_year_max": 2026,
+        "eval_year_min": 2025,
+        "in_kev_excluded_from_features": true,
+        "strict_chronological_order": true,
+        "train_negative_count": 148,
+        "train_positive_count": 44,
+        "train_records": 192,
+        "train_unique_cves": 192,
+        "train_year_max": 2024,
+        "train_year_min": 2020
+      },
+      "trained_models": {
+        "aci_temporal_enabled": true,
+        "composite_platt_params": {
+          "a": 1.853041,
+          "b": 0.106435
+        },
+        "pre_kev_model_id": "pre_kev_temporal_lt_2025",
+        "pre_kev_model_sha256": "ea872687a5509b39eb1d7d37a7b1888798735b6999db787b6cfb53a38ed138b6"
+      },
+      "training_backend": "pure_python"
+    },
+    "layer2_multi_scanner_corpus": {
+      "bod_26_04_slas": {
+        "accuracy": 1.0,
+        "cases": [
+          {
+            "actual_priority_tier": "P1",
+            "actual_sla_bucket": "3-day + Forensic Triage",
+            "actual_sla_days": 3,
+            "asset_rule_id": "edge-gw",
+            "expected_priority_tier": "P1",
+            "expected_sla_bucket": "3-day + Forensic Triage",
+            "expected_sla_days": 3,
+            "passed": true,
+            "primary_cve": "CVE-2021-44228"
+          },
+          {
+            "actual_priority_tier": "P1",
+            "actual_sla_bucket": "3-day + Forensic Triage",
+            "actual_sla_days": 3,
+            "asset_rule_id": "edge-gw",
+            "expected_priority_tier": "P1",
+            "expected_sla_bucket": "3-day + Forensic Triage",
+            "expected_sla_days": 3,
+            "passed": true,
+            "primary_cve": "CVE-2024-3094"
+          },
+          {
+            "actual_priority_tier": "P1",
+            "actual_sla_bucket": "14-day",
+            "actual_sla_days": 14,
+            "asset_rule_id": "internal-app",
+            "expected_priority_tier": "P1",
+            "expected_sla_bucket": "14-day",
+            "expected_sla_days": 14,
+            "passed": true,
+            "primary_cve": "CVE-2024-21762"
+          },
+          {
+            "actual_priority_tier": "P2",
+            "actual_sla_bucket": "60-day",
+            "actual_sla_days": 60,
+            "asset_rule_id": "edge-gw",
+            "expected_priority_tier": "P2",
+            "expected_sla_bucket": "60-day",
+            "expected_sla_days": 60,
+            "passed": true,
+            "primary_cve": "CVE-2023-26136"
+          },
+          {
+            "actual_priority_tier": "P2",
+            "actual_sla_bucket": "60-day",
+            "actual_sla_days": 60,
+            "asset_rule_id": "internal-db",
+            "expected_priority_tier": "P2",
+            "expected_sla_bucket": "60-day",
+            "expected_sla_days": 60,
+            "passed": true,
+            "primary_cve": "CVE-2024-90001"
+          },
+          {
+            "actual_priority_tier": "P2",
+            "actual_sla_bucket": "60-day",
+            "actual_sla_days": 60,
+            "asset_rule_id": "internal-app",
+            "expected_priority_tier": "P2",
+            "expected_sla_bucket": "60-day",
+            "expected_sla_days": 60,
+            "passed": true,
+            "primary_cve": "CVE-2024-90002"
+          },
+          {
+            "actual_priority_tier": "P2",
+            "actual_sla_bucket": "60-day",
+            "actual_sla_days": 60,
+            "asset_rule_id": "internal-db",
+            "expected_priority_tier": "P2",
+            "expected_sla_bucket": "60-day",
+            "expected_sla_days": 60,
+            "passed": true,
+            "primary_cve": "CVE-2024-90003"
+          }
+        ],
+        "passed_cases": 7,
+        "total_cases": 7
+      },
+      "closed_loop_handoff": {
+        "accuracy": 1.0,
+        "actual_closed_cves": [
+          "CVE-2021-44228",
+          "CVE-2023-26136",
+          "CVE-2024-21762",
+          "CVE-2024-3094"
+        ],
+        "actual_status": "VERIFIED_CLOSED",
+        "closed_findings_count": 5,
+        "expected_closed_cves": [
+          "CVE-2021-44228",
+          "CVE-2023-26136",
+          "CVE-2024-21762",
+          "CVE-2024-3094"
+        ],
+        "expected_findings_count": 5,
+        "expected_status": "VERIFIED_CLOSED",
+        "goal": "clear-kev",
+        "handoff_id": "hof_v1_f957eb0e6b3e62ec",
+        "integrity_verified": true,
+        "new_p1_or_kev_count": 0,
+        "passed": true,
+        "remaining_findings_count": 0
+      },
+      "cvss_provenance": {
+        "accuracy": 1.0,
+        "cases": [
+          {
+            "actual_cvss": 7.5,
+            "actual_provenance": "NVD",
+            "asset_rule_id": "internal-db",
+            "expected_cvss": 7.5,
+            "expected_provenance": "NVD",
+            "passed": true,
+            "primary_cve": "CVE-2024-90001"
+          },
+          {
+            "actual_cvss": 8.1,
+            "actual_provenance": "CNA",
+            "asset_rule_id": "internal-app",
+            "expected_cvss": 8.1,
+            "expected_provenance": "CNA",
+            "passed": true,
+            "primary_cve": "CVE-2024-90002"
+          },
+          {
+            "actual_cvss": 7.5,
+            "actual_provenance": "GHSA",
+            "asset_rule_id": "edge-gw",
+            "expected_cvss": 7.5,
+            "expected_provenance": "GHSA",
+            "passed": true,
+            "primary_cve": "CVE-2023-26136"
+          },
+          {
+            "actual_cvss": 7.8,
+            "actual_provenance": "OSV",
+            "asset_rule_id": "internal-db",
+            "expected_cvss": 7.8,
+            "expected_provenance": "OSV",
+            "passed": true,
+            "primary_cve": "CVE-2024-90003"
+          },
+          {
+            "actual_cvss": 5.3,
+            "actual_provenance": "Scanner-Supplied",
+            "asset_rule_id": "internal-db",
+            "expected_cvss": 5.3,
+            "expected_provenance": "Scanner-Supplied",
+            "passed": true,
+            "primary_cve": "CVE-2024-90004"
+          }
+        ],
+        "passed_cases": 5,
+        "total_cases": 5
+      },
+      "deduplication": {
+        "actual_unique_findings": 16,
+        "expected_unique_findings": 16,
+        "f1": 1.0,
+        "false_merge_rate": 0.0,
+        "fn_pairs": 0,
+        "fp_pairs": 0,
+        "negative_non_merge_traps": [
+          {
+            "actual_distinct_assets": 2,
+            "actual_distinct_findings": 2,
+            "actual_hostnames": [
+              "tenant-a.nat.bench.test",
+              "tenant-b.nat.bench.test"
+            ],
+            "expected_distinct_findings": 2,
+            "id": "trap_nat_shared_ip_distinct_fqdn",
+            "kind": "same_cve_distinct_shadow_hosts",
+            "passed": true
+          },
+          {
+            "actual_distinct_findings": 3,
+            "expected_distinct_findings": 3,
+            "id": "trap_same_host_port_distinct_cves",
+            "kind": "same_asset_distinct_cves",
+            "passed": true
+          },
+          {
+            "actual_distinct_findings": 2,
+            "expected_distinct_findings": 2,
+            "id": "trap_same_host_distinct_track_b",
+            "kind": "same_asset_distinct_exposures",
+            "passed": true
+          }
+        ],
+        "positive_merge_groups": [
+          {
+            "actual_formats": [
+              "nessus-xml",
+              "nmap-xml",
+              "nuclei-jsonl",
+              "openvas-xml",
+              "qualys-xml",
+              "sarif-2.1.0"
+            ],
+            "actual_source_count": 6,
+            "expected_formats": [
+              "nessus-xml",
+              "nmap-xml",
+              "nuclei-jsonl",
+              "openvas-xml",
+              "qualys-xml",
+              "sarif-2.1.0"
+            ],
+            "expected_source_count": 6,
+            "id": "merge_edge_gw_log4shell_multi_nic",
+            "matched_finding_count": 1,
+            "passed": true
+          },
+          {
+            "actual_formats": [
+              "openvas-xml",
+              "qualys-xml"
+            ],
+            "actual_source_count": 2,
+            "expected_formats": [
+              "openvas-xml",
+              "qualys-xml"
+            ],
+            "expected_source_count": 2,
+            "id": "merge_internal_app_vpn_kev",
+            "matched_finding_count": 1,
+            "passed": true
+          },
+          {
+            "actual_formats": [
+              "nessus-xml",
+              "qualys-csv"
+            ],
+            "actual_source_count": 2,
+            "expected_formats": [
+              "nessus-xml",
+              "qualys-csv"
+            ],
+            "expected_source_count": 2,
+            "id": "merge_internal_db_wire_dos",
+            "matched_finding_count": 1,
+            "passed": true
+          }
+        ],
+        "precision": 1.0,
+        "recall": 1.0,
+        "tn_pairs": 5,
+        "tp_pairs": 17,
+        "unique_count_exact": true
+      },
+      "deferrals": {
+        "accuracy": 1.0,
+        "cases": [
+          {
+            "actual_decision_status": "deferred_valid",
+            "decision_id": "dec-internal-curl-valid",
+            "expected_decision_status": "deferred_valid",
+            "passed": true,
+            "primary_cve": "CVE-2023-38545"
+          },
+          {
+            "actual_decision_status": "deferred_invalidated",
+            "decision_id": "dec-edge-xz-stale",
+            "expected_decision_status": "deferred_invalidated",
+            "passed": true,
+            "primary_cve": "CVE-2024-3094"
+          }
+        ],
+        "passed_cases": 2,
+        "total_cases": 2
+      },
+      "executed": true,
+      "extraction": {
+        "wave1_actual_raw_findings": 23,
+        "wave1_completeness": 1.0,
+        "wave1_expected_raw_findings": 23,
+        "wave1_per_format": [
+          {
+            "actual_raw_findings": 5,
+            "completeness": 1.0,
+            "detected_format": "nessus-xml",
+            "exact_count_match": true,
+            "expected_format": "nessus-xml",
+            "expected_raw_findings": 5,
+            "file": "nessus_gt.nessus",
+            "format_matched": true
+          },
+          {
+            "actual_raw_findings": 3,
+            "completeness": 1.0,
+            "detected_format": "openvas-xml",
+            "exact_count_match": true,
+            "expected_format": "openvas-xml",
+            "expected_raw_findings": 3,
+            "file": "openvas_gt.xml",
+            "format_matched": true
+          },
+          {
+            "actual_raw_findings": 3,
+            "completeness": 1.0,
+            "detected_format": "qualys-xml",
+            "exact_count_match": true,
+            "expected_format": "qualys-xml",
+            "expected_raw_findings": 3,
+            "file": "qualys_gt.xml",
+            "format_matched": true
+          },
+          {
+            "actual_raw_findings": 2,
+            "completeness": 1.0,
+            "detected_format": "nmap-xml",
+            "exact_count_match": true,
+            "expected_format": "nmap-xml",
+            "expected_raw_findings": 2,
+            "file": "nmap_gt.xml",
+            "format_matched": true
+          },
+          {
+            "actual_raw_findings": 3,
+            "completeness": 1.0,
+            "detected_format": "sarif-2.1.0",
+            "exact_count_match": true,
+            "expected_format": "sarif-2.1.0",
+            "expected_raw_findings": 3,
+            "file": "sarif_gt.sarif",
+            "format_matched": true
+          },
+          {
+            "actual_raw_findings": 3,
+            "completeness": 1.0,
+            "detected_format": "nuclei-jsonl",
+            "exact_count_match": true,
+            "expected_format": "nuclei-jsonl",
+            "expected_raw_findings": 3,
+            "file": "nuclei_gt.jsonl",
+            "format_matched": true
+          },
+          {
+            "actual_raw_findings": 2,
+            "completeness": 1.0,
+            "detected_format": "nessus-csv",
+            "exact_count_match": true,
+            "expected_format": "nessus-csv",
+            "expected_raw_findings": 2,
+            "file": "nessus_gt.csv",
+            "format_matched": true
+          },
+          {
+            "actual_raw_findings": 2,
+            "completeness": 1.0,
+            "detected_format": "qualys-csv",
+            "exact_count_match": true,
+            "expected_format": "qualys-csv",
+            "expected_raw_findings": 2,
+            "file": "qualys_gt.csv",
+            "format_matched": true
+          }
+        ],
+        "wave1_silent_drops": 0,
+        "wave2_actual_raw_findings": 13,
+        "wave2_completeness": 1.0,
+        "wave2_expected_raw_findings": 13,
+        "wave2_per_format": [
+          {
+            "actual_raw_findings": 3,
+            "completeness": 1.0,
+            "detected_format": "nessus-xml",
+            "exact_count_match": true,
+            "expected_format": "nessus-xml",
+            "expected_raw_findings": 3,
+            "file": "wave2_patched/nessus_gt.nessus",
+            "format_matched": true
+          },
+          {
+            "actual_raw_findings": 1,
+            "completeness": 1.0,
+            "detected_format": "openvas-xml",
+            "exact_count_match": true,
+            "expected_format": "openvas-xml",
+            "expected_raw_findings": 1,
+            "file": "wave2_patched/openvas_gt.xml",
+            "format_matched": true
+          },
+          {
+            "actual_raw_findings": 1,
+            "completeness": 1.0,
+            "detected_format": "qualys-xml",
+            "exact_count_match": true,
+            "expected_format": "qualys-xml",
+            "expected_raw_findings": 1,
+            "file": "wave2_patched/qualys_gt.xml",
+            "format_matched": true
+          },
+          {
+            "actual_raw_findings": 2,
+            "completeness": 1.0,
+            "detected_format": "nmap-xml",
+            "exact_count_match": true,
+            "expected_format": "nmap-xml",
+            "expected_raw_findings": 2,
+            "file": "wave2_patched/nmap_gt.xml",
+            "format_matched": true
+          },
+          {
+            "actual_raw_findings": 1,
+            "completeness": 1.0,
+            "detected_format": "sarif-2.1.0",
+            "exact_count_match": true,
+            "expected_format": "sarif-2.1.0",
+            "expected_raw_findings": 1,
+            "file": "wave2_patched/sarif_gt.sarif",
+            "format_matched": true
+          },
+          {
+            "actual_raw_findings": 1,
+            "completeness": 1.0,
+            "detected_format": "nuclei-jsonl",
+            "exact_count_match": true,
+            "expected_format": "nuclei-jsonl",
+            "expected_raw_findings": 1,
+            "file": "wave2_patched/nuclei_gt.jsonl",
+            "format_matched": true
+          },
+          {
+            "actual_raw_findings": 2,
+            "completeness": 1.0,
+            "detected_format": "nessus-csv",
+            "exact_count_match": true,
+            "expected_format": "nessus-csv",
+            "expected_raw_findings": 2,
+            "file": "wave2_patched/nessus_gt.csv",
+            "format_matched": true
+          },
+          {
+            "actual_raw_findings": 2,
+            "completeness": 1.0,
+            "detected_format": "qualys-csv",
+            "exact_count_match": true,
+            "expected_format": "qualys-csv",
+            "expected_raw_findings": 2,
+            "file": "wave2_patched/qualys_gt.csv",
+            "format_matched": true
+          }
+        ],
+        "wave2_silent_drops": 0
+      },
+      "gates": {
+        "failures": [],
+        "passed": true
+      },
+      "ml_mode": "active",
+      "negation_and_sast_guardrails": {
+        "accuracy": 1.0,
+        "negated_advisory": {
+          "applied_uplift": 0.0,
+          "heuristic_exploit": false,
+          "negated_false_positive_prob": 0.9924,
+          "negated_guarded": true,
+          "passed": true,
+          "primary_cve": "CVE-2024-90004",
+          "priority_tier": "P2"
+        },
+        "passed_checks": 2,
+        "static_sast_p1_cap": {
+          "detection_mode": "static_sast",
+          "finding_id": "fid_v2_358fbe2206005bc6d0e4",
+          "passed": true,
+          "priority_tier": "P2",
+          "rationale_summary": "exposed=True|exp=none|auto=True|impact=total; BOD-26-04: SAST P1-cap guardrail applied -> capped at P2 (60-day)",
+          "sast_p1_cap_triggered": true,
+          "signal_reliability": 0.55,
+          "sla_bucket": "60-day"
+        },
+        "total_checks": 2
+      },
+      "profile": "bod-26-04",
+      "status": "executed",
+      "summary_metrics": {
+        "bod_26_04_sla_accuracy": 1.0,
+        "closed_loop_handoff_accuracy": 1.0,
+        "cvss_provenance_accuracy": 1.0,
+        "dedup_f1": 1.0,
+        "dedup_precision": 1.0,
+        "dedup_recall": 1.0,
+        "deferral_invalidation_accuracy": 1.0,
+        "extraction_completeness": 1.0,
+        "false_merge_rate": 0.0,
+        "formats_covered": 8,
+        "negation_sast_guardrail_accuracy": 1.0,
+        "wave2_extraction_completeness": 1.0
+      }
+    },
+    "overall_gates": {
+      "extensions_passed": true,
+      "failures": [],
+      "layer1_passed": true,
+      "layer2_passed": true,
+      "passed": true
+    },
+    "schema_version": 1,
+    "suite": "vpp_accuracy_benchmark_v22"
+  },
+  "lifecycle_scaling_benchmarks": {
+    "environment": {
+      "cpu_count": 12,
+      "kernel_family": "Linux 6.12",
+      "machine_arch": "x86_64",
+      "platform_system": "Linux",
+      "profile": "bod-26-04",
+      "python_version": "3.12.16",
+      "ram_gib_class": 32,
+      "source_doc": "documentation/docs/Accuracy and Validation Benchmarks.md"
+    },
+    "scale_points": [
+      {
+        "checkpoint_sec": 0.0007,
+        "db_size_mib": 275.01,
+        "diff_verify_sec": 14.506,
+        "diff_verify_status": "VERIFIED_CLOSED",
+        "handoff_closed_findings": 5209,
+        "handoff_sec": 6.391,
+        "peak_rss_mib": 4999.19,
+        "raw_findings": 250000,
+        "render_sec": 5.269,
+        "ro_query_ms": 1556.67,
+        "shadow_assets": 149,
+        "total_assets": 1007,
+        "unique_findings": 201435,
+        "wal_bytes_after": 0,
+        "wal_bytes_before": 0,
+        "wave1_sec": 68.644
+      },
+      {
+        "checkpoint_sec": 0.0011,
+        "db_size_mib": 472.26,
+        "diff_verify_sec": 23.505,
+        "diff_verify_status": "VERIFIED_CLOSED",
+        "handoff_closed_findings": 8333,
+        "handoff_sec": 10.127,
+        "peak_rss_mib": 7733.68,
+        "raw_findings": 500000,
+        "render_sec": 6.63,
+        "ro_query_ms": 1941.41,
+        "shadow_assets": 178,
+        "total_assets": 1207,
+        "unique_findings": 342395,
+        "wal_bytes_after": 0,
+        "wal_bytes_before": 0,
+        "wave1_sec": 116.08
+      },
+      {
+        "checkpoint_sec": 0.0007,
+        "db_size_mib": 723.26,
+        "diff_verify_sec": 38.076,
+        "diff_verify_status": "VERIFIED_CLOSED",
+        "handoff_closed_findings": 8334,
+        "handoff_sec": 16.331,
+        "peak_rss_mib": 12280.7,
+        "raw_findings": 1000000,
+        "render_sec": 8.104,
+        "ro_query_ms": 2304.77,
+        "shadow_assets": 178,
+        "total_assets": 1207,
+        "unique_findings": 560706,
+        "wal_bytes_after": 0,
+        "wal_bytes_before": 0,
+        "wave1_sec": 297.258
+      }
+    ]
+  },
+  "operational_closed_loop_simulation": {
+    "fleet_15_service_closed_loop": {
+      "handoff_export": {
+        "assets_touched": 3,
+        "bundle_files": [
+          "handoff.json",
+          "PR_BRIEF.md",
+          "CHECKLIST.md",
+          "SHA256SUMS"
+        ],
+        "format": "agent-pr-bundle",
+        "goal": "clear-kev",
+        "handoff_hmac_env": "VPP_HANDOFF_HMAC_KEY",
+        "kev_cleared": 3
+      },
+      "negative_controls_verified": [
+        {
+          "behavior": "0 targeted findings closed before patching; CI blocks merge fail-closed.",
+          "control": "UNRESOLVED",
+          "expected_exit_code": 2,
+          "gate_flag": "--fail-on handoff-unverified"
+        },
+        {
+          "behavior": "Some targeted findings closed, but one or more targeted findings remain active.",
+          "control": "PARTIALLY_CLOSED",
+          "expected_exit_code": 2,
+          "gate_flag": "--fail-on handoff-unverified"
+        },
+        {
+          "behavior": "New P1 or CISA KEV appeared on a touched asset; takes precedence even if all original findings closed.",
+          "control": "REGRESSED_OR_NEW_EXPOSURE",
+          "expected_exit_code": 2,
+          "gate_flag": "--fail-on handoff-unverified"
+        },
+        {
+          "behavior": "One or more touched assets disappeared from the Wave 2 scan, preventing silent closure by dropping targets.",
+          "control": "UNVERIFIED_ASSET_MISSING",
+          "expected_exit_code": 2,
+          "gate_flag": "--fail-on handoff-unverified"
+        },
+        {
+          "behavior": "Vendor not_affected VEX claim conflicted with live evidence or BOD 26-04 guardrails; logged as VEX_CONFLICT_OVERRIDE while keeping the finding active.",
+          "control": "VEX_CONFLICT_OVERRIDE",
+          "expected_exit_code": 0,
+          "gate_flag": "--vex"
+        },
+        {
+          "behavior": "Prior risk deferral invalidated automatically when KEV, EPSS, exposure, or expiration assumptions drifted between waves.",
+          "control": "stale-assumption",
+          "expected_exit_code": 2,
+          "gate_flag": "--fail-on stale-assumption"
+        }
+      ],
+      "patch_execution": {
+        "patched_services": [
+          "edge-01.example.invalid",
+          "edge-02.example.invalid",
+          "data-01.example.invalid"
+        ],
+        "remediated_dependency": "log4j-core 2.14.1",
+        "target_file": "pom.xml",
+        "unpatched_non_kev_services_remained_open": true,
+        "wave2_trivy_cves_on_patched_nodes": 0
+      },
+      "pre_patch_gate": {
+        "exit_code": 2,
+        "fail_on": "handoff-unverified",
+        "status": "UNRESOLVED"
+      },
+      "segmented_subnets": 3,
+      "subnets": [
+        {
+          "cidr": "198.51.100.0/24",
+          "exposure": "internet_facing",
+          "ip_range": "198.51.100.10-198.51.100.14",
+          "service_count": 5,
+          "services": [
+            {
+              "hostname": "edge-01.example.invalid",
+              "inventory_status": "matched",
+              "ip": "198.51.100.10",
+              "patched_in_wave2": true,
+              "role": "KEV-planted Log4j service (CVE-2021-44228, log4j-core 2.14.1)",
+              "wave1_kev_count": 1,
+              "wave2_kev_count": 0
+            },
+            {
+              "hostname": "edge-02.example.invalid",
+              "inventory_status": "matched",
+              "ip": "198.51.100.11",
+              "patched_in_wave2": true,
+              "role": "KEV-planted Log4j service (CVE-2021-44228, log4j-core 2.14.1)",
+              "wave1_kev_count": 1,
+              "wave2_kev_count": 0
+            },
+            {
+              "hostname": "edge-03.example.invalid",
+              "inventory_status": "matched",
+              "ip": "198.51.100.12",
+              "patched_in_wave2": false,
+              "role": "Non-KEV npm service (intentionally unpatched control)",
+              "wave1_kev_count": 0,
+              "wave2_kev_count": 0
+            },
+            {
+              "hostname": "edge-04.example.invalid",
+              "inventory_status": "matched",
+              "ip": "198.51.100.13",
+              "patched_in_wave2": false,
+              "role": "Non-KEV npm service (intentionally unpatched control)",
+              "wave1_kev_count": 0,
+              "wave2_kev_count": 0
+            },
+            {
+              "hostname": "edge-05.example.invalid",
+              "inventory_status": "matched",
+              "ip": "198.51.100.14",
+              "patched_in_wave2": false,
+              "role": "Clean decoy (0 CVEs in Wave 1 and Wave 2)",
+              "wave1_kev_count": 0,
+              "wave2_kev_count": 0
+            }
+          ],
+          "tier": "Edge DMZ"
+        },
+        {
+          "cidr": "203.0.113.0/24",
+          "exposure": "internal",
+          "ip_range": "203.0.113.10-203.0.113.14",
+          "service_count": 5,
+          "services": [
+            {
+              "hostname": "internal-01.example.invalid",
+              "inventory_status": "matched",
+              "ip": "203.0.113.10",
+              "patched_in_wave2": false,
+              "role": "Non-KEV Python service (intentionally unpatched control)",
+              "wave1_kev_count": 0,
+              "wave2_kev_count": 0
+            },
+            {
+              "hostname": "internal-02.example.invalid",
+              "inventory_status": "matched",
+              "ip": "203.0.113.11",
+              "patched_in_wave2": false,
+              "role": "Non-KEV Python service (intentionally unpatched control)",
+              "wave1_kev_count": 0,
+              "wave2_kev_count": 0
+            },
+            {
+              "hostname": "internal-03.example.invalid",
+              "inventory_status": "matched",
+              "ip": "203.0.113.12",
+              "patched_in_wave2": false,
+              "role": "Non-KEV Python service (intentionally unpatched control)",
+              "wave1_kev_count": 0,
+              "wave2_kev_count": 0
+            },
+            {
+              "hostname": "internal-04.example.invalid",
+              "inventory_status": "matched",
+              "ip": "203.0.113.13",
+              "patched_in_wave2": false,
+              "role": "Non-KEV Python service (intentionally unpatched control)",
+              "wave1_kev_count": 0,
+              "wave2_kev_count": 0
+            },
+            {
+              "hostname": "internal-05.example.invalid",
+              "inventory_status": "matched",
+              "ip": "203.0.113.14",
+              "patched_in_wave2": false,
+              "role": "Clean decoy (0 CVEs in Wave 1 and Wave 2)",
+              "wave1_kev_count": 0,
+              "wave2_kev_count": 0
+            }
+          ],
+          "tier": "Internal App Tier"
+        },
+        {
+          "cidr": "192.0.2.0/24",
+          "exposure": "internal_and_unmanaged",
+          "ip_range": "192.0.2.10-192.0.2.14",
+          "service_count": 5,
+          "services": [
+            {
+              "hostname": "data-01.example.invalid",
+              "inventory_status": "matched",
+              "ip": "192.0.2.10",
+              "patched_in_wave2": true,
+              "role": "KEV-planted Log4j data service (CVE-2021-44228, log4j-core 2.14.1)",
+              "wave1_kev_count": 1,
+              "wave2_kev_count": 0
+            },
+            {
+              "hostname": "data-02.example.invalid",
+              "inventory_status": "matched",
+              "ip": "192.0.2.11",
+              "patched_in_wave2": false,
+              "role": "Non-KEV data service (intentionally unpatched control)",
+              "wave1_kev_count": 0,
+              "wave2_kev_count": 0
+            },
+            {
+              "hostname": "data-03.example.invalid",
+              "inventory_status": "matched",
+              "ip": "192.0.2.12",
+              "patched_in_wave2": false,
+              "role": "Clean decoy (0 CVEs in Wave 1 and Wave 2)",
+              "wave1_kev_count": 0,
+              "wave2_kev_count": 0
+            },
+            {
+              "hostname": "shadow-01.unmanaged.example.invalid",
+              "inventory_status": "unmatched_shadow",
+              "ip": "192.0.2.13",
+              "patched_in_wave2": false,
+              "role": "Unmanaged Shadow IT node flagged unmatched_shadow",
+              "wave1_kev_count": 0,
+              "wave2_kev_count": 0
+            },
+            {
+              "hostname": "shadow-02.unmanaged.example.invalid",
+              "inventory_status": "unmatched_shadow",
+              "ip": "192.0.2.14",
+              "patched_in_wave2": false,
+              "role": "Unmanaged Shadow IT node flagged unmatched_shadow",
+              "wave1_kev_count": 0,
+              "wave2_kev_count": 0
+            }
+          ],
+          "tier": "Data & Shadow Tier"
+        }
+      ],
+      "total_services": 15,
+      "wave1": {
+        "clean_decoys_zero_cves": 3,
+        "false_merge_rate": 0.0,
+        "kev_cve": "CVE-2021-44228",
+        "kev_findings": 3,
+        "matched_assets": 13,
+        "run_id": "fleet-wave1",
+        "shadow_assets": 2,
+        "total_assets": 15
+      },
+      "wave2_verification": {
+        "base_run_id": "fleet-wave1",
+        "exit_code": 0,
+        "kev_findings_after": 0,
+        "kev_findings_before": 3,
+        "matched_assets": 13,
+        "new_p1_or_kev_regressions": 0,
+        "shadow_assets": 2,
+        "status": "VERIFIED_CLOSED",
+        "target_run_id": "fleet-wave2",
+        "total_assets": 15,
+        "wrong_hmac_fails_closed": true
+      }
+    },
+    "six_scanner_showcase_cross_reference": {
+      "assets_matched": 3,
+      "assets_shadow": 2,
+      "assets_total": 5,
+      "clear_kev_actions": 2,
+      "clear_kev_findings_resolved": 135,
+      "clear_kev_remaining_kevs": 0,
+      "clear_kev_risk_reduction_pct": 55.18,
+      "network_cidr": "198.51.100.0/24",
+      "raw_evidence_rows": 259,
+      "remediation_action_count": 14,
+      "runmanifest_verify_status": "PASS",
+      "source_path": "examples/validation-reports/sanitized_metrics_summary.json",
+      "stale_assumption_exit_code": 2,
+      "stale_assumptions_invalidated": 2,
+      "top_3_actions": 3,
+      "top_3_findings_resolved": 232,
+      "top_3_risk_reduction_pct": 95.8,
+      "vpp_version_captured": "2.1.0",
+      "wave1_findings": 242,
+      "wave2_cve_findings": 161,
+      "wave2_exposure_findings": 82,
+      "wave2_findings": 243,
+      "wave2_kev_findings": 4,
+      "wave2_pre_kev_findings": 2
+    }
+  },
+  "per_source_benchmarks": {
+    "cmdb_compilers": [
+      {
+        "auto_detect_matched": true,
+        "auto_detected_source": "netbox-json",
+        "compile_ms": 403.387,
+        "compiled_rules_out": 2000,
+        "input_bytes": 695805,
+        "records_in": 2000,
+        "records_per_sec": 4958.02,
+        "schema_valid": true,
+        "source": "netbox-json"
+      },
+      {
+        "auto_detect_matched": true,
+        "auto_detected_source": "netbox-csv",
+        "compile_ms": 324.096,
+        "compiled_rules_out": 2000,
+        "input_bytes": 244949,
+        "records_in": 2000,
+        "records_per_sec": 6171.0,
+        "schema_valid": true,
+        "source": "netbox-csv"
+      },
+      {
+        "auto_detect_matched": true,
+        "auto_detected_source": "aws-ec2",
+        "compile_ms": 487.537,
+        "compiled_rules_out": 2000,
+        "input_bytes": 994253,
+        "records_in": 2000,
+        "records_per_sec": 4102.25,
+        "schema_valid": true,
+        "source": "aws-ec2"
+      },
+      {
+        "auto_detect_matched": true,
+        "auto_detected_source": "gcp-compute",
+        "compile_ms": 423.118,
+        "compiled_rules_out": 2000,
+        "input_bytes": 828537,
+        "records_in": 2000,
+        "records_per_sec": 4726.82,
+        "schema_valid": true,
+        "source": "gcp-compute"
+      },
+      {
+        "auto_detect_matched": true,
+        "auto_detected_source": "azure-vm",
+        "compile_ms": 426.83,
+        "compiled_rules_out": 2000,
+        "input_bytes": 966230,
+        "records_in": 2000,
+        "records_per_sec": 4685.71,
+        "schema_valid": true,
+        "source": "azure-vm"
+      },
+      {
+        "auto_detect_matched": true,
+        "auto_detected_source": "servicenow-json",
+        "compile_ms": 500.903,
+        "compiled_rules_out": 2000,
+        "input_bytes": 896231,
+        "records_in": 2000,
+        "records_per_sec": 3992.79,
+        "schema_valid": true,
+        "source": "servicenow-json"
+      },
+      {
+        "auto_detect_matched": true,
+        "auto_detected_source": "qualys-asset-xml",
+        "compile_ms": 476.666,
+        "compiled_rules_out": 2000,
+        "input_bytes": 651011,
+        "records_in": 2000,
+        "records_per_sec": 4195.81,
+        "schema_valid": true,
+        "source": "qualys-asset-xml"
+      },
+      {
+        "auto_detect_matched": true,
+        "auto_detected_source": "qualys-asset-json",
+        "compile_ms": 426.925,
+        "compiled_rules_out": 2000,
+        "input_bytes": 480941,
+        "records_in": 2000,
+        "records_per_sec": 4684.66,
+        "schema_valid": true,
+        "source": "qualys-asset-json"
+      },
+      {
+        "auto_detect_matched": true,
+        "auto_detected_source": "crowdstrike-hosts-json",
+        "compile_ms": 520.69,
+        "compiled_rules_out": 2000,
+        "input_bytes": 917787,
+        "records_in": 2000,
+        "records_per_sec": 3841.06,
+        "schema_valid": true,
+        "source": "crowdstrike-hosts-json"
+      },
+      {
+        "auto_detect_matched": true,
+        "auto_detected_source": "csv",
+        "compile_ms": 322.66,
+        "compiled_rules_out": 2000,
+        "input_bytes": 200278,
+        "records_in": 2000,
+        "records_per_sec": 6198.47,
+        "schema_valid": true,
+        "source": "csv"
+      },
+      {
+        "auto_detect_matched": true,
+        "auto_detected_source": "nmap-xml",
+        "compile_ms": 253.193,
+        "compiled_rules_out": 2000,
+        "input_bytes": 763011,
+        "records_in": 2000,
+        "records_per_sec": 7899.12,
+        "schema_valid": true,
+        "source": "nmap-xml"
+      }
+    ],
+    "cross_scanner_fusion": {
+      "checkpoint_wal_bytes_after": 0,
+      "cloud_assets_correlated": 3,
+      "cloud_correlation_accuracy": 1.0,
+      "dedup_compression_pct": 88.7,
+      "deduplicated_findings": 360,
+      "duplicates_collapsed": 2880,
+      "false_merge_rate": 0.0,
+      "false_merges": 0,
+      "formats_fused": 9,
+      "ingest_sec": 0.3138,
+      "pipeline_sec": 0.3794,
+      "raw_findings_total": 3247,
+      "unique_findings": 367
+    },
+    "environment": {
+      "cmdb_records": 2000,
+      "cpu_count": 12,
+      "machine_arch": "x86_64",
+      "platform_system": "Linux",
+      "python_version": "3.12.16",
+      "ram_gib_rounded": 31,
+      "rows_per_source": 5000,
+      "seed": 20260220,
+      "vpp_version": "2.2.0-rc1"
+    },
+    "finding_sources": [
+      {
+        "correlated_assets": 24,
+        "detected_format": "nessus-xml",
+        "detection_modes_observed": [
+          "credentialed_host"
+        ],
+        "duckdb_ingest_sec": 0.0781,
+        "extraction_completeness": 1.0,
+        "findings_per_sec": 22417.08,
+        "format_matched": true,
+        "input_bytes": 3359391,
+        "mib_per_sec": 14.364,
+        "parse_normalize_sec": 0.1449,
+        "raw_findings_expected": 5000,
+        "raw_findings_ingested": 5000,
+        "rss_delta_mib": 73.457,
+        "schema_detect_ms": 2.657,
+        "signal_reliability_range": {
+          "max": 1.0,
+          "min": 1.0
+        },
+        "source_id": "nessus-xml",
+        "total_ingest_sec": 0.223,
+        "unique_findings": 3000
+      },
+      {
+        "correlated_assets": 24,
+        "detected_format": "nessus-csv",
+        "detection_modes_observed": [
+          "credentialed_host"
+        ],
+        "duckdb_ingest_sec": 0.0767,
+        "extraction_completeness": 1.0,
+        "findings_per_sec": 35744.77,
+        "format_matched": true,
+        "input_bytes": 1878082,
+        "mib_per_sec": 12.804,
+        "parse_normalize_sec": 0.0632,
+        "raw_findings_expected": 5000,
+        "raw_findings_ingested": 5000,
+        "rss_delta_mib": 40.367,
+        "schema_detect_ms": 3.443,
+        "signal_reliability_range": {
+          "max": 1.0,
+          "min": 1.0
+        },
+        "source_id": "nessus-csv",
+        "total_ingest_sec": 0.1399,
+        "unique_findings": 3000
+      },
+      {
+        "correlated_assets": 24,
+        "detected_format": "openvas-xml",
+        "detection_modes_observed": [
+          "credentialed_host"
+        ],
+        "duckdb_ingest_sec": 0.0741,
+        "extraction_completeness": 1.0,
+        "findings_per_sec": 7687.66,
+        "format_matched": true,
+        "input_bytes": 4185734,
+        "mib_per_sec": 6.138,
+        "parse_normalize_sec": 0.5763,
+        "raw_findings_expected": 5000,
+        "raw_findings_ingested": 5000,
+        "rss_delta_mib": 27.566,
+        "schema_detect_ms": 12.33,
+        "signal_reliability_range": {
+          "max": 1.0,
+          "min": 1.0
+        },
+        "source_id": "openvas-xml",
+        "total_ingest_sec": 0.6504,
+        "unique_findings": 3000
+      },
+      {
+        "correlated_assets": 24,
+        "detected_format": "qualys-xml",
+        "detection_modes_observed": [
+          "credentialed_host"
+        ],
+        "duckdb_ingest_sec": 0.076,
+        "extraction_completeness": 1.0,
+        "findings_per_sec": 9620.64,
+        "format_matched": true,
+        "input_bytes": 3270585,
+        "mib_per_sec": 6.001,
+        "parse_normalize_sec": 0.4437,
+        "raw_findings_expected": 5000,
+        "raw_findings_ingested": 5000,
+        "rss_delta_mib": 20.391,
+        "schema_detect_ms": 11.445,
+        "signal_reliability_range": {
+          "max": 1.0,
+          "min": 1.0
+        },
+        "source_id": "qualys-xml",
+        "total_ingest_sec": 0.5197,
+        "unique_findings": 3000
+      },
+      {
+        "correlated_assets": 24,
+        "detected_format": "qualys-csv",
+        "detection_modes_observed": [
+          "credentialed_host"
+        ],
+        "duckdb_ingest_sec": 0.0767,
+        "extraction_completeness": 1.0,
+        "findings_per_sec": 37983.69,
+        "format_matched": true,
+        "input_bytes": 1896804,
+        "mib_per_sec": 13.742,
+        "parse_normalize_sec": 0.0549,
+        "raw_findings_expected": 5000,
+        "raw_findings_ingested": 5000,
+        "rss_delta_mib": 24.168,
+        "schema_detect_ms": 2.074,
+        "signal_reliability_range": {
+          "max": 1.0,
+          "min": 1.0
+        },
+        "source_id": "qualys-csv",
+        "total_ingest_sec": 0.1316,
+        "unique_findings": 3000
+      },
+      {
+        "correlated_assets": 24,
+        "detected_format": "nmap-xml",
+        "detection_modes_observed": [
+          "network_probe"
+        ],
+        "duckdb_ingest_sec": 0.0721,
+        "extraction_completeness": 1.0,
+        "findings_per_sec": 25257.16,
+        "format_matched": true,
+        "input_bytes": 1264807,
+        "mib_per_sec": 6.093,
+        "parse_normalize_sec": 0.1258,
+        "raw_findings_expected": 5000,
+        "raw_findings_ingested": 5000,
+        "rss_delta_mib": 21.34,
+        "schema_detect_ms": 13.405,
+        "signal_reliability_range": {
+          "max": 0.8,
+          "min": 0.8
+        },
+        "source_id": "nmap-xml",
+        "total_ingest_sec": 0.198,
+        "unique_findings": 3000
+      },
+      {
+        "correlated_assets": 24,
+        "detected_format": "sarif-2.1.0",
+        "detection_modes_observed": [
+          "sca_container",
+          "static_sast"
+        ],
+        "duckdb_ingest_sec": 0.0855,
+        "extraction_completeness": 1.0,
+        "findings_per_sec": 23250.89,
+        "format_matched": true,
+        "input_bytes": 2392924,
+        "mib_per_sec": 10.612,
+        "parse_normalize_sec": 0.1296,
+        "raw_findings_expected": 5000,
+        "raw_findings_ingested": 5000,
+        "rss_delta_mib": 24.055,
+        "schema_detect_ms": 1.984,
+        "signal_reliability_range": {
+          "max": 0.9,
+          "min": 0.55
+        },
+        "source_id": "sarif-2.1.0",
+        "total_ingest_sec": 0.215,
+        "unique_findings": 3600
+      },
+      {
+        "correlated_assets": 24,
+        "detected_format": "nuclei-jsonl",
+        "detection_modes_observed": [
+          "active_dast"
+        ],
+        "duckdb_ingest_sec": 0.152,
+        "extraction_completeness": 1.0,
+        "findings_per_sec": 18343.46,
+        "format_matched": true,
+        "input_bytes": 2926454,
+        "mib_per_sec": 10.239,
+        "parse_normalize_sec": 0.1206,
+        "raw_findings_expected": 5000,
+        "raw_findings_ingested": 5000,
+        "rss_delta_mib": 20.969,
+        "schema_detect_ms": 0.839,
+        "signal_reliability_range": {
+          "max": 1.0,
+          "min": 1.0
+        },
+        "source_id": "nuclei-jsonl",
+        "total_ingest_sec": 0.2726,
+        "unique_findings": 3000
+      },
+      {
+        "correlated_assets": 24,
+        "detected_format": "ocsf",
+        "detection_modes_observed": [
+          "cloud_cspm"
+        ],
+        "duckdb_ingest_sec": 0.0891,
+        "extraction_completeness": 1.0,
+        "findings_per_sec": 8213.45,
+        "format_matched": true,
+        "input_bytes": 5844256,
+        "mib_per_sec": 9.156,
+        "parse_normalize_sec": 0.5196,
+        "raw_findings_expected": 5000,
+        "raw_findings_ingested": 5000,
+        "rss_delta_mib": 33.629,
+        "schema_detect_ms": 1.165,
+        "signal_reliability_range": {
+          "max": 0.85,
+          "min": 0.85
+        },
+        "source_id": "ocsf-2002-json",
+        "total_ingest_sec": 0.6088,
+        "unique_findings": 3000
+      },
+      {
+        "correlated_assets": 24,
+        "detected_format": "ocsf",
+        "detection_modes_observed": [
+          "cloud_cspm"
+        ],
+        "duckdb_ingest_sec": 0.0789,
+        "extraction_completeness": 1.0,
+        "findings_per_sec": 8703.02,
+        "format_matched": true,
+        "input_bytes": 5518506,
+        "mib_per_sec": 9.161,
+        "parse_normalize_sec": 0.4956,
+        "raw_findings_expected": 5000,
+        "raw_findings_ingested": 5000,
+        "rss_delta_mib": 25.395,
+        "schema_detect_ms": 0.974,
+        "signal_reliability_range": {
+          "max": 0.85,
+          "min": 0.85
+        },
+        "source_id": "ocsf-mixed-jsonl",
+        "total_ingest_sec": 0.5745,
+        "unique_findings": 2040
+      },
+      {
+        "correlated_assets": 24,
+        "detected_format": "ocsf",
+        "detection_modes_observed": [
+          "cloud_cspm"
+        ],
+        "duckdb_ingest_sec": 0.0794,
+        "extraction_completeness": 1.0,
+        "findings_per_sec": 8360.59,
+        "format_matched": true,
+        "input_bytes": 561126,
+        "mib_per_sec": 0.895,
+        "parse_normalize_sec": 0.5187,
+        "raw_findings_expected": 5000,
+        "raw_findings_ingested": 5000,
+        "rss_delta_mib": 27.754,
+        "schema_detect_ms": 0.978,
+        "signal_reliability_range": {
+          "max": 0.85,
+          "min": 0.85
+        },
+        "source_id": "ocsf-mixed-jsonl-gz",
+        "total_ingest_sec": 0.598,
+        "unique_findings": 2040
+      }
+    ],
+    "governance_and_intel_overlays": {
+      "cyclonedx-vex-1.5": {
+        "load_ms": 12.508,
+        "statements_count": 500,
+        "statements_per_sec": 39975.17
+      },
+      "gitops-overlays": {
+        "conflict_detection_verified": true,
+        "fragments_count": 100,
+        "fragments_per_sec": 440.93,
+        "load_ms": 226.794,
+        "rules_and_decisions_loaded": 200
+      },
+      "openvex-0.2.0": {
+        "conflict_overrides_verified": true,
+        "load_ms": 12.687,
+        "statements_count": 500,
+        "statements_per_sec": 39411.4
+      },
+      "vulncheck-euvd-sqlite": {
+        "build_and_sign_ms": 42.576,
+        "hmac_verified": true,
+        "lookups_per_sec": 45541.3,
+        "records_count": 5000,
+        "verify_and_lookup_ms": 109.79
+      }
+    },
+    "schema_version": "1.0"
+  },
+  "sanitization_profile": {
+    "rfc2606_domain_suffix": "example.invalid",
+    "rfc5737_cidrs": [
+      "198.51.100.0/24",
+      "203.0.113.0/24",
+      "192.0.2.0/24"
+    ],
+    "zero_host_paths": true,
+    "zero_loopback_ips": true,
+    "zero_private_ips": true,
+    "zero_raw_script_tags": true
+  },
+  "schema_version": "vpp.v22_benchmark_report_pack.v1",
+  "vpp_version": "2.2.0-rc1"
+}

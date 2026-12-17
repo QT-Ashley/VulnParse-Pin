@@ -15,6 +15,7 @@ from pathlib import Path
 import secrets
 import socket
 import stat
+import threading
 from typing import Any, Dict, Optional
 from urllib.parse import urlsplit, urlunsplit
 
@@ -154,13 +155,13 @@ class _PinnedIPHTTPSAdapter(HTTPAdapter):
         pinned_ip = self._pinned_ip
 
         class _PinnedHTTPSConnection(HTTPSConnection):
-            def __init__(self, *args: Any, **kwargs: Any) -> None:
-                super().__init__(*args, **kwargs)
-                self._dns_host = pinned_ip
-
             def _new_conn(self) -> socket.socket:
+                orig_dns_host = self._dns_host
                 self._dns_host = pinned_ip
-                sock = super()._new_conn()
+                try:
+                    sock = super()._new_conn()
+                finally:
+                    self._dns_host = orig_dns_host
                 try:
                     peer = sock.getpeername()
                     peer_ip_raw = str(peer[0]).split("%", 1)[0] if peer else ""
@@ -170,7 +171,7 @@ class _PinnedIPHTTPSAdapter(HTTPAdapter):
                         raise ValueError(
                             f"Webhook socket connected to unexpected IP '{peer_ip}' (expected '{expected_ip}')."
                         )
-                except Exception:
+                except BaseException:
                     sock.close()
                     raise
                 return sock
@@ -787,7 +788,7 @@ def _spool_delivery(ctx: Any, *, payload: dict[str, Any], endpoint: Any, error_t
                 handle.write(serialized)
                 handle.flush()
             os.replace(str(tmp_path), str(spool_path))
-        except Exception:
+        except BaseException:
             if fd >= 0:
                 try:
                     os.close(fd)
@@ -920,6 +921,17 @@ def emit_configured_webhooks(
             if raw_max_retries is _missing:
                 raw_max_retries = getattr(webhook_cfg, "max_retries", 2)
             max_retries = _coerce_config_int(raw_max_retries, field_name="max_retries", minimum=0)
+            raw_retry_backoff = getattr(endpoint, "retry_backoff_seconds", _missing)
+            if raw_retry_backoff is _missing:
+                raw_retry_backoff = getattr(webhook_cfg, "retry_backoff_seconds", 0.0)
+            if raw_retry_backoff is None:
+                retry_backoff_seconds = 0.0
+            elif isinstance(raw_retry_backoff, bool) or not isinstance(raw_retry_backoff, (int, float)):
+                raise ValueError("retry_backoff_seconds must be a finite non-negative number.")
+            else:
+                retry_backoff_seconds = float(raw_retry_backoff)
+                if not math.isfinite(retry_backoff_seconds) or retry_backoff_seconds < 0.0:
+                    raise ValueError("retry_backoff_seconds must be a finite non-negative number.")
             last_exc: Exception | None = None
             response = None
             is_mocked_post = requests.post is not _ORIGINAL_REQUESTS_POST
@@ -957,7 +969,8 @@ def emit_configured_webhooks(
                     status_code = int(getattr(response, "status_code", 0) or 0)
                     if 300 <= status_code < 400:
                         raise RuntimeError("Webhook delivery encountered an unexpected redirect response.")
-                    if str(getattr(response, "url", raw_url)) != raw_url:
+                    resp_url = getattr(response, "url", None)
+                    if isinstance(resp_url, str) and resp_url.strip() != "" and resp_url != raw_url:
                         raise RuntimeError("Webhook delivery encountered an unexpected redirect target.")
                     response.raise_for_status()
                     last_exc = None
@@ -966,6 +979,9 @@ def emit_configured_webhooks(
                     last_exc = exc
                     if attempt >= max_retries:
                         raise
+                    if retry_backoff_seconds > 0.0:
+                        delay = min(30.0, retry_backoff_seconds * (2 ** attempt))
+                        threading.Event().wait(delay)
             if response is None or last_exc is not None:
                 raise last_exc or RuntimeError("Webhook delivery failed without a response.")
             summary["sent"] += 1
@@ -987,31 +1003,47 @@ def emit_configured_webhooks(
             summary["failed"] += 1
             logger.print_warning(f"Webhook delivery failed: {safe_url} ({exc})", label="Webhook")
             spool_path = None
+            spool_error: Optional[str] = None
             if bool(getattr(webhook_cfg, "allow_spool", True)):
-                spool_path = _spool_delivery(
-                    ctx,
-                    payload=payload if payload is not None else {},
-                    endpoint=endpoint,
-                    error_text=str(exc),
-                )
-                summary["spooled"] += 1
-                if ledger is not None:
-                    ledger.append_event(
-                        component="Webhook",
-                        event_type="emit_spooled",
-                        subject_ref=f"webhook:{safe_url}",
-                        reason_code=DecisionReasonCodes.WEBHOOK_EMIT_SPOOLED_FOR_RETRY,
-                        reason_text="Webhook delivery failed and payload was spooled for later replay.",
-                        evidence={"endpoint": safe_url, "spool_path": str(spool_path)},
+                try:
+                    spool_path = _spool_delivery(
+                        ctx,
+                        payload=payload if payload is not None else {},
+                        endpoint=endpoint,
+                        error_text=str(exc),
                     )
+                except (OSError, PermissionError, ValueError, RuntimeError) as spool_exc:
+                    spool_error = str(spool_exc)
+                    logger.print_warning(
+                        f"Webhook spooling failed for {safe_url}: {spool_exc}",
+                        label="Webhook",
+                    )
+                else:
+                    summary["spooled"] += 1
+                    if ledger is not None:
+                        ledger.append_event(
+                            component="Webhook",
+                            event_type="emit_spooled",
+                            subject_ref=f"webhook:{safe_url}",
+                            reason_code=DecisionReasonCodes.WEBHOOK_EMIT_SPOOLED_FOR_RETRY,
+                            reason_text="Webhook delivery failed and payload was spooled for later replay.",
+                            evidence={"endpoint": safe_url, "spool_path": str(spool_path)},
+                        )
             if ledger is not None:
+                fail_evidence: Dict[str, Any] = {
+                    "endpoint": safe_url,
+                    "error": str(exc),
+                    "spooled": spool_path is not None,
+                }
+                if spool_error is not None:
+                    fail_evidence["spool_error"] = spool_error
                 ledger.append_event(
                     component="Webhook",
                     event_type="emit_failure",
                     subject_ref=f"webhook:{safe_url}",
                     reason_code=DecisionReasonCodes.WEBHOOK_EMIT_FAILED,
                     reason_text="Webhook delivery failed.",
-                    evidence={"endpoint": safe_url, "error": str(exc), "spooled": spool_path is not None},
+                    evidence=fail_evidence,
                 )
 
     return summary

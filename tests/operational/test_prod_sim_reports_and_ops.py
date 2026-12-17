@@ -718,20 +718,32 @@ def test_csv_formula_injection_all_profiles_and_streaming_json_edge_cases(tmp_pa
     first_fid, first_aid = db.execute(
         "SELECT finding_id, asset_id FROM findings WHERE run_id = ? LIMIT 1", [run_id]
     ).fetchone()
-    upsert_scores(
-        db,
-        run_id,
-        [
-            {
-                "finding_id": first_fid,
-                "asset_id": first_aid,
-                "scoring_track": "cve_threat",
-                "raw_risk_score": float("nan"),
-                "operational_score": float("inf"),
-                "risk_band": "Medium",
-                "score_trace": {"nan_field": float("nan")},
-            }
-        ],
+    # V22-007 fail-closed repository guard: upsert_scores must reject non-finite NaN/Inf values
+    with pytest.raises(ValueError):
+        upsert_scores(
+            db,
+            run_id,
+            [
+                {
+                    "finding_id": first_fid,
+                    "asset_id": first_aid,
+                    "scoring_track": "cve_threat",
+                    "raw_risk_score": float("nan"),
+                    "operational_score": float("inf"),
+                    "risk_band": "Medium",
+                    "score_trace": {"nan_field": float("nan")},
+                }
+            ],
+        )
+    # Seed a legacy/corrupt NaN/Inf row directly in SQL to verify streaming JSON/CSV export resilience
+    db.execute(
+        """
+        INSERT OR REPLACE INTO scores (
+            run_id, finding_id, asset_id, scoring_track,
+            raw_risk_score, operational_score, risk_band, score_trace_json
+        ) VALUES (?, ?, ?, 'cve_threat', CAST('NaN' AS DOUBLE), CAST('Infinity' AS DOUBLE), 'Medium', ?)
+        """,
+        [run_id, first_fid, first_aid, '{"nan_field": null}'],
     )
     from vulnparse_pin.utils.reportgen import _stream_json_dump
 

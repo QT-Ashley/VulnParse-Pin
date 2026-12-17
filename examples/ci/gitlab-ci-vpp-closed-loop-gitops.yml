@@ -1,0 +1,216 @@
+# Copy-pasteable v2.2.0-rc1 Closed-Loop GitOps GitLab CI Pipeline:
+#   Multi-source scan (SARIF / CycloneDX / OCSF 2002 & 2003 + pinned Trivy SARIF)
+#   + GitOps overlays (assets.d/ & decisions.d/) + optional OpenVEX/CycloneDX VEX
+#   + Shadow-IT inventory audit + RemediationHandoff@1.0 export & closure verification
+#
+# Include or copy into .gitlab-ci.yml
+# Reference configs to copy/customize at repo root:
+#   - examples/configs/assets.example.yaml -> assets.d/ (or assets.yaml)
+#   - examples/configs/decisions.example.yaml -> decisions.d/ (or decisions.yaml)
+# Optional directories:
+#   - scans/    (drop SARIF, CycloneDX, or OCSF 2002/2003 cloud exports here)
+#   - vex/      (drop OpenVEX or CycloneDX VEX *.json documents here)
+#   - handoffs/ (commit active-handoff.json on remediation MRs for closed-loop proof)
+# Hardened container alternative for vpp_gitops_handoff_gate (Dockerfile sets
+# ENTRYPOINT ["vpp"] and runs as non-root USER 10001 with /opt/vpp-venv pre-installed,
+# so set entrypoint: [""] and remove the before_script pip install block):
+#   image:
+#     name: ghcr.io/qt-ashley/vulnparse-pin:2.2.0-rc1
+#     entrypoint: [""]
+stages:
+  - security
+
+variables:
+  VPP_DB_PATH: ".vpp.db"
+  VPP_OUT_DIR: "out"
+  VPP_HANDOFF_PATH: "handoffs/active-handoff.json"
+  # Leave empty to auto-detect GitOps directories (assets.d/ / decisions.d/),
+  # falling back cleanly to assets.yaml / decisions.yaml.
+  VPP_ASSETS_PATH: ""
+  VPP_DECISIONS_PATH: ""
+
+trivy_scan:
+  stage: security
+  image:
+    name: aquasec/trivy:0.69.3@sha256:bcc376de8d77cfe086a917230e818dc9f8528e3c852f7b1aff648949b6258d1c
+    entrypoint: [""]
+
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH'
+    - if: '$CI_COMMIT_TAG'
+
+  script:
+    # Scan repository filesystem (swap for `trivy image ...` to scan built images)
+    - trivy fs . --scanners vuln,misconfig --format sarif --output trivy.sarif
+
+  artifacts:
+    when: always
+    expire_in: 1 day
+    paths:
+      - trivy.sarif
+
+vpp_gitops_handoff_gate:
+  stage: security
+  needs:
+    - trivy_scan
+  # Alternatively, use the hardened read-only container image (override ENTRYPOINT ["vpp"]
+  # with entrypoint: [""] and remove before_script since vpp is pre-installed in /opt/vpp-venv):
+  #   image:
+  #     name: ghcr.io/qt-ashley/vulnparse-pin:2.2.0-rc1
+  #     entrypoint: [""]
+  image: python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
+
+  variables:
+    # Fail-closed default: only $CI_DEFAULT_BRANCH may push updates to the shared .vpp.db cache.
+    VPP_DB_CACHE_POLICY: "pull"
+
+  rules:
+    - if: '$CI_COMMIT_BRANCH && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+      variables:
+        VPP_DB_CACHE_POLICY: "pull-push"
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      variables:
+        VPP_DB_CACHE_POLICY: "pull"
+    - if: '$CI_COMMIT_BRANCH'
+      variables:
+        VPP_DB_CACHE_POLICY: "pull"
+    - if: '$CI_COMMIT_TAG'
+      variables:
+        VPP_DB_CACHE_POLICY: "pull"
+
+  cache:
+    key: "vpp-db-$CI_DEFAULT_BRANCH"
+    paths:
+      - .vpp.db
+    policy: "$VPP_DB_CACHE_POLICY"
+
+  before_script:
+    # For stricter supply-chain enforcement, install hash-locked dependencies from
+    # examples/deploy/requirements-runtime.txt (plus a pinned vulnparse-pin wheel hash):
+    #   python -m pip install --no-cache-dir --require-hashes --only-binary=:all: -r requirements-vpp.txt
+    # Or run the hardened read-only container image directly (override ENTRYPOINT ["vpp"]
+    # with entrypoint: [""] and remove this before_script pip install block since vpp is
+    # pre-installed in read-only /opt/vpp-venv for USER 10001):
+    #   image:
+    #     name: ghcr.io/qt-ashley/vulnparse-pin:2.2.0-rc1
+    #     entrypoint: [""]
+    - python -m pip install --no-cache-dir "vulnparse-pin==2.2.0-rc1"
+
+  script:
+    - rm -rf "$VPP_OUT_DIR" && mkdir -p "$VPP_OUT_DIR"
+    - |
+      set --
+      for scan_file in scans/*.sarif scans/*.json scans/*.jsonl scans/*.jsonl.gz scans/*.json.gz scans/*.xml scans/*.nessus scans/*.csv; do
+        [ -f "$scan_file" ] || continue
+        set -- "$@" "$scan_file"
+      done
+      if [ -f "trivy.sarif" ]; then
+        set -- "$@" "trivy.sarif"
+      fi
+      if [ "$#" -eq 0 ]; then
+        echo "[ERROR] No scan inputs found in scans/ or trivy.sarif." >&2
+        exit 1
+      fi
+      ASSETS_TARGET="${VPP_ASSETS_PATH:-${VPP_ASSETS_FILE:-}}"
+      if [ -z "$ASSETS_TARGET" ]; then
+        if [ -d "assets.d" ]; then
+          ASSETS_TARGET="assets.d"
+        else
+          ASSETS_TARGET="assets.yaml"
+        fi
+      fi
+      DECISIONS_TARGET="${VPP_DECISIONS_PATH:-${VPP_DECISIONS_FILE:-}}"
+      if [ -z "$DECISIONS_TARGET" ]; then
+        if [ -d "decisions.d" ]; then
+          DECISIONS_TARGET="decisions.d"
+        else
+          DECISIONS_TARGET="decisions.yaml"
+        fi
+      fi
+      set -- "$@" --assets "$ASSETS_TARGET" --decisions "$DECISIONS_TARGET"
+      for vex_file in vex/*.json; do
+        [ -f "$vex_file" ] || continue
+        set -- "$@" --vex "$vex_file"
+      done
+      vpp scan "$@" \
+        --profile bod-26-04 \
+        --db "$VPP_DB_PATH" \
+        --output-runmanifest "$VPP_OUT_DIR/runmanifest.json"
+    - vpp verify "$VPP_OUT_DIR/runmanifest.json"
+    # Export sealed Decision Defense Dossiers after vpp scan so dossier.html/dossier.md
+    # embed the sealed sha256:... RunManifest digest without invalidating runmanifest.json.
+    - |
+      vpp export \
+        --db "$VPP_DB_PATH" \
+        --decisions "${DECISIONS_TARGET:-decisions.yaml}" \
+        --format dossier-html \
+        --output "$VPP_OUT_DIR/dossier.html"
+    - |
+      vpp export \
+        --db "$VPP_DB_PATH" \
+        --decisions "${DECISIONS_TARGET:-decisions.yaml}" \
+        --format dossier-md \
+        --output "$VPP_OUT_DIR/dossier.md"
+    - |
+      vpp assets audit \
+        --db "$VPP_DB_PATH" \
+        --assets "${ASSETS_TARGET:-assets.yaml}" \
+        --fail-on shadow \
+        --output-md "$VPP_OUT_DIR/inventory_audit.md"
+    # Export RemediationHandoff@1.0 Agent-PR bundle on default branch or when no active handoff exists.
+    # Set VP_HANDOFF_HMAC_KEY in GitLab CI/CD masked variables to HMAC-SHA256 sign handoff.json.
+    - |
+      if [ ! -f "$VPP_HANDOFF_PATH" ] || { [ -n "${CI_COMMIT_BRANCH:-}" ] && [ "${CI_COMMIT_BRANCH:-}" = "${CI_DEFAULT_BRANCH:-}" ]; }; then
+        kev_actions=$(python -c 'import os, duckdb; conn = duckdb.connect(os.environ["VPP_DB_PATH"], read_only=True); row = conn.execute("SELECT run_id FROM runs ORDER BY created_at_utc DESC LIMIT 1").fetchone(); print(conn.execute("SELECT COALESCE(SUM(kev_count), 0) FROM remediation_actions WHERE run_id = ?", [row[0]]).fetchone()[0] if row else 0)')
+        if [ "$kev_actions" -gt 0 ]; then
+          vpp export \
+            --db "$VPP_DB_PATH" \
+            --format agent-pr-bundle \
+            --goal clear-kev \
+            -o "$VPP_OUT_DIR/handoff-bundle"
+        else
+          echo "[INFO] No active KEV remediation actions in latest run; skipping clear-kev handoff export."
+        fi
+      fi
+    - |
+      mkdir -p "${VPP_OUT_DIR:-out}"
+      decisions_target="${DECISIONS_TARGET:-}"
+      if [ -z "$decisions_target" ]; then
+        if [ -d "decisions.d" ]; then
+          decisions_target="decisions.d"
+        else
+          decisions_target="decisions.yaml"
+        fi
+      fi
+      handoff_path="${VPP_HANDOFF_PATH:-handoffs/active-handoff.json}"
+      db_path="${VPP_DB_PATH:-.vpp.db}"
+      out_dir="${VPP_OUT_DIR:-out}"
+      run_count=$(python -c 'import os, duckdb; conn = duckdb.connect(os.environ.get("VPP_DB_PATH", ".vpp.db"), read_only=True); print(conn.execute("SELECT COUNT(*) FROM runs").fetchone()[0])')
+      if [ -f "$handoff_path" ]; then
+        set -- \
+          --db "$db_path" \
+          --decisions "$decisions_target" \
+          --verify-handoff "$handoff_path" \
+          --fail-on handoff-unverified \
+          --output-pr-comment "$out_dir/pr_comment.md" \
+          --output-md "$out_dir/diff_report.md"
+      else
+        set -- \
+          --db "$db_path" \
+          --decisions "$decisions_target" \
+          --fail-on stale-assumption \
+          --output-pr-comment "$out_dir/pr_comment.md" \
+          --output-md "$out_dir/diff_report.md"
+      fi
+      if [ "$run_count" -lt 2 ]; then
+        set -- "$@" --re-enrich
+      fi
+      vpp diff "$@"
+
+  artifacts:
+    when: always
+    expire_in: 30 days
+    paths:
+      - out/
+      - trivy.sarif

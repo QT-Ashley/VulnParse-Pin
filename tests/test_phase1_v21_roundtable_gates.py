@@ -221,12 +221,20 @@ def test_sec02_batch_cap_recursion_sanitized_errors_and_stdio_headers(tmp_path: 
     frame_after = f"Content-Length: {len(ping2)}\r\n\r\n".encode("ascii") + ping2
 
     out_buf = io.BytesIO()
-    srv.serve_stdio(stdin_stream=io.BytesIO(frame_ok + frame_dup + frame_big + frame_after), stdout_stream=out_buf)
+    srv.serve_stdio(stdin_stream=io.BytesIO(frame_ok + frame_big + frame_after), stdout_stream=out_buf)
     lines = [json.loads(ln) for ln in out_buf.getvalue().decode("utf-8").splitlines() if ln.strip()]
+    assert len(lines) == 3
     assert lines[0] == {"jsonrpc": "2.0", "id": 1, "result": {}}
     assert lines[1]["error"]["code"] == -32600
-    assert lines[2]["error"]["code"] == -32600
-    assert lines[3] == {"jsonrpc": "2.0", "id": 2, "result": {}}
+    assert lines[2] == {"jsonrpc": "2.0", "id": 2, "result": {}}
+
+    # Duplicate Content-Length fails closed and terminates stdio framing (no trailing frame execution)
+    dup_out_buf = io.BytesIO()
+    srv.serve_stdio(stdin_stream=io.BytesIO(frame_ok + frame_dup + frame_after), stdout_stream=dup_out_buf)
+    dup_lines = [json.loads(ln) for ln in dup_out_buf.getvalue().decode("utf-8").splitlines() if ln.strip()]
+    assert len(dup_lines) == 2
+    assert dup_lines[0] == {"jsonrpc": "2.0", "id": 1, "result": {}}
+    assert dup_lines[1]["error"]["code"] == -32600
 
 
 def test_sec03_workbench_csp_origin_prototype_and_error_guards() -> None:

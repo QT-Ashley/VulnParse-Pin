@@ -14,8 +14,10 @@ import os
 from vulnparse_pin.core.classes.scoring_pol import ScoringPolicyV1
 from vulnparse_pin.core.classes.decision_reasons import DecisionReasonCodes
 from vulnparse_pin.core.classes.pass_classes import DerivedPassResult, Pass
+from vulnparse_pin.core.config_validator import normalize_triage_profile
 from vulnparse_pin.core.passes.types import ScoreCoverage, ScoredFinding, ScoringPassOutput
 from vulnparse_pin.core.classes.pass_classes import PassMeta
+from vulnparse_pin.utils.vulncheck_euvd import compute_extended_intel_bonus
 
 if TYPE_CHECKING:
     from vulnparse_pin.core.classes.dataclass import RunContext, ScanResult
@@ -1043,6 +1045,16 @@ _CVSS_PROVENANCE_RANK: Dict[str, int] = {
     "Missing": 0,
 }
 
+_DETECTION_MODE_RELIABILITY: Dict[str, float] = {
+    "credentialed_host": 1.0,
+    "active_dast": 1.0,
+    "sca_container": 0.90,
+    "uncredentialed_banner": 0.85,
+    "cloud_cspm": 0.85,
+    "static_sast": 0.55,
+    "network_probe": 0.80,
+}
+
 _PROVENANCE_NORM: Dict[str, str] = {
     "nvd": "NVD",
     "cna": "CNA",
@@ -1277,6 +1289,7 @@ class ScoringV3Pass(Pass):
         policy: Optional[Any] = None,
         *,
         ml_policy: Optional[Any] = None,
+        profile: Optional[str] = None,
         critical_extreme_min_critical: int = 3,
         critical_high_min_critical: int = 1,
         critical_high_min_high: int = 2,
@@ -1285,11 +1298,28 @@ class ScoringV3Pass(Pass):
     ) -> None:
         self.policy = _coerce_v2_scoring_policy(policy)
         self.ml_policy = ml_policy
+        self._explicit_profile = profile
         self.critical_extreme_min_critical = max(1, int(critical_extreme_min_critical))
         self.critical_high_min_critical = max(1, int(critical_high_min_critical))
         self.critical_high_min_high = max(1, int(critical_high_min_high))
         self.critical_medium_min_high = max(1, int(critical_medium_min_high))
         self.critical_medium_min_medium = max(1, int(critical_medium_min_medium))
+
+    def _resolve_profile(self, ctx: "RunContext", conn: Any, run_id: Optional[str]) -> str:
+        raw_profile = self._explicit_profile
+        if not raw_profile:
+            services = getattr(ctx, "services", None)
+            raw_profile = getattr(ctx, "profile", None) or getattr(services, "profile", None)
+        if not raw_profile and conn is not None and run_id is not None:
+            try:
+                row = conn.execute("SELECT profile FROM runs WHERE run_id = ?", [run_id]).fetchone()
+                if row and row[0]:
+                    raw_profile = row[0]
+            except Exception:
+                pass
+        if not raw_profile:
+            raw_profile = "default"
+        return normalize_triage_profile(raw_profile)
 
     @staticmethod
     def _evaluate_ml_aci_overlay(
@@ -1405,9 +1435,10 @@ class ScoringV3Pass(Pass):
         detection_mode: Optional[str],
         signal_reliability: float,
         asset_inventory_status: Optional[str],
-        internet_facing: bool,
+        internet_facing: Optional[bool],
         declared_criticality: Optional[str],
         ml_aci_overlay: Optional[Tuple[float, Dict[str, Any]]] = None,
+        profile: str = "default",
     ) -> Tuple[float, float, str, Dict[str, Any]]:
         pol = self.policy
         contributors: List[Dict[str, Any]] = []
@@ -1415,6 +1446,9 @@ class ScoringV3Pass(Pass):
         union_kev = False
         union_verified_exp = False
         union_heur_exp = bool(finding_exploit_evidence)
+        union_in_vc_kev = False
+        union_vc_ransom = False
+        union_euvd_exp = False
         kev_meta: Optional[Tuple[Optional[str], Optional[str], Optional[str]]] = None
 
         for raw_cve in cve_ids:
@@ -1439,7 +1473,26 @@ class ScoringV3Pass(Pass):
                     kev_ransom,
                     ver_exp,
                     heur_exp,
-                ) = snap
+                ) = snap[:15]
+                if len(snap) >= 20:
+                    in_vc_kev = bool(snap[15])
+                    vc_ransom = bool(snap[16])
+                    raw_euvd_id = snap[17]
+                    euvd_id_clean = raw_euvd_id.strip() if isinstance(raw_euvd_id, str) and raw_euvd_id.strip() else None
+                    euvd_id: Optional[str] = (
+                        euvd_id_clean.upper()
+                        if (euvd_id_clean is not None and euvd_id_clean.lower().startswith("euvd-"))
+                        else euvd_id_clean
+                    )
+                    euvd_exp = bool(snap[18])
+                    raw_euvd_sc = _safe_float(snap[19])
+                    euvd_score = raw_euvd_sc if (raw_euvd_sc is not None and 0.0 <= raw_euvd_sc <= 10.0) else None
+                else:
+                    in_vc_kev = False
+                    vc_ransom = False
+                    euvd_id = None
+                    euvd_exp = False
+                    euvd_score = None
             else:
                 snap_cvss = None
                 snap_ver = None
@@ -1456,6 +1509,11 @@ class ScoringV3Pass(Pass):
                 kev_ransom = None
                 ver_exp = False
                 heur_exp = False
+                in_vc_kev = False
+                vc_ransom = False
+                euvd_id = None
+                euvd_exp = False
+                euvd_score = None
 
             cvss_val, cvss_ver, cvss_prov = _resolve_best_cvss(
                 snap_cvss, snap_ver, snap_prov, scanner_cvss_score, scanner_cvss_vector
@@ -1470,6 +1528,9 @@ class ScoringV3Pass(Pass):
             union_kev = union_kev or in_kev
             union_verified_exp = union_verified_exp or ver_exp
             union_heur_exp = union_heur_exp or heur_exp
+            union_in_vc_kev = union_in_vc_kev or in_vc_kev
+            union_vc_ransom = union_vc_ransom or vc_ransom
+            union_euvd_exp = union_euvd_exp or euvd_exp
             if in_kev and kev_meta is None:
                 kev_meta = (kev_added, kev_due, kev_ransom)
 
@@ -1493,6 +1554,11 @@ class ScoringV3Pass(Pass):
                     "kev_points": kev_pts,
                     "verified_exploit": ver_exp,
                     "verified_exploit_points": exp_pts,
+                    "in_vulncheck_kev": in_vc_kev,
+                    "vulncheck_ransomware": vc_ransom,
+                    "euvd_id": euvd_id,
+                    "euvd_exploited": euvd_exp,
+                    "euvd_score": euvd_score,
                 }
             )
 
@@ -1523,14 +1589,27 @@ class ScoringV3Pass(Pass):
             "kev_points": 0.0,
             "verified_exploit": False,
             "verified_exploit_points": 0.0,
+            "in_vulncheck_kev": False,
+            "vulncheck_ransomware": False,
+            "euvd_id": None,
+            "euvd_exploited": False,
+            "euvd_score": None,
         }
 
-        exposure_pts = float(pol.exposure_bonus) if internet_facing else 0.0
+        exposure_pts = float(pol.exposure_bonus) if bool(internet_facing) else 0.0
         crit_key = str(declared_criticality or "").strip().lower()
         crit_pts = float(pol.criticality_bonuses.get(crit_key, 0.0))
         ml_uplift = max(0.0, float(ml_aci_overlay[0])) if ml_aci_overlay is not None else 0.0
 
-        pre_clamp_raw = stacked_cve_raw + exposure_pts + crit_pts + ml_uplift
+        ext_intel_bonus_raw, ext_intel_reasons = compute_extended_intel_bonus(
+            in_cisa_kev=union_kev,
+            in_vulncheck_kev=union_in_vc_kev,
+            euvd_exploited=union_euvd_exp,
+            profile=profile,
+        )
+        ext_intel_bonus = round(float(ext_intel_bonus_raw), 4)
+
+        pre_clamp_raw = stacked_cve_raw + exposure_pts + crit_pts + ml_uplift + ext_intel_bonus
         max_raw = float(pol.max_raw_risk)
         max_op = float(pol.max_operational_risk)
         raw_score = round(max(0.0, min(max_raw, pre_clamp_raw)), 4)
@@ -1553,6 +1632,26 @@ class ScoringV3Pass(Pass):
                 )
             else:
                 resolved_kev_meta = kev_meta or (None, None, None)
+
+        resolved_euvd_id: Optional[str] = primary.get("euvd_id")
+        if not resolved_euvd_id:
+            euvd_exp_contrib = next(
+                (c for c in contributors if c.get("euvd_exploited") and c.get("euvd_id")),
+                None,
+            )
+            if euvd_exp_contrib is not None:
+                resolved_euvd_id = euvd_exp_contrib.get("euvd_id")
+            else:
+                euvd_any_contrib = next((c for c in contributors if c.get("euvd_id")), None)
+                if euvd_any_contrib is not None:
+                    resolved_euvd_id = euvd_any_contrib.get("euvd_id")
+
+        resolved_euvd_score: Optional[float] = primary.get("euvd_score")
+        if resolved_euvd_score is None:
+            cand_scores = [c["euvd_score"] for c in contributors if c.get("euvd_score") is not None]
+            if cand_scores:
+                resolved_euvd_score = max(cand_scores)
+
         multi_cve_extra = stacked_cve_raw - float(primary.get("cve_raw", 0.0))
 
         trace = {
@@ -1570,6 +1669,13 @@ class ScoringV3Pass(Pass):
             "kev_date_added": resolved_kev_meta[0] if union_kev else None,
             "kev_due_date": resolved_kev_meta[1] if union_kev else None,
             "kev_ransomware": resolved_kev_meta[2] if union_kev else None,
+            "in_vulncheck_kev": bool(union_in_vc_kev),
+            "vulncheck_ransomware": bool(union_vc_ransom),
+            "euvd_id": resolved_euvd_id,
+            "euvd_exploited": bool(union_euvd_exp),
+            "euvd_score": resolved_euvd_score,
+            "extended_intel_bonus": ext_intel_bonus,
+            "extended_intel_reasons": list(ext_intel_reasons),
             "verified_exploit": bool(union_verified_exp),
             "heuristic_exploit_mention": bool(union_heur_exp),
             "aci_capabilities": list(aci_capabilities),
@@ -1577,7 +1683,7 @@ class ScoringV3Pass(Pass):
             "detection_mode": detection_mode,
             "signal_reliability": round(signal_reliability, 4),
             "asset_inventory_status": asset_inventory_status,
-            "internet_facing": bool(internet_facing),
+            "internet_facing": bool(internet_facing) if internet_facing is not None else None,
             "declared_criticality": declared_criticality,
             "breakdown": {
                 "cvss_points": round(float(primary["cvss_score"]), 4),
@@ -1585,6 +1691,7 @@ class ScoringV3Pass(Pass):
                 "kev_points": round(float(primary["kev_points"]), 4),
                 "verified_exploit_points": round(float(primary["verified_exploit_points"]), 4),
                 "heuristic_exploit_points": 0.0,
+                "extended_intel_bonus": ext_intel_bonus,
                 "multi_cve_additional_points": round(multi_cve_extra, 4),
                 "exposure_bonus": round(exposure_pts, 4),
                 "criticality_bonus": round(crit_pts, 4),
@@ -1613,7 +1720,7 @@ class ScoringV3Pass(Pass):
         detection_mode: Optional[str],
         signal_reliability: float,
         asset_inventory_status: Optional[str],
-        internet_facing: bool,
+        internet_facing: Optional[bool],
         declared_criticality: Optional[str],
         ml_aci_overlay: Optional[Tuple[float, Dict[str, Any]]] = None,
     ) -> Tuple[float, float, str, Dict[str, Any]]:
@@ -1663,7 +1770,7 @@ class ScoringV3Pass(Pass):
 
         aci_chain_bonus = float(exp_cfg.get("aci_chain_bonus", 1.0)) if aci_chains else 0.0
         cwe_bonus = float(exp_cfg.get("cwe_high_impact_bonus", 1.5)) if any(c in _HIGH_IMPACT_CWES for c in cwes) else 0.0
-        exposure_pts = float(exp_cfg.get("exposure_bonus", 1.5)) if internet_facing else 0.0
+        exposure_pts = float(exp_cfg.get("exposure_bonus", 1.5)) if bool(internet_facing) else 0.0
 
         ml_uplift = max(0.0, float(ml_aci_overlay[0])) if ml_aci_overlay is not None else 0.0
         unweighted_raw = base_score + aci_cap_bonus + aci_chain_bonus + cwe_bonus + exposure_pts
@@ -1690,6 +1797,13 @@ class ScoringV3Pass(Pass):
             "kev_date_added": None,
             "kev_due_date": None,
             "kev_ransomware": None,
+            "in_vulncheck_kev": False,
+            "vulncheck_ransomware": False,
+            "euvd_id": None,
+            "euvd_exploited": False,
+            "euvd_score": None,
+            "extended_intel_bonus": 0.0,
+            "extended_intel_reasons": [],
             "verified_exploit": False,
             "heuristic_exploit_mention": bool(finding_exploit_evidence),
             "aci_capabilities": list(aci_capabilities),
@@ -1698,7 +1812,7 @@ class ScoringV3Pass(Pass):
             "detection_mode": detection_mode,
             "signal_reliability": round(signal_reliability, 4),
             "asset_inventory_status": asset_inventory_status,
-            "internet_facing": bool(internet_facing),
+            "internet_facing": bool(internet_facing) if internet_facing is not None else None,
             "declared_criticality": declared_criticality,
             "breakdown": {
                 "base_score": round(base_score, 4),
@@ -1706,6 +1820,7 @@ class ScoringV3Pass(Pass):
                 "aci_chain_bonus": round(aci_chain_bonus, 4),
                 "cwe_high_impact_bonus": round(cwe_bonus, 4),
                 "exposure_bonus": round(exposure_pts, 4),
+                "extended_intel_bonus": 0.0,
                 "unweighted_raw_score": round(unweighted_raw, 4),
                 "signal_reliability": round(signal_reliability, 4),
                 "raw_risk_score": raw_score,
@@ -1732,14 +1847,27 @@ class ScoringV3Pass(Pass):
         return self._run_scan_result(ctx, scan)
 
     def _build_duckdb_enrich_map(self, conn: Any, run_id: str) -> Dict[str, Tuple[Any, ...]]:
+        from vulnparse_pin.storage.repositories import _table_columns
+
         enrich_map: Dict[str, Tuple[Any, ...]] = {}
         bps = self.policy.epss_breakpoints
+        snap_cols = _table_columns(conn, "enrichment_snapshots")
+        ext_cols_sql = ", ".join(
+            [
+                "in_vulncheck_kev" if "in_vulncheck_kev" in snap_cols else "FALSE AS in_vulncheck_kev",
+                "vulncheck_ransomware" if "vulncheck_ransomware" in snap_cols else "FALSE AS vulncheck_ransomware",
+                "euvd_id" if "euvd_id" in snap_cols else "CAST(NULL AS VARCHAR) AS euvd_id",
+                "euvd_exploited" if "euvd_exploited" in snap_cols else "FALSE AS euvd_exploited",
+                "euvd_score" if "euvd_score" in snap_cols else "CAST(NULL AS DOUBLE) AS euvd_score",
+            ]
+        )
         rows = conn.execute(
-            """
+            f"""
             SELECT cve_id, cvss_score, cvss_version, cvss_provenance,
                    epss_score, epss_percentile, epss_model_version, epss_date,
                    in_kev, kev_date_added, kev_due_date, kev_ransomware,
-                   verified_exploit, heuristic_exploit_mention
+                   verified_exploit, heuristic_exploit_mention,
+                   {ext_cols_sql}
             FROM enrichment_snapshots
             WHERE run_id = ?
             """,
@@ -1760,12 +1888,29 @@ class ScoringV3Pass(Pass):
             kev_ransom,
             ver_exp,
             heur_exp,
+            in_vc_kev,
+            vc_ransom,
+            euvd_id,
+            euvd_exp,
+            euvd_score,
         ) in rows:
             cve_u = str(cve_id).strip().upper()
             epss_s = _safe_float(epss_score)
             epss_p = _safe_float(epss_percentile)
             epss_pts = _epss_v5_points(epss_s, epss_p, bps)
             epss_disp = _format_epss_display(epss_s, epss_p)
+            raw_euvd_clean = euvd_id.strip() if isinstance(euvd_id, str) and euvd_id.strip() else None
+            clean_euvd_id = (
+                raw_euvd_clean.upper()
+                if (raw_euvd_clean is not None and raw_euvd_clean.lower().startswith("euvd-"))
+                else raw_euvd_clean
+            )
+            raw_euvd_sc = _safe_float(euvd_score)
+            clean_euvd_score = (
+                (0.0 if raw_euvd_sc == 0.0 else raw_euvd_sc)
+                if (raw_euvd_sc is not None and 0.0 <= raw_euvd_sc <= 10.0)
+                else None
+            )
             enrich_map[cve_u] = (
                 _safe_float(cvss_score),
                 cvss_version,
@@ -1782,8 +1927,45 @@ class ScoringV3Pass(Pass):
                 kev_ransom,
                 bool(ver_exp),
                 bool(heur_exp),
+                bool(in_vc_kev),
+                bool(vc_ransom),
+                clean_euvd_id,
+                bool(euvd_exp),
+                clean_euvd_score,
             )
         return enrich_map
+
+    def _effective_reliability_weights(self) -> Dict[str, float]:
+        weights = dict(_DETECTION_MODE_RELIABILITY)
+        for mode_key, weight_val in (self.policy.signal_reliability.weights or {}).items():
+            weights[str(mode_key).strip().lower()] = float(weight_val)
+        return weights
+
+    def _resolve_signal_reliability(
+        self,
+        detection_mode: Optional[str],
+        *,
+        ingestion_confidence: Optional[float] = None,
+        explicit_reliability: Optional[float] = None,
+    ) -> float:
+        rel_pol = self.policy.signal_reliability
+        if not rel_pol.enabled:
+            return 1.0
+        if detection_mode:
+            key = str(detection_mode).strip().lower()
+            if key in (rel_pol.weights or {}):
+                return rel_pol.weight_for(
+                    detection_mode,
+                    ingestion_confidence=ingestion_confidence,
+                    explicit_reliability=explicit_reliability,
+                )
+            if key in _DETECTION_MODE_RELIABILITY:
+                return float(_DETECTION_MODE_RELIABILITY[key])
+        return rel_pol.weight_for(
+            detection_mode,
+            ingestion_confidence=ingestion_confidence,
+            explicit_reliability=explicit_reliability,
+        )
 
     def _bulk_update_finding_reliability(self, conn: Any, run_id: str) -> None:
         rel_pol = self.policy.signal_reliability
@@ -1794,7 +1976,7 @@ class ScoringV3Pass(Pass):
             )
             return
 
-        weights = dict(rel_pol.weights)
+        weights = self._effective_reliability_weights()
         if weights:
             when_clauses = []
             params: List[Any] = []
@@ -1819,6 +2001,7 @@ class ScoringV3Pass(Pass):
         conn.execute(sql, params)
 
     def _run_duckdb(self, ctx: "RunContext", conn: Any, run_id: str) -> "DerivedPassResult":
+        profile = self._resolve_profile(ctx, conn, run_id)
         enrich_map = self._build_duckdb_enrich_map(conn, run_id)
         cve_has_auth_cvss: Set[str] = {
             cve_u
@@ -1980,12 +2163,14 @@ class ScoringV3Pass(Pass):
             else:
                 cve_tuple = ()
 
-            facing_bool = bool(internet_facing)
+            facing_opt: Optional[bool] = (
+                bool(internet_facing) if internet_facing is not None else None
+            )
             exploit_bool = bool(exploit_ev)
             sr_key = (detection_mode, explicit_rel, ing_conf)
             sig_rel = sig_rel_memo.get(sr_key)
             if sig_rel is None:
-                sig_rel = rel_pol.weight_for(
+                sig_rel = self._resolve_signal_reliability(
                     detection_mode,
                     ingestion_confidence=_safe_float(ing_conf),
                     explicit_reliability=_safe_float(explicit_rel),
@@ -2012,7 +2197,7 @@ class ScoringV3Pass(Pass):
                     detection_mode,
                     sig_rel,
                     exploit_bool,
-                    facing_bool,
+                    facing_opt,
                     declared_crit,
                     inv_status,
                     caps_json,
@@ -2032,7 +2217,7 @@ class ScoringV3Pass(Pass):
                     sig_rel,
                     exploit_bool,
                     cwes_json,
-                    facing_bool,
+                    facing_opt,
                     declared_crit,
                     inv_status,
                     caps_json,
@@ -2073,9 +2258,10 @@ class ScoringV3Pass(Pass):
                         detection_mode=detection_mode,
                         signal_reliability=sig_rel,
                         asset_inventory_status=inv_status,
-                        internet_facing=facing_bool,
+                        internet_facing=facing_opt,
                         declared_criticality=declared_crit,
                         ml_aci_overlay=ml_overlay,
+                        profile=profile,
                     )
                     track = "cve_threat"
                 else:
@@ -2091,13 +2277,13 @@ class ScoringV3Pass(Pass):
                         detection_mode=detection_mode,
                         signal_reliability=sig_rel,
                         asset_inventory_status=inv_status,
-                        internet_facing=facing_bool,
+                        internet_facing=facing_opt,
                         declared_criticality=declared_crit,
                         ml_aci_overlay=ml_overlay,
                     )
                     track = "exposure_weakness"
 
-                trace_json_str = json.dumps(trace, ensure_ascii=True, separators=(",", ":"))
+                trace_json_str = json.dumps(trace, ensure_ascii=True, separators=(",", ":"), allow_nan=False)
                 bidx = band_idx_map.get(band, 4)
                 cached_score = (track, raw_s, op_s, band, bidx, trace_json_str, trace)
                 if len(memo) < 200_000:
@@ -2724,6 +2910,7 @@ class ScoringV3Pass(Pass):
         from vulnparse_pin.ml import ACIModel, resolve_ml_policy
 
         ml_pol = resolve_ml_policy(self.ml_policy, ctx=ctx)
+        profile = self._resolve_profile(ctx, None, None)
         aci_ml_model = (
             ACIModel.load(ml_pol.aci_model_path, provider=ml_pol.provider)
             if ml_pol.mode != "off"
@@ -2758,7 +2945,10 @@ class ScoringV3Pass(Pass):
         for asset in scan.assets:
             aid = str(getattr(asset, "asset_id", None) or getattr(asset, "ip_address", None) or "SENTINEL:AssetID_Missing")
             assets_by_id[aid] = asset
-            internet_facing = bool(getattr(asset, "internet_facing", False))
+            raw_asset_facing = getattr(asset, "internet_facing", None)
+            internet_facing: Optional[bool] = (
+                bool(raw_asset_facing) if raw_asset_facing is not None else None
+            )
             declared_crit = getattr(asset, "declared_criticality", None) or getattr(asset, "criticality", None)
             inv_status = getattr(asset, "inventory_status", None)
 
@@ -2773,7 +2963,7 @@ class ScoringV3Pass(Pass):
                 det_mode = getattr(f, "detection_mode", None)
                 ing_conf = _safe_float(getattr(f, "ingestion_confidence", None))
                 exp_rel = _safe_float(getattr(f, "signal_reliability", None))
-                sig_rel = self.policy.signal_reliability.weight_for(
+                sig_rel = self._resolve_signal_reliability(
                     det_mode, ingestion_confidence=ing_conf, explicit_reliability=exp_rel
                 )
                 f_caps = tuple(str(c) for c in (getattr(f, "aci_capabilities", None) or ()) if c)
@@ -2814,10 +3004,19 @@ class ScoringV3Pass(Pass):
                 if ml_pol.mode != "off" and has_derived_ml:
                     raw_ml_caps = aci_item.get("ml_capabilities_json")
                     if raw_ml_caps is None and aci_item.get("ml_capabilities") is not None:
-                        raw_ml_caps = json.dumps(aci_item["ml_capabilities"], sort_keys=True, ensure_ascii=True)
+                        raw_ml_caps = json.dumps(
+                            aci_item["ml_capabilities"],
+                            sort_keys=True,
+                            ensure_ascii=True,
+                            allow_nan=False,
+                        )
                     raw_ml_attr = aci_item.get("ml_attributions_json")
                     if raw_ml_attr is None and aci_item.get("ml_attributions") is not None:
-                        raw_ml_attr = json.dumps(aci_item["ml_attributions"], ensure_ascii=True)
+                        raw_ml_attr = json.dumps(
+                            aci_item["ml_attributions"],
+                            ensure_ascii=True,
+                            allow_nan=False,
+                        )
                     ml_overlay = self._evaluate_ml_aci_overlay(
                         ml_pol,
                         ml_caps_json=str(raw_ml_caps) if raw_ml_caps is not None else None,
@@ -2840,8 +3039,17 @@ class ScoringV3Pass(Pass):
                     )
                     ml_overlay = self._evaluate_ml_aci_overlay(
                         ml_pol,
-                        ml_caps_json=json.dumps(pred_ml.capabilities, sort_keys=True, ensure_ascii=True),
-                        ml_attr_json=json.dumps(pred_ml.attributions, ensure_ascii=True),
+                        ml_caps_json=json.dumps(
+                            pred_ml.capabilities,
+                            sort_keys=True,
+                            ensure_ascii=True,
+                            allow_nan=False,
+                        ),
+                        ml_attr_json=json.dumps(
+                            pred_ml.attributions,
+                            ensure_ascii=True,
+                            allow_nan=False,
+                        ),
                         ml_confidence=pred_ml.confidence,
                         ml_model_id=pred_ml.model_id,
                         ml_model_sha256=pred_ml.model_sha256,
@@ -2863,6 +3071,23 @@ class ScoringV3Pass(Pass):
                         prov = _norm_provenance(getattr(f, "cvss_provenance", None))
                         if prov == "Missing" and scanner_cvss is not None:
                             prov = "Scanner-Supplied"
+                        raw_f_euvd_sc = _safe_float(getattr(f, "euvd_score", None))
+                        clean_f_euvd_sc = (
+                            (0.0 if raw_f_euvd_sc == 0.0 else raw_f_euvd_sc)
+                            if (raw_f_euvd_sc is not None and 0.0 <= raw_f_euvd_sc <= 10.0)
+                            else None
+                        )
+                        raw_f_euvd_id = getattr(f, "euvd_id", None)
+                        raw_f_euvd_clean = (
+                            raw_f_euvd_id.strip()
+                            if isinstance(raw_f_euvd_id, str) and raw_f_euvd_id.strip()
+                            else None
+                        )
+                        clean_f_euvd_id = (
+                            raw_f_euvd_clean.upper()
+                            if (raw_f_euvd_clean is not None and raw_f_euvd_clean.lower().startswith("euvd-"))
+                            else raw_f_euvd_clean
+                        )
                         enrich_local[cve] = (
                             scanner_cvss if prov != "Scanner-Supplied" else None,
                             getattr(f, "cvss_version", None),
@@ -2879,6 +3104,11 @@ class ScoringV3Pass(Pass):
                             getattr(f, "kev_ransomware", None),
                             ver_exp,
                             heur_exp,
+                            bool(getattr(f, "in_vulncheck_kev", False)),
+                            bool(getattr(f, "vulncheck_ransomware", False)),
+                            clean_f_euvd_id,
+                            bool(getattr(f, "euvd_exploited", False)),
+                            clean_f_euvd_sc,
                         )
                     raw_s, op_s, band, trace = self._score_track_a(
                         cve_ids=cve_tuple,
@@ -2894,6 +3124,7 @@ class ScoringV3Pass(Pass):
                         internet_facing=internet_facing,
                         declared_criticality=declared_crit,
                         ml_aci_overlay=ml_overlay,
+                        profile=profile,
                     )
                 else:
                     cwes = tuple(c for c in (_norm_cwe(x) for x in (getattr(f, "cwes", None) or ())) if c)
