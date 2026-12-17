@@ -304,8 +304,9 @@ jsonschema==4.26.0 \
     --hash=sha256:d489f15263b8d200f8387e64b4c3a75f06629559fb73deb8fdfb525f2dab50ce
 jsonschema-specifications==2025.9.1 \
     --hash=sha256:98802fee3a11ee76ecaca44429fda8a41bff98b00a0f2838151b113f210cc6fe
-linkify-it-py==2.2.0 \
-    --hash=sha256:3adc40eb5af300b2605fcfdb968c24e1d780a90f1f2221af7c15e5111e94d443
+linkify-it-py==2.2.1 \
+    --hash=sha256:76dbb86d1bc02155169817394dd69a10ea62629f60be8b95070b706c6f36173e \
+    --hash=sha256:ad74eb256c2a9512b08a6996607ab18f572a77b0b1b8ca89a39325be6d2a7be7
 lxml==6.2.1 \
     --hash=sha256:0089840a7c503e21c0aa8d460ab2c92086c54205bf2ff77007d14cf14a812c1c \
     --hash=sha256:03208ce61adece89b583a81e2ad3b87d8b3df6a716452bdbac7fb14281d16295 \
