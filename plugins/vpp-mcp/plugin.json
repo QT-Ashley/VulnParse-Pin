@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "vpp-mcp",
   "displayName": "VulnParse-Pin MCP",
-  "version": "2.2.0-rc1",
+  "version": "2.2.0",
   "description": "Local-first vulnerability intelligence, Pre-KEV early-warning, ACI@3.0 attribution, Remediation@1.0 counterfactual simulation, closed-loop RemediationHandoff@1.0 contracts, and CISA BOD 26-04 3-day forensic triage planning via MCP and SEP-1865 Workbench UI.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

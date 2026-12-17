@@ -1,4 +1,4 @@
-# Copy-pasteable 3-minute CI Security Gate: Trivy SARIF + VulnParse-Pin (vpp v2.2.0-rc1)
+# Copy-pasteable 3-minute CI Security Gate: Trivy SARIF + VulnParse-Pin (vpp v2.2.0)
 # Place in .github/workflows/vpp-security-gate.yml
 # Reference configs to copy/customize at repo root (or use GitOps directories assets.d/ & decisions.d/):
 #   - examples/configs/assets.example.yaml -> assets.yaml (or assets.d/)
@@ -46,8 +46,8 @@ jobs:
           # examples/deploy/requirements-runtime.txt (plus a pinned vulnparse-pin wheel hash):
           #   python -m pip install --no-cache-dir --require-hashes --only-binary=:all: -r requirements-vpp.txt
           # Or run the hardened read-only container image directly:
-          #   ghcr.io/qt-ashley/vulnparse-pin:2.2.0-rc1
-          python -m pip install --no-cache-dir "vulnparse-pin==2.2.0-rc1"
+          #   ghcr.io/qt-ashley/vulnparse-pin:2.2.0
+          python -m pip install --no-cache-dir "vulnparse-pin==2.2.0"
 
       - name: Scan repository to Trivy SARIF
         # For container images, replace `fs /src` with:

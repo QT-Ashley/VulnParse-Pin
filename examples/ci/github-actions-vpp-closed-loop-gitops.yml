@@ -1,4 +1,4 @@
-# Copy-pasteable v2.2.0-rc1 Closed-Loop GitOps Security Gate:
+# Copy-pasteable v2.2.0 Closed-Loop GitOps Security Gate:
 #   Multi-source scan (SARIF / CycloneDX / OCSF 2002 & 2003 + pinned Trivy fallback)
 #   + GitOps overlays (assets.d/ & decisions.d/) + optional OpenVEX/CycloneDX VEX
 #   + Shadow-IT inventory audit + RemediationHandoff@1.0 export & closure verification
@@ -54,8 +54,8 @@ jobs:
           # examples/deploy/requirements-runtime.txt (plus a pinned vulnparse-pin wheel hash):
           #   python -m pip install --no-cache-dir --require-hashes --only-binary=:all: -r requirements-vpp.txt
           # Or run the hardened read-only container image directly:
-          #   ghcr.io/qt-ashley/vulnparse-pin:2.2.0-rc1
-          python -m pip install --no-cache-dir "vulnparse-pin==2.2.0-rc1"
+          #   ghcr.io/qt-ashley/vulnparse-pin:2.2.0
+          python -m pip install --no-cache-dir "vulnparse-pin==2.2.0"
 
       - name: Collect scans (pinned Trivy SARIF fallback when scans/ is empty)
         # Drop SARIF, CycloneDX, or OCSF 2002/2003 cloud exports into scans/.
