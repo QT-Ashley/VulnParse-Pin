@@ -1,4 +1,4 @@
-# VulnParse-Pin v2.2.0-rc1 — Accuracy & Triage Validation Report (Layers 1 & 2)
+# VulnParse-Pin v2.2.0 — Accuracy & Triage Validation Report (Layers 1 & 2)
 
 > **Plain-English Summary:** This report verifies two core promises of VulnParse-Pin: first, that its prioritization models predict future CISA KEV breakouts on unseen CVEs while cutting CVSS alert fatigue nearly in half (**Layer 1**); and second, that its multi-scanner ingestion, deduplication, provenance, guardrail, SLA, and closed-loop handoff rules behave accurately without silent data loss (**Layer 2**). Every number below matches `benchmarks/accuracy/accuracy_scorecard.json` exactly.
 

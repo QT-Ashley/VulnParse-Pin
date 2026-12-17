@@ -1,4 +1,4 @@
-# VulnParse-Pin v2.2.0-rc1 — Operational Closed-Loop Fleet Validation Report
+# VulnParse-Pin v2.2.0 — Operational Closed-Loop Fleet Validation Report
 
 > **Plain-English Summary:** Static parser tests only prove a tool can read files; they do not prove it can guide an engineering team from discovery through real patching and cryptographic closure proof. This report documents our **Layer 4** closed-loop exercise across **15 isolated services spanning 3 segmented subnets**, demonstrating fail-closed CI blocking before patching (`UNRESOLVED`, exit `2`), surgical dependency remediation on `3` CISA KEV services, and tamper-evident Wave 2 closure verification (`VERIFIED_CLOSED`, exit `0`). It also cross-references the companion 6-scanner Wave 1 -> Wave 2 validation showcase.
 
@@ -90,7 +90,7 @@ vpp diff --portable --db .vpp.db --base fleet-wave1 --target fleet-wave2 \
 
 ## Verified Fail-Closed Negative-Control Matrix
 
-A remediation verification gate is only trustworthy if it rejects incomplete fixes, regressions, dropped assets, stale waivers, and conflicting vendor VEX claims. The following negative controls are verified in VulnParse-Pin `v2.2.0-rc1`:
+A remediation verification gate is only trustworthy if it rejects incomplete fixes, regressions, dropped assets, stale waivers, and conflicting vendor VEX claims. The following negative controls are verified in VulnParse-Pin `v2.2.0`:
 
 | Control / Status | Relevant Flag | CI Exit Code | Fail-Closed Behavior Verified |
 | :--- | :--- | :---: | :--- |

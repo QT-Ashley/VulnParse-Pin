@@ -1,6 +1,6 @@
-# VulnParse-Pin v2.2.0-rc1 — Per-Source Parser, Fusion, Overlay & CMDB Benchmark Report
+# VulnParse-Pin v2.2.0 — Per-Source Parser, Fusion, Overlay & CMDB Benchmark Report
 
-> **Plain-English Summary:** Real security teams never rely on a single scanner. This report measures every individual input path in VulnParse-Pin `v2.2.0-rc1` on real Linux hardware—**11 finding parser streams** across 9 scanner/cloud formats, **9-format + cloud OCSF fusion**, **4 governance/VEX/threat-intel overlays**, and all **11 `vpp assets compile` CMDB & cloud inventory compilers**—so engineers can see exact throughput, completeness, memory overhead, and schema validation guarantees for the tools they actually run.
+> **Plain-English Summary:** Real security teams never rely on a single scanner. This report measures every individual input path in VulnParse-Pin `v2.2.0` on real Linux hardware—**11 finding parser streams** across 9 scanner/cloud formats, **9-format + cloud OCSF fusion**, **4 governance/VEX/threat-intel overlays**, and all **11 `vpp assets compile` CMDB & cloud inventory compilers**—so engineers can see exact throughput, completeness, memory overhead, and schema validation guarantees for the tools they actually run.
 
 Back to report pack index: [`README.md`](README.md) | Structured JSON: [`sanitized_v22_benchmark_summary.json`](sanitized_v22_benchmark_summary.json)
 
@@ -10,7 +10,7 @@ Back to report pack index: [`README.md`](README.md) | Structured JSON: [`sanitiz
 
 | Property | Measured Value |
 | :--- | :--- |
-| VulnParse-Pin Version | `2.2.0-rc1` |
+| VulnParse-Pin Version | `2.2.0` |
 | Platform & Architecture | `Linux (x86_64)` |
 | Python Runtime | `3.12.16` |
 | CPUs / System RAM | `12` CPUs / `31 GiB` rounded (`32 GB` host class) |

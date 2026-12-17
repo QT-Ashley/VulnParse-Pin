@@ -1,4 +1,4 @@
-# Copy-pasteable v2.2.0-rc1 Closed-Loop GitOps GitLab CI Pipeline:
+# Copy-pasteable v2.2.0 Closed-Loop GitOps GitLab CI Pipeline:
 #   Multi-source scan (SARIF / CycloneDX / OCSF 2002 & 2003 + pinned Trivy SARIF)
 #   + GitOps overlays (assets.d/ & decisions.d/) + optional OpenVEX/CycloneDX VEX
 #   + Shadow-IT inventory audit + RemediationHandoff@1.0 export & closure verification
@@ -15,7 +15,7 @@
 # ENTRYPOINT ["vpp"] and runs as non-root USER 10001 with /opt/vpp-venv pre-installed,
 # so set entrypoint: [""] and remove the before_script pip install block):
 #   image:
-#     name: ghcr.io/qt-ashley/vulnparse-pin:2.2.0-rc1
+#     name: ghcr.io/qt-ashley/vulnparse-pin:2.2.0
 #     entrypoint: [""]
 stages:
   - security
@@ -57,7 +57,7 @@ vpp_gitops_handoff_gate:
   # Alternatively, use the hardened read-only container image (override ENTRYPOINT ["vpp"]
   # with entrypoint: [""] and remove before_script since vpp is pre-installed in /opt/vpp-venv):
   #   image:
-  #     name: ghcr.io/qt-ashley/vulnparse-pin:2.2.0-rc1
+  #     name: ghcr.io/qt-ashley/vulnparse-pin:2.2.0
   #     entrypoint: [""]
   image: python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
 
@@ -93,9 +93,9 @@ vpp_gitops_handoff_gate:
     # with entrypoint: [""] and remove this before_script pip install block since vpp is
     # pre-installed in read-only /opt/vpp-venv for USER 10001):
     #   image:
-    #     name: ghcr.io/qt-ashley/vulnparse-pin:2.2.0-rc1
+    #     name: ghcr.io/qt-ashley/vulnparse-pin:2.2.0
     #     entrypoint: [""]
-    - python -m pip install --no-cache-dir "vulnparse-pin==2.2.0-rc1"
+    - python -m pip install --no-cache-dir "vulnparse-pin==2.2.0"
 
   script:
     - rm -rf "$VPP_OUT_DIR" && mkdir -p "$VPP_OUT_DIR"
