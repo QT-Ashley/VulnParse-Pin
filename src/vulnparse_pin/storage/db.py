@@ -385,14 +385,19 @@ def open_dir_pinned_nofollow(
             except FileNotFoundError:
                 raise
             except OSError as exc:
-                if exc.errno == errno.ELOOP and idx == 0:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR) and idx == 0:
                     top_path = Path(os.sep) / seg
-                    darwin_p = _is_trusted_darwin_root_symlink(top_path, os.lstat(str(top_path)))
+                    st_top = os.lstat(str(top_path))
+                    darwin_p = _is_trusted_darwin_root_symlink(top_path, st_top)
                     if darwin_p is not None:
                         next_fd = _open_darwin_trusted_root_fd(darwin_p, dir_flags)
-                    else:
+                    elif stat.S_ISLNK(st_top.st_mode):
                         raise error_cls(
                             f"Refusing symlink directory in {label}: {top_path}"
+                        ) from exc
+                    else:
+                        raise error_cls(
+                            f"Refusing symlink or non-directory segment '{seg}' in {label}: {abs_p}"
                         ) from exc
                 elif exc.errno in (errno.ELOOP, errno.ENOTDIR):
                     raise error_cls(
@@ -520,14 +525,19 @@ def mkdir_parents_pinned(
                         ) from exc
                     raise
             except OSError as exc:
-                if exc.errno == errno.ELOOP and idx == 0:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR) and idx == 0:
                     top_path = Path(os.sep) / seg
-                    darwin_p = _is_trusted_darwin_root_symlink(top_path, os.lstat(str(top_path)))
+                    st_top = os.lstat(str(top_path))
+                    darwin_p = _is_trusted_darwin_root_symlink(top_path, st_top)
                     if darwin_p is not None:
                         next_fd = _open_darwin_trusted_root_fd(darwin_p, dir_flags)
-                    else:
+                    elif stat.S_ISLNK(st_top.st_mode):
                         raise error_cls(
                             f"Refusing symlink directory in {label}: {top_path}"
+                        ) from exc
+                    else:
+                        raise error_cls(
+                            f"Refusing symlink or non-directory segment '{seg}' in {label}: {abs_p}"
                         ) from exc
                 elif exc.errno in (errno.ELOOP, errno.ENOTDIR):
                     raise error_cls(

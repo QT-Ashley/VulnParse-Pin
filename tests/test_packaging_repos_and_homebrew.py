@@ -3374,6 +3374,23 @@ def test_homebrew_single_hyphen_release_url_parity_and_verify_bottle_dir(tmp_pat
             ]
         )
 
+    # 2f. Hostname-only GHCR root_url rejection (CodeQL py/incomplete-url-substring-sanitization)
+    orig_root_decl = f'root_url "https://github.com/QT-Ashley/VulnParse-Pin/releases/download/v{ver}"'
+    assert orig_root_decl in good_formula
+    for ghcr_url in (
+        f"https://ghcr.io/v2/homebrew/core/vulnparse-pin/blobs/v{ver}",
+        f"https://pkg.ghcr.io/v2/homebrew/core/vulnparse-pin/blobs/v{ver}",
+    ):
+        ghcr_formula = good_formula.replace(orig_root_decl, f'root_url "{ghcr_url}"')
+        with pytest.raises(ValueError, match="Unexpected GHCR root_url"):
+            hb.verify_rendered_formula_assets(formula_text=ghcr_formula, bottle_dir=good_dir, version=ver)
+
+    path_ghcr_formula = good_formula.replace(
+        orig_root_decl,
+        f'root_url "https://github.com/QT-Ashley/VulnParse-Pin/releases/download/v{ver}-ghcr.io"',
+    )
+    assert hb.verify_rendered_formula_assets(formula_text=path_ghcr_formula, bottle_dir=good_dir, version=ver) == 1
+
     # 3. Workflow parity: zero legacy double-hyphen bottle names and --verify-bottle-dir wired across all 3 pipelines
     for rel_wf in (
         ".github/workflows/release.yml",

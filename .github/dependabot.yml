@@ -11,20 +11,15 @@ updates:
     open-pull-requests-limit: 10
     commit-message:
       prefix: "ci(deps)"
+    groups:
+      codeql-action:
+        patterns:
+          - "github/codeql-action*"
 
   - package-ecosystem: "pip"
-    directory: "/"
-    schedule:
-      interval: "weekly"
-      day: "monday"
-      time: "06:00"
-      timezone: "UTC"
-    open-pull-requests-limit: 10
-    commit-message:
-      prefix: "deps"
-
-  - package-ecosystem: "pip"
-    directory: "/packaging"
+    directories:
+      - "/packaging"
+      - "/examples/deploy"
     schedule:
       interval: "weekly"
       day: "monday"
@@ -32,7 +27,11 @@ updates:
       timezone: "UTC"
     open-pull-requests-limit: 5
     commit-message:
-      prefix: "ci(deps)"
+      prefix: "deps"
+    groups:
+      python-lockfiles:
+        patterns:
+          - "*"
 
   - package-ecosystem: "docker"
     directory: "/"
@@ -44,6 +43,11 @@ updates:
     open-pull-requests-limit: 5
     commit-message:
       prefix: "build(docker)"
+    ignore:
+      - dependency-name: "python"
+        update-types:
+          - "version-update:semver-major"
+          - "version-update:semver-minor"
 
   - package-ecosystem: "docker"
     directory: "/examples/deploy"
@@ -55,3 +59,8 @@ updates:
     open-pull-requests-limit: 5
     commit-message:
       prefix: "build(docker)"
+    ignore:
+      - dependency-name: "python"
+        update-types:
+          - "version-update:semver-major"
+          - "version-update:semver-minor"

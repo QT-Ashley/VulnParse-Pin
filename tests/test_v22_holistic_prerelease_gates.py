@@ -13555,6 +13555,209 @@ def test_pillar4_loop16_lc_03_gui_inspect_bounded_full_tree_integrity_walk(
             ctrl._inspect_bundle_path(b_swap, requested_rel=None)
 
 
+def test_pr79_darwin_xnu_enotdir_root_symlink_and_py311_ssl_stubs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PR #79 regression gate:
+    1. On macOS (XNU), os.open('var', O_RDONLY|O_DIRECTORY|O_NOFOLLOW, dir_fd=root_fd)
+       raises errno.ENOTDIR (not ELOOP) on SSV root symlinks (/var -> private/var).
+       All 4 dir_fd walkers (storage/db.py & scripts/pull_cmdb_snapshot.py) must allow
+       trusted root-owned Darwin SSV /var on both ENOTDIR and ELOOP while still failing
+       closed on Linux, non-root uid, non-directory regular files, and nested symlinks.
+    2. Both _PassThroughSSLContext test stubs expose Python 3.11 HTTPSConnection attributes
+       (verify_mode=ssl.CERT_REQUIRED, check_hostname=True).
+    """
+    import errno as _errno
+    import http.client as _http_client
+    import importlib.util as _importlib_util
+    import ssl as _ssl
+    import sys as _sys
+
+    import vulnparse_pin.io.pfhandler as pfh_mod
+    import vulnparse_pin.storage.db as db_mod
+    from vulnparse_pin.io.pfhandler import FilePathError
+
+    pull_spec = _importlib_util.spec_from_file_location(
+        "pull_cmdb_snapshot_pr79_gate",
+        REPO_ROOT / "scripts" / "pull_cmdb_snapshot.py",
+    )
+    assert pull_spec is not None and pull_spec.loader is not None
+    pull_mod = _importlib_util.module_from_spec(pull_spec)
+    pull_spec.loader.exec_module(pull_mod)
+
+    fake_root = tmp_path / "fake_root"
+    fake_private_var = fake_root / "private" / "var"
+    fake_private_var.mkdir(parents=True)
+    root_st = os.lstat(str(fake_root))
+    real_open = os.open
+    real_lstat = os.lstat
+    real_readlink = os.readlink
+
+    state: Dict[str, Any] = {
+        "errno": _errno.ENOTDIR,
+        "var_uid": 0,
+        "var_mode": stat.S_IFLNK | 0o777,
+    }
+
+    def _with_stat_override(base_st: os.stat_result, *, mode: Optional[int] = None, uid: Optional[int] = None) -> os.stat_result:
+        vals = list(base_st)
+        if mode is not None:
+            vals[0] = mode
+        if uid is not None:
+            vals[4] = uid
+        return os.stat_result(vals)
+
+    def _fake_lstat(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        if kwargs.get("dir_fd") is not None:
+            return real_lstat(path, *args, **kwargs)
+        s = os.fspath(path)
+        if s == "/var":
+            return _with_stat_override(root_st, mode=state["var_mode"], uid=state["var_uid"])
+        if s == "/private/var":
+            return _with_stat_override(real_lstat(str(fake_private_var)), uid=0)
+        if s.startswith("/private/var/"):
+            return real_lstat(str(fake_root / s.lstrip("/")))
+        if s.startswith("/var/"):
+            return real_lstat(str(fake_root / "private" / s.lstrip("/")))
+        return real_lstat(path, *args, **kwargs)
+
+    def _fake_readlink(path: Any, *args: Any, **kwargs: Any) -> str:
+        if os.fspath(path) == "/var":
+            return "private/var"
+        return real_readlink(path, *args, **kwargs)
+
+    def _fake_open(path: Any, flags: int, mode: int = 0o777, *, dir_fd: Optional[int] = None) -> int:
+        s = os.fspath(path)
+        if dir_fd is None and s == os.sep:
+            return real_open(str(fake_root), flags, mode)
+        if dir_fd is not None and s == "var":
+            st_dir = os.fstat(dir_fd)
+            if st_dir.st_dev == root_st.st_dev and st_dir.st_ino == root_st.st_ino:
+                err = int(state["errno"])
+                raise OSError(err, os.strerror(err))
+        if dir_fd is None:
+            return real_open(path, flags, mode)
+        return real_open(path, flags, mode, dir_fd=dir_fd)
+
+    # 1a. macOS Darwin SSV /var succeeds under both XNU ENOTDIR and ELOOP across all 4 walkers
+    for err_code, tag in ((_errno.ENOTDIR, "xnu_enotdir"), (_errno.ELOOP, "xnu_eloop")):
+        state["errno"] = err_code
+        state["var_uid"] = 0
+        state["var_mode"] = stat.S_IFLNK | 0o777
+
+        with monkeypatch.context() as mp:
+            mp.setattr(_sys, "platform", "darwin")
+            mp.setattr(pfh_mod.sys, "platform", "darwin")
+            mp.setattr(pull_mod.sys, "platform", "darwin")
+            mp.setattr(os, "lstat", _fake_lstat)
+            mp.setattr(os, "readlink", _fake_readlink)
+            mp.setattr(db_mod, "_ORIG_OS_OPEN", _fake_open)
+            mp.setattr(pull_mod.os, "open", _fake_open)
+
+            db_target = Path(f"/var/folders/{tag}/demo_out")
+            db_mod.mkdir_parents_pinned(db_target, mode=0o700, label="Demo Output Directory", error_cls=FilePathError)
+            real_db_dir = fake_root / "private" / "var" / "folders" / tag / "demo_out"
+            assert real_db_dir.is_dir()
+
+            fd_db = db_mod.open_dir_pinned_nofollow(db_target, label="Demo Output Directory", error_cls=FilePathError)
+            try:
+                assert os.fstat(fd_db).st_ino == real_lstat(str(real_db_dir)).st_ino
+            finally:
+                os.close(fd_db)
+
+            snap_target = Path(f"/var/folders/{tag}/snap_out")
+            pull_mod._mkdir_parents_pinned_snapshot(snap_target, mode=0o700)
+            real_snap_dir = fake_root / "private" / "var" / "folders" / tag / "snap_out"
+            assert real_snap_dir.is_dir()
+
+            fd_snap = pull_mod._open_dir_pinned_nofollow_snapshot(snap_target, label="Snapshot output parent")
+            try:
+                assert os.fstat(fd_snap).st_ino == real_lstat(str(real_snap_dir)).st_ino
+            finally:
+                os.close(fd_snap)
+
+    # 1b. Fail-closed checks: Linux platform, non-root uid, regular non-dir file at /var, and nested symlink (idx > 0)
+    state["errno"] = _errno.ENOTDIR
+    with monkeypatch.context() as mp:
+        mp.setattr(_sys, "platform", "linux")
+        mp.setattr(pfh_mod.sys, "platform", "linux")
+        mp.setattr(pull_mod.sys, "platform", "linux")
+        mp.setattr(os, "lstat", _fake_lstat)
+        mp.setattr(os, "readlink", _fake_readlink)
+        mp.setattr(db_mod, "_ORIG_OS_OPEN", _fake_open)
+        mp.setattr(pull_mod.os, "open", _fake_open)
+        with pytest.raises(FilePathError, match="Refusing symlink"):
+            db_mod.mkdir_parents_pinned(Path("/var/folders/linux_fail/out"), label="Demo Output Directory", error_cls=FilePathError)
+        with pytest.raises(ValueError, match="Refusing symlink"):
+            pull_mod._mkdir_parents_pinned_snapshot(Path("/var/folders/linux_fail/snap"))
+
+    # Non-root uid symlink on Darwin -> fail closed
+    state["var_uid"] = 1000
+    state["var_mode"] = stat.S_IFLNK | 0o777
+    with monkeypatch.context() as mp:
+        mp.setattr(_sys, "platform", "darwin")
+        mp.setattr(pfh_mod.sys, "platform", "darwin")
+        mp.setattr(pull_mod.sys, "platform", "darwin")
+        mp.setattr(os, "lstat", _fake_lstat)
+        mp.setattr(os, "readlink", _fake_readlink)
+        mp.setattr(db_mod, "_ORIG_OS_OPEN", _fake_open)
+        mp.setattr(pull_mod.os, "open", _fake_open)
+        with pytest.raises(FilePathError, match="Refusing symlink"):
+            db_mod.open_dir_pinned_nofollow(Path("/var/folders/xnu_enotdir/demo_out"), label="Demo Output Directory", error_cls=FilePathError)
+        with pytest.raises(ValueError, match="Refusing symlink"):
+            pull_mod._open_dir_pinned_nofollow_snapshot(Path("/var/folders/xnu_enotdir/snap_out"))
+
+    # Regular file at /var raising ENOTDIR on Darwin -> fail closed (not treated as SSV symlink)
+    state["var_uid"] = 0
+    state["var_mode"] = stat.S_IFREG | 0o644
+    with monkeypatch.context() as mp:
+        mp.setattr(_sys, "platform", "darwin")
+        mp.setattr(pfh_mod.sys, "platform", "darwin")
+        mp.setattr(pull_mod.sys, "platform", "darwin")
+        mp.setattr(os, "lstat", _fake_lstat)
+        mp.setattr(os, "readlink", _fake_readlink)
+        mp.setattr(db_mod, "_ORIG_OS_OPEN", _fake_open)
+        mp.setattr(pull_mod.os, "open", _fake_open)
+        with pytest.raises(FilePathError, match="non-directory segment 'var'"):
+            db_mod.open_dir_pinned_nofollow(Path("/var/folders/xnu_enotdir/demo_out"), label="Demo Output Directory", error_cls=FilePathError)
+        with pytest.raises(ValueError, match="non-symlink directory"):
+            pull_mod._open_dir_pinned_nofollow_snapshot(Path("/var/folders/xnu_enotdir/snap_out"))
+
+    # Nested symlink (idx > 0) under /var/folders on Darwin -> fail closed
+    state["var_uid"] = 0
+    state["var_mode"] = stat.S_IFLNK | 0o777
+    outside_target = tmp_path / "outside_dir"
+    outside_target.mkdir()
+    nested_link = fake_root / "private" / "var" / "folders" / "evil_nested"
+    nested_link.symlink_to(outside_target)
+    with monkeypatch.context() as mp:
+        mp.setattr(_sys, "platform", "darwin")
+        mp.setattr(pfh_mod.sys, "platform", "darwin")
+        mp.setattr(pull_mod.sys, "platform", "darwin")
+        mp.setattr(os, "lstat", _fake_lstat)
+        mp.setattr(os, "readlink", _fake_readlink)
+        mp.setattr(db_mod, "_ORIG_OS_OPEN", _fake_open)
+        mp.setattr(pull_mod.os, "open", _fake_open)
+        with pytest.raises(FilePathError, match="Refusing symlink"):
+            db_mod.mkdir_parents_pinned(Path("/var/folders/evil_nested/sub"), label="Demo Output Directory", error_cls=FilePathError)
+        with pytest.raises(ValueError, match="Refusing symlink"):
+            pull_mod._mkdir_parents_pinned_snapshot(Path("/var/folders/evil_nested/sub"))
+
+    # 2. Python 3.11 HTTPSConnection compatibility on both _PassThroughSSLContext test stubs
+    for rel_test in ("tests/test_enterprise_cmdb_adapters.py", "tests/test_v22_r2_bug_hunt_gates.py"):
+        spec = _importlib_util.spec_from_file_location(f"pr79_ssl_stub_{Path(rel_test).stem}", REPO_ROOT / rel_test)
+        assert spec is not None and spec.loader is not None
+        mod = _importlib_util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        ctx = mod._PassThroughSSLContext()
+        assert ctx.verify_mode == _ssl.CERT_REQUIRED
+        assert ctx.check_hostname is True
+        conn = _http_client.HTTPSConnection("example.invalid", 443, context=ctx)
+        assert conn is not None
+
+
+
 
 
 

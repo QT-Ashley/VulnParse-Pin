@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import ssl
 import stat
 import subprocess
 import sys
@@ -62,6 +63,9 @@ class _PassThroughSSLContext:
 
     def __init__(self) -> None:
         self.sni_hosts: List[str] = []
+        # Python 3.11 http.client.HTTPSConnection.__init__ inspects verify_mode and check_hostname.
+        self.verify_mode = ssl.CERT_REQUIRED
+        self.check_hostname = True
 
     def wrap_socket(self, sock: Any, *, server_hostname: Optional[str] = None) -> Any:
         if server_hostname is not None:

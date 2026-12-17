@@ -1336,9 +1336,10 @@ def _mkdir_parents_pinned_snapshot(dir_path: Path, *, mode: int = 0o700) -> Path
                         ) from exc
                     raise
             except OSError as exc:
-                if exc.errno == errno.ELOOP and idx == 0:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR) and idx == 0:
                     top_p = Path(os.sep) / seg
-                    darwin_p = _is_trusted_darwin_root_symlink(top_p, os.lstat(str(top_p)))
+                    st_top = os.lstat(str(top_p))
+                    darwin_p = _is_trusted_darwin_root_symlink(top_p, st_top)
                     if darwin_p is not None:
                         next_fd = _open_darwin_trusted_root_fd_snapshot(darwin_p, dir_flags)
                     else:
@@ -1425,9 +1426,10 @@ def _open_dir_pinned_nofollow_snapshot(
             try:
                 next_fd = os.open(seg, dir_flags, dir_fd=cur_fd)
             except OSError as exc:
-                if exc.errno == errno.ELOOP and idx == 0:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR) and idx == 0:
                     top_p = Path(os.sep) / seg
-                    darwin_p = _is_trusted_darwin_root_symlink(top_p, os.lstat(str(top_p)))
+                    st_top = os.lstat(str(top_p))
+                    darwin_p = _is_trusted_darwin_root_symlink(top_p, st_top)
                     if darwin_p is not None:
                         next_fd = _open_darwin_trusted_root_fd_snapshot(darwin_p, dir_flags)
                     else:

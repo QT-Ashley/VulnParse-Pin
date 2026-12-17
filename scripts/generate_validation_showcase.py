@@ -1865,7 +1865,7 @@ _LIVE_URL_PREFIX_SUFFIXES: Tuple[str, ...] = (
     "\\",
 )
 _UNCLOSED_IPV6_TAIL_RE = re.compile(
-    r"(?:https?:[/\\]{1,2}|[/\\]{2})\[[0-9a-fA-F:.%a-zA-Z]{0,45}$",
+    r"(?:https?:[/\\]{1,2}|[/\\]{2})\[[0-9A-Za-z:.%]{0,45}$",
     re.IGNORECASE,
 )
 

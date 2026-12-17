@@ -22,6 +22,7 @@ import sys
 import tarfile
 import tempfile
 from typing import Any, Mapping, Sequence
+from urllib.parse import urlparse
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_TEMPLATE_PATH = Path(__file__).resolve().parent / "Formula" / "vulnparse-pin.rb.tmpl"
@@ -645,7 +646,8 @@ def verify_rendered_formula_assets(
         raise ValueError("Rendered formula is missing bottle root_url declaration")
     root_url = root_match.group(1).strip()
     validate_sdist_url(root_url)
-    if "ghcr.io" in root_url.lower():
+    root_host = (urlparse(root_url).hostname or "").lower()
+    if root_host == "ghcr.io" or root_host.endswith(".ghcr.io"):
         raise ValueError(
             f"Unexpected GHCR root_url {root_url!r}; single-hyphen GitHub Releases bottle check does not apply"
         )
