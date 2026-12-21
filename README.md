@@ -15,7 +15,7 @@
 
 <p align="center"><a href="https://vulnparse-pin.com">Website</a> • <a href="https://vulnparse-pin.com/docs">Documentation</a> • <a href="https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Overview.md">Overview</a> • <a href="https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Input_Scan_Schemas.md">Input Scan Schemas</a> • <a href="https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Getting%20Started%20In%205%20Minutes.md">Getting Started</a> • <a href="https://github.com/QT-Ashley/VulnParse-Pin/blob/main/CHANGELOG.md">Changelog</a> • <a href="https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Licensing.md">Licensing</a> • <a href="https://github.com/sponsors/QT-Ashley">Sponsor</a></p>
 
-![Static Badge](https://img.shields.io/badge/VulnParsePin-vpp-D91E2A?style=plastic&logo=github) ![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg) ![Python Version](https://img.shields.io/badge/python-3.11%2B-blue.svg) ![Security](https://img.shields.io/badge/security-audited-green.svg) ![Release Version](https://img.shields.io/github/v/tag/QT-Ashley/VulnParse-Pin) ![Last Commit](https://img.shields.io/github/last-commit/QT-Ashley/VulnParse-Pin) ![Issues](https://img.shields.io/github/issues/QT-Ashley/VulnParse-Pin) [![PyPI Downloads](https://static.pepy.tech/personalized-badge/vulnparse-pin?period=total&units=INTERNATIONAL_SYSTEM&left_color=BRIGHTGREEN&right_color=BRIGHTGREEN&left_text=PyPi+downloads)](https://pepy.tech/projects/vulnparse-pin) [![CodeQL](https://github.com/QT-Ashley/VulnParse-Pin/actions/workflows/codeql.yml/badge.svg)](https://github.com/QT-Ashley/VulnParse-Pin/actions/workflows/codeql.yml) [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/QT-Ashley/VulnParse-Pin/badge)](https://scorecard.dev/viewer/?uri=github.com/QT-Ashley/VulnParse-Pin) [![OpenSSF Best Practices](https://www.bestpractices.dev/projects/17524/badge)](https://www.bestpractices.dev/projects/17524) [![vpp-mcp MCP server – quality and maintenance score on Glama](https://glama.ai/mcp/servers/QT-Ashley/VulnParse-Pin/badges/score.svg)](https://glama.ai/mcp/servers/QT-Ashley/VulnParse-Pin)
+![Static Badge](https://img.shields.io/badge/VulnParsePin-vpp-D91E2A?style=plastic&logo=github) ![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg) ![Python Version](https://img.shields.io/badge/python-3.11%2B-blue.svg) ![Release Version](https://img.shields.io/github/v/tag/QT-Ashley/VulnParse-Pin) ![Last Commit](https://img.shields.io/github/last-commit/QT-Ashley/VulnParse-Pin) ![Issues](https://img.shields.io/github/issues/QT-Ashley/VulnParse-Pin) [![PyPI Downloads](https://static.pepy.tech/personalized-badge/vulnparse-pin?period=total&units=INTERNATIONAL_SYSTEM&left_color=BRIGHTGREEN&right_color=BRIGHTGREEN&left_text=PyPi+downloads)](https://pepy.tech/projects/vulnparse-pin) [![CodeQL](https://github.com/QT-Ashley/VulnParse-Pin/actions/workflows/codeql.yml/badge.svg)](https://github.com/QT-Ashley/VulnParse-Pin/actions/workflows/codeql.yml) [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/QT-Ashley/VulnParse-Pin/badge)](https://scorecard.dev/viewer/?uri=github.com/QT-Ashley/VulnParse-Pin) [![OpenSSF Best Practices](https://www.bestpractices.dev/projects/17524/badge)](https://www.bestpractices.dev/projects/17524) [![vpp-mcp MCP server – quality and maintenance score on Glama](https://glama.ai/mcp/servers/QT-Ashley/VulnParse-Pin/badges/score.svg)](https://glama.ai/mcp/servers/QT-Ashley/VulnParse-Pin)
 
 > ⭐ **If you find VulnParse-Pin useful, consider starring it on [GitHub](https://github.com/QT-Ashley/VulnParse-Pin) or [sponsoring development on GitHub Sponsors](https://github.com/sponsors/QT-Ashley).** Starting with v2.0.0, VulnParse-Pin is licensed under Apache-2.0 with zero copyleft runtime dependencies (earlier v1.0.0–v1.2.2 releases remain under AGPL-3.0-or-later).
 
@@ -33,7 +33,9 @@
 ```bash
 pipx install vulnparse-pin && vpp demo --gui                  # Local browser GUI (core install)
 pipx install "vulnparse-pin[ui]" && vpp demo                  # Interactive terminal TUI
-docker run --rm ghcr.io/qt-ashley/vulnparse-pin:2.2.0 demo --no-ui   # Zero-install Docker
+# Zero-install Docker (writes vpp_demo_output/dossier.html into current directory)
+docker run --rm --user "$(id -u):$(id -g)" --tmpfs /cache:rw,noexec,nosuid -v "$PWD:/work" \
+  ghcr.io/qt-ashley/vulnparse-pin:2.2.0 demo --no-ui --output-dir /work/vpp_demo_output
 ```
 
 Runs 100% offline against bundled Nessus, Trivy, Nuclei, Semgrep, and Nmap sample scans—no telemetry, account, or outbound network access required.
@@ -132,10 +134,14 @@ python -m venv .venv && source .venv/bin/activate && pip install "vulnparse-pin[
 Run as a non-root, read-only-compatible hardened container (see [Deployment Options](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/documentation/docs/Deployment%20Options.md) for Docker Compose and Kubernetes CronJob manifests):
 
 ```bash
+mkdir -p .vpp-cache
 docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges:true \
-  --tmpfs /tmp:rw,noexec,nosuid -v "$PWD:/work" -v "vpp-cache:/cache" \
+  --user "$(id -u):$(id -g)" --tmpfs /tmp:rw,noexec,nosuid \
+  -v "$PWD:/work" -v "$PWD/.vpp-cache:/cache" \
   ghcr.io/qt-ashley/vulnparse-pin:2.2.0 demo --no-ui --output-dir /work/vpp_demo_output
 ```
+
+The image defaults to UID/GID 10001; passing `--user "$(id -u):$(id -g)"` avoids Linux bind-mount permission errors. To open the browser workbench from Docker, map `-p 127.0.0.1:8787:8787` and run `gui --db /work/.vpp-demo.db --host 0.0.0.0 --no-open --auth-token-env VPP_GUI_TOKEN --allowed-host localhost` with `-e VPP_GUI_TOKEN=<16+-char-secret>` (required whenever the GUI binds off loopback).
 
 ### MCP Server (Claude Code, Cursor, Antigravity & MCP Hosts)
 
@@ -144,7 +150,9 @@ The MCP server (`vpp mcp`) is built into the core package using pure Python stdl
 ```bash
 uvx vulnparse-pin mcp --transport stdio --db .vpp.db   # Run directly with uvx (no pre-install)
 vpp mcp --db .vpp.db --transport stdio                 # Via an installed CLI
-docker run -i --rm --read-only --cap-drop=ALL -v "$PWD:/work" ghcr.io/qt-ashley/vulnparse-pin:2.2.0 mcp --transport stdio --db /work/.vpp.db
+docker run -i --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges:true \
+  --tmpfs /tmp:rw,noexec,nosuid -v "$PWD:/work" \
+  ghcr.io/qt-ashley/vulnparse-pin:2.2.0 mcp --transport stdio --db /work/.vpp.db
 ```
 
 Client manifests and tool documentation: [MCP Plugin Guide](https://github.com/QT-Ashley/VulnParse-Pin/tree/main/plugins/vpp-mcp) • [Registry Manifest (server.json)](https://github.com/QT-Ashley/VulnParse-Pin/blob/main/server.json)
